@@ -1,5 +1,5 @@
 # 固まり探し用の合成モデルを作る（FreeCADCmd で実行）。
-#   freecadcmd models.py -- <kind> <size S|M|L> <out.FCStd>
+#   freecadcmd models.py -- <kind> <size S|M|L|H (gui only)> <out.FCStd>
 # 実在の図面は使わない。乱数は固定なので毎回同じものができる。
 import math
 import random
@@ -21,7 +21,7 @@ N = {
     "bigface": {"S": 100, "M": 400, "L": 1500},
     "sketch": {"S": 40, "M": 150, "L": 500},
     "step": {"S": 50, "M": 200, "L": 800},
-    "gui": {"S": 4, "M": 12, "L": 40},
+    "gui": {"S": 4, "M": 12, "L": 40, "H": 4},
 }[KIND][SIZE]
 rnd = random.Random(1234)
 V = App.Vector
@@ -143,13 +143,29 @@ elif KIND == "gui":
     import Mesh
     import Sketcher
     grp = doc.addObject("App::DocumentObjectGroup", "Group")
+    # H (heavy): the shapes the buttons act on (Box0 and Cylinder) are plates with 400 holes
+    # (406 faces) and the mesh has some 300k triangles; a button working such a shape on the
+    # main thread shows here
+    def heavy_plate():
+        cyl = [Part.makeCylinder(1.8, 14, V(4 + (k % 20) * 6, 4 + (k // 20) * 6, -2)) for k in range(400)]
+        return Part.makeBox(126, 126, 10).cut(Part.makeCompound(cyl))
     for i in range(N):
-        b = doc.addObject("Part::Box", "Box%d" % i)
-        b.Placement.Base = V(i * 30, 0, 0)
+        if SIZE == "H" and i == 0:
+            b = doc.addObject("Part::Feature", "Box0")
+            b.Shape = heavy_plate()
+        else:
+            b = doc.addObject("Part::Box", "Box%d" % i)
+        b.Placement.Base = V(i * 30, 0, 0) if SIZE != "H" else V(i * 140, 0, 0)
         grp.addObject(b)
-    c = doc.addObject("Part::Cylinder", "Cylinder")
-    c.Radius, c.Height = 5, 20
-    c.Placement.Base = V(0, 40, 0)
+    if SIZE == "H":
+        c = doc.addObject("Part::Feature", "Cylinder")
+        c.Shape = heavy_plate()
+        c.Placement.Base = V(60, 60, 4)  # overlaps Box0: the two-part buttons have work
+    else:
+        c = doc.addObject("Part::Cylinder", "Cylinder")
+        c.Radius, c.Height = 5, 20
+    if SIZE != "H":
+        c.Placement.Base = V(0, 40, 0)
     body = doc.addObject("PartDesign::Body", "Body")
     sk = body.newObject("Sketcher::SketchObject", "Sketch")
     sk.AttachmentSupport = [(body.Origin.OriginFeatures[3], "")]
@@ -163,7 +179,7 @@ elif KIND == "gui":
     pad.Length = 10
     body.Placement.Base = V(0, 80, 0)
     m = doc.addObject("Mesh::Feature", "Mesh")
-    m.Mesh = Mesh.Mesh(Part.makeSphere(8).tessellate(0.2))
+    m.Mesh = Mesh.createSphere(8, 400) if SIZE == "H" else Mesh.Mesh(Part.makeSphere(8).tessellate(0.2))
     m.Placement.Base = V(60, 40, 0)
     ln = doc.addObject("App::Link", "Link")
     ln.LinkedObject = c
