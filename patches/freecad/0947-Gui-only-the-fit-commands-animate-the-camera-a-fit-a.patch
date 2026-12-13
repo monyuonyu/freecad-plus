@@ -1,0 +1,87 @@
+From 595de2cfabd29c65907483fca40fb75a8b93f093 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 12:40:47 +0900
+Subject: [PATCH 947/952] Gui: only the fit commands animate the camera; a fit
+ asked by code is done at once
+
+The animation of a fit runs its frames in a nested event loop, holding the
+window 0.1-0.3 s; Part and PartDesign commands fit the view after making a part,
+the gear and sprocket panels on each value. Now Std_ViewFitAll and
+Std_ViewFitSelection animate as before, any other fit puts the camera at its
+place straight away (the same place). Part_Cylinder: 303 ms before, 49 ms now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/CommandView.cpp          |  2 ++
+ src/Gui/View3DInventorViewer.cpp |  4 +++-
+ src/Gui/View3DInventorViewer.h   | 17 +++++++++++++++++
+ 3 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/Gui/CommandView.cpp b/src/Gui/CommandView.cpp
+index ecf280e42..6d9862bbf 100644
+--- a/src/Gui/CommandView.cpp
++++ b/src/Gui/CommandView.cpp
+@@ -1755,6 +1755,7 @@ StdCmdViewFitAll::StdCmdViewFitAll()
+ void StdCmdViewFitAll::activated(int iMsg)
+ {
+     Q_UNUSED(iMsg);
++    View3DInventorViewer::FitAnimated animated;
+     doCommand(Command::Gui, "Gui.getMainWindow().getActiveWindow().sendMessage(\"ViewFit\")");
+ }
+ 
+@@ -1784,6 +1785,7 @@ StdCmdViewFitSelection::StdCmdViewFitSelection()
+ void StdCmdViewFitSelection::activated(int iMsg)
+ {
+     Q_UNUSED(iMsg);
++    View3DInventorViewer::FitAnimated animated;
+     doCommand(Command::Gui, "Gui.getMainWindow().getActiveWindow().sendMessage(\"ViewSelection\")");
+ }
+ 
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index 656842827..a3353b293 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -5033,9 +5033,11 @@ void View3DInventorViewer::alignToSelection()
+     }
+ }
+ 
++int View3DInventorViewer::fitAnimated = 0;
++
+ void View3DInventorViewer::viewBoundBox(const SbBox3f& box)
+ {
+-    if (isAnimationEnabled()) {
++    if (isAnimationEnabled() && fitAnimated > 0) {
+         animatedViewAll(box, 10, 20);
+     }
+ 
+diff --git a/src/Gui/View3DInventorViewer.h b/src/Gui/View3DInventorViewer.h
+index 982c0e832..113f2c1ea 100644
+--- a/src/Gui/View3DInventorViewer.h
++++ b/src/Gui/View3DInventorViewer.h
+@@ -243,6 +243,23 @@ public:
+     /// Samples of the views on screen: none when OpenGL is drawn by the CPU, where multisampling
+     /// made each frame half as slow again (View/MultisampleOnSoftwareRenderer to keep it).
+     static int getNumSamples();
++    /// While one is alive a "fit" moves the camera there in an animation: the fit commands the
++    /// user gives. A fit asked by a script or another command (a part just made, a panel's
++    /// value) is done at once: the animation held the window 0.1-0.3 s each time.
++    struct FitAnimated
++    {
++        FitAnimated()
++        {
++            ++fitAnimated;
++        }
++        ~FitAnimated()
++        {
++            --fitAnimated;
++        }
++        FitAnimated(const FitAnimated&) = delete;
++        FitAnimated& operator=(const FitAnimated&) = delete;
++    };
++    static int fitAnimated;
+     /// Samples of saved and copied pictures: as chosen in the preferences.
+     static int getNumSamplesForImage();
+     void setRenderType(RenderType type);
+-- 
+2.43.0
+
