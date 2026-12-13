@@ -1,0 +1,114 @@
+From 2134ef2af2ddee5b17c562a4abb7c97bf02afa4a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 16:27:35 +0900
+Subject: [PATCH 954/959] Gui: hiding or deleting many selected objects no
+ longer updates the whole tree each time
+
+Every object hidden or deleted went through a selection check that brought
+the tree up to date: the status of every item, then hiding and showing the
+tree, which lays out every row again. With a thousand parts selected,
+hiding took 10 s and deleting 11 s in the tree alone.
+
+The view provider's Visibility no longer lists the object as changed (it
+changes no children; the icons follow when the timer fires), and the
+update a selection check asks for does only what finding the parent needs,
+leaving the item status and the layout to the timer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/Tree.cpp | 28 +++++++++++++++++++++++-----
+ src/Gui/Tree.h   |  3 +++
+ 2 files changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/src/Gui/Tree.cpp b/src/Gui/Tree.cpp
+index a23f19bd9..c264b23c1 100644
+--- a/src/Gui/Tree.cpp
++++ b/src/Gui/Tree.cpp
+@@ -21,6 +21,8 @@
+  ***************************************************************************/
+ 
+ 
++#include <optional>
++
+ #include <QAction>
+ #include <QActionGroup>
+ #include <QApplication>
+@@ -962,7 +964,10 @@ void TreeWidget::checkTopParent(App::DocumentObject*& obj, std::string& subname)
+         auto it = tree->DocumentMap.find(Application::Instance->getDocument(obj->getDocument()));
+         if (it != tree->DocumentMap.end()) {
+             if (tree->statusTimer->isActive()) {
++                // only what finding the parent needs: deleting a thousand selected parts updated
++                // every item of the tree once per part (11 s)
+                 bool locked = tree->blockSelection(true);
++                Base::FlagToggler<> structure(tree->structureOnly);
+                 tree->_updateStatus(false);
+                 tree->blockSelection(locked);
+             }
+@@ -3599,7 +3604,12 @@ void TreeWidget::onUpdateStatus()
+ 
+     FC_LOG("begin update status");
+ 
+-    UpdateDisabler disabler(*this, updateBlocked);
++    // hiding the tree makes many changes faster, but showing it again lays out every row: not for
++    // the small update a selection check asks for, once per deleted object
++    std::optional<UpdateDisabler> disabler;
++    if (!structureOnly) {
++        disabler.emplace(*this, updateBlocked);
++    }
+ 
+     std::vector<App::DocumentObject*> errors;
+ 
+@@ -3676,8 +3686,10 @@ void TreeWidget::onUpdateStatus()
+     }
+ 
+     FC_LOG("update item status");
+-    for (auto pos = DocumentMap.begin(); pos != DocumentMap.end(); ++pos) {
+-        pos->second->testStatus();
++    if (!structureOnly) {
++        for (auto pos = DocumentMap.begin(); pos != DocumentMap.end(); ++pos) {
++            pos->second->testStatus();
++        }
+     }
+ 
+     // Checking for just restored documents
+@@ -3777,6 +3789,10 @@ void TreeWidget::onUpdateStatus()
+         scrollToItem(errItem);
+     }
+ 
++    if (structureOnly) {
++        // the timer stays on and does the rest
++        return;
++    }
+     updateGeometries();
+     statusTimer->stop();
+ 
+@@ -5179,8 +5195,10 @@ void TreeWidget::slotChangeObject(const Gui::ViewProviderDocumentObject& view, c
+     _updateStatus();
+ 
+     // Let's not waste time on the newly added Visibility property in
+-    // DocumentObject.
+-    if (&prop == &obj->Visibility) {
++    // DocumentObject. Nor on the view provider's: it changes no children, and listing the object
++    // as changed made the next selection check bring the whole tree up to date, once per object
++    // (hiding a thousand selected parts took 10 s). The icons follow when the timer fires.
++    if (&prop == &obj->Visibility || &prop == &view.Visibility) {
+         return;
+     }
+ 
+diff --git a/src/Gui/Tree.h b/src/Gui/Tree.h
+index 2f433f2d4..a90077996 100644
+--- a/src/Gui/Tree.h
++++ b/src/Gui/Tree.h
+@@ -326,6 +326,9 @@ private:
+ 
+     std::string myName;  // for debugging purpose
+     int updateBlocked = 0;
++    /// set while a selection check brings the items up to date: the status of every item and
++    /// the scroll bars are left to the timer
++    bool structureOnly = false;
+ 
+     // State tracking for the two-stage "Select All" operation
+     bool lastSelectAllParent = false;   // true if last select was group-level, used for double-tap
+-- 
+2.43.0
+

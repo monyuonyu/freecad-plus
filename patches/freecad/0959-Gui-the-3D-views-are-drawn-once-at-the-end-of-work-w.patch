@@ -1,0 +1,132 @@
+From 9aecbd4a4662ac1728fb32c5585449678b53c4c4 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 18:17:00 +0900
+Subject: [PATCH 959/959] Gui: the 3D views are drawn once at the end of work
+ with a progress bar
+
+While the progress bar runs, the window catches up every half second, and
+each time it drew the 3D views again. Recomputing 800 parametric parts drew
+them 50 times (about 0.25 s each on a computer drawing with the CPU): 35 s.
+Now the 3D views wait until the end: 24 s, one drawing. This covers the
+deletion of many objects too, so its own holding goes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/CommandDoc.cpp  | 22 ----------------------
+ src/Gui/ProgressBar.cpp | 26 ++++++++++++++++++++++++++
+ 2 files changed, 26 insertions(+), 22 deletions(-)
+
+diff --git a/src/Gui/CommandDoc.cpp b/src/Gui/CommandDoc.cpp
+index 96b450213..0acf58420 100644
+--- a/src/Gui/CommandDoc.cpp
++++ b/src/Gui/CommandDoc.cpp
+@@ -28,7 +28,6 @@
+ #include <QClipboard>
+ #include <QDateTime>
+ #include <QMessageBox>
+-#include <QPointer>
+ #include <QScopeGuard>
+ #include <QTextStream>
+ #include <QTreeWidgetItem>
+@@ -1763,33 +1762,12 @@ void StdCmdDelete::activated(int iMsg)
+                 // object in the document): the progress bar keeps the window painting and keeps
+                 // out the user's input meanwhile. It cannot be stopped half way.
+                 std::unique_ptr<Base::SequencerLauncher> progress;
+-                // the 3D views are drawn once at the end, not at each step of the progress bar
+-                // (drawing a thousand parts half deleted doubled the time)
+-                std::vector<QPointer<QWidget>> held;
+                 if (sels.size() > 50) {
+-                    for (auto w : getMainWindow()->windows()) {
+-                        if (qobject_cast<View3DInventor*>(w) && w->updatesEnabled()) {
+-                            w->setUpdatesEnabled(false);
+-                            held.emplace_back(w);
+-                        }
+-                    }
+                     progress = std::make_unique<Base::SequencerLauncher>(
+                         QT_TRANSLATE_NOOP("Gui::SequencerBar", "Deleting..."),
+                         sels.size()
+                     );
+                 }
+-                struct Release
+-                {
+-                    std::vector<QPointer<QWidget>>& held;
+-                    ~Release()
+-                    {
+-                        for (auto& w : held) {
+-                            if (w) {
+-                                w->setUpdatesEnabled(true);
+-                            }
+-                        }
+-                    }
+-                } release {held};
+                 for (auto& sel : sels) {
+                     if (progress) {
+                         progress->next(false);
+diff --git a/src/Gui/ProgressBar.cpp b/src/Gui/ProgressBar.cpp
+index 0a9c3c487..9cdad12e8 100644
+--- a/src/Gui/ProgressBar.cpp
++++ b/src/Gui/ProgressBar.cpp
+@@ -27,6 +27,7 @@
+ #include <QKeyEvent>
+ #include <QMessageBox>
+ #include <QMetaObject>
++#include <QPointer>
+ #include <QThread>
+ #include <QTime>
+ #include <QTimer>
+@@ -37,6 +38,7 @@
+ #include "MainWindow.h"
+ #include "ProgressDialog.h"
+ #include "WaitCursor.h"
++#include "View3DInventor.h"
+ 
+ 
+ using namespace Gui;
+@@ -53,6 +55,28 @@ struct SequencerBarPrivate
+     QElapsedTimer checkAbortTime;
+     QString text;
+     bool guiThread;
++    // The 3D views drawn once at the end, not each time the window catches up during the work:
++    // a large model redrawn 50 times during a recompute made it a third slower (35 s -> 23 s)
++    std::vector<QPointer<QWidget>> heldViews;
++
++    void holdViews()
++    {
++        for (auto w : getMainWindow()->windows()) {
++            if (qobject_cast<View3DInventor*>(w) && w->updatesEnabled()) {
++                w->setUpdatesEnabled(false);
++                heldViews.emplace_back(w);
++            }
++        }
++    }
++    void releaseViews()
++    {
++        for (auto& w : heldViews) {
++            if (w) {
++                w->setUpdatesEnabled(true);
++            }
++        }
++        heldViews.clear();
++    }
+ };
+ 
+ struct ProgressBarPrivate
+@@ -166,6 +190,7 @@ void SequencerBar::startStep()
+         d->checkAbortTime.start();
+         d->measureTime.start();
+         d->waitCursor = new Gui::WaitCursor;
++        d->holdViews();
+         d->bar->enterControlEvents(d->guiThread);
+         d->bar->aboutToShow();
+     }
+@@ -371,6 +396,7 @@ void SequencerBar::resetData()
+         d->bar->aboutToHide();
+         delete d->waitCursor;
+         d->waitCursor = nullptr;
++        d->releaseViews();
+         d->bar->leaveControlEvents(d->guiThread);
+         getMainWindow()->setPaneText(1, QString());
+         getMainWindow()->showMessage(QString());
+-- 
+2.43.0
+
