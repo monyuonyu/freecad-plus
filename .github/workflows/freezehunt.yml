@@ -91,12 +91,25 @@ jobs:
           export FH_MODEL="$MODEL" FH_OUT="$PWD/out/${{ matrix.name }}"
           mkdir -p "$FH_OUT"
           export HOME=$(mktemp -d)
+          # 落ちたときはコアを残し、全スレッドの呼び出し場所を corebt.txt に書く（Python の
+          # faulthandler は、SIGSEGV の受け手を誰かが戻していると何も書けなかった）
+          sudo mkdir -p /tmp/cores && sudo chmod 777 /tmp/cores
+          sudo sysctl -q -w kernel.core_pattern=/tmp/cores/core.%p
+          ulimit -c unlimited
           python3 tools/freezehunt/sampler.py "$FH_OUT" 300 &
           SAMPLER=$!
           timeout 75m xvfb-run -a -s "-screen 0 1600x1000x24" \
             ./squashfs-root/usr/bin/freecad tools/freezehunt/hunt.py > "$FH_OUT/freecad.log" 2>&1
           echo "freecad exit $?"
           sleep 2; kill $SAMPLER 2>/dev/null || true
+          for core in /tmp/cores/core.*; do
+            [ -e "$core" ] || continue
+            exe=$(readlink -f ./squashfs-root/usr/bin/freecad)
+            gdb -batch -nx -ex "set pagination off" -ex "info signals SIGSEGV" \
+              -ex "thread apply all bt 40" "$exe" "$core" > "$FH_OUT/corebt.txt" 2>&1
+            echo "core: $core"; grep -m1 -A40 '^Thread 1 ' "$FH_OUT/corebt.txt" | head -45
+            rm -f "$core"
+          done
           tail -20 "$FH_OUT/freecad.log"
           cat "$FH_OUT/steps.jsonl" | cut -c1-200
           rm -f "$FH_OUT"/saved.FCStd "$FH_OUT"/out.step "$FH_OUT"/out.stl "$FH_OUT"/saved.FCStd1
