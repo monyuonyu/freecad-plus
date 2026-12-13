@@ -23,6 +23,9 @@ os.makedirs(OUT, exist_ok=True)
 RES = open(os.path.join(OUT, "steps.jsonl"), "a")
 STK = open(os.path.join(OUT, "pystacks.txt"), "a")
 BEAT = os.path.join(OUT, "beat")
+# where Python was when the program crashed (FreeCAD's own handler runs after it)
+CRASH = open(os.path.join(OUT, "crash.txt"), "w")
+faulthandler.enable(file=CRASH, all_threads=True)
 STEP = os.path.join(OUT, "step")
 # Yama の ptrace_scope=1 でも外の見張り（sampler.py）の gdb が覗けるようにする
 try:
