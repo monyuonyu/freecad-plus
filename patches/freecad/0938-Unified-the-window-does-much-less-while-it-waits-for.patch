@@ -1,0 +1,243 @@
+From 8118a9e8be44242e829bee0e0f6ac8bc60cb09ef Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 10:04:11 +0900
+Subject: [PATCH 938/946] Unified: the window does much less while it waits for
+ the user
+
+Measured with nothing done for 10 s (CPU of the process, a body of 150 steps):
+- The history line laid itself out again every 250 ms, walking every row of the
+  tree (20-30 ms each time, more with more rows): it now does when the tree's
+  rows, scroll or size changed. 0.78 s -> 0.37 s.
+- With a task panel open or a sketch edited, the band looked for the panel's
+  OK/Cancel among all the widgets of the application turned into Python ones
+  (5-7 ms, 4 times a second): Qt looks for them in the task dock now.
+- Two Python filters of every event of the application are one; the search
+  popup filters them only while it is shown.
+- The fitting of short lists no longer stops the polling with an error when
+  Qt hands back something that is not a model.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CommandSearchGui.py | 11 +++++-
+ src/Mod/Unified/HistoryLineGui.py   | 38 +++++++++++++++++-
+ src/Mod/Unified/UnifiedChrome.py    | 60 +++++++++++++++++++++--------
+ 3 files changed, 92 insertions(+), 17 deletions(-)
+
+diff --git a/src/Mod/Unified/CommandSearchGui.py b/src/Mod/Unified/CommandSearchGui.py
+index ae5570268..802d07c0b 100644
+--- a/src/Mod/Unified/CommandSearchGui.py
++++ b/src/Mod/Unified/CommandSearchGui.py
+@@ -218,7 +218,8 @@ class SearchPopup(QtWidgets.QFrame):
+         self.edit.installEventFilter(self)
+         self.list.itemActivated.connect(self.activate)
+         self.list.installEventFilter(self)
+-        QtWidgets.QApplication.instance().installEventFilter(self)
++        # the clicks outside close it: filtered from the whole application only while it is
++        # shown (every event of the application crossed into Python for it, also hidden)
+         self.places = {}
+         self.hide()
+ 
+@@ -352,6 +353,14 @@ class SearchPopup(QtWidgets.QFrame):
+             QtCore.QTimer.singleShot(0, lambda: run(entry))
+ 
+     # -- keys and clicks
++    def showEvent(self, ev):
++        QtWidgets.QApplication.instance().installEventFilter(self)
++        super().showEvent(ev)
++
++    def hideEvent(self, ev):
++        QtWidgets.QApplication.instance().removeEventFilter(self)
++        super().hideEvent(ev)
++
+     def eventFilter(self, obj, ev):
+         if not self.isVisible():
+             return False
+diff --git a/src/Mod/Unified/HistoryLineGui.py b/src/Mod/Unified/HistoryLineGui.py
+index 7ec09aefd..5846f690c 100644
+--- a/src/Mod/Unified/HistoryLineGui.py
++++ b/src/Mod/Unified/HistoryLineGui.py
+@@ -240,11 +240,42 @@ class Manager(QtCore.QObject):
+         self.lines = {}  # (id(tree), doc, body) -> Line
+         self.watched = set()
+         self.opened = set()
++        # The lines are laid out again when something they depend on changed: the rows of a
++        # tree (the model's signals: steps added, the tip moved, a document shown), its scroll
++        # and size, its rows opened or closed. Laid out every 250 ms whatever happened, they took
++        # 20-30 ms each time for a body of 150 steps, more with more rows, the window idle.
++        self.dirty = True
++        self.known = []  # the trees, found again every 2 s (findChildren over the whole window)
++        self.ticks = 0
++        self.shape = None
+         self.timer = QtCore.QTimer(self)
+         self.timer.setInterval(250)
+-        self.timer.timeout.connect(self.layout_lines)
++        self.timer.timeout.connect(self.tick)
+         self.timer.start()
+ 
++    def mark(self, *_args):
++        self.dirty = True
++
++    def tick(self):
++        if self.ticks % 8 == 0 or not self.known:
++            self.known = trees()
++        self.ticks += 1
++        try:
++            shape = tuple(
++                (id(t), t.isVisible(), t.viewport().width(), t.viewport().height(),
++                 t.verticalScrollBar().value(), t.horizontalScrollBar().value())
++                for t in self.known
++            )
++        except RuntimeError:  # a tree gone: find them again
++            self.known = []
++            self.dirty = True
++            return
++        if shape != self.shape:
++            self.shape = shape
++            self.dirty = True
++        if self.dirty:
++            self.layout_lines()
++
+     def item_of(self, tree, body):
+         for item, b in body_items(tree):
+             if b == body:
+@@ -258,6 +289,10 @@ class Manager(QtCore.QObject):
+         tree.verticalScrollBar().valueChanged.connect(lambda _v: self.layout_lines())
+         tree.expanded.connect(lambda _i: QtCore.QTimer.singleShot(0, self.layout_lines))
+         tree.collapsed.connect(lambda _i: QtCore.QTimer.singleShot(0, self.layout_lines))
++        model = tree.model()
++        for signal in (model.rowsInserted, model.rowsRemoved, model.rowsMoved, model.dataChanged,
++                       model.layoutChanged, model.modelReset):
++            signal.connect(self.mark)
+ 
+     def move(self, body, places):
+         try:
+@@ -282,6 +317,7 @@ class Manager(QtCore.QObject):
+         self.layout_lines()
+ 
+     def layout_lines(self):
++        self.dirty = False
+         seen = set()
+         try:
+             for tree in trees():
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 67f67fd34..2b5b2cfc5 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -643,13 +643,20 @@ def _digit_while_sketching(event):
+     return obj is not None and obj.isDerivedFrom("Sketcher::SketchObject")
+ 
+ 
+-# More filters of the same events (one Python filter for the whole application, not one each)
++# More filters of the same events (one Python filter for the whole application, not one each:
++# every event of the application, painting and timers too, crosses into Python once per filter)
+ EXTRA_FILTERS = []
++# filters of the end of a click (asked before the others)
++RELEASE_FILTERS = []
+ 
+ 
+ class KeyFilter(QtCore.QObject):
+     def eventFilter(self, obj, event):
+         t = event.type()
++        if RELEASE_FILTERS and t == QtCore.QEvent.MouseButtonRelease:
++            for f in RELEASE_FILTERS:
++                if f.eventFilter(obj, event):
++                    return True
+         if EXTRA_FILTERS and t in (QtCore.QEvent.ShortcutOverride, QtCore.QEvent.KeyPress,
+                                    QtCore.QEvent.MouseButtonDblClick):
+             for f in EXTRA_FILTERS:
+@@ -707,14 +714,20 @@ class KeyFilter(QtCore.QObject):
+ _key_filter = None
+ 
+ 
+-def install_keys():
+-    """One-key shortcuts for the tool strip. Commands that had one of these keys lose it
+-    (the integrated environment's keys win: the assembly joints are on the bar next to the
+-    picked faces); the sketch keys stay, as they only act while a sketch is edited."""
++def app_filter():
++    """The one Python filter of the application's events"""
+     global _key_filter
+     if _key_filter is None:
+         _key_filter = KeyFilter()
+         QtWidgets.QApplication.instance().installEventFilter(_key_filter)
++    return _key_filter
++
++
++def install_keys():
++    """One-key shortcuts for the tool strip. Commands that had one of these keys lose it
++    (the integrated environment's keys win: the assembly joints are on the bar next to the
++    picked faces); the sketch keys stay, as they only act while a sketch is edited."""
++    app_filter()
+     ours = set(KEYS.values())
+     for name in Gui.listCommands():
+         if name in ours or name.startswith("Sketcher_"):
+@@ -939,8 +952,8 @@ def task_buttons():
+     """The OK and Cancel buttons of the open task panel (the box that is shown, or was shown
+     and hidden by the band; boxes of closed panels may still exist)"""
+     found = []
+-    for box in QtWidgets.QApplication.allWidgets():
+-        if not isinstance(box, QtWidgets.QDialogButtonBox) or box.parent() is None:
++    for box in button_boxes():
++        if box.parent() is None:
+             continue
+         names = []
+         w = box
+@@ -961,9 +974,18 @@ def task_buttons():
+     return found[0][2], found[0][3], found[0][4]
+ 
+ 
++def button_boxes():
++    """The button boxes of the task panels (in the dock "Tasks"): looked for by Qt in the dock,
++    not among all the widgets of the application turned into Python ones (7 ms, 4 times a
++    second while a panel was open)"""
++    mw = Gui.getMainWindow()
++    dock = mw.findChild(QtWidgets.QDockWidget, "Tasks")
++    return (dock or mw).findChildren(QtWidgets.QDialogButtonBox)
++
++
+ def hide_task_buttons():
+-    for box in QtWidgets.QApplication.allWidgets():
+-        if isinstance(box, QtWidgets.QDialogButtonBox) and box.isVisible():
++    for box in button_boxes():
++        if box.isVisible():
+             w, names, classes = box, [], []
+             while w is not None:
+                 names.append(w.objectName())
+@@ -1038,13 +1060,20 @@ def fit_short_lists(root):
+         lst.setProperty("unifiedFitted", True)
+ 
+         def fit(*_args, lst=lst):
+-            rows = max(2, min(8, lst.count()))
+-            h = lst.sizeHintForRow(0) if lst.count() else 22
+-            lst.setMaximumHeight(rows * max(h, 20) + 2 * lst.frameWidth() + 6)
++            try:
++                rows = max(2, min(8, lst.count()))
++                h = lst.sizeHintForRow(0) if lst.count() else 22
++                lst.setMaximumHeight(rows * max(h, 20) + 2 * lst.frameWidth() + 6)
++            except RuntimeError:  # the list went with its panel
++                pass
+ 
+         fit()
+-        lst.model().rowsInserted.connect(fit)
+-        lst.model().rowsRemoved.connect(fit)
++        model = lst.model()
++        # not a model: once a layout item (the wrapper of a deleted object whose address the
++        # model took), and the panel's polling stopped with an error
++        if isinstance(model, QtCore.QAbstractItemModel):
++            model.rowsInserted.connect(fit)
++            model.rowsRemoved.connect(fit)
+ 
+ 
+ class StepBand(QtWidgets.QToolBar):
+@@ -1255,7 +1284,8 @@ def install_band():
+     band()
+     if _strip_filter is None:
+         _strip_filter = StripDuringStep()
+-        QtWidgets.QApplication.instance().installEventFilter(_strip_filter)
++        RELEASE_FILTERS.append(_strip_filter)
++        app_filter()
+ 
+ 
+ # --------------------------------------------------------------------------- the start page
+-- 
+2.43.0
+

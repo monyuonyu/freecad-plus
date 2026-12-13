@@ -1,0 +1,335 @@
+From 77819063fa2c5c9ce2078acc78fdfbf85058beaf Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 03:52:29 +0900
+Subject: [PATCH 935/946] Gui, Part: the window keeps answering while the parts
+ of a STEP file are meshed
+
+After the import the window waited, frozen, for all the parts to be meshed on
+the cores (200 parts: 2.7-3.1 s). Now the threads mesh and the main thread draws
+each part as its mesh comes, painting and running timers in between (user input
+waits in the queue). The parts stay held meanwhile, so a shape changed then is
+drawn after, not meshed while a thread meshes it; one deleted meanwhile is not
+drawn; the auto-save waits (it would read the shapes being meshed).
+Longest freeze of the import 2.7-3.1 s -> 1.0-1.2 s; the pictures are the same
+to the pixel (also with colours per part and face).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/AutoSaver.cpp                |  6 ++
+ src/Gui/WorkAhead.cpp                | 84 +++++++++++++++++++++++++++-
+ src/Gui/WorkAhead.h                  | 10 +++-
+ src/Mod/Part/Gui/ViewProviderExt.cpp | 68 +++++++++++++++++++---
+ 4 files changed, 158 insertions(+), 10 deletions(-)
+
+diff --git a/src/Gui/AutoSaver.cpp b/src/Gui/AutoSaver.cpp
+index b05daa9eb..16f2b5e6d 100644
+--- a/src/Gui/AutoSaver.cpp
++++ b/src/Gui/AutoSaver.cpp
+@@ -31,6 +31,7 @@
+ #include <Base/TimeInfo.h>
+ #include <Base/Tools.h>
+ 
++#include "WorkAhead.h"
+ #include "AutoSaver.h"
+ #include "Application.h"
+ #include "Document.h"
+@@ -50,6 +51,11 @@ bool isGuiDocumentStableForAutoSave(const App::Document* doc)
+         return false;
+     }
+ 
++    // shapes are being meshed on other threads while the window waits for them
++    if (Gui::workAheadWaiting()) {
++        return false;
++    }
++
+     if (auto* app = Gui::Application::Instance) {
+         if (auto* guiDoc = app->getDocument(doc)) {
+             if (guiDoc->isPerformingTransaction()) {
+diff --git a/src/Gui/WorkAhead.cpp b/src/Gui/WorkAhead.cpp
+index 58a65ff04..b5a3a81ba 100644
+--- a/src/Gui/WorkAhead.cpp
++++ b/src/Gui/WorkAhead.cpp
+@@ -2,11 +2,17 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
++#include <condition_variable>
+ #include <functional>
+ #include <map>
++#include <mutex>
+ #include <thread>
+ #include <utility>
+ 
++#include <QCoreApplication>
++#include <QEventLoop>
++
+ #include <App/Application.h>
+ 
+ #include "ViewProviderDocumentObject.h"
+@@ -14,6 +20,16 @@
+ 
+ using namespace Gui;
+ 
++namespace
++{
++std::atomic<int> waitingAhead {0};
++}
++
++bool Gui::workAheadWaiting()
++{
++    return waitingAhead > 0;
++}
++
+ bool Gui::workAheadEnabled()
+ {
+     return App::GetApplication()
+@@ -22,7 +38,8 @@ bool Gui::workAheadEnabled()
+ }
+ 
+ std::vector<ViewProviderDocumentObject*> Gui::runWorkAhead(
+-    const std::vector<ViewProviderDocumentObject*>& viewProviders
++    const std::vector<ViewProviderDocumentObject*>& viewProviders,
++    const std::function<void(ViewProviderDocumentObject*)>& whenDone
+ )
+ {
+     std::vector<ViewProviderDocumentObject*> taken;
+@@ -52,6 +69,7 @@ std::vector<ViewProviderDocumentObject*> Gui::runWorkAhead(
+         faces.push_back(std::move(mine));
+     }
+     std::vector<std::function<void()>*> run;
++    std::vector<ViewProviderDocumentObject*> runFor;
+     for (std::size_t i = 0; i < jobs.size(); ++i) {
+         bool shared = false;
+         for (auto f : faces[i]) {
+@@ -59,11 +77,75 @@ std::vector<ViewProviderDocumentObject*> Gui::runWorkAhead(
+         }
+         if (!shared) {
+             run.push_back(&jobs[i]);
++            runFor.push_back(taken[i]);
+         }
+     }
+     if (run.empty()) {
+         return taken;
+     }
++    if (whenDone) {
++        // All the cores mesh; this thread draws each part as its mesh comes and keeps the window
++        // answering in between (it waited 2 s for 200 parts of a STEP file, the window frozen).
++        // What the user does then waits in the queue: only painting and timers run.
++        std::mutex mutex;
++        std::condition_variable came;
++        std::vector<std::size_t> finished;
++        std::atomic<std::size_t> next {0};
++        auto worker = [&]() {
++            for (std::size_t i = next++; i < run.size(); i = next++) {
++                try {
++                    (*run[i])();
++                }
++                catch (...) {
++                    // left undone: its view provider does it when it draws
++                }
++                {
++                    std::lock_guard<std::mutex> lock(mutex);
++                    finished.push_back(i);
++                }
++                came.notify_one();
++            }
++        };
++        unsigned n = std::max(
++            1u,
++            std::min<unsigned>(std::thread::hardware_concurrency(), unsigned(run.size()))
++        );
++        std::vector<std::thread> threads;
++        for (unsigned i = 0; i < n; ++i) {
++            threads.emplace_back(worker);
++        }
++        ++waitingAhead;
++        std::size_t drawn = 0;
++        auto last = std::chrono::steady_clock::now();
++        while (drawn < run.size()) {
++            std::vector<std::size_t> now;
++            {
++                std::unique_lock<std::mutex> lock(mutex);
++                came.wait_for(lock, std::chrono::milliseconds(20), [&]() {
++                    return !finished.empty();
++                });
++                now.swap(finished);
++            }
++            for (auto i : now) {
++                try {
++                    whenDone(runFor[i]);
++                }
++                catch (...) {
++                }
++                ++drawn;
++            }
++            auto t = std::chrono::steady_clock::now();
++            if (drawn < run.size() && t - last > std::chrono::milliseconds(30)) {
++                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
++                last = std::chrono::steady_clock::now();
++            }
++        }
++        --waitingAhead;
++        for (auto& t : threads) {
++            t.join();
++        }
++        return taken;
++    }
+     std::atomic<std::size_t> next {0};
+     auto worker = [&]() {
+         for (std::size_t i = next++; i < run.size(); i = next++) {
+diff --git a/src/Gui/WorkAhead.h b/src/Gui/WorkAhead.h
+index aa47c1d64..c33cbdfda 100644
+--- a/src/Gui/WorkAhead.h
++++ b/src/Gui/WorkAhead.h
+@@ -2,6 +2,7 @@
+ 
+ #pragma once
+ 
++#include <functional>
+ #include <vector>
+ 
+ #include <FCGlobal.h>
+@@ -18,9 +19,16 @@ class ViewProviderDocumentObject;
+  * drawn.
+  */
+ GuiExport std::vector<ViewProviderDocumentObject*> runWorkAhead(
+-    const std::vector<ViewProviderDocumentObject*>& viewProviders
++    const std::vector<ViewProviderDocumentObject*>& viewProviders,
++    const std::function<void(ViewProviderDocumentObject*)>& whenDone = {}
+ );
+ 
++/** With whenDone, this thread does not mesh: whenDone(vp) is called here for each view provider
++ * as its work ends, and between them the window keeps painting and running its timers (no user
++ * input). workAheadWaiting() is true then: the auto-save waits, it would read the shapes being
++ * meshed. Work not run (shared) is not given to whenDone. */
++GuiExport bool workAheadWaiting();
++
+ /// Whether the work is done ahead (User parameter:BaseApp/Preferences/View MeshAheadOnOpen)
+ GuiExport bool workAheadEnabled();
+ 
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 4197a4158..8aa2cb6fb 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -23,6 +23,8 @@
+  ***************************************************************************/
+ 
+ #include <algorithm>
++#include <map>
++#include <set>
+ #include <vector>
+ 
+ #include <Bnd_Box.hxx>
+@@ -984,6 +986,8 @@ namespace
+ // HoldVisuals: how many live, and the objects whose shape came meanwhile
+ int visualsHeld = 0;
+ std::vector<App::DocumentObjectT> heldObjects;
++// a held one being drawn now, not held again
++bool drawingHeld = false;
+ }  // namespace
+ 
+ HoldVisuals::HoldVisuals()
+@@ -996,13 +1000,19 @@ HoldVisuals::HoldVisuals()
+ 
+ HoldVisuals::~HoldVisuals()
+ {
+-    if (!holding || --visualsHeld > 0) {
++    if (!holding || visualsHeld > 1) {
++        if (holding) {
++            --visualsHeld;
++        }
+         return;
+     }
++    // still held while the meshes come: a shape changed meanwhile (by a timer) is drawn after,
++    // not meshed here while a thread meshes it
+     std::vector<App::DocumentObjectT> objects;
+     objects.swap(heldObjects);
+     std::vector<ViewProviderPartExt*> vps;
+     std::vector<Gui::ViewProviderDocumentObject*> work;
++    std::map<Gui::ViewProviderDocumentObject*, App::DocumentObjectT> owners;
+     for (const auto& objT : objects) {
+         auto obj = objT.getObject();
+         auto vp = obj ? freecad_cast<ViewProviderPartExt*>(
+@@ -1012,29 +1022,71 @@ HoldVisuals::~HoldVisuals()
+         if (vp && std::find(vps.begin(), vps.end(), vp) == vps.end()) {
+             vps.push_back(vp);
+             work.push_back(vp);
++            owners[vp] = objT;
+         }
+     }
+-    try {
+-        auto taken = Gui::runWorkAhead(work);
+-        for (auto vp : vps) {
+-            // drawn as it would have been when its shape came, now from the mesh made ahead
++    // the window answered while it waited: an object may have gone meanwhile
++    auto alive = [&owners](Gui::ViewProviderDocumentObject* vp) {
++        auto it = owners.find(vp);
++        auto obj = it == owners.end() ? nullptr : it->second.getObject();
++        return obj && Gui::Application::Instance->getViewProvider(obj) == vp;
++    };
++    std::set<Gui::ViewProviderDocumentObject*> drawn;
++    auto draw = [&drawn, &alive](Gui::ViewProviderDocumentObject* vp) {
++        drawn.insert(vp);
++        if (!alive(vp)) {
++            return;
++        }
++        // drawn as it would have been when its shape came, now from the mesh made ahead
++        drawingHeld = true;
++        try {
+             if (auto shape = vp->getObject()->getPropertyByName("Shape")) {
+                 vp->updateData(shape);
+             }
+         }
+-        for (auto vp : taken) {
+-            vp->workAheadDone();
++        catch (...) {
+         }
++        drawingHeld = false;
++    };
++    std::vector<Gui::ViewProviderDocumentObject*> taken;
++    try {
++        taken = Gui::runWorkAhead(work, draw);
+     }
+     catch (...) {
+         // a view provider left undrawn draws when it is shown or its shape changes
+     }
++    --visualsHeld;
++    for (auto vp : vps) {
++        if (!drawn.count(vp)) {
++            draw(vp);
++        }
++    }
++    for (auto vp : taken) {
++        if (alive(vp)) {
++            vp->workAheadDone();
++        }
++    }
++    // those whose shape changed while the window waited
++    std::vector<App::DocumentObjectT> later;
++    later.swap(heldObjects);
++    for (const auto& objT : later) {
++        auto obj = objT.getObject();
++        auto vp = obj ? freecad_cast<ViewProviderPartExt*>(
++                            Gui::Application::Instance->getViewProvider(obj)
++                        )
++                      : nullptr;
++        if (vp) {
++            if (auto shape = obj->getPropertyByName("Shape")) {
++                vp->updateData(shape);
++            }
++        }
++    }
+ }
+ 
+ void ViewProviderPartExt::updateData(const App::Property* prop)
+ {
+     const char* propName = prop->getName();
+-    if (visualsHeld > 0 && propName && strcmp(propName, "Shape") == 0 && getObject()) {
++    if (visualsHeld > 0 && !drawingHeld && propName && strcmp(propName, "Shape") == 0 && getObject()) {
+         // drawn when the HoldVisuals goes
+         VisualTouched = true;
+         heldObjects.emplace_back(getObject());
+-- 
+2.43.0
+

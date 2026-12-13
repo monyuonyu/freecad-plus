@@ -1,0 +1,477 @@
+From b29b80ed7e5ea7ff7f2a9bb86af8cd8bd0fe1880 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 10:50:51 +0900
+Subject: [PATCH 904/946] Unified: the context bar one row of tools that can be
+ dragged
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The bar mixed a title, measurement chips, a number field and tool buttons
+of different shapes and heights. Now it holds the tools only:
+
+- the measurement is a row of tags above its left end, like the length
+  tags on the model (a click still copies the number);
+- 「寸法を残す」 is one of the tools, with an icon and the same size;
+- the number field floats below the button of its tool, outside the bar,
+  so the bar covers no more of the model than one row;
+- a grip on its left end moves the bar, with its tags and field.
+
+What is picked is still said in the status bar.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/Gui/ContextBar.cpp            | 129 ++++++++++++++++--
+ src/Mod/Unified/Gui/ContextBar.h              |  15 ++
+ .../translations/UnifiedWording_ja.ts         |   4 +
+ src/Mod/Unified/MeasureBarGui.py              | 102 ++++++++------
+ src/Mod/Unified/ToolPreviewGui.py             |   7 +-
+ 5 files changed, 200 insertions(+), 57 deletions(-)
+
+diff --git a/src/Mod/Unified/Gui/ContextBar.cpp b/src/Mod/Unified/Gui/ContextBar.cpp
+index fd5d4873a..cae91db21 100644
+--- a/src/Mod/Unified/Gui/ContextBar.cpp
++++ b/src/Mod/Unified/Gui/ContextBar.cpp
+@@ -384,10 +384,32 @@ void ContextBar::showActions(const std::vector<Action>& actions, QWidget* view)
+         }
+         delete item;
+     }
++    // The field and the tags of the last bar float outside it: they go with it
++    if (numberField) {
++        numberField->hide();
++        numberField->deleteLater();
++    }
++    numberFieldOwner = nullptr;
++    if (measureTags) {
++        measureTags->hide();
++        measureTags->deleteLater();
++    }
++    // The grip on the left end: drag it to move the bar out of the way
++    {
++        auto* handle = new QLabel(QString(QChar(0x22EE)), this);
++        handle->setObjectName(QStringLiteral("UnifiedContextGrip"));
++        handle->setAlignment(Qt::AlignCenter);
++        handle->setFixedWidth(12);
++        handle->setCursor(Qt::SizeAllCursor);
++        handle->setToolTip(label("Drag to move the bar"));
++        handle->setStyleSheet(QStringLiteral("QLabel { color: palette(mid); font-weight: bold; }"));
++        handle->installEventFilter(this);
++        layout->addWidget(handle);
++        grip = handle;
++    }
+     auto& manager = Gui::Application::Instance->commandManager();
+     int shown = 0;
+     bool fieldShown = false;
+-    QPointer<QLineEdit> numberField;  // the bar's one number field
+     for (const auto& action : actions) {
+         Gui::Command* cmd = manager.getCommandByName(action.command.c_str());
+         if (cmd) {
+@@ -425,20 +447,26 @@ void ContextBar::showActions(const std::vector<Action>& actions, QWidget* view)
+         // The tool's full panel is a click on its button.
+         if (!action.unit.isEmpty() && !fieldShown) {
+             fieldShown = true;
+-            auto field = new QLineEdit(this);
++            // In the main window, not in the bar: it floats below its button (placeSatellites)
++            auto field = new QLineEdit(parentWidget());
++            field->hide();
+             field->setObjectName(QStringLiteral("UnifiedContextField"));
+             field->setProperty("unifiedCommand", QString::fromStdString(name));
+             field->setText(defaultValue(name));
+-            field->setFixedWidth(fontMetrics().horizontalAdvance(QStringLiteral("0000.00 mm")) + 12);
++            field->setAlignment(Qt::AlignCenter);
++            field->setStyleSheet(QStringLiteral(
++                "QLineEdit { background: white; border: 1px solid #3a6fd8; border-radius: 3px;"
++                " color: #1a3d8f; padding: 1px 4px; }"
++            ));
+             field->setToolTip(label("Type the number and press Enter (the button opens all settings)"));
+             connect(field, &QLineEdit::returnPressed, this, [this, name, field]() {
+                 QString value = field->text().trimmed();
+                 dismiss();
+                 QTimer::singleShot(0, [name, value]() { runRules("run_with_value", name, value); });
+             });
+-            layout->addWidget(field);
+             typed = field;
+             numberField = field;
++            numberFieldOwner = button;
+         }
+         // A number typed in the field and then the button: the number is used as with Enter
+         // (it was dropped and the panel opened with the old one; engine field test 0.7.3)
+@@ -484,19 +512,31 @@ void ContextBar::showActions(const std::vector<Action>& actions, QWidget* view)
+         int cellWidth = 0;
+         int cellHeight = 0;
+         for (QToolButton* b : buttons) {
+-            if (b->property("unifiedCommand").isValid()) {
++            if (b->property("unifiedCommand").isValid() || b->property("unifiedCell").toBool()) {
+                 const int text = b->fontMetrics().horizontalAdvance(QString(5, QChar(0x3042)));
+                 cellWidth = std::max(cellWidth, text + 16);
+                 cellHeight = std::max(cellHeight, b->sizeHint().height());
+             }
+         }
+         for (QToolButton* b : buttons) {
+-            if (b->property("unifiedCommand").isValid()) {
++            if (b->property("unifiedCommand").isValid() || b->property("unifiedCell").toBool()) {
+                 b->setFixedSize(std::max(cellWidth, b->sizeHint().width()), cellHeight);
+             }
+         }
+     }
+ 
++    if (numberField && numberFieldOwner) {
++        numberField->setFixedSize(numberFieldOwner->width(), numberField->sizeHint().height());
++    }
++    // The tags of the measurement (MeasureBarGui.decorate makes them in the main window)
++    for (QWidget* w : parentWidget()->findChildren<QWidget*>(QStringLiteral("UnifiedContextTags"),
++                                                             Qt::FindDirectChildrenOnly)) {
++        measureTags = w;  // the last one is the new one; the old ones are being deleted
++    }
++    if (measureTags) {
++        measureTags->adjustSize();
++    }
++
+     // Put the bar next to the cursor, inside the view. The bar stays a child of the main
+     // window (views come and go with their documents) and is only positioned over the view.
+     QWidget* main = parentWidget();
+@@ -508,14 +548,19 @@ void ContextBar::showActions(const std::vector<Action>& actions, QWidget* view)
+     QRect area(view->mapTo(main, QPoint(0, 0)), view->size());
+     QPoint pos = placeInView ? area.center() + QPoint(-width() / 2, area.height() / 4)
+                              : main->mapFromGlobal(QCursor::pos()) + QPoint(18, 18);
++    // Room for the tags above and the field below, inside the view too
++    const int above = measureTags ? measureTags->height() + 4 : 0;
++    const int below = numberField ? numberField->height() + 4 : 0;
+     pos.setX(std::clamp(pos.x(), area.left(), std::max(area.left(), area.right() - width())));
+-    pos.setY(std::clamp(pos.y(), area.top(), std::max(area.top(), area.bottom() - height())));
++    pos.setY(std::clamp(pos.y(), area.top() + above,
++                        std::max(area.top() + above, area.bottom() - height() - below)));
+     move(pos);
+     show();
+     raise();
++    placeSatellites();
+     // Digits go to the number field wherever the keyboard focus is (see eventFilter)
+     qApp->removeEventFilter(this);
+-    if (findChild<QLineEdit*>(QStringLiteral("UnifiedContextField"))) {
++    if (numberField) {
+         qApp->installEventFilter(this);
+     }
+ 
+@@ -539,10 +584,42 @@ void ContextBar::watchView(QWidget* gl)
+ 
+ bool ContextBar::eventFilter(QObject* watched, QEvent* event)
+ {
++    // Drag the grip: the bar, its field and its tags move together, inside the main window
++    if (grip && watched == grip.data()) {
++        auto* mouse = static_cast<QMouseEvent*>(event);
++        QWidget* main = parentWidget();
++        switch (event->type()) {
++            case QEvent::MouseButtonPress:
++                if (mouse->button() == Qt::LeftButton) {
++                    dragging = true;
++                    dragOffset = main->mapFromGlobal(mouse->globalPosition().toPoint()) - pos();
++                    return true;
++                }
++                break;
++            case QEvent::MouseMove:
++                if (dragging) {
++                    QPoint p = main->mapFromGlobal(mouse->globalPosition().toPoint()) - dragOffset;
++                    p.setX(std::clamp(p.x(), 0, std::max(0, main->width() - width())));
++                    p.setY(std::clamp(p.y(), 0, std::max(0, main->height() - height())));
++                    move(p);
++                    placeSatellites();
++                    return true;
++                }
++                break;
++            case QEvent::MouseButtonRelease:
++                if (dragging) {
++                    dragging = false;
++                    return true;
++                }
++                break;
++            default:
++                break;
++        }
++    }
+     // The bar's number field has the keyboard after a part is put: a Ctrl key the field does not
+     // edit with (Ctrl+B box zoom…) is FreeCAD's shortcut, not the field's (field test 0.7.8)
+     if ((event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) && isVisible()
+-        && watched == findChild<QLineEdit*>(QStringLiteral("UnifiedContextField"))) {
++        && numberField && watched == numberField.data()) {
+         auto* key = static_cast<QKeyEvent*>(event);
+         bool editing = key->matches(QKeySequence::Copy) || key->matches(QKeySequence::Cut)
+             || key->matches(QKeySequence::Paste) || key->matches(QKeySequence::Undo)
+@@ -572,7 +649,7 @@ bool ContextBar::eventFilter(QObject* watched, QEvent* event)
+     // after a click on one of the bar's buttons; usability test 0.6.9)
+     if ((event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)
+         && watched != watchedView && isVisible()) {
+-        auto* field = findChild<QLineEdit*>(QStringLiteral("UnifiedContextField"));
++        QLineEdit* field = numberField.data();
+         auto* key = static_cast<QKeyEvent*>(event);
+         const QString text = key->text();
+         QWidget* focus = QApplication::focusWidget();
+@@ -614,7 +691,7 @@ bool ContextBar::eventFilter(QObject* watched, QEvent* event)
+             // standard views) but go into the field (as the key press below)
+             auto* key = static_cast<QKeyEvent*>(event);
+             const QString text = key->text();
+-            if (findChild<QLineEdit*>(QStringLiteral("UnifiedContextField")) && text.size() == 1
++            if (numberField && text.size() == 1
+                 && (text.at(0).isDigit() || text == QLatin1String("."))
+                 && !(key->modifiers() & (Qt::ControlModifier | Qt::AltModifier))) {
+                 event->accept();
+@@ -624,7 +701,7 @@ bool ContextBar::eventFilter(QObject* watched, QEvent* event)
+         else if (event->type() == QEvent::KeyPress) {
+             // Typing a number goes into the bar's number field (no need to click it first)
+             auto* key = static_cast<QKeyEvent*>(event);
+-            auto* field = findChild<QLineEdit*>(QStringLiteral("UnifiedContextField"));
++            QLineEdit* field = numberField.data();
+             const QString text = key->text();
+             if (field && text.size() == 1 && (text.at(0).isDigit() || text == QLatin1String("."))
+                 && !(key->modifiers() & (Qt::ControlModifier | Qt::AltModifier))) {
+@@ -679,8 +756,36 @@ void ContextBar::editPickedStep()
+     vp->doubleClicked();
+ }
+ 
++void ContextBar::placeSatellites()
++{
++    QWidget* main = parentWidget();
++    if (measureTags) {
++        measureTags->move(x() + 6, y() - measureTags->height() - 4);
++        measureTags->show();
++        measureTags->raise();
++    }
++    if (numberField && numberFieldOwner) {
++        QPoint below = numberFieldOwner->mapTo(main, QPoint(0, 0));
++        numberField->move(below.x(), y() + height() + 4);
++        numberField->show();
++        numberField->raise();
++    }
++}
++
++void ContextBar::hideSatellites()
++{
++    if (numberField) {
++        numberField->hide();
++    }
++    if (measureTags) {
++        measureTags->hide();
++    }
++}
++
+ void ContextBar::dismiss()
+ {
+     qApp->removeEventFilter(this);
++    dragging = false;
++    hideSatellites();
+     hide();
+ }
+diff --git a/src/Mod/Unified/Gui/ContextBar.h b/src/Mod/Unified/Gui/ContextBar.h
+index 4892f7093..60bab29ab 100644
+--- a/src/Mod/Unified/Gui/ContextBar.h
++++ b/src/Mod/Unified/Gui/ContextBar.h
+@@ -18,6 +18,7 @@ class DocumentObject;
+ }
+ 
+ class QHBoxLayout;
++class QLineEdit;
+ 
+ namespace UnifiedGui
+ {
+@@ -59,7 +60,21 @@ private:
+     void showActions(const std::vector<Action>& actions, QWidget* view);
+     void dismiss();
+ 
++    /// The number field, the measurement tags and the grip
++    void placeSatellites();
++    void hideSatellites();
++
+     QHBoxLayout* layout {nullptr};
++    /// The number field of the bar's first tool that takes one: it floats below that tool's
++    /// button, outside the bar, so that the bar covers no more of the model than one row
++    QPointer<QLineEdit> numberField;
++    QPointer<QWidget> numberFieldOwner;
++    /// What the picks measure, as tags above the bar's left end (MeasureBarGui.py)
++    QPointer<QWidget> measureTags;
++    /// The grip on the bar's left end: drag it to move the bar (and its field and tags)
++    QPointer<QWidget> grip;
++    QPoint dragOffset;
++    bool dragging {false};
+     QPointer<QWidget> watchedView;
+     bool refreshPending {false};
+     /// The sketch that was just closed: while it stays selected, the bar is shown in the
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 99f2b9fe4..8ef376b48 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -9725,6 +9725,10 @@ for ProjectionGroups</source>
+         <source>Type the number and press Enter (the button opens all settings)</source>
+         <translation>数字を打って Enter（ボタンを押すと細かい設定）</translation>
+     </message>
++    <message>
++        <source>Drag to move the bar</source>
++        <translation>ドラッグでバーを動かす</translation>
++    </message>
+ </context>
+ <context>
+     <name>Assembly_ExportASMT</name>
+diff --git a/src/Mod/Unified/MeasureBarGui.py b/src/Mod/Unified/MeasureBarGui.py
+index 6cafa503a..3fc25f288 100644
+--- a/src/Mod/Unified/MeasureBarGui.py
++++ b/src/Mod/Unified/MeasureBarGui.py
+@@ -1,8 +1,8 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+ """The numbers on the bar next to a pick, without pressing "Measure" (自動で測る).
+ 
+-Called by the bar (ContextBar.cpp) each time it is built: on its left the measurement of the
+-one or two picked things (MeasureMath.py), on its right the tools as before. A click on a
++Called by the bar (ContextBar.cpp) each time it is built: above its left end the measurement of
++the one or two picked things as tags (MeasureMath.py), 「寸法を残す」 among the tools. A click on a
+ number copies it; 「寸法を残す」 keeps the measurement in the document as a Measure object.
+ It also lets the bar's buttons show the preview of their tool (ToolPreviewGui.py).
+ """
+@@ -83,50 +83,64 @@ def keep(result, picked, button=None):
+     return obj
+ 
+ 
+-def _measure_widget(bar, result, picked):
+-    box = QtWidgets.QWidget(bar)
+-    box.setObjectName("UnifiedMeasure")
++TAG_STYLE = ("QToolButton { background: white; border: 1px solid #3a6fd8; border-radius: 3px;"
++             " color: #1a3d8f; padding: 1px 6px; }"
++             " QToolButton:hover { background: #eaf1ff; }")
++
++
++def _measure_tags(mw, result):
++    """The numbers as tags above the bar's left end, like the length tags on the model (the bar
++    places them and takes them away: ContextBar.cpp)"""
++    for old in mw.findChildren(QtWidgets.QWidget, "UnifiedContextTags"):
++        old.hide()
++        old.setObjectName("")
++        old.deleteLater()
++    box = QtWidgets.QWidget(mw)
++    box.hide()
++    box.setObjectName("UnifiedContextTags")
+     lay = QtWidgets.QHBoxLayout(box)
+-    lay.setContentsMargins(4, 0, 4, 0)
+-    lay.setSpacing(0)
++    lay.setContentsMargins(0, 0, 0, 0)
++    lay.setSpacing(4)
+     tip = translate(CTX, "Click to copy the number")
+     for i, item in enumerate(result.items):
+         b = QtWidgets.QToolButton(box)
+         b.setObjectName("UnifiedMeasureValue")
+-        b.setAutoRaise(True)
+         b.setText(item_text(item))
+         b.setToolTip(tip)
+         b.setProperty("unifiedValue", item.number())
+-        font = b.font()
+-        if result.single:
+-            font.setPointSizeF(font.pointSizeF() * 0.9)
+-            pal = b.palette()
+-            pal.setColor(QtGui.QPalette.ButtonText, pal.color(QtGui.QPalette.Disabled, QtGui.QPalette.ButtonText))
+-            b.setPalette(pal)
+-        elif i == 0:
++        b.setStyleSheet(TAG_STYLE)
++        if not result.single and i == 0:
++            font = b.font()
+             font.setBold(True)
+-        b.setFont(font)
++            b.setFont(font)
+         b.clicked.connect(lambda checked=False, it=item: copy(it))
+         lay.addWidget(b)
+-    if result.keep is not None:
+-        k = QtWidgets.QToolButton(box)
+-        k.setObjectName("UnifiedMeasureKeep")
+-        k.setAutoRaise(True)
+-        k.setText(translate(CTX, "Keep the dimension"))
+-        k.setToolTip(translate(CTX, "Leaves this measurement in the model, as a dimension that stays."))
+-        font = k.font()
+-        font.setPointSizeF(font.pointSizeF() * 0.85)
+-        k.setFont(font)
+-        k.clicked.connect(lambda checked=False, r=result, p=picked, b=k: keep(r, p, b))
+-        lay.addWidget(k)
+-    line = QtWidgets.QFrame(box)
+-    line.setFrameShape(QtWidgets.QFrame.VLine)
+-    line.setFrameShadow(QtWidgets.QFrame.Sunken)
+-    lay.addSpacing(4)
+-    lay.addWidget(line)
+     return box
+ 
+ 
++def _keep_icon():
++    for path in (":/icons/Sketcher_ConstrainDistance.svg", ":/icons/TechDraw_LengthDimension.svg",
++                 ":/icons/Std_MeasureDistance.svg", ":/icons/umf-measurement.svg", ":/icons/Std_Measure.svg"):
++        if QtCore.QFile.exists(path):
++            return QtGui.QIcon(path)
++    return QtGui.QIcon()
++
++
++def _keep_button(bar, result, picked):
++    """「寸法を残す」 as one of the bar's tools (the same size as the others)"""
++    k = QtWidgets.QToolButton(bar)
++    k.setObjectName("UnifiedMeasureKeep")
++    k.setProperty("unifiedCell", True)
++    k.setAutoRaise(True)
++    k.setToolButtonStyle(QtCore.Qt.ToolButtonTextUnderIcon)
++    k.setIconSize(QtCore.QSize(24, 24))
++    k.setIcon(_keep_icon())
++    k.setText(translate(CTX, "Keep the dimension"))
++    k.setToolTip(translate(CTX, "Leaves this measurement in the model, as a dimension that stays."))
++    k.clicked.connect(lambda checked=False, r=result, p=picked, b=k: keep(r, p, b))
++    return k
++
++
+ def decorate():
+     """The bar was built (hidden): put the measurement on its left, hook up the previews"""
+     mw = Gui.getMainWindow()
+@@ -140,20 +154,24 @@ def decorate():
+         App.Console.PrintLog("Measure on the bar: {}\n".format(e))
+         result, picked = M.Result(), []
+     if result:
+-        layout.insertWidget(0, _measure_widget(bar, result, picked))
++        # The numbers as tags above the bar; the bar itself keeps one row of tools (it covered
++        # the model with a title, the numbers and the field in other shapes and sizes)
++        _measure_tags(mw, result)
++        if result.keep is not None:
++            # after the first tool (the grip is at 0)
++            tools = [i for i in range(layout.count())
++                     if layout.itemAt(i).widget() is not None
++                     and layout.itemAt(i).widget().property("unifiedCommand")]
++            layout.insertWidget(tools[0] + 1 if tools else layout.count(), _keep_button(bar, result, picked))
+         # The numbers are there: "Measure" / "Distance" would only say them again
+         for b in bar.findChildren(QtWidgets.QToolButton):
+             if b.property("unifiedCommand") == "Std_Measure":
+                 b.hide()
+-    # The title: what is picked, in words (「押し出しの縦の辺 ×4」)
+-    try:
+-        import SelectionWordsGui
+-
+-        title = SelectionWordsGui.title_label(bar)
+-        if title is not None:
+-            layout.insertWidget(0, title)
+-    except Exception as e:
+-        App.Console.PrintLog("Words on the bar: {}\n".format(e))
++    else:
++        for old in mw.findChildren(QtWidgets.QWidget, "UnifiedContextTags"):
++            old.hide()
++            old.setObjectName("")
++            old.deleteLater()
+     try:
+         import ToolPreviewGui
+ 
+diff --git a/src/Mod/Unified/ToolPreviewGui.py b/src/Mod/Unified/ToolPreviewGui.py
+index f46fb7049..a5cd0e16b 100644
+--- a/src/Mod/Unified/ToolPreviewGui.py
++++ b/src/Mod/Unified/ToolPreviewGui.py
+@@ -202,9 +202,10 @@ class Previewer(QtCore.QObject):
+         button = self.button
+         bar = button.parentWidget() if button is not None else None
+         if bar is not None and bar.objectName() == "UnifiedContextBar":
+-            field = bar.findChild(QtWidgets.QLineEdit, "UnifiedContextField")
+-            if field is not None and field.property("unifiedCommand") == self.command:
+-                return field.text()
++            # the field floats in the main window, below its button (ContextBar.cpp)
++            for field in bar.parentWidget().findChildren(QtWidgets.QLineEdit, "UnifiedContextField"):
++                if field.isVisible() and field.property("unifiedCommand") == self.command:
++                    return field.text()
+         try:
+             import ContextRules
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,75 @@
+From b634fb3d1435021d9d5df4e91d401d3b50f12654 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 20:54:12 +0900
+Subject: [PATCH 926/946] Part: a shape is drawn once after its document is
+ read, not while it is read
+
+Reading a document saved with its view (GuiDocument.xml) turned each part's
+Visibility on and set its Deviation and AngularDeflection, and each of those meshed
+and drew the shape again on the main thread, before the parts were meshed together
+on all cores as the reading ends (so that mesh was thrown away too). While its view
+provider is restoring, these now only mark the shape to draw, and finishRestoring
+draws it from the mesh made ahead. Opening 400 filleted parts saved from the window:
+11.2 s -> 8 s; the views are pixel for pixel the same, and parts hidden when saved
+and shown after reopening are drawn as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/Gui/ViewProviderExt.cpp | 26 ++++++++++++++------------
+ 1 file changed, 14 insertions(+), 12 deletions(-)
+
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 43f6f62df..ae74234e9 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -313,18 +313,12 @@ void ViewProviderPartExt::onChanged(const App::Property* prop)
+     // The lower limit of the deviation has been increased to avoid
+     // to freeze the GUI
+     // https://forum.freecad.org/viewtopic.php?f=3&t=24912&p=195613
+-    if (prop == &Deviation) {
++    if (prop == &Deviation || prop == &AngularDeflection) {
+         lastRenderedShape = {};
+-        if (isUpdateForced() || Visibility.getValue()) {
+-            updateVisual();
+-        }
+-        else {
+-            VisualTouched = true;
+-        }
+-    }
+-    if (prop == &AngularDeflection) {
+-        lastRenderedShape = {};
+-        if (isUpdateForced() || Visibility.getValue()) {
++        // Not while the document is read: the shape was meshed once for each of the two as
++        // they were read (and the first mesh thrown away), then the parts are meshed together
++        // as the reading ends (Gui::Document::workAhead) and drawn from that
++        if (!isRestoring() && (isUpdateForced() || Visibility.getValue())) {
+             updateVisual();
+         }
+         else {
+@@ -439,7 +433,10 @@ void ViewProviderPartExt::onChanged(const App::Property* prop)
+     }
+     else {
+         // if the object was invisible and has been changed, recreate the visual
+-        if (prop == &Visibility && (isUpdateForced() || Visibility.getValue()) && VisualTouched) {
++        // not while the document is read (the reading turns Visibility on): the parts are meshed
++        // together as the reading ends (Gui::Document::workAhead)
++        if (prop == &Visibility && !isRestoring() && (isUpdateForced() || Visibility.getValue())
++            && VisualTouched) {
+             updateVisual();
+             // updateVisual() may not be triggered by any change (e.g.
+             // triggered by an external object through forceUpdate()). And
+@@ -1003,6 +1000,11 @@ void ViewProviderPartExt::startRestoring()
+ 
+ void ViewProviderPartExt::finishRestoring()
+ {
++    // drawn now that the document is read: not while it was read (the reading turned Visibility
++    // on and set Deviation, each of which drew the shape again), and from the meshes made ahead
++    if (VisualTouched && (isUpdateForced() || Visibility.getValue())) {
++        updateVisual();
++    }
+     // The ShapeAppearance property is restored after DiffuseColor
+     // and currently sets a single color.
+     // In case DiffuseColor has defined multiple colors they will
+-- 
+2.43.0
+

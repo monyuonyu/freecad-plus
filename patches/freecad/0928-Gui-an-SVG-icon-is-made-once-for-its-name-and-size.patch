@@ -1,0 +1,66 @@
+From ef8a5e1229bb69d4e838c740e576a1e1db32cd8a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 21:10:53 +0900
+Subject: [PATCH 928/946] Gui: an SVG icon is made once for its name and size
+
+pixmapFromSvg found the file in the search paths, read it, parsed and drew the SVG
+at every call; the overlay of each link in the tree went through it each time the
+link's icon was asked for, and touching and recomputing 1500 links took 12.4 s,
+most of it there. It now keeps what it made (not with a colour mapping), keyed by
+the name, the size and the theme settings: 0.6 s, the icons the same.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/BitmapFactory.cpp | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/src/Gui/BitmapFactory.cpp b/src/Gui/BitmapFactory.cpp
+index b2db1f757..b6517e3de 100644
+--- a/src/Gui/BitmapFactory.cpp
++++ b/src/Gui/BitmapFactory.cpp
+@@ -36,6 +36,7 @@
+ #include <QStyleOption>
+ 
+ #include <string>
++#include <tuple>
+ #include <Inventor/fields/SoSFImage.h>
+ 
+ #include <App/Application.h>
+@@ -513,6 +514,24 @@ QPixmap BitmapFactoryInst::pixmapFromSvg(
+ {
+     static qreal dpr = getMaximumDPR();
+ 
++    // Made once for a name and size: the overlay of each link in the tree was found, read, parsed
++    // and drawn again each time its icon was asked for (a recompute of 1500 links spent most of
++    // its time here). Not with a colour mapping, nor while the theme can change the file
++    static std::map<std::tuple<std::string, qreal, qreal, bool, bool>, QPixmap> made;
++    auto key = std::make_tuple(
++        std::string(name),
++        size.width(),
++        size.height(),
++        d->externalThemeEnabled,
++        d->preferExternal
++    );
++    if (colorMapping.empty()) {
++        auto it = made.find(key);
++        if (it != made.end()) {
++            return it->second;
++        }
++    }
++
+     // If an absolute path is given
+     QPixmap icon;
+     QString iconPath;
+@@ -555,6 +574,9 @@ QPixmap BitmapFactoryInst::pixmapFromSvg(
+ 
+     if (!icon.isNull()) {
+         icon.setDevicePixelRatio(dpr);
++        if (colorMapping.empty()) {
++            made[key] = icon;
++        }
+     }
+ 
+     return icon;
+-- 
+2.43.0
+

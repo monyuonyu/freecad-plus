@@ -1,0 +1,182 @@
+From c0f26d3ed1971c8c852f1278de3fdae2f4693c78 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 16:19:54 +0900
+Subject: [PATCH 914/946] Unified: the design check lets the window go while it
+ works
+
+Measured with the freeze meter on a file of 120 overlapping parts, the automatic check held
+the window for seconds at a time after it opened:
+- the shapes (isValid, shells, edges) and the duplicates: now a few at a time, yielding when
+  50 ms have gone by (5 s and 4 s at once before)
+- the pairs: each part's box once, not again for each of 7140 pairs (2.3 s)
+- the fingerprints: a few at a time (0.7 s)
+- an overlap's own shapes (common/cut by solid): in a thread, whose booleans let go of the GIL
+After the file opens no stop of the window over 0.5 s is left from the check (one of 5.3 s
+before); on 25 overlapping parts the check of 72 pairs runs with none (one of 1.6 s before).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py | 93 +++++++++++++++++++++++++++++++---
+ 1 file changed, 86 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 70e6bdd4a..c9902b592 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -267,8 +267,21 @@ def check_duplicates(doc, issues, opt, shapes):
+     """Parts that are the same shape in the same place (copied twice by a script, imported twice):
+     each such group once, as its own rule. They were among the overlaps, where 13 such groups were
+     hard to find in 600 small overlaps (trial report 2026-12)"""
++    for _ in iter_check_duplicates(doc, issues, opt, shapes):
++        pass
++
++
++def iter_check_duplicates(doc, issues, opt, shapes):
++    """check_duplicates, yielding when 50 ms have gone by (the volumes and areas of 120 parts held
++    the window 4 s at once, 2026-12-12)"""
++    import time
++
++    last = time.perf_counter()
+     groups = {}
+     for n, s in shapes.items():
++        if time.perf_counter() - last > 0.05:
++            yield
++            last = time.perf_counter()
+         if not s.Solids:
+             continue
+         try:
+@@ -573,7 +586,20 @@ def _valid(s, fp=None):
+ 
+ 
+ def check_shapes(doc, issues, opt, shapes):
++    for _ in iter_check_shapes(doc, issues, opt, shapes):
++        pass
++
++
++def iter_check_shapes(doc, issues, opt, shapes):
++    """check_shapes a few shapes at a time: yields when 50 ms have gone by, so that the automatic
++    check lets the window go between them (all at once held it 5 s for 120 parts, 2026-12-12)"""
++    import time
++
++    last = time.perf_counter()
+     for n, s in shapes.items():
++        if time.perf_counter() - last > 0.05:
++            yield
++            last = time.perf_counter()
+         o = doc.getObject(n)
+         if not _valid(s):
+             issues.append(Issue(ERROR, "invalid_shape",
+@@ -1165,8 +1191,12 @@ def iter_interference(doc, issues, opt, shapes):
+         return prepared[n]
+ 
+     # 外形の箱が（接していると見なす距離まで広げても）重ならない組は調べない。残りの数が進み具合の分母
++    # each box once: a shape works its box out again on each call (7140 pairs of 120 parts held the
++    # window 2.3 s here, 2026-12-12)
++    boxes = [sh.BoundBox for _, sh in items]
++    grown = [_grown(bb, opt["touch_mm"]) for bb in boxes]
+     pairs = [(items[i], items[j]) for i in range(len(items)) for j in range(i + 1, len(items))
+-             if items[i][1].BoundBox.intersect(_grown(items[j][1].BoundBox, opt["touch_mm"]))]
++             if boxes[i].intersect(grown[j])]
+     # two spaces to keep free may share room (a connector's clearance and its mating plug's): only a
+     # part in a space is a problem (trial report 2026-12, 4a). spaces_overlap=True checks them too
+     space = {n for n in shapes if is_reserved_space(doc.getObject(n))}
+@@ -1179,7 +1209,15 @@ def iter_interference(doc, issues, opt, shapes):
+             doc.getObject(na).Label, doc.getObject(nb).Label)
+ 
+     # each shape's fingerprint once (by pair it took 2.5 s of a room's 13)
+-    fp = {n: _fingerprint(sh) for n, sh in items}
++    # (a few at a time, the window let go between them: 120 at once held it 0.7 s, 2026-12-12)
++    import time
++
++    fp, last = {}, time.perf_counter()
++    for n, sh in items:
++        fp[n] = _fingerprint(sh)
++        if time.perf_counter() - last > 0.05:
++            yield Progress(0, len(pairs), translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
++            last = time.perf_counter()
+ 
+     def key(na, nb):
+         tol = (opt["interference_mm3"], opt["touch_mm"])
+@@ -1267,7 +1305,34 @@ def iter_interference(doc, issues, opt, shapes):
+             # the overlap's own shapes: its box, and what is allowed in it taken out (a screw's
+             # thread in the hole of the other part, the regions allowed for the pair)
+             regions = in_regions(na, nb)
+-            detail = _detail(k_ab, a, b, regions, ((hints[na], shanks.get(na)), (hints[nb], shanks.get(nb))))
++            pair_hints = ((hints[na], shanks.get(na)), (hints[nb], shanks.get(nb)))
++            if _detail_known(k_ab, regions, pair_hints):
++                detail = _detail(k_ab, a, b, regions, pair_hints)
++            else:
++                # in a thread: its booleans let go of the GIL (Part, off the main thread), so the
++                # window stays alive; an overlap's shapes held it up to a second a pair (2026-12-12)
++                import threading
++
++                box = {}
++
++                def work(k_ab=k_ab, a=a, b=b, regions=regions, pair_hints=pair_hints):
++                    try:
++                        box["r"] = _detail(k_ab, a, b, regions, pair_hints)
++                    except BaseException as e:
++                        box["e"] = e
++
++                worker = threading.Thread(target=work, daemon=True)
++                _WORKERS.add(worker)
++                worker.start()
++                while worker.is_alive():
++                    p = Progress(k, len(pairs), message(k))
++                    p.waiting = True
++                    yield p
++                    worker.join(0.05)
++                _WORKERS.discard(worker)
++                if "e" in box:
++                    raise box["e"]
++                detail = box.get("r")
+             if detail is not None and detail["allowed"]:
+                 t = True
+                 v, center = detail["volume"], detail["center"] or center
+@@ -3605,8 +3670,17 @@ def _overlap_detail(a, b, regions, hints):
+     return out
+ 
+ 
++def _detail_sig(key, regions, hints):
++    return (key, tuple(sorted(repr(e) for _, e in regions)), hints)
++
++
++def _detail_known(key, regions, hints):
++    """Whether the overlap's shapes of this pair are known already (no boolean to run)"""
++    return _detail_sig(key, regions, hints) in _DETAIL_CACHE
++
++
+ def _detail(key, a, b, regions, hints):
+-    sig = (key, tuple(sorted(repr(e) for _, e in regions)), hints)
++    sig = _detail_sig(key, regions, hints)
+     if sig not in _DETAIL_CACHE:
+         if len(_DETAIL_CACHE) > 2000:
+             _DETAIL_CACHE.clear()
+@@ -4647,16 +4721,21 @@ def iter_run(doc=None, **options):
+     yield Progress(0, 0, translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
+     shapes = parts(doc)
+     for name, check in (("loaded", check_loaded), ("features", check_features), ("bodies", check_bodies),
+-                        ("hidden", check_hidden), ("shapes", lambda d, i, o: check_shapes(d, i, o, shapes)),
++                        ("hidden", check_hidden), ("shapes", None),
+                         ("sketches", check_sketches), ("drawings", check_drawings),
+                         ("assemblies", check_assemblies)):  # fmt: skip
+         start = time.perf_counter()
+-        check(doc, issues, opt)
++        if check is None:
++            for _ in iter_check_shapes(doc, issues, opt, shapes):
++                yield Progress(0, 0, translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
++        else:
++            check(doc, issues, opt)
+         checks.append({"check": name, "rules": CHECK_RULES[name], "seconds": round(time.perf_counter() - start, 3)})
+     start = time.perf_counter()
+     # the same part twice in the same place: its own rule of the interference check, not one
+     # overlap among hundreds
+-    check_duplicates(doc, issues, opt, shapes)
++    for _ in iter_check_duplicates(doc, issues, opt, shapes):
++        yield Progress(0, 0, translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
+     yield from iter_interference(doc, issues, opt, shapes)
+     rules = [r for r in CHECK_RULES["interference"] if r != "floating" or "floating" not in opt.get("not_checked", {})]
+     checks.append({"check": "interference", "rules": rules, "seconds": round(time.perf_counter() - start, 3)})
+-- 
+2.43.0
+

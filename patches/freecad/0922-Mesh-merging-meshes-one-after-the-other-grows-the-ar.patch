@@ -1,0 +1,65 @@
+From 151fafa00e92b1a5daf234ef25ef1e8feb495dab Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 18:46:05 +0900
+Subject: [PATCH 922/946] Mesh: merging meshes one after the other grows the
+ arrays by doubling
+
+MeshKernel::Merge reserved exactly the size it needed, so every merge moved the
+whole facet and point arrays and exporting hundreds of parts into one file took
+time in the square of their number. Exporting 200 filleted parts to STL took
+18.4 s and now 5.7 s, 300 links 49.3 s and now 6.9 s; the files are byte for byte
+the same.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Mesh/App/Core/MeshKernel.cpp | 20 +++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/Mesh/App/Core/MeshKernel.cpp b/src/Mod/Mesh/App/Core/MeshKernel.cpp
+index b69544bcf..5770ca4e2 100644
+--- a/src/Mod/Mesh/App/Core/MeshKernel.cpp
++++ b/src/Mod/Mesh/App/Core/MeshKernel.cpp
+@@ -389,6 +389,18 @@ void MeshKernel::Merge(const MeshKernel& rKernel)
+     }
+ }
+ 
++namespace
++{
++template<class Array>
++void growFor(Array& array, std::size_t more)
++{
++    std::size_t need = array.size() + more;
++    if (need > array.capacity()) {
++        array.reserve(std::max(need, 2 * array.capacity()));
++    }
++}
++}  // namespace
++
+ void MeshKernel::Merge(const MeshPointArray& rPoints, const MeshFacetArray& rFaces)
+ {
+     if (rPoints.empty() || rFaces.empty()) {
+@@ -397,8 +409,10 @@ void MeshKernel::Merge(const MeshPointArray& rPoints, const MeshFacetArray& rFac
+     std::vector<PointIndex> increments(rPoints.size());
+ 
+     FacetIndex countFacets = this->_aclFacetArray.size();
+-    // Reserve the additional memory to append the new facets
+-    this->_aclFacetArray.reserve(this->_aclFacetArray.size() + rFaces.size());
++    // Reserve the additional memory to append the new facets. Grow by doubling: an exact
++    // reserve moved the whole array at every merge, and merging hundreds of parts one after
++    // the other (exporting them into one file) took time in the square of their number
++    growFor(this->_aclFacetArray, rFaces.size());
+ 
+     // Copy the new faces immediately to the facet array
+     MeshFacet face;
+@@ -416,7 +430,7 @@ void MeshKernel::Merge(const MeshPointArray& rPoints, const MeshFacetArray& rFac
+         = std::count_if(increments.begin(), increments.end(), [](PointIndex v) { return v > 0; });
+     // Reserve the additional memory to append the new points
+     PointIndex index = this->_aclPointArray.size();
+-    this->_aclPointArray.reserve(this->_aclPointArray.size() + countNewPoints);
++    growFor(this->_aclPointArray, countNewPoints);
+ 
+     // Now we can start inserting the points and adjust the point indices of the faces
+     for (auto it = increments.begin(); it != increments.end(); ++it) {
+-- 
+2.43.0
+

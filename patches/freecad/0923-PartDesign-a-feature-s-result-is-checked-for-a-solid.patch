@@ -1,0 +1,42 @@
+From 40ea7a8aa849c5ade6f35458ad75347fca5da739 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 18:50:49 +0900
+Subject: [PATCH 923/946] PartDesign: a feature's result is checked for a
+ solid, not validated whole
+
+Each feature holds the whole body so far, and isValid() on it after every feature
+took the time of the body's size times the number of features. The check that a
+solid came out stays an error; the validity warning is left to Part CheckGeometry
+(Part Loft and Sweep still validate their own result). Moving the first of 50
+holes in a body: 17 s -> 5.7 s, same faces and volume.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/PartDesign/App/Feature.cpp | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/PartDesign/App/Feature.cpp b/src/Mod/PartDesign/App/Feature.cpp
+index 0f23afeb5..a0d6daf57 100644
+--- a/src/Mod/PartDesign/App/Feature.cpp
++++ b/src/Mod/PartDesign/App/Feature.cpp
+@@ -146,7 +146,16 @@ App::DocumentObjectExecReturn* Feature::recompute()
+     if (ret == App::DocumentObject::StdReturn && isSolidRequired()) {
+         // A PartDesign feature makes a solid or fails: an empty or solid-less result (a boolean
+         // that OCC could not do, for one) must not pass as up to date and empty the body.
+-        ret = checkResultShape(Shape.getShape(), true);
++        // Only that is checked here, not isValid() as checkResultShape() does: each feature
++        // holds the whole body so far, and checking it at every feature took the time of the
++        // body's size times the number of features (moving one hole of 50: 17 s).
++        TopoShape result = Shape.getShape();
++        if (result.isNull() || result.countSubShapes(TopAbs_SOLID) == 0) {
++            return new App::DocumentObjectExecReturn(QT_TRANSLATE_NOOP(
++                "Exception",
++                "The result has no solid: the operation gave an empty or non-solid shape"
++            ));
++        }
+     }
+     return ret;
+ }
+-- 
+2.43.0
+

@@ -1,0 +1,104 @@
+From a71e31388be9947c51fd638d733eb8fe1bca9341 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 10:14:05 +0900
+Subject: [PATCH 939/946] PartDesign: the shaft wizard opens in half the time,
+ its fixed support valid
+
+While it filled in its first two sections it recomputed the document and fitted
+the view after each section and each value (6 recomputes, 7 fits). They are held
+until the sections are in: one of each. Open 3.55 s -> 1.79 s, the same shaft
+(volume, faces). The fixed support, set while the shaft was recomputed in
+between, referred to "?Face1" and was invalid; it now refers to Face1 and is
+valid. The callback command run with no value being edited no longer fails.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../PartDesign/WizardShaft/ShaftFeature.py    | 30 ++++++++++++++-----
+ .../WizardShaft/WizardShaftTable.py           |  4 +++
+ 2 files changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/PartDesign/WizardShaft/ShaftFeature.py b/src/Mod/PartDesign/WizardShaft/ShaftFeature.py
+index 310f7d3f6..25035a1e2 100644
+--- a/src/Mod/PartDesign/WizardShaft/ShaftFeature.py
++++ b/src/Mod/PartDesign/WizardShaft/ShaftFeature.py
+@@ -46,6 +46,27 @@ class ShaftFeature:
+         self.segments = 0  # number of segments
+         self.totalLength = 0  # total length of all segments
+         self.lastRadius = 0  # radius of last segment (required for adding segments)
++        # while the wizard fills in its first sections: one recompute and one fit at the end
++        # (one each per section and per value: 6 recomputes and 7 fits, 2 s to open)
++        self.held = False
++        self.pending = False
++
++    def hold(self):
++        self.held = True
++
++    def release(self):
++        self.held = False
++        if self.pending:
++            self.pending = False
++            self.update()
++
++    def update(self):
++        if self.held:
++            self.pending = True
++            return
++        self.Doc.recompute()
++        # FIXME: Will give a warning in the console if the active window is not the feature
++        self.Gui.ActiveDocument.ActiveView.sendMessage("ViewFit")
+ 
+     def addSegment(self, length, diameter, innerdiameter):
+         "Add a segment at the end of the shaft"
+@@ -147,12 +168,8 @@ class ShaftFeature:
+             self.feature.Profile = self.sketch
+             self.feature.ReferenceAxis = (self.sketch, ["H_Axis"])
+             self.feature.Angle = 360.0
+-            self.Doc.recompute()
+             self.Gui.hide("SketchShaft")
+-        else:
+-            self.Doc.recompute()
+-        # FIXME: Will give a warning in the console if the active window is not the feature
+-        self.Gui.ActiveDocument.ActiveView.sendMessage("ViewFit")
++        self.update()
+ 
+     def updateSegment(self, segment, oldLength, length, diameter, innerdiameter):
+         constrRadius = 4 + segment * 6
+@@ -169,5 +186,4 @@ class ShaftFeature:
+         # Adjust inner diameter
+         self.sketch.setDatum(constrInnerRadius, innerdiameter / 2)
+         # Update feature
+-        self.Doc.recompute()
+-        self.Gui.ActiveDocument.ActiveView.sendMessage("ViewFit")
++        self.update()
+diff --git a/src/Mod/PartDesign/WizardShaft/WizardShaftTable.py b/src/Mod/PartDesign/WizardShaft/WizardShaftTable.py
+index 327e40f60..e5d2a5854 100644
+--- a/src/Mod/PartDesign/WizardShaft/WizardShaftTable.py
++++ b/src/Mod/PartDesign/WizardShaft/WizardShaftTable.py
+@@ -87,6 +87,7 @@ class WizardShaftTable:
+         self.widget.horizontalHeader().setContextMenuPolicy(QtCore.Qt.ActionsContextMenu)
+ 
+         # Set some default data
++        self.shaft.feature.hold()
+         # Section 1
+         self.addColumn()
+         self.setLength(0, 40.0)
+@@ -97,6 +98,7 @@ class WizardShaftTable:
+         self.setLength(1, 80.0)
+         self.setDiameter(1, 60.0)
+         self.setConstraintType(1, "Force")
++        self.shaft.feature.release()
+ 
+     def slotInsertColumn(self):
+         # FIXME: Allow inserting columns, not just adding at the end
+@@ -257,6 +259,8 @@ class WizardShaftTable:
+         self.shaft.editConstraint(self.editedColumn)
+ 
+     def finishEditConstraint(self):
++        if getattr(self, "editedColumn", None) is None:
++            return  # no constraint being edited (the callback command run on its own)
+         self.shaft.updateConstraint(self.editedColumn, self.getConstraintType(self.editedColumn))
+ 
+     def setLength(self, column, l):
+-- 
+2.43.0
+

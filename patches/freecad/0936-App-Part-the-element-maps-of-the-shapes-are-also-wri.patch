@@ -1,0 +1,175 @@
+From eb2832b631e2d48f2c95ef2a18988fc40a8b7770 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 08:46:51 +0900
+Subject: [PATCH 936/946] App, Part: the element maps of the shapes are also
+ written on all cores
+
+After the shapes, the element maps (30 MB for a body of 150 features) were the
+rest of a save. They are made complete on the saving thread, then only read
+(the string ids they name are marked before the saving begins), so a shape's map
+is now written on another thread too; classes writing their own file (mesh,
+points) keep doing it on the saving thread. One setting for both:
+Document/SaveInThreads. Save 1.46 s -> 0.83 s (alternating, same process), the
+archive the same bytes in the same order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/ComplexGeoData.cpp                  | 26 +++++++++++++++++++++
+ src/App/ComplexGeoData.h                    |  7 +++++-
+ src/Mod/Part/App/PropertyTopoShape.cpp      |  8 ++++---
+ src/Mod/Part/App/TopoShape.cpp              |  6 +++++
+ src/Mod/Part/App/TopoShape.h                |  1 +
+ src/Mod/Part/parttests/TestSaveInThreads.py |  3 ++-
+ 6 files changed, 46 insertions(+), 5 deletions(-)
+
+diff --git a/src/App/ComplexGeoData.cpp b/src/App/ComplexGeoData.cpp
+index bce8bf8a8..f420bfffa 100644
+--- a/src/App/ComplexGeoData.cpp
++++ b/src/App/ComplexGeoData.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include <boost/regex.hpp>
+ 
++#include "Application.h"
+ #include "ComplexGeoData.h"
+ #include "ElementMap.h"
+ #include "ElementNamingUtils.h"
+@@ -669,6 +670,31 @@ void ComplexGeoData::SaveDocFile(Base::Writer& writer) const
+     }
+ }
+ 
++std::function<void(Base::Writer&)> ComplexGeoData::docFileJob(const Base::Writer& /*writer*/) const
++{
++    return {};
++}
++
++std::function<void(Base::Writer&)> ComplexGeoData::elementMapFileJob() const
++{
++    // the element map as SaveDocFile writes it, from another thread: the map is made complete
++    // here, it is only read then (the string ids it names were marked before the saving began)
++    if (!App::GetApplication()
++             .GetParameterGroupByPath("User parameter:BaseApp/Preferences/Document")
++             ->GetBool("SaveInThreads", true)) {
++        return {};
++    }
++    flushElementMap();
++    ElementMapPtr map = _elementMap;
++    if (!map) {
++        return [](Base::Writer&) {};
++    }
++    return [map](Base::Writer& out) {
++        out.Stream() << "BeginElementMap v1\n";
++        map->save(out.Stream());
++    };
++}
++
+ void ComplexGeoData::RestoreDocFile(Base::Reader& reader)
+ {
+     std::string marker;
+diff --git a/src/App/ComplexGeoData.h b/src/App/ComplexGeoData.h
+index 8dae7416c..87b550d53 100644
+--- a/src/App/ComplexGeoData.h
++++ b/src/App/ComplexGeoData.h
+@@ -33,6 +33,7 @@
+ #include <Base/Handle.h>
+ #include <Base/Matrix.h>
+ #include <Base/Persistence.h>
++#include <Base/SaveInThread.h>
+ #include "MappedName.h"
+ #include "MappedElement.h"
+ #include "ElementMap.h"
+@@ -88,7 +89,7 @@ public:
+  * @brief A class for complex geometric data.
+  * @ingroup ElementMapping
+  */
+-class AppExport ComplexGeoData: public Base::Persistence, public Base::Handled
++class AppExport ComplexGeoData: public Base::Persistence, public Base::Handled, public Base::SaveInThread
+ {
+     TYPESYSTEM_HEADER_WITH_OVERRIDE();  // NOLINT
+ 
+@@ -599,6 +600,10 @@ public:
+     void Save(Base::Writer& writer) const override;
+     void Restore(Base::XMLReader& reader) override;
+     void SaveDocFile(Base::Writer& writer) const override;
++    /// none here: the classes deriving from this write their own files (a mesh, points)
++    std::function<void(Base::Writer&)> docFileJob(const Base::Writer& writer) const override;
++    /// what ComplexGeoData::SaveDocFile writes (the element map), as a job for another thread
++    std::function<void(Base::Writer&)> elementMapFileJob() const;
+     void RestoreDocFile(Base::Reader& reader) override;
+     unsigned int getMemSize() const override;
+ 
+diff --git a/src/Mod/Part/App/PropertyTopoShape.cpp b/src/Mod/Part/App/PropertyTopoShape.cpp
+index 5dfe7f2b4..87d52a827 100644
+--- a/src/Mod/Part/App/PropertyTopoShape.cpp
++++ b/src/Mod/Part/App/PropertyTopoShape.cpp
+@@ -729,12 +729,14 @@ std::function<void(Base::Writer&)> PropertyPartShape::docFileJob(const Base::Wri
+ {
+     // the same as SaveDocFile, from a copy of the shape taken now (saveToFile uses one temporary
+     // file for all, so it stays on the saving thread)
++    if (!App::GetApplication()
++             .GetParameterGroupByPath("User parameter:BaseApp/Preferences/Document")
++             ->GetBool("SaveInThreads", true)) {
++        return {};
++    }
+     auto hGrp = App::GetApplication().GetParameterGroupByPath(
+         "User parameter:BaseApp/Preferences/Mod/Part/General"
+     );
+-    if (!hGrp->GetBool("SaveInThreads", true)) {
+-        return {};
+-    }
+     TopoDS_Shape myShape = _Shape.getShape();
+     if (myShape.IsNull()) {
+         return [](Base::Writer&) {};
+diff --git a/src/Mod/Part/App/TopoShape.cpp b/src/Mod/Part/App/TopoShape.cpp
+index d82d7219b..4e2d40e59 100644
+--- a/src/Mod/Part/App/TopoShape.cpp
++++ b/src/Mod/Part/App/TopoShape.cpp
+@@ -1326,6 +1326,12 @@ void TopoShape::SaveDocFile(Base::Writer& writer) const
+     Data::ComplexGeoData::SaveDocFile(writer);
+ }
+ 
++std::function<void(Base::Writer&)> TopoShape::docFileJob(const Base::Writer& /*writer*/) const
++{
++    // SaveDocFile is that of ComplexGeoData
++    return elementMapFileJob();
++}
++
+ void TopoShape::RestoreDocFile(Base::Reader& reader)
+ {
+     Data::ComplexGeoData::RestoreDocFile(reader);
+diff --git a/src/Mod/Part/App/TopoShape.h b/src/Mod/Part/App/TopoShape.h
+index 8c73971d1..f0710a37e 100644
+--- a/src/Mod/Part/App/TopoShape.h
++++ b/src/Mod/Part/App/TopoShape.h
+@@ -502,6 +502,7 @@ public:
+     void Restore(Base::XMLReader& reader) override;
+ 
+     void SaveDocFile(Base::Writer& writer) const override;
++    std::function<void(Base::Writer&)> docFileJob(const Base::Writer& writer) const override;
+     void RestoreDocFile(Base::Reader& reader) override;
+     unsigned int getMemSize() const override;
+     //@}
+diff --git a/src/Mod/Part/parttests/TestSaveInThreads.py b/src/Mod/Part/parttests/TestSaveInThreads.py
+index e844ecf92..2f0ef8720 100644
+--- a/src/Mod/Part/parttests/TestSaveInThreads.py
++++ b/src/Mod/Part/parttests/TestSaveInThreads.py
+@@ -26,7 +26,7 @@ class TestSaveInThreads(unittest.TestCase):
+         # tiny numbers lost their digits once in the zip stream's fixed format
+         s.Shape = Part.makeBox(1e-3, 1e-3, 1e-3)
+         self.doc.recompute()
+-        self.grp = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Part/General")
++        self.grp = App.ParamGet("User parameter:BaseApp/Preferences/Document")
+ 
+     def tearDown(self):
+         self.grp.RemBool("SaveInThreads")
+@@ -45,6 +45,7 @@ class TestSaveInThreads(unittest.TestCase):
+         threaded = self.save(True)
+         self.assertEqual([n for n, _ in plain], [n for n, _ in threaded])
+         self.assertGreater(len([n for n, _ in plain if n.endswith(".brp")]), 20)
++        self.assertGreater(len([n for n, _ in plain if n.endswith(".Map.txt")]), 10)
+         for (n, a), (_, b) in zip(plain, threaded):
+             self.assertEqual(a, b, n)
+ 
+-- 
+2.43.0
+

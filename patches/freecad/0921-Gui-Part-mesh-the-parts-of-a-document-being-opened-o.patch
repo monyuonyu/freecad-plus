@@ -1,0 +1,409 @@
+From 9bf68cf3bb99954f7a4c7c0b6403d9ec61727e70 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 18:31:59 +0900
+Subject: [PATCH 921/946] Gui, Part: mesh the parts of a document being opened
+ on all cores
+
+When the first object of a document is restored, each view provider may hand over
+work to do ahead (ViewProviderPartExt: the mesh for the view). Work that shares a
+face or an edge with another shape is left to its view provider; the rest runs on
+all cores, and setupCoinGeometry takes a mesh made ahead when its parameters match.
+Opening 400 filleted parts with holes: 12.7 s -> 9.8 s on 4 threads; the views
+are pixel for pixel the same. View/MeshAheadOnOpen=false turns it off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/Document.cpp                 |  90 +++++++++++++++
+ src/Gui/Document.h                   |   2 +
+ src/Gui/ViewProviderDocumentObject.h |  17 +++
+ src/Mod/Part/Gui/ViewProviderExt.cpp | 166 ++++++++++++++++++++++-----
+ src/Mod/Part/Gui/ViewProviderExt.h   |   7 ++
+ 5 files changed, 251 insertions(+), 31 deletions(-)
+
+diff --git a/src/Gui/Document.cpp b/src/Gui/Document.cpp
+index 4ce283f7f..9588e90f9 100644
+--- a/src/Gui/Document.cpp
++++ b/src/Gui/Document.cpp
+@@ -30,6 +30,8 @@
+ #include <vector>
+ #include <cctype>
+ #include <mutex>
++#include <atomic>
++#include <thread>
+ #include <QApplication>
+ #include <QCheckBox>
+ #include <QDateTime>
+@@ -156,6 +158,8 @@ struct DocumentP
+     using ConnectionBlock = fastsignals::shared_connection_block;
+     ConnectionBlock connectActObjectBlocker;
+     ConnectionBlock connectChangeDocumentBlocker;
++    bool workedAhead = true;  // workAhead() of the view providers done for this restore
++    std::vector<ViewProviderDocumentObject*> workedAheadFor;
+ 
+     static ViewProviderDocumentObject* throwIfCastFails(ViewProvider* p)
+     {
+@@ -2145,10 +2149,91 @@ void Document::slotStartRestoreDocument(const App::Document& doc)
+     }
+     // disable this signal while loading a document
+     d->connectActObjectBlocker.block();
++    d->workedAhead = false;
++    d->workedAheadFor.clear();
++}
++
++void Document::workAhead()
++{
++    // Take the work of each view provider here (main thread), then run it on all the cores. A
++    // work sharing a face or an edge with another shape is left to its view provider (two
++    // threads must not mesh one face, and the cleaning before a mesh would undo another's):
++    // the meshes of 400 parts were made one part after the other before
++    if (!App::GetApplication()
++             .GetParameterGroupByPath("User parameter:BaseApp/Preferences/View")
++             ->GetBool("MeshAheadOnOpen", true)) {
++        return;
++    }
++    std::vector<std::pair<ViewProviderDocumentObject*, std::function<void()>>> jobs;
++    std::map<const void*, int> claims;
++    std::vector<std::vector<const void*>> faces;
++    for (auto* obj : d->_pcDocument->getObjects()) {
++        auto vpd = freecad_cast<ViewProviderDocumentObject*>(getViewProvider(obj));
++        if (!vpd) {
++            continue;
++        }
++        std::vector<const void*> mine;
++        std::function<void()> job;
++        try {
++            job = vpd->workAhead(mine);
++        }
++        catch (...) {
++            job = {};
++        }
++        // what it shares counts also when it has no work: its own cleaning would undo another's
++        std::sort(mine.begin(), mine.end());
++        mine.erase(std::unique(mine.begin(), mine.end()), mine.end());
++        for (auto f : mine) {
++            ++claims[f];
++        }
++        if (!job) {
++            continue;
++        }
++        jobs.emplace_back(vpd, std::move(job));
++        faces.push_back(std::move(mine));
++    }
++    std::vector<std::function<void()>*> run;
++    for (std::size_t i = 0; i < jobs.size(); ++i) {
++        bool shared = false;
++        for (auto f : faces[i]) {
++            shared = shared || claims[f] > 1;
++        }
++        if (!shared) {
++            run.push_back(&jobs[i].second);
++        }
++        d->workedAheadFor.push_back(jobs[i].first);
++    }
++    if (run.empty()) {
++        return;
++    }
++    std::atomic<std::size_t> next {0};
++    auto worker = [&]() {
++        for (std::size_t i = next++; i < run.size(); i = next++) {
++            try {
++                (*run[i])();
++            }
++            catch (...) {
++                // left undone: its view provider does it as before
++            }
++        }
++    };
++    unsigned n = std::max(1u, std::min<unsigned>(std::thread::hardware_concurrency(), unsigned(run.size())));
++    std::vector<std::thread> threads;
++    for (unsigned i = 1; i < n; ++i) {
++        threads.emplace_back(worker);
++    }
++    worker();
++    for (auto& t : threads) {
++        t.join();
++    }
+ }
+ 
+ void Document::slotFinishRestoreObject(const App::DocumentObject& obj)
+ {
++    if (!d->workedAhead && obj.getDocument() == d->_pcDocument) {
++        d->workedAhead = true;
++        workAhead();
++    }
+     auto vpd = freecad_cast<ViewProviderDocumentObject*>(getViewProvider(&obj));
+     if (vpd) {
+         vpd->setStatus(Gui::isRestoring, false);
+@@ -2166,6 +2251,11 @@ void Document::slotFinishRestoreDocument(const App::Document& doc)
+     }
+     d->rememberDiskFile(doc.FileName.getStrValue());
+     d->connectActObjectBlocker.unblock();
++    for (auto* vpd : d->workedAheadFor) {
++        vpd->workAheadDone();
++    }
++    d->workedAheadFor.clear();
++    d->workedAhead = true;
+     App::DocumentObject* act = doc.getActiveObject();
+     if (act) {
+         ViewProvider* viewProvider = getViewProvider(act);
+diff --git a/src/Gui/Document.h b/src/Gui/Document.h
+index ae4ba2632..83f79430f 100644
+--- a/src/Gui/Document.h
++++ b/src/Gui/Document.h
+@@ -98,6 +98,8 @@ protected:
+     void slotShowHidden(const App::Document&);
+     void slotFinishImportObjects(const std::vector<App::DocumentObject*>&);
+     void slotFinishRestoreObject(const App::DocumentObject& obj);
++    /// The view providers' work ahead (meshes) on all the cores, once the document has been read
++    void workAhead();
+     void slotRecomputed(const App::Document&);
+     void slotSkipRecompute(const App::Document& doc, const std::vector<App::DocumentObject*>& objs);
+     void slotTouchedObject(const App::DocumentObject&);
+diff --git a/src/Gui/ViewProviderDocumentObject.h b/src/Gui/ViewProviderDocumentObject.h
+index cfa98187f..e1c75b7c4 100644
+--- a/src/Gui/ViewProviderDocumentObject.h
++++ b/src/Gui/ViewProviderDocumentObject.h
+@@ -23,6 +23,9 @@
+ 
+ #pragma once
+ 
++#include <functional>
++#include <vector>
++
+ #include <Inventor/SoType.h>
+ 
+ #include "ViewProvider.h"
+@@ -147,6 +150,20 @@ public:
+     //@{
+     virtual void startRestoring();
+     virtual void finishRestoring();
++    /** Work that can be done on another thread when the document has been read and before the
++     * view providers finish restoring (the tessellation of a shape, for all the shapes at once
++     * on all the cores). Called on the main thread: take what the work needs here and return a
++     * function that touches neither the document nor Python, or an empty one. faces: the shapes
++     * the work changes (e.g. the faces it meshes); a work that shares one with another work is
++     * not run. */
++    virtual std::function<void()> workAhead(std::vector<const void*>& faces)
++    {
++        (void)faces;
++        return {};
++    }
++    /// The document is restored: forget what workAhead() kept for the view (if not used)
++    virtual void workAheadDone()
++    {}
+     //@}
+ 
+     /** @name Tree rank */
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index defb849e9..43f6f62df 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -51,6 +51,9 @@
+ #include <QAction>
+ #include <QMenu>
+ #include <sstream>
++#include <functional>
++#include <map>
++#include <mutex>
+ 
+ #include <Inventor/SoPickedPoint.h>
+ #include <Inventor/details/SoFaceDetail.h>
+@@ -1054,38 +1057,22 @@ void ViewProviderPartExt::unsetEdit(int ModNum)
+     }
+ }
+ 
+-void ViewProviderPartExt::setupCoinGeometry(
+-    TopoDS_Shape shape,
+-    SoCoordinate3* coords,
+-    SoBrepFaceSet* faceset,
+-    SoNormal* norm,
+-    SoBrepEdgeSet* lineset,
+-    SoBrepPointSet* nodeset,
+-    double deviation,
+-    double angularDeflection,
+-    bool normalsFromUV
+-)
++namespace
++{
++// the shapes meshed ahead (workAhead) and with what: kept by their TShape, held so that its
++// address is not taken by another one meanwhile
++struct MeshedAhead
++{
++    Handle(TopoDS_TShape) shape;
++    double deviation;
++    double angularDeflection;
++};
++std::mutex meshedAheadMutex;
++std::map<const TopoDS_TShape*, MeshedAhead> meshedAhead;
++}  // namespace
++
++void ViewProviderPartExt::meshForView(TopoDS_Shape& shape, double deviation, double angularDeflection)
+ {
+-    if (Part::Tools::isShapeEmpty(shape)) {
+-        coords->point.setNum(0);
+-        norm->vector.setNum(0);
+-        faceset->coordIndex.setNum(0);
+-        faceset->partIndex.setNum(0);
+-        lineset->coordIndex.setNum(0);
+-        lineset->setEdgeMapping({});
+-        nodeset->startIndex.setValue(0);
+-        return;
+-    }
+-
+-    // time measurement and book keeping
+-    Base::TimeElapsed startTime;
+-
+-    [[maybe_unused]]
+-    int numTriangles = 0,
+-        numNodes = 0, numNorms = 0, numFaces = 0, numEdges = 0, numLines = 0;
+-
+-    std::set<int> faceEdges;
+-
+     // calculating the deflection value
+     Standard_Real deflection = Part::Tools::getDeflection(shape, deviation);
+ 
+@@ -1118,6 +1105,123 @@ void ViewProviderPartExt::setupCoinGeometry(
+ #endif
+ 
+     BRepMesh_IncrementalMesh(shape, meshParams);
++}
++
++bool ViewProviderPartExt::takeMeshedAhead(const TopoDS_Shape& shape, double deviation, double angularDeflection)
++{
++    if (shape.IsNull()) {
++        return false;
++    }
++    {
++        std::lock_guard<std::mutex> lock(meshedAheadMutex);
++        auto it = meshedAhead.find(shape.TShape().get());
++        if (it == meshedAhead.end() || it->second.deviation != deviation
++            || it->second.angularDeflection != angularDeflection) {
++            return false;
++        }
++        meshedAhead.erase(it);
++    }
++    // every face has its mesh still (nothing cleaned it since)
++    for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More(); xp.Next()) {
++        TopLoc_Location loc;
++        if (BRep_Tool::Triangulation(TopoDS::Face(xp.Current()), loc).IsNull()) {
++            return false;
++        }
++    }
++    return true;
++}
++
++std::function<void()> ViewProviderPartExt::workAhead(std::vector<const void*>& faces)
++{
++    // the faces and edges of every shape, also those not meshed here: a shape sharing one with
++    // another is meshed by its view provider as before (its cleaning would undo this mesh)
++    TopoDS_Shape shape;
++    try {
++        shape = getRenderedShape().getShape();
++    }
++    catch (...) {
++        return {};
++    }
++    if (shape.IsNull() || Part::Tools::isShapeEmpty(shape)) {
++        return {};
++    }
++    bool hasFace = false;
++    for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More(); xp.Next()) {
++        faces.push_back(xp.Current().TShape().get());
++        hasFace = true;
++    }
++    for (TopExp_Explorer xp(shape, TopAbs_EDGE); xp.More(); xp.Next()) {
++        faces.push_back(xp.Current().TShape().get());
++    }
++    // meshed ahead: what updateVisual meshes as the view provider finishes restoring, a shown
++    // shape with faces, of C++ (a Python object may make its shape in Python)
++    App::DocumentObject* obj = getObject();
++    if (!hasFace || !obj || !obj->Visibility.getValue() || obj->getPropertyByName("Proxy")
++        || getPropertyByName("Proxy")) {
++        return {};
++    }
++    double deviation = Deviation.getValue();
++    double angularDeflection = AngularDeflection.getValue();
++    return [shape, deviation, angularDeflection]() {
++        TopoDS_Shape s = shape;
++        meshForView(s, deviation, angularDeflection);
++        std::lock_guard<std::mutex> lock(meshedAheadMutex);
++        meshedAhead[shape.TShape().get()] = {shape.TShape(), deviation, angularDeflection};
++    };
++}
++
++void ViewProviderPartExt::workAheadDone()
++{
++    TopoDS_Shape shape;
++    try {
++        shape = getRenderedShape().getShape();
++    }
++    catch (...) {
++        return;
++    }
++    if (!shape.IsNull()) {
++        std::lock_guard<std::mutex> lock(meshedAheadMutex);
++        meshedAhead.erase(shape.TShape().get());
++    }
++}
++
++void ViewProviderPartExt::setupCoinGeometry(
++    TopoDS_Shape shape,
++    SoCoordinate3* coords,
++    SoBrepFaceSet* faceset,
++    SoNormal* norm,
++    SoBrepEdgeSet* lineset,
++    SoBrepPointSet* nodeset,
++    double deviation,
++    double angularDeflection,
++    bool normalsFromUV
++)
++{
++    if (Part::Tools::isShapeEmpty(shape)) {
++        coords->point.setNum(0);
++        norm->vector.setNum(0);
++        faceset->coordIndex.setNum(0);
++        faceset->partIndex.setNum(0);
++        lineset->coordIndex.setNum(0);
++        lineset->setEdgeMapping({});
++        nodeset->startIndex.setValue(0);
++        return;
++    }
++
++    // time measurement and book keeping
++    Base::TimeElapsed startTime;
++
++    [[maybe_unused]]
++    int numTriangles = 0,
++        numNodes = 0, numNorms = 0, numFaces = 0, numEdges = 0, numLines = 0;
++
++    std::set<int> faceEdges;
++
++    // the mesh of the faces: made already on another thread when the document was read
++    // (workAhead), else here
++    if (!takeMeshedAhead(shape, deviation, angularDeflection)) {
++        meshForView(shape, deviation, angularDeflection);
++    }
+ 
+     // We must reset the location here because the transformation data
+     // are set in the placement property
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.h b/src/Mod/Part/Gui/ViewProviderExt.h
+index ef0f7da78..a9924ca74 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.h
++++ b/src/Mod/Part/Gui/ViewProviderExt.h
+@@ -107,6 +107,13 @@ public:
+     //@{
+     void startRestoring() override;
+     void finishRestoring() override;
++    /// The mesh of the shown shape, made on another thread when the document was read
++    std::function<void()> workAhead(std::vector<const void*>& faces) override;
++    void workAheadDone() override;
++    /// The mesh of a shape for the view (deviation and angular deflection as the properties)
++    static void meshForView(TopoDS_Shape& shape, double deviation, double angularDeflection);
++    /// Whether the shape was meshed so by workAhead (and still is): then not meshed again
++    static bool takeMeshedAhead(const TopoDS_Shape& shape, double deviation, double angularDeflection);
+     //@}
+ 
+     /** @name Selection handling
+-- 
+2.43.0
+

@@ -1,0 +1,71 @@
+From a58a4e5cc46be21cb652be338d134cdd7f719137 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 11:31:34 +0900
+Subject: [PATCH 944/946] Gui: the renderer is read from what the main window
+ asked, not from a context of its own
+
+The check for a software renderer made an OpenGL context of its own, which cost
+about 0.1 s of shader compiling on llvmpipe at the first view. The hidden widget
+of the main window has asked the renderer already; a context is made only when
+it has not. First new document: 770 ms before, 670-700 ms now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/Multisample.cpp | 33 +++++++++++++++++++++------------
+ 1 file changed, 21 insertions(+), 12 deletions(-)
+
+diff --git a/src/Gui/Multisample.cpp b/src/Gui/Multisample.cpp
+index 25af99bf0..d67287039 100644
+--- a/src/Gui/Multisample.cpp
++++ b/src/Gui/Multisample.cpp
+@@ -28,6 +28,8 @@
+ 
+ 
+ #include "Multisample.h"
++#include "ProgramInformation.h"
++#include <sstream>
+ #include <App/Application.h>
+ #include <Base/Parameter.h>
+ 
+@@ -113,19 +115,26 @@ bool Multisample::isSoftwareRenderer()
+         if (QCoreApplication::testAttribute(Qt::AA_UseSoftwareOpenGL)) {
+             return true;
+         }
+-        QOpenGLContext ctx;
+-        if (!ctx.create()) {
+-            return false;
+-        }
+-        QOffscreenSurface surface;
+-        surface.setFormat(ctx.format());
+-        surface.create();
+-        if (!ctx.makeCurrent(&surface)) {
+-            return false;
++        // The main window has asked its hidden OpenGL widget already; a context of our own is
++        // made only when it has not (another context cost about 0.1 s on llvmpipe)
++        std::stringstream info;
++        ProgramInformation::getOpenGLInformation(info);
++        QString renderer = QString::fromStdString(info.str()).toLower();
++        if (renderer.isEmpty()) {
++            QOpenGLContext ctx;
++            if (!ctx.create()) {
++                return false;
++            }
++            QOffscreenSurface surface;
++            surface.setFormat(ctx.format());
++            surface.create();
++            if (!ctx.makeCurrent(&surface)) {
++                return false;
++            }
++            auto name = reinterpret_cast<const char*>(ctx.functions()->glGetString(GL_RENDERER));
++            renderer = QString::fromLatin1(name ? name : "").toLower();
++            ctx.doneCurrent();
+         }
+-        auto name = reinterpret_cast<const char*>(ctx.functions()->glGetString(GL_RENDERER));
+-        QString renderer = QString::fromLatin1(name ? name : "").toLower();
+-        ctx.doneCurrent();
+         for (const char* cpu : {"llvmpipe", "softpipe", "swiftshader", "software",
+                                 "gdi generic", "basic render"}) {
+             if (renderer.contains(QLatin1String(cpu))) {
+-- 
+2.43.0
+

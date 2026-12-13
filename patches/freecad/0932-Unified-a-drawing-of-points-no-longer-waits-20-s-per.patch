@@ -1,0 +1,82 @@
+From 01196dc95d25f7aa8c91ea9c666a5dea78c49a98 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 01:54:27 +0900
+Subject: [PATCH 932/946] Unified: a drawing of points no longer waits 20 s per
+ view for lines that never come
+
+A view whose sources have no edge gets no line however long it is waited for:
+Unified_NewDrawing of a point waited 3 views x 3 tries x 20 s (181 s, found by
+pressing every button of the Part workbench). It now returns at once (0.7 s).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DrawingAuto.py     | 19 +++++++++++++++++++
+ src/Mod/Unified/TestDrawingAuto.py | 18 ++++++++++++++++++
+ 2 files changed, 37 insertions(+)
+
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index 5db423c25..f838a8e7b 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -17,10 +17,29 @@ CENTER_LINE_STYLE = 4  # dash-dot
+ THIN = 0.18
+ 
+ 
++def _nothing_to_draw(view):
++    """The view shows only points: no edge in what it draws, so no line comes however long it is
++    waited for (a drawing of a point waited 3 x 3 x 20 s). An unknown source counts as drawable."""
++    import Part
++
++    sources = list(getattr(view, "Source", None) or []) + list(getattr(view, "XSource", None) or [])
++    if not sources:
++        return False
++    for obj in sources:
++        try:
++            if Part.getShape(obj).Edges:
++                return False
++        except Exception:
++            return False
++    return True
++
++
+ def wait_for_geometry(view, seconds=20.0):
+     """The views compute their lines in a thread: wait until they have them, and until they are
+     done (the lines of a view whose scale was just changed are those of the old scale until then:
+     the depth of a plate was measured 2.5 for 5 and the sizes were placed for a view half as big)"""
++    if _nothing_to_draw(view):
++        return False
+     end = time.time() + seconds
+     while time.time() < end:
+         try:
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 79ff5c836..6a1376500 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -56,6 +56,24 @@ class TestDrawingAuto(unittest.TestCase):
+         finally:
+             App.closeDocument(doc.Name)
+ 
++    def test_points_do_not_wait(self):
++        # a drawing of a point waited 20 s per view for lines that never come (3 x 3 x 20 s)
++        import time
++
++        doc = App.newDocument("DrawingAutoPoint")
++        try:
++            v = doc.addObject("Part::Vertex", "Point")
++            page = doc.addObject("TechDraw::DrawPage", "Page")
++            view = doc.addObject("TechDraw::DrawViewPart", "View")
++            page.addView(view)
++            view.Source = [v]
++            doc.recompute()
++            t = time.time()
++            self.assertFalse(DrawingAuto.wait_for_geometry(view))
++            self.assertLess(time.time() - t, 2.0)
++        finally:
++            App.closeDocument(doc.Name)
++
+     def test_connecting_rod(self):
+         # Engine field test 0.7.3: round ends past the corners gave the centre distance twice and
+         # a width in the middle of the rod (23.64); the hole sizes' leaders crossed the part
+-- 
+2.43.0
+

@@ -1,0 +1,139 @@
+From 4eb9fa83ed632dd1ec8455fa356ab709625625ed Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 16:02:06 +0900
+Subject: [PATCH 912/946] Unified: the automatic design check waits while a
+ file opens or a command runs
+
+Opening a file, a command or a recompute turns the event loop while it works, and the timers
+of the automatic check fired there: each step of it (the shapes of an overlap) held the
+window for up to a second, many times over. A file of 120 overlapping parts took 2.5 min to
+open, most of it in the check's steps; now 23 s, with no step of the check inside.
+
+UnifiedGui.busy() says what the main thread is inside of (from the freeze meter's scopes);
+the check starts and steps only when it is free and no document is being restored.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/FreezeMeter.cpp               |  8 ++++++++
+ src/Gui/FreezeMeter.h                 |  4 ++++
+ src/Mod/Unified/DesignCheckGui.py     | 21 +++++++++++++++++++++
+ src/Mod/Unified/Gui/AppUnifiedGui.cpp | 14 ++++++++++++++
+ 4 files changed, 47 insertions(+)
+
+diff --git a/src/Gui/FreezeMeter.cpp b/src/Gui/FreezeMeter.cpp
+index 9e7d57fc7..b9bb7bec4 100644
+--- a/src/Gui/FreezeMeter.cpp
++++ b/src/Gui/FreezeMeter.cpp
+@@ -118,6 +118,14 @@ int FreezeMeter::threshold()
+     return ms;
+ }
+ 
++std::string FreezeMeter::busy()
++{
++    if (!onMainThread() || running.empty()) {
++        return {};
++    }
++    return running.front().kind + " " + running.front().what;
++}
++
+ std::string FreezeMeter::logPath()
+ {
+     return App::Application::getUserAppDataDir() + "freeze.log";
+diff --git a/src/Gui/FreezeMeter.h b/src/Gui/FreezeMeter.h
+index 3012b09f5..4012f6851 100644
+--- a/src/Gui/FreezeMeter.h
++++ b/src/Gui/FreezeMeter.h
+@@ -43,6 +43,10 @@ public:
+         std::size_t depth;
+     };
+ 
++    /// What the main thread is inside of ("command Std_Open", "recompute Doc"), empty when it
++    /// is free: work that can wait (an automatic check) waits while a nested event loop runs
++    static std::string busy();
++
+     /// Writes one line (also used by the tests through Python)
+     static void note(const char* kind, const std::string& what, long long ms, const std::string& inner);
+ };
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index 3f58dd573..8302b4a46 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -845,6 +845,21 @@ class DesignCheckCommand:
+         check_dock.show()
+ 
+ 
++def _main_thread_busy():
++    """What the main thread is in the middle of (a command, the opening of a file, a recompute):
++    the timers of the check also fire in the event loops these turn while they run, and a step
++    of the check there kept the window from answering for seconds at a time (a file of 120
++    overlapping parts took 2.5 min to open, most of it in the check's steps, 2026-12-12)"""
++    if App.isRestoring():
++        return "restoring"
++    try:
++        import UnifiedGui
++
++        return UnifiedGui.busy()
++    except Exception:
++        return ""
++
++
+ class Indicator:
+     """ステータスバーの常時表示「検査: エラー 1 · 警告 2 · 情報 0」。計算し直すたびに（少し待って）更新する"""
+ 
+@@ -901,6 +916,9 @@ class Indicator:
+ 
+     def run(self):
+         """検査を始める。部品の組ごとに少しずつ進め、その間も画面は動く"""
++        if _main_thread_busy():
++            self.timer.start(500)  # 開く・命令の途中: 終わってから始める
++            return
+         self.step_timer.stop()
+         doc = App.ActiveDocument
+         if doc is None or self.button is None:
+@@ -950,6 +968,9 @@ class Indicator:
+             # 別の文書に移った・編集が始まった: 途中の検査は捨てる（次の再計算でやり直す）
+             self.stop()
+             return
++        if _main_thread_busy():
++            self.step_timer.start(200)  # 開く・命令の途中: 終わるまで次の一歩を待つ
++            return
+         gen = self.steps
+         try:
+             # 形の計算の間も FreeCAD は画面の処理を回すので、その間に中止されることがある
+diff --git a/src/Mod/Unified/Gui/AppUnifiedGui.cpp b/src/Mod/Unified/Gui/AppUnifiedGui.cpp
+index 676fd01da..417e340dd 100644
+--- a/src/Mod/Unified/Gui/AppUnifiedGui.cpp
++++ b/src/Mod/Unified/Gui/AppUnifiedGui.cpp
+@@ -4,6 +4,7 @@
+ #include <Base/Interpreter.h>
+ #include <Base/PyObjectBase.h>
+ #include <Gui/Application.h>
++#include <Gui/FreezeMeter.h>
+ #include <Gui/Language/Translator.h>
+ 
+ #include "ContextBar.h"
+@@ -21,8 +22,21 @@ public:
+     Module()
+         : Py::ExtensionModule<Module>("UnifiedGui")
+     {
++        add_varargs_method(
++            "busy",
++            &Module::busy,
++            "busy() -> str\n\nWhat the main thread is inside of (a command, the opening of a file, a "
++            "recompute), or an empty string. Timers fire in the nested event loops of these; work "
++            "that can wait checks this first."
++        );
+         initialize("The single integrated working environment of FreeCAD.");
+     }
++
++private:
++    Py::Object busy(const Py::Tuple&)
++    {
++        return Py::String(Gui::FreezeMeter::busy());
++    }
+ };
+ 
+ PyObject* initModule()
+-- 
+2.43.0
+

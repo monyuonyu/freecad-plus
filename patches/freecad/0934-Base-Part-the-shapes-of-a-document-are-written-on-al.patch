@@ -1,0 +1,339 @@
+From f852c6c4378c683806775a42c1783d9e38975cde Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 03:39:59 +0900
+Subject: [PATCH 934/946] Base, Part: the shapes of a document are written on
+ all cores when it is saved
+
+Turning the shapes into BREP text took 1.6 s of a 2.7 s save (a body of 150
+features). The ZipWriter now has the files that can be made elsewhere (those of
+a SaveInThread, here the shape property, from a copy of the shape taken on the
+saving thread) made a few per core ahead, while it writes the others, and puts
+each into the archive at its place: the archive holds the same bytes in the
+same order. Save 2.74 s -> 1.9 s (alternating, same process). Off:
+Mod/Part/General SaveInThreads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Base/CMakeLists.txt                     |  1 +
+ src/Base/SaveInThread.h                     | 30 ++++++++++
+ src/Base/Writer.cpp                         | 61 +++++++++++++++++++-
+ src/Mod/Part/App/PropertyTopoShape.cpp      | 31 ++++++++++
+ src/Mod/Part/App/PropertyTopoShape.h        |  4 +-
+ src/Mod/Part/CMakeLists.txt                 |  1 +
+ src/Mod/Part/TestPartApp.py                 |  1 +
+ src/Mod/Part/parttests/TestSaveInThreads.py | 63 +++++++++++++++++++++
+ 8 files changed, 190 insertions(+), 2 deletions(-)
+ create mode 100644 src/Base/SaveInThread.h
+ create mode 100644 src/Mod/Part/parttests/TestSaveInThreads.py
+
+diff --git a/src/Base/CMakeLists.txt b/src/Base/CMakeLists.txt
+index 75a05d065..9db6ded62 100644
+--- a/src/Base/CMakeLists.txt
++++ b/src/Base/CMakeLists.txt
+@@ -366,6 +366,7 @@ SET(FreeCADBase_HPP_SRCS
+     Version.h
+     ViewProj.h
+     Writer.h
++    SaveInThread.h
+     XMLTools.h
+     XMLParser.h
+     ZipHeader.h
+diff --git a/src/Base/SaveInThread.h b/src/Base/SaveInThread.h
+new file mode 100644
+index 000000000..3624a4b66
+--- /dev/null
++++ b/src/Base/SaveInThread.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <functional>
++
++#include "FCGlobal.h"
++
++namespace Base
++{
++
++class Writer;
++
++/** A persistent object whose file written beside the XML (SaveDocFile) can be made on another
++ * thread: the ZipWriter makes such files on all cores while it writes the others, then puts them
++ * into the archive in their order (the shapes of a document were turned into text one after the
++ * other: 1.6 s of a 3 s save of a body of 150 features).
++ */
++class BaseExport SaveInThread
++{
++public:
++    virtual ~SaveInThread();
++    /** Called on the thread that saves. Returns a job that writes what SaveDocFile(writer) would
++     * write, to the writer it is given, from what it took now (it must not read the object later,
++     * it runs while the document saves its other files); or an empty job to have SaveDocFile
++     * called as usual. */
++    virtual std::function<void(Writer&)> docFileJob(const Writer& writer) const = 0;
++};
++
++}  // namespace Base
+diff --git a/src/Base/Writer.cpp b/src/Base/Writer.cpp
+index ff8973d11..4cea0520c 100644
+--- a/src/Base/Writer.cpp
++++ b/src/Base/Writer.cpp
+@@ -31,6 +31,9 @@
+ #include <limits>
+ #include <locale>
+ #include <iomanip>
++#include <future>
++#include <map>
++#include <thread>
+ 
+ #include "Writer.h"
+ #include "Base64.h"
+@@ -38,6 +41,7 @@
+ #include "Exception.h"
+ #include "FileInfo.h"
+ #include "Persistence.h"
++#include "SaveInThread.h"
+ #include "Stream.h"
+ #include "Tools.h"
+ 
+@@ -373,17 +377,72 @@ void ZipWriter::putNextEntry(const char* file, const char* obj)
+     Writer::checkErrNo();
+ }
+ 
++SaveInThread::~SaveInThread() = default;
++
+ void ZipWriter::writeFiles()
+ {
++    // The files that can be made on other threads (the shapes) are made ahead, a few per core,
++    // while the others are written here; each goes into the archive at its place, so the archive
++    // is the same as when they were made one after the other.
++    struct Ahead
++    {
++        std::function<void(Writer&)> job;
++        std::future<std::unique_ptr<StringWriter>> made;
++    };
++    std::map<size_t, Ahead> ahead;
++    std::vector<size_t> threaded;
++    for (size_t i = 0; i < FileList.size(); ++i) {
++        auto obj = dynamic_cast<const SaveInThread*>(FileList[i].Object);
++        if (!obj) {
++            continue;
++        }
++        if (auto job = obj->docFileJob(*this)) {
++            ahead[i].job = std::move(job);
++            threaded.push_back(i);
++        }
++    }
++    const size_t window = 2 * std::max(1u, std::thread::hardware_concurrency());
++    size_t started = 0;
++    size_t running = 0;
++    auto startMore = [&]() {
++        while (started < threaded.size() && running < window) {
++            Ahead& a = ahead[threaded[started++]];
++            const auto modes = getModes();
++            a.made = std::async(std::launch::async, [job = std::move(a.job), modes]() {
++                auto out = std::make_unique<StringWriter>();
++                out->Stream().imbue(std::locale::classic());
++                out->Stream().precision(std::numeric_limits<double>::digits10 + 1);
++                out->Stream().setf(std::ios::fixed, std::ios::floatfield);
++                out->setModes(modes);
++                job(*out);
++                return out;
++            });
++            ++running;
++        }
++    };
++
+     // use a while loop because it is possible that while
+     // processing the files new ones can be added
+     size_t index = 0;
+     while (index < FileList.size()) {
++        startMore();
+         FileEntry entry = FileList[index];
+         putNextEntry(entry.FileName.c_str());
+         indent = 0;
+         indBuf[0] = 0;
+-        entry.Object->SaveDocFile(*this);
++        auto it = ahead.find(index);
++        if (it != ahead.end() && it->second.made.valid()) {
++            std::unique_ptr<StringWriter> out = it->second.made.get();
++            --running;
++            ahead.erase(it);
++            ZipStream << out->getString();
++            for (const auto& error : out->getErrors()) {
++                addError(error);
++            }
++        }
++        else {
++            entry.Object->SaveDocFile(*this);
++        }
+         index++;
+     }
+ }
+diff --git a/src/Mod/Part/App/PropertyTopoShape.cpp b/src/Mod/Part/App/PropertyTopoShape.cpp
+index e843fcc08..5dfe7f2b4 100644
+--- a/src/Mod/Part/App/PropertyTopoShape.cpp
++++ b/src/Mod/Part/App/PropertyTopoShape.cpp
+@@ -725,6 +725,37 @@ void PropertyPartShape::SaveDocFile(Base::Writer& writer) const
+     }
+ }
+ 
++std::function<void(Base::Writer&)> PropertyPartShape::docFileJob(const Base::Writer& writer) const
++{
++    // the same as SaveDocFile, from a copy of the shape taken now (saveToFile uses one temporary
++    // file for all, so it stays on the saving thread)
++    auto hGrp = App::GetApplication().GetParameterGroupByPath(
++        "User parameter:BaseApp/Preferences/Mod/Part/General"
++    );
++    if (!hGrp->GetBool("SaveInThreads", true)) {
++        return {};
++    }
++    TopoDS_Shape myShape = _Shape.getShape();
++    if (myShape.IsNull()) {
++        return [](Base::Writer&) {};
++    }
++    if (writer.getMode("BinaryBrep")) {
++        return [myShape](Base::Writer& out) {
++            TopoShape shape;
++            shape.setShape(myShape);
++            shape.exportBinary(out.Stream());
++        };
++    }
++    if (!hGrp->GetBool("DirectAccess", true)) {
++        return {};
++    }
++    return [myShape](Base::Writer& out) {
++        TopoShape shape;
++        shape.setShape(myShape);
++        shape.exportBrep(out.Stream());
++    };
++}
++
+ void PropertyPartShape::RestoreDocFile(Base::Reader& reader)
+ {
+ 
+diff --git a/src/Mod/Part/App/PropertyTopoShape.h b/src/Mod/Part/App/PropertyTopoShape.h
+index 72e54572b..258422f5a 100644
+--- a/src/Mod/Part/App/PropertyTopoShape.h
++++ b/src/Mod/Part/App/PropertyTopoShape.h
+@@ -28,6 +28,7 @@
+ #include <vector>
+ 
+ #include <App/PropertyGeo.h>
++#include <Base/SaveInThread.h>
+ 
+ #include <Mod/Part/PartGlobal.h>
+ 
+@@ -42,7 +43,7 @@ class Feature;
+ /** The part shape property class.
+  * @author Werner Mayer
+  */
+-class PartExport PropertyPartShape: public App::PropertyComplexGeoData
++class PartExport PropertyPartShape: public App::PropertyComplexGeoData, public Base::SaveInThread
+ {
+     TYPESYSTEM_HEADER_WITH_OVERRIDE();
+ 
+@@ -92,6 +93,7 @@ public:
+     virtual void beforeSave() const override;
+ 
+     void SaveDocFile(Base::Writer& writer) const override;
++    std::function<void(Base::Writer&)> docFileJob(const Base::Writer& writer) const override;
+     void RestoreDocFile(Base::Reader& reader) override;
+ 
+     App::Property* Copy() const override;
+diff --git a/src/Mod/Part/CMakeLists.txt b/src/Mod/Part/CMakeLists.txt
+index 416a839d1..795e6bade 100644
+--- a/src/Mod/Part/CMakeLists.txt
++++ b/src/Mod/Part/CMakeLists.txt
+@@ -98,6 +98,7 @@ set(Part_tests
+     parttests/TestPartMirror.py
+     parttests/TestPartViews.py
+     parttests/TestPartMeshTools.py
++    parttests/TestSaveInThreads.py
+     parttests/TestAcisSat.py
+     parttests/TestFaceMakerUnifiedPlanar.py
+     parttests/TestFaceMakerUnifiedNonPlanar.py
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index 8893afc22..af04efeaa 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -43,6 +43,7 @@ from parttests.TestLinkArrayPath import TestLinkArrayPath
+ from parttests.TestLinkArrayPoint import TestLinkArrayPoint
+ from parttests.TestPartMirror import TestPartMirroringRegression
+ from parttests.TestPartViews import TestPartViews, TestPartViewOptions
++from parttests.TestSaveInThreads import TestSaveInThreads
+ from parttests.TestPartMeshTools import (
+     TestSolidFromMesh,
+     TestFilletMeshSolid,
+diff --git a/src/Mod/Part/parttests/TestSaveInThreads.py b/src/Mod/Part/parttests/TestSaveInThreads.py
+new file mode 100644
+index 000000000..e844ecf92
+--- /dev/null
++++ b/src/Mod/Part/parttests/TestSaveInThreads.py
+@@ -0,0 +1,63 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The shapes of a document are turned into text on all cores when it is saved: the archive must
++hold the same files, in the same order, as when they were written one after the other."""
++
++import os
++import shutil
++import tempfile
++import unittest
++import zipfile
++
++import FreeCAD as App
++import Part
++
++
++class TestSaveInThreads(unittest.TestCase):
++    def setUp(self):
++        self.dir = tempfile.mkdtemp()
++        self.doc = App.newDocument("SaveInThreads")
++        for i in range(12):
++            b = self.doc.addObject("Part::Box", "Box%d" % i)
++            b.Placement.Base = App.Vector(i * 15, 0, 0)
++            f = self.doc.addObject("Part::Fillet", "Fillet%d" % i)
++            f.Base = b
++            f.Edges = [(e, 1.0, 1.0) for e in range(1, 13)]
++        s = self.doc.addObject("Part::Feature", "Small")
++        # tiny numbers lost their digits once in the zip stream's fixed format
++        s.Shape = Part.makeBox(1e-3, 1e-3, 1e-3)
++        self.doc.recompute()
++        self.grp = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Part/General")
++
++    def tearDown(self):
++        self.grp.RemBool("SaveInThreads")
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def save(self, threads):
++        self.grp.SetBool("SaveInThreads", threads)
++        path = os.path.join(self.dir, "t%d.FCStd" % threads)
++        self.doc.saveAs(path)
++        with zipfile.ZipFile(path) as z:
++            return [(n, z.read(n)) for n in z.namelist() if n != "Document.xml"]
++
++    def test_same_archive(self):
++        plain = self.save(False)
++        threaded = self.save(True)
++        self.assertEqual([n for n, _ in plain], [n for n, _ in threaded])
++        self.assertGreater(len([n for n, _ in plain if n.endswith(".brp")]), 20)
++        for (n, a), (_, b) in zip(plain, threaded):
++            self.assertEqual(a, b, n)
++
++    def test_reopened(self):
++        self.save(True)
++        path = os.path.join(self.dir, "copy.FCStd")
++        shutil.copy(os.path.join(self.dir, "t1.FCStd"), path)
++        doc = App.openDocument(path)
++        try:
++            for o in self.doc.Objects:
++                if hasattr(o, "Shape"):
++                    other = doc.getObject(o.Name).Shape
++                    self.assertTrue(other.isValid(), o.Name)
++                    self.assertAlmostEqual(other.Volume, o.Shape.Volume, places=12)
++        finally:
++            App.closeDocument(doc.Name)
+-- 
+2.43.0
+

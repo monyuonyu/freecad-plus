@@ -1,0 +1,154 @@
+From 647d5b98508203153cdb001e2aaa923849dd5314 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 01:48:30 +0900
+Subject: [PATCH 931/946] Gui: a plain light look, and the document tabs above
+ the view
+
+unified-light.qss is laid over FreeCAD.qss in a light theme (or none set):
+white tool bar with flat buttons that show on hover, a light gray side panel
+and status bar, a soft blue for what is picked, thin scroll bars. The colours
+are fixed, so a dark theme or another theme's sheet is left as it is.
+UnifiedLook (MainWindow) turns it off. The tabs of the documents are above the
+view, in the flat look of a tab bar.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/Application.cpp               | 30 +++++++++++++++++++++++----
+ src/Gui/MainWindow.cpp                |  4 +++-
+ src/Gui/Stylesheets/CMakeLists.txt    |  1 +
+ src/Gui/Stylesheets/unified-light.qss | 29 ++++++++++++++++++++++++++
+ 4 files changed, 59 insertions(+), 5 deletions(-)
+ create mode 100644 src/Gui/Stylesheets/unified-light.qss
+
+diff --git a/src/Gui/Application.cpp b/src/Gui/Application.cpp
+index 3f2c75e23..6c75b4898 100644
+--- a/src/Gui/Application.cpp
++++ b/src/Gui/Application.cpp
+@@ -461,7 +461,7 @@ void Application::initStyleParameterManager()
+ 
+     auto reloadStylesheetHandler = handlers.addDelayedHandler(
+         "BaseApp/Preferences/MainWindow",
+-        {"ThemeStyleParametersFiles", "Theme", "StyleSheet"},
++        {"ThemeStyleParametersFiles", "Theme", "StyleSheet", "UnifiedLook"},
+         [themeParametersSource, deduceParametersFilePath, this](ParameterGrp::handle hGrp) {
+             themeParametersSource->changeFilePath(deduceParametersFilePath());
+             styleParameterManager()->reload();
+@@ -2952,6 +2952,26 @@ void Application::setStyleSheet(const QString& qssFile, bool tiledBackground)
+         return replaceVariablesInQss(in.readAll());
+     }();
+ 
++    // The plain light look of this build, over FreeCAD's own sheet in a light theme only: its
++    // colours are fixed, a dark theme or a sheet of another theme is left as it is
++    QString unifiedStyleSheet = [this, &qssFile]() {
++        auto hGrp = App::GetApplication().GetParameterGroupByPath(
++            "User parameter:BaseApp/Preferences/MainWindow"
++        );
++        std::string theme = hGrp->GetASCII("Theme", "");
++        bool ownSheet = qssFile.isEmpty() || QFileInfo(qssFile).fileName() == QLatin1String("FreeCAD.qss");
++        if (!hGrp->GetBool("UnifiedLook", true) || !ownSheet
++            || (!theme.empty() && theme != "FreeCAD Light")) {
++            return QString();
++        }
++        QFile f(QLatin1String("qss:unified-light.qss"));
++        if (!f.open(QFile::ReadOnly)) {
++            return QString();
++        }
++        QTextStream in(&f);
++        return QStringLiteral("\n") + replaceVariablesInQss(in.readAll());
++    }();
++
+     if (!qssFile.isEmpty()) {
+         // Search for stylesheet in user-defined search paths.
+         // For qss they are set-up in runApplication() with the prefix "qss"
+@@ -2971,7 +2991,9 @@ void Application::setStyleSheet(const QString& qssFile, bool tiledBackground)
+ 
+             QString styleSheetContent = replaceVariablesInQss(str.readAll());
+ 
+-            qApp->setStyleSheet(defaultStyleSheet + QStringLiteral("\n") + styleSheetContent);
++            qApp->setStyleSheet(
++                defaultStyleSheet + QStringLiteral("\n") + styleSheetContent + unifiedStyleSheet
++            );
+ 
+             ActionStyleEvent e(ActionStyleEvent::Clear);
+             qApp->sendEvent(mw, &e);
+@@ -2999,13 +3021,13 @@ void Application::setStyleSheet(const QString& qssFile, bool tiledBackground)
+     }
+     else {
+         if (tiledBackground) {
+-            qApp->setStyleSheet(defaultStyleSheet);
++            qApp->setStyleSheet(defaultStyleSheet + unifiedStyleSheet);
+             ActionStyleEvent e(ActionStyleEvent::Restore);
+             qApp->sendEvent(getMainWindow(), &e);
+             mdi->setBackground(QPixmap(QLatin1String("images:background.png")));
+         }
+         else {
+-            qApp->setStyleSheet(defaultStyleSheet);
++            qApp->setStyleSheet(defaultStyleSheet + unifiedStyleSheet);
+             ActionStyleEvent e(ActionStyleEvent::Restore);
+             qApp->sendEvent(getMainWindow(), &e);
+             mdi->setBackground(QBrush(QColor(160, 160, 160)));
+diff --git a/src/Gui/MainWindow.cpp b/src/Gui/MainWindow.cpp
+index 18d469bc9..2f58a46c8 100644
+--- a/src/Gui/MainWindow.cpp
++++ b/src/Gui/MainWindow.cpp
+@@ -427,7 +427,9 @@ MainWindow::MainWindow(QWidget* parent, Qt::WindowFlags f)
+     d->mdiArea = new QMdiArea();
+     // Movable tabs
+     d->mdiArea->setTabsMovable(true);
+-    d->mdiArea->setTabPosition(QTabWidget::South);
++    // the document tabs above the view, in the tab bar's flat look
++    d->mdiArea->setTabPosition(QTabWidget::North);
++    d->mdiArea->setDocumentMode(true);
+     d->mdiArea->setViewMode(QMdiArea::TabbedView);
+     auto tab = d->mdiArea->findChild<QTabBar*>();
+     if (tab) {
+diff --git a/src/Gui/Stylesheets/CMakeLists.txt b/src/Gui/Stylesheets/CMakeLists.txt
+index 717aef4da..99b759161 100644
+--- a/src/Gui/Stylesheets/CMakeLists.txt
++++ b/src/Gui/Stylesheets/CMakeLists.txt
+@@ -2,6 +2,7 @@
+ SET(Stylesheets_Files
+     "FreeCAD.qss"
+     "defaults.qss"
++    "unified-light.qss"
+ )
+ 
+ SET(Parameters_Files
+diff --git a/src/Gui/Stylesheets/unified-light.qss b/src/Gui/Stylesheets/unified-light.qss
+new file mode 100644
+index 000000000..a643db6c5
+--- /dev/null
++++ b/src/Gui/Stylesheets/unified-light.qss
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* A plain, light look laid over FreeCAD.qss in a light theme (User parameter:BaseApp/Preferences/MainWindow UnifiedLook) */
++
++QMainWindow, QMainWindow > QWidget, QMdiArea { background: #ffffff; }
++QToolBar { background: #ffffff; border: none; border-bottom: 1px solid #e5e5e5; padding: 2px 4px; spacing: 1px; }
++QToolBar::separator { background: #e5e5e5; width: 1px; margin: 8px 6px; }
++QToolBar QToolButton { border: 1px solid transparent; border-radius: 6px; padding: 2px 3px; color: #333333; background: transparent; }
++QToolBar QToolButton:hover { background: #f0f0f0; border-color: #e6e6e6; }
++QToolBar QToolButton:pressed { background: #e4e4e4; }
++QDockWidget::title { background: #f8f8f8; color: #616161; padding: 8px 12px; text-align: left; border-bottom: 1px solid #ececec; }
++QDockWidget > QWidget { background: #f8f8f8; border-right: 1px solid #e5e5e5; }
++QTreeView, QTreeWidget { background: #f8f8f8; border: none; outline: 0; color: #222222; }
++QTreeView::item, QTreeWidget::item { height: 26px; border: none; padding-left: 2px; }
++QTreeView::item:hover, QTreeWidget::item:hover { background: #ececec; }
++QTreeView::item:selected, QTreeWidget::item:selected { background: #e1ecfc; color: #0b2e66; }
++QTreeView::item:selected:!active, QTreeWidget::item:selected:!active { background: #e9eef6; }
++QHeaderView::section { background: #f8f8f8; border: none; border-bottom: 1px solid #ececec; padding: 4px 8px; color: #616161; }
++QTabBar::tab { background: transparent; color: #616161; padding: 7px 16px; border: none; border-right: 1px solid #ececec; }
++QTabBar::tab:selected { background: #ffffff; color: #1f1f1f; border-top: 2px solid #0a66d8; }
++QTabBar::tab:hover:!selected { background: #f3f3f3; }
++QStatusBar { background: #f8f8f8; border-top: 1px solid #e5e5e5; color: #616161; }
++QStatusBar QLabel, QStatusBar QPushButton, QStatusBar QToolButton { color: #616161; background: transparent; border: none; padding: 0 6px; }
++QStatusBar QPushButton:hover, QStatusBar QToolButton:hover { background: #ececec; border-radius: 4px; }
++QLineEdit { background: #ffffff; border: 1px solid #d9d9d9; border-radius: 6px; padding: 4px 8px; }
++QLineEdit:focus { border: 1px solid #0a66d8; }
++QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
++QScrollBar::handle:vertical { background: #d0d0d0; border-radius: 4px; min-height: 30px; margin: 2px; }
++QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
++QMenuBar { background: #ffffff; }
+-- 
+2.43.0
+

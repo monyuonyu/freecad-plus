@@ -1,0 +1,110 @@
+From 42e23ce7aaddf51802908d5888c848ecb992f9a5 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 18:31:59 +0900
+Subject: [PATCH 918/946] Unified: the parts shelf looks only at parts near the
+ picked axis
+
+solids_of_document takes the line through the picked element and skips parts whose
+box (grown by the margin) the line misses, from the placed box before the shape is
+copied. A click on one of 400 parts took 5.9 s and now takes 0.8 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/PartsShelf.py    | 30 ++++++++++++++++++++++++++++--
+ src/Mod/Unified/PartsShelfGui.py | 12 +++++++++---
+ 2 files changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/src/Mod/Unified/PartsShelf.py b/src/Mod/Unified/PartsShelf.py
+index 6319f6531..4df3c73eb 100644
+--- a/src/Mod/Unified/PartsShelf.py
++++ b/src/Mod/Unified/PartsShelf.py
+@@ -1196,10 +1196,20 @@ def is_fastener(obj):
+     return getattr(target, "ShelfKind", None) == "fastener"
+ 
+ 
+-def solids_of_document(doc, skip=()):
+-    """[(label, global shape)] of the visible solids of a document, without shelf fasteners"""
++def solids_of_document(doc, skip=(), line=None):
++    """[(label, global shape)] of the visible solids of a document, without shelf fasteners.
++    line: (origin, direction, margin) to keep only the solids whose box, grown by margin, the
++    line passes through (a hole's axis: a pick on a round face of 400 parts copied all their
++    shapes, up to 6 s each click, 2026-12-12); the box of a shape is read without copying it"""
+     import Part
+ 
++    def near(bb):
++        if line is None:
++            return True
++        bb = App.BoundBox(bb)
++        bb.enlarge(line[2])
++        return bb.intersect(line[0], line[1])
++
+     out = []
+     for o in doc.Objects:
+         if o in skip or is_fastener(o) or o.Name == SHELF_GROUP:
+@@ -1220,6 +1230,8 @@ def solids_of_document(doc, skip=()):
+             continue
+         if not _visible(o):
+             continue
++        if line is not None and _box_is_global(o) and not near(o.Shape.BoundBox):
++            continue  # off the line, known from its box without a copy of its shape
+         try:
+             s = Part.getShape(o, "", needSubElement=False, transform=False).copy()
+             pl = o.getGlobalPlacement() if hasattr(o, "getGlobalPlacement") else App.Placement(o.Placement)
+@@ -1228,10 +1240,24 @@ def solids_of_document(doc, skip=()):
+             continue
+         if s.isNull() or not s.Solids:
+             continue
++        if not near(s.BoundBox):
++            continue
+         out.append((o.Label, s))
+     return out
+ 
+ 
++def _box_is_global(o):
++    """Whether o.Shape.BoundBox is where the object is in the document (no group above it moves
++    it): then it can be read without copying the shape"""
++    shape = getattr(o, "Shape", None)
++    if shape is None or not hasattr(o, "getGlobalPlacement") or not hasattr(o, "Placement"):
++        return False
++    try:
++        return o.getGlobalPlacement().isSame(o.Placement, 1e-9)
++    except Exception:
++        return False
++
++
+ def _visible(o):
+     seen = set()
+     while o is not None and o.Name not in seen:
+diff --git a/src/Mod/Unified/PartsShelfGui.py b/src/Mod/Unified/PartsShelfGui.py
+index 8c03103f2..8760b8f10 100644
+--- a/src/Mod/Unified/PartsShelfGui.py
++++ b/src/Mod/Unified/PartsShelfGui.py
+@@ -56,8 +56,14 @@ def _picked_hole():
+     return shape, pick
+ 
+ 
+-def _shapes_for(doc):
+-    return PS.solids_of_document(doc)
++def _shapes_for(doc, element=None):
++    """The solids that may be on the axis of the picked hole (all of them without one)"""
++    line = None
++    ax = PS._axis_of(element) if element is not None else None
++    if ax is not None:
++        origin, axis, d = ax
++        line = (origin, axis, d + 1.0)
++    return PS.solids_of_document(doc, line=line)
+ 
+ 
+ def _view_direction():
+@@ -73,7 +79,7 @@ def analyze(element, pick):
+     owner = pick.owner()
+     if PS.is_shelf_part(owner) or PS.is_shelf_part(pick.root):
+         return None
+-    shapes = _shapes_for(doc)
++    shapes = _shapes_for(doc, element)
+     try:
+         return PS.analyze_hole(element, shapes, pick.point, _view_direction())
+     except Exception as e:
+-- 
+2.43.0
+

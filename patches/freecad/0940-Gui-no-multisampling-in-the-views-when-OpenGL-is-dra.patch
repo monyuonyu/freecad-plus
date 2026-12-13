@@ -1,0 +1,161 @@
+From 3326ac04bfa54676bca15981bfa2b3a53c689a30 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 11:14:26 +0900
+Subject: [PATCH 940/946] Gui: no multisampling in the views when OpenGL is
+ drawn by the CPU
+
+On a computer without a graphics chip (llvmpipe, softpipe, SwiftShader, the
+Windows GDI renderer) the 4x multisampling written on the first start made each
+frame of the 3D view 1.3 to 1.7 times as slow (91-115 ms against 67-69 ms for a
+1534 x 843 view of 36 rounded parts), and the resolve of the samples stalled the
+window for seconds in the sweeps. The renderer is asked once; the views then
+draw without samples (View/MultisampleOnSoftwareRenderer keeps them). Saved and
+copied pictures still use the samples chosen in the preferences.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/Multisample.cpp          | 31 +++++++++++++++++++++++++++++++
+ src/Gui/Multisample.h            |  3 +++
+ src/Gui/View3DInventorViewer.cpp | 18 ++++++++++++++++--
+ src/Gui/View3DInventorViewer.h   |  4 ++++
+ src/Gui/View3DPy.cpp             |  2 +-
+ 5 files changed, 55 insertions(+), 3 deletions(-)
+
+diff --git a/src/Gui/Multisample.cpp b/src/Gui/Multisample.cpp
+index 335efd742..25af99bf0 100644
+--- a/src/Gui/Multisample.cpp
++++ b/src/Gui/Multisample.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include <QCoreApplication>
+ #include <QOpenGLFramebufferObjectFormat>
++#include <QOpenGLFunctions>
+ 
+ 
+ #include "Multisample.h"
+@@ -106,6 +107,36 @@ AntiAliasing Multisample::toAntiAliasing(int samples)
+     return AntiAliasing::None;
+ }
+ 
++bool Multisample::isSoftwareRenderer()
++{
++    static const bool software = [] {
++        if (QCoreApplication::testAttribute(Qt::AA_UseSoftwareOpenGL)) {
++            return true;
++        }
++        QOpenGLContext ctx;
++        if (!ctx.create()) {
++            return false;
++        }
++        QOffscreenSurface surface;
++        surface.setFormat(ctx.format());
++        surface.create();
++        if (!ctx.makeCurrent(&surface)) {
++            return false;
++        }
++        auto name = reinterpret_cast<const char*>(ctx.functions()->glGetString(GL_RENDERER));
++        QString renderer = QString::fromLatin1(name ? name : "").toLower();
++        ctx.doneCurrent();
++        for (const char* cpu : {"llvmpipe", "softpipe", "swiftshader", "software",
++                                "gdi generic", "basic render"}) {
++            if (renderer.contains(QLatin1String(cpu))) {
++                return true;
++            }
++        }
++        return false;
++    }();
++    return software;
++}
++
+ AntiAliasing Multisample::readMSAAFromSettings()
+ {
+     ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
+diff --git a/src/Gui/Multisample.h b/src/Gui/Multisample.h
+index 161050a04..7f2d8458c 100644
+--- a/src/Gui/Multisample.h
++++ b/src/Gui/Multisample.h
+@@ -61,6 +61,9 @@ public:
+     static AntiAliasing toAntiAliasing(int samples);
+     static AntiAliasing readMSAAFromSettings();
+     static void writeMSAAToSettings(AntiAliasing msaa);
++    /// True when OpenGL is drawn by the CPU (llvmpipe, softpipe, SwiftShader, the Windows GDI
++    /// renderer, ...). Asked once; the answer is kept.
++    static bool isSoftwareRenderer();
+ 
+ private:
+     QSurfaceFormat format;
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index 941f77ee7..49e41ff61 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -2977,6 +2977,20 @@ RubberbandOverlay& View3DInventorViewer::rubberbandOverlay()
+ }
+ 
+ int View3DInventorViewer::getNumSamples()
++{
++    int samples = getNumSamplesForImage();
++    if (samples > 1 && Multisample::isSoftwareRenderer()) {
++        ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
++            "User parameter:BaseApp/Preferences/View"
++        );
++        if (!hGrp->GetBool("MultisampleOnSoftwareRenderer", false)) {
++            return 0;
++        }
++    }
++    return samples;
++}
++
++int View3DInventorViewer::getNumSamplesForImage()
+ {
+     Gui::AntiAliasing msaa = Multisample::readMSAAFromSettings();
+     return Multisample::toSamples(msaa);
+@@ -3050,7 +3064,7 @@ void View3DInventorViewer::setRenderType(RenderType type)
+                 auto gl = static_cast<QOpenGLWidget*>(this->viewport());  // NOLINT
+                 gl->makeCurrent();
+                 QOpenGLFramebufferObjectFormat fboFormat;
+-                fboFormat.setSamples(getNumSamples());
++                fboFormat.setSamples(getNumSamplesForImage());
+                 fboFormat.setAttachment(QOpenGLFramebufferObject::Depth);
+                 auto fbo = new QOpenGLFramebufferObject(width, height, fboFormat);
+                 if (fbo->format().samples() > 0 && hasFramebufferBlitSupport()) {
+@@ -3116,7 +3130,7 @@ QImage View3DInventorViewer::renderToImage(const RenderImageOptions& options)
+         return {};
+     }
+ 
+-    const int samples = options.samples >= 0 ? options.samples : getNumSamples();
++    const int samples = options.samples >= 0 ? options.samples : getNumSamplesForImage();
+     QImage img;
+     ScopedRenderIntent scopedIntent(*this, options.intent);
+ 
+diff --git a/src/Gui/View3DInventorViewer.h b/src/Gui/View3DInventorViewer.h
+index c4a8f4f88..982c0e832 100644
+--- a/src/Gui/View3DInventorViewer.h
++++ b/src/Gui/View3DInventorViewer.h
+@@ -240,7 +240,11 @@ public:
+     int getFeedbackSize() const;
+ 
+     /// Get the preferred samples from the user settings
++    /// Samples of the views on screen: none when OpenGL is drawn by the CPU, where multisampling
++    /// made each frame half as slow again (View/MultisampleOnSoftwareRenderer to keep it).
+     static int getNumSamples();
++    /// Samples of saved and copied pictures: as chosen in the preferences.
++    static int getNumSamplesForImage();
+     void setRenderType(RenderType type);
+     RenderType getRenderType() const;
+ 
+diff --git a/src/Gui/View3DPy.cpp b/src/Gui/View3DPy.cpp
+index 477c510fd..fd4fd55d9 100644
+--- a/src/Gui/View3DPy.cpp
++++ b/src/Gui/View3DPy.cpp
+@@ -1009,7 +1009,7 @@ Py::Object View3DInventorPy::saveImage(const Py::Tuple& args)
+     const char* cColor = "Current";
+     const char* cComment = "$MIBA";
+     int w = -1, h = -1;
+-    int s = View3DInventorViewer::getNumSamples();
++    int s = View3DInventorViewer::getNumSamplesForImage();
+ 
+     if (!PyArg_ParseTuple(args.ptr(), "et|iissi", "utf-8", &cFileName, &w, &h, &cColor, &cComment, &s)) {
+         throw Py::Exception();
+-- 
+2.43.0
+

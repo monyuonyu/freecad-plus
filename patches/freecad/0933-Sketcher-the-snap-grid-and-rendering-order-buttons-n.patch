@@ -1,0 +1,197 @@
+From 6bb5afe16378a3bd75f8edc5e358dba1c61db68f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 03:39:59 +0900
+Subject: [PATCH 933/946] Sketcher: the snap, grid and rendering-order buttons
+ no longer crash when on no toolbar
+
+Their widgets are made only when the action is put on a toolbar or a menu, and
+the pointers to them were left uninitialised until then: pressing Snap in a
+sketch edited from the PartDesign workbench crashed (found by pressing every
+button of every workbench; v0.10.8 crashes the same way). The pointers start
+null and the updates wait for the widgets.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Sketcher/CMakeLists.txt               |  1 +
+ src/Mod/Sketcher/Gui/Command.cpp              | 19 +++++++++++++-
+ src/Mod/Sketcher/Gui/Command.h                | 19 +++++++-------
+ .../SketcherTests/TestToolbarActionsGui.py    | 26 +++++++++++++++++++
+ src/Mod/Sketcher/TestSketcherGui.py           |  2 ++
+ 5 files changed, 57 insertions(+), 10 deletions(-)
+ create mode 100644 src/Mod/Sketcher/SketcherTests/TestToolbarActionsGui.py
+
+diff --git a/src/Mod/Sketcher/CMakeLists.txt b/src/Mod/Sketcher/CMakeLists.txt
+index 326b407dd..2cdb980ef 100644
+--- a/src/Mod/Sketcher/CMakeLists.txt
++++ b/src/Mod/Sketcher/CMakeLists.txt
+@@ -46,6 +46,7 @@ if(BUILD_GUI)
+           SketcherTests/TestExternalFacePreselection.py
+           SketcherTests/TestEditDatumConflictGui.py
+           SketcherTests/TestPasteSelectionGui.py
++          SketcherTests/TestToolbarActionsGui.py
+           SketcherTests/TestMoveGeometryRedrawGui.py
+     )
+ endif(BUILD_GUI)
+diff --git a/src/Mod/Sketcher/Gui/Command.cpp b/src/Mod/Sketcher/Gui/Command.cpp
+index 716579ad9..ec721c38f 100644
+--- a/src/Mod/Sketcher/Gui/Command.cpp
++++ b/src/Mod/Sketcher/Gui/Command.cpp
+@@ -36,7 +36,7 @@
+ 
+ #include <App/DocumentObjectGroup.h>
+ #include <App/Datums.h>
+-#include <App/SingleWorkbench.h>
++#include <App/SingleWorkbench.h>
+ #include <Gui/Action.h>
+ #include <Gui/Application.h>
+ #include <Gui/BitmapFactory.h>
+@@ -1465,6 +1465,10 @@ GridSpaceAction::GridSpaceAction(QObject* parent)
+ 
+ void GridSpaceAction::updateWidget()
+ {
++    // pressing the button when the action is on no toolbar (its widget not made) crashed
++    if (!gridShow) {
++        return;
++    }
+     auto* sketchView = getView();
+ 
+     if (sketchView) {
+@@ -1501,6 +1505,9 @@ void GridSpaceAction::updateWidget()
+ 
+ void GridSpaceAction::languageChange()
+ {
++    if (!gridShow) {
++        return;
++    }
+     gridShow->setText(tr("Display grid"));
+     gridShow->setToolTip(tr("Toggles the visibility of the grid in the active sketch"));
+     gridShow->setStatusTip(gridAutoSpacing->toolTip());
+@@ -1714,6 +1721,10 @@ SnapSpaceAction::SnapSpaceAction(QObject* parent)
+ 
+ void SnapSpaceAction::updateWidget(bool snapenabled)
+ {
++    // pressing the button when the action is on no toolbar (its widget not made) crashed
++    if (!snapToObjects) {
++        return;
++    }
+ 
+     auto updateCheckBox = [](QCheckBox* checkbox, bool value) {
+         auto checked = checkbox->checkState() == Qt::Checked;
+@@ -1746,6 +1757,9 @@ void SnapSpaceAction::updateWidget(bool snapenabled)
+ 
+ void SnapSpaceAction::languageChange()
+ {
++    if (!snapToObjects) {
++        return;
++    }
+     snapToObjects->setText(tr("Snap to objects"));
+     snapToObjects->setToolTip(tr("New points will snap to the currently preselected object. It "
+                                     "will also snap to the middle of lines and arcs."));
+@@ -1938,6 +1952,9 @@ RenderingOrderAction::RenderingOrderAction(QObject* parent)
+ 
+ void RenderingOrderAction::updateWidget()
+ {
++    if (!list) {
++        return;
++    }
+     auto hGrp = getParameterPath();
+ 
+     // 1->Normal Geometry, 2->Construction, 3->External
+diff --git a/src/Mod/Sketcher/Gui/Command.h b/src/Mod/Sketcher/Gui/Command.h
+index ad6681547..946b4e89d 100644
+--- a/src/Mod/Sketcher/Gui/Command.h
++++ b/src/Mod/Sketcher/Gui/Command.h
+@@ -66,11 +66,12 @@ private:
+     ParameterGrp::handle getParameterPath();
+ 
+ private:
+-    QCheckBox* gridShow;
+-    QCheckBox* gridAutoSpacing;
+-    QCheckBox* snapToGrid;
+-    QLabel* sizeLabel;
+-    Gui::QuantitySpinBox* gridSizeBox;
++    // made by createWidget, only when the action is put on a toolbar or a menu
++    QCheckBox* gridShow {nullptr};
++    QCheckBox* gridAutoSpacing {nullptr};
++    QCheckBox* snapToGrid {nullptr};
++    QLabel* sizeLabel {nullptr};
++    Gui::QuantitySpinBox* gridSizeBox {nullptr};
+ };
+ 
+ 
+@@ -91,9 +92,9 @@ private:
+     ParameterGrp::handle getParameterPath();
+ 
+ private:
+-    QCheckBox* snapToObjects;
+-    QLabel* angleLabel;
+-    Gui::QuantitySpinBox* snapAngle;
++    QCheckBox* snapToObjects {nullptr};
++    QLabel* angleLabel {nullptr};
++    Gui::QuantitySpinBox* snapAngle {nullptr};
+ };
+ 
+ 
+@@ -114,7 +115,7 @@ private:
+     ParameterGrp::handle getParameterPath();
+ 
+ private:
+-    QListWidget* list;
++    QListWidget* list {nullptr};
+ };
+ 
+ }  // namespace SketcherGui
+diff --git a/src/Mod/Sketcher/SketcherTests/TestToolbarActionsGui.py b/src/Mod/Sketcher/SketcherTests/TestToolbarActionsGui.py
+new file mode 100644
+index 000000000..38d8ccd46
+--- /dev/null
++++ b/src/Mod/Sketcher/SketcherTests/TestToolbarActionsGui.py
+@@ -0,0 +1,26 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The grid, snap and rendering-order buttons, pressed when their widgets were never made (the
++actions on no toolbar: in a sketch edited from another workbench), crashed FreeCAD."""
++
++import FreeCAD as App
++import Part
++
++from SketcherTests.GuiTestCase import FreeCADGui as Gui, SketcherGuiTestCase
++
++
++class TestToolbarActionsGui(SketcherGuiTestCase):
++    def setUp(self):
++        super().setUp()
++        Gui.activateWorkbench("PartDesignWorkbench")
++        self.doc = App.newDocument("ToolbarActionsTest")
++        self.sketch = self.doc.addObject("Sketcher::SketchObject", "Sketch")
++        self.sketch.addGeometry(Part.LineSegment(App.Vector(0, 0, 0), App.Vector(10, 0, 0)))
++        self.doc.recompute()
++        self.assertTrue(Gui.getDocument(self.doc.Name).setEdit(self.sketch.Name))
++        self.flush_gui(100)
++
++    def testPressedWithoutWidgets(self):
++        for name in ("Sketcher_Snap", "Sketcher_Grid", "Sketcher_RenderingOrder"):
++            Gui.runCommand(name, 0)
++            self.flush_gui(20)
++        self.assertTrue(Gui.getDocument(self.doc.Name).getInEdit() is not None)
+diff --git a/src/Mod/Sketcher/TestSketcherGui.py b/src/Mod/Sketcher/TestSketcherGui.py
+index 13e30d075..fae871263 100644
+--- a/src/Mod/Sketcher/TestSketcherGui.py
++++ b/src/Mod/Sketcher/TestSketcherGui.py
+@@ -9,6 +9,7 @@ from SketcherTests.TestExternalFacePreselection import TestExternalFacePreselect
+ from SketcherTests.TestEditDatumConflictGui import TestEditDatumConflictGui
+ from SketcherTests.TestPasteSelectionGui import TestPasteSelectionGui
+ from SketcherTests.TestMoveGeometryRedrawGui import TestMoveGeometryRedrawGui
++from SketcherTests.TestToolbarActionsGui import TestToolbarActionsGui
+ 
+ # Use the module so that code checkers don't complain (flake8)
+ (
+@@ -23,5 +24,6 @@ from SketcherTests.TestMoveGeometryRedrawGui import TestMoveGeometryRedrawGui
+     and TestEditDatumConflictGui
+     and TestPasteSelectionGui
+     and TestMoveGeometryRedrawGui
++    and TestToolbarActionsGui
+     else False
+ )
+-- 
+2.43.0
+

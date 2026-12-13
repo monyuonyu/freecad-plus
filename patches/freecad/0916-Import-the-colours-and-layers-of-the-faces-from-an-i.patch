@@ -1,0 +1,208 @@
+From 2aae868d95d8509a58477a27dbf48be916c7f89d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 16:31:15 +0900
+Subject: [PATCH 916/946] Import: the colours and layers of the faces from an
+ index, not a search each
+
+The colour and the layers of each face of each part were read by shape, and OCC searches all
+the top-level shapes of the document for each such shape: 17 of 37 samples of importing 400
+parts were in it. The labels of the document's shapes and their sub-shapes are now indexed
+once, and each face found in the index (a shape with a location not in it is still searched
+for). The same 38 STEP files (1639 objects, 485 with layers, some with colours by face) come
+in the same as before; the 400 parts: 37.4 s to 22.1 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/ImportOCAF.cpp | 100 +++++++++++++++++++++++++++---
+ src/Mod/Import/App/ImportOCAF.h   |  10 +++
+ src/Mod/Import/App/Tools.cpp      |   4 +-
+ 3 files changed, 105 insertions(+), 9 deletions(-)
+
+diff --git a/src/Mod/Import/App/ImportOCAF.cpp b/src/Mod/Import/App/ImportOCAF.cpp
+index dec5c84c3..204db5c10 100644
+--- a/src/Mod/Import/App/ImportOCAF.cpp
++++ b/src/Mod/Import/App/ImportOCAF.cpp
+@@ -523,11 +523,92 @@ void ImportOCAF::createShape(
+     loadColors(part, aShape);
+ }
+ 
++namespace
++{
++// the key of the index: a shape the same as another (IsSame) whatever its orientation
++TopoDS_Shape indexKey(const TopoDS_Shape& shape)
++{
++    return shape.Oriented(TopAbs_FORWARD);
++}
++}  // namespace
++
++TDF_Label ImportOCAF::findLabel(const TopoDS_Shape& shape)
++{
++    if (shape.IsNull()) {
++        return {};
++    }
++    if (!labelsIndexed) {
++        labelsIndexed = true;
++        // the top-level shapes that are not instances, and the sub-shapes labelled under them
++        // (what Search finds for a shape without location: the shape among the top-level ones,
++        // else the label of the sub-shape under its main shape)
++        TDF_LabelSequence shapes;
++        aShapeTool->GetShapes(shapes);
++        for (int i = 1; i <= shapes.Length(); ++i) {
++            const TDF_Label& label = shapes.Value(i);
++            if (XCAFDoc_ShapeTool::IsReference(label)) {
++                continue;
++            }
++            TopoDS_Shape top = XCAFDoc_ShapeTool::GetShape(label);
++            if (!top.IsNull()) {
++                labelIndex.emplace(indexKey(top.Located(TopLoc_Location())), label);
++            }
++            TDF_LabelSequence subs;
++            XCAFDoc_ShapeTool::GetSubShapes(label, subs);
++            for (int j = 1; j <= subs.Length(); ++j) {
++                TopoDS_Shape sub = XCAFDoc_ShapeTool::GetShape(subs.Value(j));
++                if (!sub.IsNull()) {
++                    labelIndex.emplace(indexKey(sub), subs.Value(j));
++                }
++            }
++        }
++    }
++    auto it = labelIndex.find(indexKey(shape));
++    if (it != labelIndex.end()) {
++        return it->second;
++    }
++    if (!shape.Location().IsIdentity()) {
++        // an instance or a component of an assembly: the index has none, so search for it
++        TDF_Label label;
++        if (aShapeTool->Search(shape, label)) {
++            return label;
++        }
++    }
++    return {};
++}
++
++std::vector<std::string> ImportOCAF::layersOf(const TopoDS_Shape& shape)
++{
++    // by label only: Tools::layerNames given no label would search for the shape again
++    std::vector<std::string> layers;
++    TDF_Label label = findLabel(shape);
++    if (!label.IsNull()) {
++        layers = Tools::layerNames(pDoc, label, TopoDS_Shape(), false);
++        if (!layers.empty()) {
++            return layers;
++        }
++    }
++    // the STEP writer puts the layer on the faces and curves of a shape (as Tools::layerNames)
++    for (auto type : {TopAbs_FACE, TopAbs_EDGE}) {
++        for (TopExp_Explorer exp(shape, type); exp.More(); exp.Next()) {
++            TDF_Label sub = findLabel(exp.Current());
++            if (sub.IsNull()) {
++                continue;
++            }
++            layers = Tools::layerNames(pDoc, sub, TopoDS_Shape(), false);
++            if (!layers.empty()) {
++                return layers;
++            }
++        }
++    }
++    return layers;
++}
++
+ void ImportOCAF::loadColors(Part::Feature* part, const TopoDS_Shape& aShape)
+ {
+     // the layers of the shape (STEP presentation layers, IGES levels with a name): read by OCCT
+     // and dropped, so a drawing written to STEP and read again lost its layers (survey 2026-12)
+-    std::vector<std::string> layers = Tools::layerNames(pDoc, TDF_Label(), aShape);
++    std::vector<std::string> layers = layersOf(aShape);
+     if (layers.empty()) {
+         layers = labelLayers;
+     }
+@@ -543,11 +624,18 @@ void ImportOCAF::loadColors(Part::Feature* part, const TopoDS_Shape& aShape)
+         }
+     }
+ 
++    // the colours by label (as XCAFDoc_ColorTool::GetColor of a shape does after its Search)
++    auto colorOf = [this](const TopoDS_Shape& shape, Quantity_ColorRGBA& c) {
++        TDF_Label label = findLabel(shape);
++        return !label.IsNull()
++            && (aColorTool->GetColor(label, XCAFDoc_ColorGen, c)
++                || aColorTool->GetColor(label, XCAFDoc_ColorSurf, c)
++                || aColorTool->GetColor(label, XCAFDoc_ColorCurv, c));
++    };
++
+     Quantity_ColorRGBA aColor;
+     Base::Color color(0.8f, 0.8f, 0.8f);
+-    if (aColorTool->GetColor(aShape, XCAFDoc_ColorGen, aColor)
+-        || aColorTool->GetColor(aShape, XCAFDoc_ColorSurf, aColor)
+-        || aColorTool->GetColor(aShape, XCAFDoc_ColorCurv, aColor)) {
++    if (colorOf(aShape, aColor)) {
+         color = Tools::convertColor(aColor);
+         std::vector<Base::Color> colors;
+         colors.push_back(color);
+@@ -566,9 +654,7 @@ void ImportOCAF::loadColors(Part::Feature* part, const TopoDS_Shape& aShape)
+     faceColors.resize(faces.Extent(), color);
+     xp.Init(aShape, TopAbs_FACE);
+     while (xp.More()) {
+-        if (aColorTool->GetColor(xp.Current(), XCAFDoc_ColorGen, aColor)
+-            || aColorTool->GetColor(xp.Current(), XCAFDoc_ColorSurf, aColor)
+-            || aColorTool->GetColor(xp.Current(), XCAFDoc_ColorCurv, aColor)) {
++        if (colorOf(xp.Current(), aColor)) {
+             int index = faces.FindIndex(xp.Current());
+             color = Tools::convertColor(aColor);
+             faceColors[index - 1] = color;
+diff --git a/src/Mod/Import/App/ImportOCAF.h b/src/Mod/Import/App/ImportOCAF.h
+index 25e97b6fe..975f71c70 100644
+--- a/src/Mod/Import/App/ImportOCAF.h
++++ b/src/Mod/Import/App/ImportOCAF.h
+@@ -35,8 +35,10 @@
+ #include <TopoDS_Shape.hxx>
+ #include <XCAFDoc_ColorTool.hxx>
+ #include <XCAFDoc_ShapeTool.hxx>
++#include <TDF_Label.hxx>
+ 
+ #include <App/Part.h>
++#include <Mod/Part/App/ShapeMapHasher.h>
+ #include <Mod/Import/ImportGlobal.h>
+ 
+ 
+@@ -93,6 +95,12 @@ private:
+         std::vector<App::DocumentObject*>&
+     );
+     void loadColors(Part::Feature* part, const TopoDS_Shape& aShape);
++    /// The label XCAFDoc_ShapeTool::Search finds for a shape, from an index of the document's
++    /// shapes and sub-shapes made once: Search goes over all the top-level shapes each time, and
++    /// with it the colours and layers of every face of 400 parts took half of their import
++    TDF_Label findLabel(const TopoDS_Shape& shape);
++    /// The layers of a shape, else of its faces, else of its edges (Tools::layerNames, by findLabel)
++    std::vector<std::string> layersOf(const TopoDS_Shape& shape);
+     virtual void applyColors(Part::Feature*, const std::vector<Base::Color>&)
+     {}
+     static void tryPlacementFromLoc(App::GeoFeature*, const TopLoc_Location&);
+@@ -107,6 +115,8 @@ private:
+     std::vector<std::string> labelLayers;  // of the label being read (createShape)
+     std::string default_name;
+     std::set<int> myRefShapes;
++    bool labelsIndexed {false};
++    std::unordered_map<TopoDS_Shape, TDF_Label, Part::ShapeMapHasher> labelIndex;
+ };
+ 
+ class ImportExport ImportOCAFCmd: public ImportOCAF
+diff --git a/src/Mod/Import/App/Tools.cpp b/src/Mod/Import/App/Tools.cpp
+index beeef4303..8cfb688e1 100644
+--- a/src/Mod/Import/App/Tools.cpp
++++ b/src/Mod/Import/App/Tools.cpp
+@@ -182,10 +182,10 @@ std::vector<std::string> Tools::layerNames(
+     Handle(TColStd_HSequenceOfExtendedString) names;
+     bool found = !label.IsNull() && layerTool->GetLayers(label, names) && !names.IsNull()
+         && names->Length() > 0;
+-    if (!found) {
++    if (!found && !shape.IsNull()) {
+         found = layerTool->GetLayers(shape, names) && !names.IsNull() && names->Length() > 0;
+     }
+-    if (!found && subShapes) {
++    if (!found && subShapes && !shape.IsNull()) {
+         // the STEP writer puts the layer on the faces and curves of a shape (the items of its
+         // representation), and the reader on those sub-shapes: a drawing read back had none
+         for (auto type : {TopAbs_FACE, TopAbs_EDGE}) {
+-- 
+2.43.0
+

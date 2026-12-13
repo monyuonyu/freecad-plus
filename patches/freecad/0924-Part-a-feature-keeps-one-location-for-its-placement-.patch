@@ -1,0 +1,128 @@
+From 4f43e7a64b9d1522851290930c1b7dbc7725e813 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 19:06:08 +0900
+Subject: [PATCH 924/946] Part: a feature keeps one location for its placement
+ so a body's locations cancel
+
+A PartDesign feature moves the shape before it by the inverse of its own location
+and gets its placement put back on the result, so the faces it keeps carry both.
+getLocation() and the placement put on the shape made a new TopLoc_Location each
+time, the pair never cancelled, and every feature added two items to the location
+of the body's faces: 100 after 50 features, 300 after 150. Walking such a body
+(meshing it, checking it, showing or hiding it, exporting it) slowed with that.
+Now a feature hands out the same location while its placement stays the same, the
+chain stays at 2, and moving the first of 50 holes recomputes in 1.3-2 s instead of
+5.7 s (17 s at the start of the day); faces and volume are the same.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/PartFeature.cpp | 57 +++++++++++++++++++++++++++++---
+ 1 file changed, 53 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/Part/App/PartFeature.cpp b/src/Mod/Part/App/PartFeature.cpp
+index c110d7a72..f713a7f15 100644
+--- a/src/Mod/Part/App/PartFeature.cpp
++++ b/src/Mod/Part/App/PartFeature.cpp
+@@ -23,7 +23,9 @@
+  ***************************************************************************/
+ 
+ 
++#include <mutex>
+ #include <sstream>
++#include <unordered_map>
+ #include <Bnd_Box.hxx>
+ #include <BRep_Builder.hxx>
+ #include <BRepAdaptor_Curve.hxx>
+@@ -87,6 +89,39 @@
+ using namespace Part;
+ namespace sp = std::placeholders;
+ 
++namespace
++{
++// One TopLoc_Location per feature and placement. A PartDesign feature moves the shape before
++// it by the inverse of its own location and gets its placement put back on its result; the
++// faces it keeps carry both in their location. When the location put on a feature's shape and
++// the inverse the next feature moves it by are the same datum, OCC cancels the pair. Made anew
++// each time they never cancelled: every feature added two items to the faces of the body (100
++// after 50 features) and anything walking the body (meshing, checks, hiding) slowed with that.
++struct FeatureLocations
++{
++    std::mutex mutex;
++    std::unordered_map<const Feature*, TopLoc_Location> of;
++};
++
++FeatureLocations& featureLocations()
++{
++    static FeatureLocations locations;
++    return locations;
++}
++
++bool sameTrsf(const gp_Trsf& a, const gp_Trsf& b)
++{
++    for (int row = 1; row <= 3; ++row) {
++        for (int col = 1; col <= 4; ++col) {
++            if (a.Value(row, col) != b.Value(row, col)) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++}  // namespace
++
+ FC_LOG_LEVEL_INIT("Part", true, true)
+ 
+ PROPERTY_SOURCE(Part::Feature, App::GeoFeature)
+@@ -99,7 +134,12 @@ Feature::Feature()
+     ADD_PROPERTY(ShapeMaterial, (*mat));
+ }
+ 
+-Feature::~Feature() = default;
++Feature::~Feature()
++{
++    auto& locations = featureLocations();
++    std::lock_guard<std::mutex> lock(locations.mutex);
++    locations.of.erase(this);
++}
+ 
+ short Feature::mustExecute() const
+ {
+@@ -1549,7 +1589,7 @@ void Feature::onChanged(const App::Property* prop)
+         TopoShape shape = this->Shape.getShape();
+         auto oldTransform = shape.getTransform();
+         auto newTransform = this->Placement.getValue().toMatrix();
+-        shape.setTransform(newTransform);
++        shape.locate(getLocation());
+         Base::ObjectStatusLocker<App::Property::Status, App::Property> guard(
+             App::Property::NoRecompute,
+             &this->Shape
+@@ -1561,7 +1601,7 @@ void Feature::onChanged(const App::Property* prop)
+     // if the point data has changed check and adjust the transformation as well
+     else if (prop == &this->Shape) {
+         if (this->isRecomputing()) {
+-            this->Shape._Shape.setTransform(this->Placement.getValue().toMatrix());
++            this->Shape._Shape.locate(getLocation());
+         }
+         else {
+             Base::Placement p;
+@@ -1684,7 +1724,16 @@ TopLoc_Location Feature::getLocation() const
+     gp_Trsf trf;
+     trf.SetRotation(gp_Ax1(gp_Pnt(), gp_Dir(axis.x, axis.y, axis.z)), angle);
+     trf.SetTranslationPart(gp_Vec(pl.getPosition().x, pl.getPosition().y, pl.getPosition().z));
+-    return TopLoc_Location(trf);
++
++    auto& locations = featureLocations();
++    std::lock_guard<std::mutex> lock(locations.mutex);
++    auto it = locations.of.find(this);
++    if (it != locations.of.end() && sameTrsf(it->second.Transformation(), trf)) {
++        return it->second;
++    }
++    TopLoc_Location loc(trf);
++    locations.of[this] = loc;
++    return loc;
+ }
+ 
+ Feature* Feature::create(const TopoShape& shape, const char* name, App::Document* document)
+-- 
+2.43.0
+

@@ -1,0 +1,452 @@
+From 4baae3b5ce7807cbfa02c928c3ef94fbe445c15a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 01:03:29 +0900
+Subject: [PATCH 929/946] Part, Mesh: shapes are cut into triangles faster for
+ STL and tessellate
+
+Part::Tools::meshShape() cuts with OCC's Delabella first: a plate with fifty
+holes took 0.6 s per face with OCC's default (Watson) and 0.1 s with Delabella,
+for the same number of triangles. Delabella leaves some faces without
+triangles (189 of 171,507 faces in 2,682 test shapes); those are cut again with
+Watson, and none is left empty. Faces already cut finely enough are kept at
+once (OCC took a third of the first cut to find that out).
+
+Used for STL export, Shape.tessellate() and clash queries. The shaded view,
+glTF and MeshPart keep Watson: Delabella's long thin triangles show as
+streaks on a cone. MeshWithDelabella (Mod/Part/General) turns it off; a
+CSF_MeshAlgo set by the user is kept.
+
+Mesh export first hands all shapes to Part._meshTogether(), which cuts them
+in one go so that small shapes keep all cores busy.
+
+STL of 59 PartDesign features: 22 s -> 8 s; of 240 filleted parts:
+22 s -> 9 s. Same facet count and volume; area differs by 0.04 %. With
+Watson the file is byte-identical to before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Mesh/App/AppMeshPy.cpp              |  1 +
+ src/Mod/Mesh/App/Exporter.cpp               | 35 +++++++++++
+ src/Mod/Mesh/App/Exporter.h                 |  2 +
+ src/Mod/Part/App/AppPartPy.cpp              | 31 ++++++++++
+ src/Mod/Part/App/SpatialQueries.cpp         |  2 +-
+ src/Mod/Part/App/Tools.cpp                  | 64 +++++++++++++++++++++
+ src/Mod/Part/App/Tools.h                    | 19 ++++++
+ src/Mod/Part/App/TopoShape.cpp              | 34 ++++-------
+ src/Mod/Part/App/TopoShape.h                |  2 +
+ src/Mod/Part/TestPartApp.py                 |  7 ++-
+ src/Mod/Part/parttests/TestPartMeshTools.py | 31 ++++++++++
+ 11 files changed, 202 insertions(+), 26 deletions(-)
+
+diff --git a/src/Mod/Mesh/App/AppMeshPy.cpp b/src/Mod/Mesh/App/AppMeshPy.cpp
+index dfcab52b7..3364c539e 100644
+--- a/src/Mod/Mesh/App/AppMeshPy.cpp
++++ b/src/Mod/Mesh/App/AppMeshPy.cpp
+@@ -294,6 +294,7 @@ private:
+             throw Py::ValueError(exStr.c_str());
+         }
+ 
++        exporter->meshAhead(objectList, fTolerance);
+         for (auto it : objectList) {
+             exporter->addObject(it, fTolerance);
+         }
+diff --git a/src/Mod/Mesh/App/Exporter.cpp b/src/Mod/Mesh/App/Exporter.cpp
+index d764b03ef..951587ea5 100644
+--- a/src/Mod/Mesh/App/Exporter.cpp
++++ b/src/Mod/Mesh/App/Exporter.cpp
+@@ -25,6 +25,7 @@
+ #include <algorithm>
+ #include <boost/algorithm/string/replace.hpp>
+ #include <boost/core/ignore_unused.hpp>
++#include <set>
+ #include <vector>
+ 
+ 
+@@ -138,6 +139,40 @@ int Exporter::addObject(App::DocumentObject* obj, float tol)
+     return count;
+ }
+ 
++void Exporter::meshAhead(const std::vector<App::DocumentObject*>& objs, float tol)
++{
++    // addObject() cuts one shape after another, and a small shape leaves most cores idle.
++    // Part cuts them all in one go here; getFaces() then finds the triangles ready.
++    Base::PyGILStateLocker lock;
++    try {
++        Py::List shapes;
++        std::set<const App::DocumentObject*> seen;
++        for (auto obj : objs) {
++            for (std::string& sub : expandSubObjectNames(obj, subObjectNameCache, 0)) {
++                auto sobj = obj->getSubObject(sub.c_str());
++                auto linked = sobj ? sobj->getLinkedObject(true) : nullptr;
++                if (!linked || linked->isDerivedFrom<Mesh::Feature>() || !seen.insert(linked).second) {
++                    continue;
++                }
++                PyObject* pyobj = nullptr;
++                linked->getSubObject("", &pyobj, nullptr, false);
++                if (pyobj) {
++                    shapes.append(Py::asObject(pyobj));
++                }
++            }
++        }
++        if (shapes.size() < 2) {
++            return;
++        }
++        Py::Module part(PyImport_ImportModule("Part"), true);
++        part.callMemberFunction("_meshTogether", Py::TupleN(shapes, Py::Float(tol)));
++    }
++    catch (Py::Exception&) {
++        // addObject() cuts each shape itself
++        PyErr_Clear();
++    }
++}
++
+ void Exporter::throwIfNoPermission(const std::string& filename)
+ {
+     // ask for write permission
+diff --git a/src/Mod/Mesh/App/Exporter.h b/src/Mod/Mesh/App/Exporter.h
+index 853d7d921..a8682ab0d 100644
+--- a/src/Mod/Mesh/App/Exporter.h
++++ b/src/Mod/Mesh/App/Exporter.h
+@@ -59,6 +59,8 @@ public:
+                See the parameter `accuracy` of ComplexGeoData::getFaces
+      */
+     int addObject(App::DocumentObject* obj, float tol);
++    /// Cuts the shapes of all objects into triangles in one go before they are added one by one
++    void meshAhead(const std::vector<App::DocumentObject*>& objs, float tol);
+ 
+     virtual bool addMesh(const char* name, const MeshObject& mesh) = 0;
+ 
+diff --git a/src/Mod/Part/App/AppPartPy.cpp b/src/Mod/Part/App/AppPartPy.cpp
+index ab9ddb167..52327d9af 100644
+--- a/src/Mod/Part/App/AppPartPy.cpp
++++ b/src/Mod/Part/App/AppPartPy.cpp
+@@ -636,6 +636,13 @@ public:
+             &Module::cast_to_shape,
+             "cast_to_shape(shape) -- Cast to the actual shape type"
+         );
++        add_varargs_method(
++            "_meshTogether",
++            &Module::meshTogether,
++            "_meshTogether(shapes, accuracy) -- Cut the faces of all shapes into triangles in one\n"
++            "go, as Shape.tessellate(accuracy) would one by one. Small shapes keep all cores busy\n"
++            "this way; a later tessellate() with the same accuracy finds the triangles ready."
++        );
+         add_varargs_method(
+             "getSortedClusters",
+             &Module::getSortedClusters,
+@@ -2410,6 +2417,30 @@ private:
+ 
+         throw Py::Exception();
+     }
++    Py::Object meshTogether(const Py::Tuple& args)
++    {
++        PyObject* seq {};
++        double accuracy {};
++        if (!PyArg_ParseTuple(args.ptr(), "Od", &seq, &accuracy)) {
++            throw Py::Exception();
++        }
++        TopoDS_Compound comp;
++        BRep_Builder builder;
++        builder.MakeCompound(comp);
++        Py::Sequence list(seq);
++        for (const auto& item : list) {
++            if (PyObject_TypeCheck(item.ptr(), &TopoShapePy::Type)) {
++                const TopoDS_Shape& shape
++                    = static_cast<TopoShapePy*>(item.ptr())->getTopoShapePtr()->getShape();
++                if (!shape.IsNull()) {
++                    builder.Add(comp, shape);
++                }
++            }
++        }
++        TopoShape(comp).meshFaces(accuracy);
++        return Py::None();
++    }
++
+     Py::Object getSortedClusters(const Py::Tuple& args)
+     {
+         PyObject* obj;
+diff --git a/src/Mod/Part/App/SpatialQueries.cpp b/src/Mod/Part/App/SpatialQueries.cpp
+index 9ebc7ebde..c4f967c17 100644
+--- a/src/Mod/Part/App/SpatialQueries.cpp
++++ b/src/Mod/Part/App/SpatialQueries.cpp
+@@ -68,7 +68,7 @@ void addTriangles(Triangles& tri, const TopoDS_Shape& in, int shapeIndex)
+     // a copy: no mesh is left on the caller's shape, and a finer one already there
+     // (exportStl's 0.01 mm) is not used
+     TopoDS_Shape shape = BRepBuilderAPI_Copy(in, Standard_False, Standard_False).Shape();
+-    BRepMesh_IncrementalMesh(shape, tri.deflection, Standard_False, 0.3, Standard_True);
++    Part::Tools::meshShape(shape, tri.deflection, false, 0.3, true);
+     TopTools_IndexedMapOfShape faceMap;
+     TopExp::MapShapes(shape, TopAbs_FACE, faceMap);
+     if ((int)tri.faces.size() <= shapeIndex) {
+diff --git a/src/Mod/Part/App/Tools.cpp b/src/Mod/Part/App/Tools.cpp
+index 5eceb9447..505d5ab23 100644
+--- a/src/Mod/Part/App/Tools.cpp
++++ b/src/Mod/Part/App/Tools.cpp
+@@ -34,6 +34,7 @@
+ #include <BRepIntCurveSurface_Inter.hxx>
+ #include <BRepLProp_SLProps.hxx>
+ #include <BRepMesh_IncrementalMesh.hxx>
++#include <BRepTools.hxx>
+ #include <Bnd_Box.hxx>
+ #include <CSLib.hxx>
+ #include <Geom_BSplineSurface.hxx>
+@@ -50,6 +51,7 @@
+ #include <GeomPlate_MakeApprox.hxx>
+ #include <GeomPlate_PlateG0Criterion.hxx>
+ #include <GeomPlate_PointConstraint.hxx>
++#include <OSD_Environment.hxx>
+ #include <gp_Lin.hxx>
+ #include <gp_Pln.hxx>
+ #include <gp_Quaternion.hxx>
+@@ -70,6 +72,7 @@
+ # include <GeomAdaptor_HCurve.hxx>
+ #endif
+ 
++#include <App/Application.h>
+ #include <Base/Exception.h>
+ #include <Base/Vector3D.h>
+ 
+@@ -654,6 +657,67 @@ void Part::Tools::applyTransformationOnNormals(const TopLoc_Location& loc, std::
+     }
+ }
+ 
++namespace
++{
++bool useDelabella()
++{
++    // read once: the meshing runs in worker threads too
++    static const bool use = OSD_Environment("CSF_MeshAlgo").Value().IsEmpty()
++        && App::GetApplication()
++               .GetParameterGroupByPath("User parameter:BaseApp/Preferences/Mod/Part/General")
++               ->GetBool("MeshWithDelabella", true);
++    return use;
++}
++
++bool hasFaceWithoutTriangles(const TopoDS_Shape& shape)
++{
++    for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More(); xp.Next()) {
++        TopLoc_Location loc;
++        Handle(Poly_Triangulation) tria = BRep_Tool::Triangulation(TopoDS::Face(xp.Current()), loc);
++        if (tria.IsNull() || tria->NbTriangles() == 0) {
++            return true;
++        }
++    }
++    return false;
++}
++}  // namespace
++
++void Part::Tools::meshShape(const TopoDS_Shape& shape, const IMeshTools_Parameters& params)
++{
++    // faces already cut finely enough are kept by OCC too, but it takes a third of the first
++    // cut to find that out
++    if (!params.Relative && BRepTools::Triangulation(shape, params.Deflection)) {
++        return;
++    }
++    IMeshTools_Parameters use = params;
++    if (use.MeshAlgo == IMeshTools_MeshAlgoType_DEFAULT && useDelabella()) {
++        use.MeshAlgo = IMeshTools_MeshAlgoType_Delabella;
++        BRepMesh_IncrementalMesh(shape, use);
++        if (!hasFaceWithoutTriangles(shape)) {
++            return;
++        }
++        // the faces Delabella did are kept, the others are cut by Watson
++        use.MeshAlgo = IMeshTools_MeshAlgoType_Watson;
++    }
++    BRepMesh_IncrementalMesh(shape, use);
++}
++
++void Part::Tools::meshShape(
++    const TopoDS_Shape& shape,
++    double deflection,
++    bool relative,
++    double angle,
++    bool inParallel
++)
++{
++    IMeshTools_Parameters params;
++    params.Deflection = deflection;
++    params.Angle = angle;
++    params.Relative = relative;
++    params.InParallel = inParallel;
++    meshShape(shape, params);
++}
++
+ Handle(Poly_Triangulation) Part::Tools::triangulationOfFace(const TopoDS_Face& face)
+ {
+     TopLoc_Location loc;
+diff --git a/src/Mod/Part/App/Tools.h b/src/Mod/Part/App/Tools.h
+index 8615bda41..04f2ca7e7 100644
+--- a/src/Mod/Part/App/Tools.h
++++ b/src/Mod/Part/App/Tools.h
+@@ -34,6 +34,7 @@
+ #include <gp_Trsf.hxx>
+ #include <gp_Vec.hxx>
+ #include <gp_XYZ.hxx>
++#include <IMeshTools_Parameters.hxx>
+ #include <Geom_Surface.hxx>
+ #include <Poly_Polygon3D.hxx>
+ #include <Poly_Triangle.hxx>
+@@ -269,6 +270,24 @@ public:
+      * \param loc
+      */
+     static Handle(Poly_Triangulation) triangulationOfFace(const TopoDS_Face& face);
++    /*!
++     * \brief meshShape
++     * Cuts the faces of \a shape into triangles, like BRepMesh_IncrementalMesh. OCC's Delabella
++     * is used first: on a face with many holes it is several times faster than OCC's default
++     * (Watson) for the same triangles. A face Delabella leaves without triangles is cut again
++     * with Watson. Watson alone is used when the user set CSF_MeshAlgo themselves, when the
++     * parameters already name an algorithm, or when MeshWithDelabella (Mod/Part/General) is off.
++     * For meshes whose shape is used (STL, tessellate, clash queries), not for the ones that
++     * are shaded on screen: Delabella's long thin triangles show as streaks on a cone.
++     */
++    static void meshShape(const TopoDS_Shape& shape, const IMeshTools_Parameters& params);
++    static void meshShape(
++        const TopoDS_Shape& shape,
++        double deflection,
++        bool relative,
++        double angle,
++        bool inParallel
++    );
+     /*!
+      * \brief polygonOfEdge
+      * Returns the polygon of the edge of the tessellated shape. In case the edge has infinite
+diff --git a/src/Mod/Part/App/TopoShape.cpp b/src/Mod/Part/App/TopoShape.cpp
+index 4daac77f7..d82d7219b 100644
+--- a/src/Mod/Part/App/TopoShape.cpp
++++ b/src/Mod/Part/App/TopoShape.cpp
+@@ -1086,14 +1086,7 @@ void TopoShape::dump(std::ostream& out) const
+ void TopoShape::exportStl(const char* filename, double deflection) const
+ {
+     StlAPI_Writer writer;
+-    BRepMesh_IncrementalMesh aMesh(
+-        this->_Shape,
+-        deflection,
+-        /*isRelative*/ Standard_False,
+-        /*theAngDeflection*/
+-        defaultAngularDeflection(deflection),
+-        /*isInParallel*/ true
+-    );
++    Part::Tools::meshShape(this->_Shape, deflection, false, defaultAngularDeflection(deflection), true);
+     writer.Write(this->_Shape, encodeFilename(filename).c_str());
+ }
+ 
+@@ -1115,14 +1108,7 @@ void TopoShape::exportFaceSet(
+     bool supportFaceColors = (numFaces == colors.size());
+ 
+     std::size_t index = 0;
+-    BRepMesh_IncrementalMesh MESH(
+-        this->_Shape,
+-        dev,
+-        /*isRelative*/ Standard_False,
+-        /*theAngDeflection*/
+-        defaultAngularDeflection(dev),
+-        /*isInParallel*/ true
+-    );
++    Part::Tools::meshShape(this->_Shape, dev, false, defaultAngularDeflection(dev), true);
+     for (ex.Init(this->_Shape, TopAbs_FACE); ex.More(); ex.Next(), index++) {
+         // get the shape and mesh it
+         const TopoDS_Face& aFace = TopoDS::Face(ex.Current());
+@@ -3754,6 +3740,13 @@ double TopoShape::getAccuracy() const
+     return ComplexGeoData::getAccuracy();
+ }
+ 
++void TopoShape::meshFaces(double accuracy) const
++{
++    if (!this->_Shape.IsNull()) {
++        Part::Tools::meshShape(this->_Shape, accuracy, false, defaultAngularDeflection(accuracy), true);
++    }
++}
++
+ void TopoShape::
+     getFaces(std::vector<Base::Vector3d>& aPoints, std::vector<Facet>& aTopo, double accuracy, uint16_t /*flags*/) const
+ {
+@@ -3762,14 +3755,7 @@ void TopoShape::
+     }
+ 
+     // get the meshes of all faces and then merge them
+-    BRepMesh_IncrementalMesh aMesh(
+-        this->_Shape,
+-        accuracy,
+-        /*isRelative*/ Standard_False,
+-        /*theAngDeflection*/
+-        defaultAngularDeflection(accuracy),
+-        /*isInParallel*/ true
+-    );
++    meshFaces(accuracy);
+     std::vector<Domain> domains;
+     getDomains(domains);
+     getFacesFromDomains(domains, aPoints, aTopo);
+diff --git a/src/Mod/Part/App/TopoShape.h b/src/Mod/Part/App/TopoShape.h
+index 01d3f7a73..8c73971d1 100644
+--- a/src/Mod/Part/App/TopoShape.h
++++ b/src/Mod/Part/App/TopoShape.h
+@@ -377,6 +377,8 @@ public:
+         double Accuracy,
+         uint16_t flags = 0
+     ) const override;
++    /// Cuts the faces into triangles as getFaces() does, without collecting them
++    void meshFaces(double Accuracy) const;
+     void setFaces(
+         const std::vector<Base::Vector3d>& Points,
+         const std::vector<Facet>& faces,
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index 524d6314f..8893afc22 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -43,7 +43,12 @@ from parttests.TestLinkArrayPath import TestLinkArrayPath
+ from parttests.TestLinkArrayPoint import TestLinkArrayPoint
+ from parttests.TestPartMirror import TestPartMirroringRegression
+ from parttests.TestPartViews import TestPartViews, TestPartViewOptions
+-from parttests.TestPartMeshTools import TestSolidFromMesh, TestFilletMeshSolid, TestSpatialQueries
++from parttests.TestPartMeshTools import (
++    TestSolidFromMesh,
++    TestFilletMeshSolid,
++    TestSpatialQueries,
++    TestMeshTogether,
++)
+ from parttests.TestAcisSat import TestAcisSat, TestAcisSab, TestAcisSatWrite
+ from parttests.TestFaceMakerUnifiedPlanar import *
+ from parttests.TestFaceMakerUnifiedNonPlanar import *
+diff --git a/src/Mod/Part/parttests/TestPartMeshTools.py b/src/Mod/Part/parttests/TestPartMeshTools.py
+index 04852a949..695f63085 100644
+--- a/src/Mod/Part/parttests/TestPartMeshTools.py
++++ b/src/Mod/Part/parttests/TestPartMeshTools.py
+@@ -114,3 +114,34 @@ class TestSpatialQueries(unittest.TestCase):
+         many = Part.rayCast(self.shape, [App.Vector(10, 10, 50), App.Vector(20, 15, 50)], App.Vector(0, 0, -1))
+         self.assertAlmostEqual(many[0]["distance"], 30, places=6)
+         self.assertIsNone(many[1])  # through the hole
++
++
++class TestMeshTogether(unittest.TestCase):
++    """Part._meshTogether() cuts many shapes in one go, as tessellate() would one by one."""
++
++    @staticmethod
++    def plate(x):
++        plate = Part.makeBox(60, 40, 5, App.Vector(x, 0, 0))
++        for i in range(12):
++            hole = Part.makeCylinder(1.5, 5, App.Vector(x + 5 + 4.5 * i, 20, 0))
++            plate = plate.cut(hole)
++        return plate.makeFillet(1.0, plate.Edges[:4])
++
++    def testSameTrianglesAsOneByOne(self):
++        alone = [self.plate(70 * i) for i in range(4)]
++        together = [s.copy() for s in alone]
++        Part._meshTogether(together, 0.05)
++        for a, t in zip(alone, together):
++            pa, fa = a.tessellate(0.05)
++            pt, ft = t.tessellate(0.05)
++            self.assertEqual(len(fa), len(ft))
++            self.assertEqual(len(pa), len(pt))
++
++    def testEveryFaceGetsTriangles(self):
++        shape = self.plate(0)
++        shape.tessellate(0.05)
++        for face in shape.Faces:
++            self.assertGreater(len(face.tessellate(0.05)[1]), 0)
++
++    def testIgnoresWhatIsNotAShape(self):
++        Part._meshTogether([None, 3, Part.Shape(), self.plate(0)], 0.1)
+-- 
+2.43.0
+

@@ -1,0 +1,163 @@
+From eea26705e7c84b883b0aac189fe70951a960af4f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 19:27:06 +0900
+Subject: [PATCH 925/946] Import: STEP is written on another thread with a card
+ to stop it
+
+The transfer of the document to STEP and the writing run aside the main thread, the
+window answering meanwhile, like the reading does. WriterStep::write takes a progress
+range; stopped by the user it throws Base::AbortException and writes no file. The
+objects are still gathered on the main thread (they are the documents'). Exporting
+200 filleted parts: the window answered all along (longest gap 1.5 s, before the
+whole export); the file is the same but for the order of its numbers, which already
+changed from one export to the next.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/WriterStep.cpp             |  7 ++-
+ src/Mod/Import/App/WriterStep.h               |  8 ++-
+ src/Mod/Import/Gui/AppImportGuiPy.cpp         | 49 ++++++++++++++-----
+ .../translations/UnifiedWording_ja.ts         |  4 ++
+ 4 files changed, 52 insertions(+), 16 deletions(-)
+
+diff --git a/src/Mod/Import/App/WriterStep.cpp b/src/Mod/Import/App/WriterStep.cpp
+index b8415a745..076f9eb11 100644
+--- a/src/Mod/Import/App/WriterStep.cpp
++++ b/src/Mod/Import/App/WriterStep.cpp
+@@ -167,7 +167,7 @@ WriterStep::WriterStep(const Base::FileInfo& file)  // NOLINT
+     : file {file}
+ {}
+ 
+-void WriterStep::write(Handle(TDocStd_Document) hDoc) const  // NOLINT
++void WriterStep::write(Handle(TDocStd_Document) hDoc, const Message_ProgressRange& theProgress) const  // NOLINT
+ {
+     std::string utf8Name = file.filePath();
+     std::string name8bit = Part::encodeFilename(utf8Name);
+@@ -189,7 +189,10 @@ void WriterStep::write(Handle(TDocStd_Document) hDoc) const  // NOLINT
+     // Geometry.OCCTargetUnit=M, for one) may have changed, and writes a model 1000 times too large.
+     XCAFDoc_DocumentTool::SetLengthUnit(hDoc, 1., UnitsMethods_LengthUnit_Millimeter);
+     convertOffsetSurfaces(hDoc);
+-    writer.Transfer(hDoc, STEPControl_AsIs);
++    writer.Transfer(hDoc, STEPControl_AsIs, nullptr, theProgress);
++    if (theProgress.UserBreak()) {
++        throw Base::AbortException("Stopped by the user");
++    }
+ 
+     APIHeaderSection_MakeHeader makeHeader(writer.ChangeWriter().Model());
+     Base::Reference<ParameterGrp> hGrp = App::GetApplication()
+diff --git a/src/Mod/Import/App/WriterStep.h b/src/Mod/Import/App/WriterStep.h
+index 8e87054b0..c4fb059eb 100644
+--- a/src/Mod/Import/App/WriterStep.h
++++ b/src/Mod/Import/App/WriterStep.h
+@@ -25,6 +25,7 @@
+ 
+ #include <Mod/Import/ImportGlobal.h>
+ #include <Base/FileInfo.h>
++#include <Message_ProgressRange.hxx>
+ #include <TDocStd_Document.hxx>
+ 
+ namespace Import
+@@ -35,7 +36,12 @@ class ImportExport WriterStep
+ public:
+     explicit WriterStep(const Base::FileInfo& file);
+ 
+-    void write(Handle(TDocStd_Document) hDoc) const;
++    /// Stopped through theProgress (UserBreak) while transferring: throws
++    /// Base::AbortException and writes no file
++    void write(
++        Handle(TDocStd_Document) hDoc,
++        const Message_ProgressRange& theProgress = Message_ProgressRange()
++    ) const;
+ 
+ private:
+     Base::FileInfo file;
+diff --git a/src/Mod/Import/Gui/AppImportGuiPy.cpp b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+index 06b51c91f..0e81f5fb6 100644
+--- a/src/Mod/Import/Gui/AppImportGuiPy.cpp
++++ b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+@@ -111,24 +111,39 @@ private:
+     Gui::BackgroundWork::Control& control;
+ };
+ 
+-// Reads a file on another thread, the window answering meanwhile (a large STEP file held it
+-// for tens of seconds). Stopped by the user: nothing is imported
+-void readAside(const Base::FileInfo& file, const std::function<void(const Message_ProgressRange&)>& read)
++// Reads or writes a file on another thread, the window answering meanwhile (a large STEP file
++// held it for tens of seconds, reading or writing). Stopped by the user: nothing is imported, no
++// file is written
++void workAside(const QString& title, const std::function<void(const Message_ProgressRange&)>& work)
+ {
+     bool stopped = false;
+-    Gui::BackgroundWork::run(
+-        QCoreApplication::translate("Gui::BackgroundWork", "Reading %1")
+-            .arg(QString::fromStdString(file.fileName())),
+-        [&](Gui::BackgroundWork::Control& control) {
+-            Handle(WorkProgress) progress = new WorkProgress(control);
+-            read(Message_ProgressIndicator::Start(progress));
+-            stopped = control.stopRequested();
+-        }
+-    );
++    Gui::BackgroundWork::run(title, [&](Gui::BackgroundWork::Control& control) {
++        Handle(WorkProgress) progress = new WorkProgress(control);
++        work(Message_ProgressIndicator::Start(progress));
++        stopped = control.stopRequested();
++    });
+     if (stopped) {
+         throw Base::AbortException("Stopped by the user");
+     }
+ }
++
++void readAside(const Base::FileInfo& file, const std::function<void(const Message_ProgressRange&)>& read)
++{
++    workAside(
++        QCoreApplication::translate("Gui::BackgroundWork", "Reading %1")
++            .arg(QString::fromStdString(file.fileName())),
++        read
++    );
++}
++
++void writeAside(const Base::FileInfo& file, const std::function<void(const Message_ProgressRange&)>& write)
++{
++    workAside(
++        QCoreApplication::translate("Gui::BackgroundWork", "Writing %1")
++            .arg(QString::fromStdString(file.fileName())),
++        write
++    );
++}
+ }  // namespace
+ 
+ class Module: public Py::ExtensionModule<Module>
+@@ -650,7 +665,15 @@ private:
+                 }
+ 
+                 Import::WriterStep writer(file);
+-                writer.write(hDoc);
++                try {
++                    writeAside(file, [&](const Message_ProgressRange& range) {
++                        writer.write(hDoc, range);
++                    });
++                }
++                catch (...) {
++                    hApp->Close(hDoc);
++                    throw;
++                }
+             }
+             else if (file.hasExtension({"igs", "iges"})) {
+                 Import::WriterIges writer(file);
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index b13446af8..1e4627ea7 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13205,5 +13205,9 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <source>Reading %1</source>
+         <translation>%1 を読み込み中</translation>
+     </message>
++    <message>
++        <source>Writing %1</source>
++        <translation>%1 を書き出し中</translation>
++    </message>
+ </context>
+ </TS>
+-- 
+2.43.0
+

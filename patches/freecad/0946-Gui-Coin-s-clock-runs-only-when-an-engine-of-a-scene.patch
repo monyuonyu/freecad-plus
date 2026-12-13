@@ -1,0 +1,110 @@
+From bcb7e107a8a3c36813096dbeabfb094f68096c75 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 12:05:12 +0900
+Subject: [PATCH 946/946] Gui: Coin's clock runs only when an engine of a scene
+ uses it
+
+The global field realTime ticked 25 times a second while the window was active,
+and each tick woke a few sensors: about 210 timer events a second in an idle
+window, half of its processor time (0.32-0.37 s in 8 s, now 0.19-0.21 s, 324
+timer events instead of 1666-2019). Nothing of FreeCAD is driven by it; an
+engine of an Inventor file is (SoElapsedTime, SoRotor, ...). The clock now runs
+while the window is active and the field has a connection, looked at once a
+second; such an engine keeps its time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/MainWindow.cpp | 31 ++++++++++++++++++++++++-------
+ src/Gui/MainWindow.h   |  2 ++
+ 2 files changed, 26 insertions(+), 7 deletions(-)
+
+diff --git a/src/Gui/MainWindow.cpp b/src/Gui/MainWindow.cpp
+index 48e82ce6f..40e3d1578 100644
+--- a/src/Gui/MainWindow.cpp
++++ b/src/Gui/MainWindow.cpp
+@@ -82,6 +82,8 @@
+ #include <Base/Tools.h>
+ #include <Base/UnitsApi.h>
+ #include <Inventor/SoDB.h>
++#include <Inventor/fields/SoField.h>
++#include <Inventor/lists/SoFieldList.h>
+ #include <DAGView/DAGView.h>
+ #include <TaskView/TaskView.h>
+ 
+@@ -336,6 +338,7 @@ struct MainWindowP
+     QTimer* activityTimer;
+     QTimer saveStateTimer;
+     QTimer restoreStateTimer;
++    QTimer realTimeTimer;
+     QMdiArea* mdiArea;
+     QPointer<MDIView> activeView;
+     QSignalMapper* windowMapper;
+@@ -424,6 +427,14 @@ MainWindow::MainWindow(QWidget* parent, Qt::WindowFlags f)
+     d->saveStateTimer.setSingleShot(true);
+     connect(&d->saveStateTimer, &QTimer::timeout, [this]() { this->saveWindowSettings(); });
+ 
++    // Coin's clock (the global field realTime) ticks 25 times a second, and each tick wakes a
++    // few sensors: about 210 timer events a second while the window waited, half of its idle
++    // processor time, for nothing unless an engine of the scene (an animation of an Inventor
++    // file) is driven by it. It runs only then, looked at once a second.
++    d->realTimeTimer.setInterval(1000);
++    connect(&d->realTimeTimer, &QTimer::timeout, this, &MainWindow::updateRealTimeSensor);
++    d->realTimeTimer.start();
++
+     d->restoreStateTimer.setSingleShot(true);
+     connect(&d->restoreStateTimer, &QTimer::timeout, [this]() {
+         d->restoreWindowState(QByteArray::fromBase64(d->hGrp->GetASCII("MainWindowState").c_str()));
+@@ -2701,6 +2712,18 @@ void MainWindow::loadUrls(App::Document* doc, const QList<QUrl>& urls)
+     ModuleIO::importFiles(files, docName);
+ }
+ 
++void MainWindow::updateRealTimeSensor()
++{
++    bool needed = false;
++    if (isActiveWindow()) {
++        if (SoField* clock = SoDB::getGlobalField("realTime")) {
++            SoFieldList connected;
++            needed = clock->getForwardConnections(connected) > 0;
++        }
++    }
++    SoDB::enableRealTimeSensor(needed);
++}
++
+ void MainWindow::changeEvent(QEvent* e)
+ {
+     if (e->type() == QEvent::LanguageChange) {
+@@ -2722,17 +2745,11 @@ void MainWindow::changeEvent(QEvent* e)
+         App::GetApplication().retranslateExportTypes();
+     }
+     else if (e->type() == QEvent::ActivationChange) {
+-        static SbTime savedRealTimeInterval = SoDB::getRealTimeInterval();
+         if (isActiveWindow()) {
+             QMdiSubWindow* mdi = d->mdiArea->currentSubWindow();
+             setActiveSubWindow(mdi);
+-            SoDB::enableRealTimeSensor(true);
+-            SoDB::setRealTimeInterval(savedRealTimeInterval);
+-        }
+-        else {
+-            savedRealTimeInterval = SoDB::getRealTimeInterval();
+-            SoDB::enableRealTimeSensor(false);
+         }
++        updateRealTimeSensor();
+     }
+     else {
+         QMainWindow::changeEvent(e);
+diff --git a/src/Gui/MainWindow.h b/src/Gui/MainWindow.h
+index 944e8f6f5..12fc37ca8 100644
+--- a/src/Gui/MainWindow.h
++++ b/src/Gui/MainWindow.h
+@@ -358,6 +358,8 @@ protected:
+     void changeEvent(QEvent* e) override;
+ 
+ private:
++    /// Coin's clock runs only while the window is active and an engine of a scene uses it
++    void updateRealTimeSensor();
+     void setupDockWindows();
+     bool setupTaskView();
+     bool setupSelectionView();
+-- 
+2.43.0
+

@@ -1,0 +1,462 @@
+From e007011b64e5a48973b16a1c9c537f8e5bf6b6e3 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 01:48:30 +0900
+Subject: [PATCH 930/946] Gui, Part, Import: parts imported from STEP are
+ meshed for the view together
+
+Each part read from a STEP file was meshed for the view on the main thread as
+it was made. PartGui::HoldVisuals holds that back while ImportGui makes the
+parts, then meshes them all on all cores, as the opening of a document does
+(Gui::runWorkAhead, taken out of Gui::Document::workAhead), and draws them.
+
+200 parts: the window stood still 4.7 s, now 3.0 s (making 0.5 s, meshing
+1.9 s, drawing 0.2 s). Pictures are pixel-identical, also with a colour per
+part and per face. MeshAheadOnOpen (View) turns it off with the work ahead on
+opening.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/CMakeLists.txt                |  2 +
+ src/Gui/Document.cpp                  | 72 +++------------------
+ src/Gui/WorkAhead.cpp                 | 91 +++++++++++++++++++++++++++
+ src/Gui/WorkAhead.h                   | 27 ++++++++
+ src/Mod/Import/Gui/AppImportGuiPy.cpp |  8 ++-
+ src/Mod/Part/Gui/CMakeLists.txt       |  1 +
+ src/Mod/Part/Gui/HoldVisuals.h        | 29 +++++++++
+ src/Mod/Part/Gui/ViewProviderExt.cpp  | 66 +++++++++++++++++++
+ 8 files changed, 230 insertions(+), 66 deletions(-)
+ create mode 100644 src/Gui/WorkAhead.cpp
+ create mode 100644 src/Gui/WorkAhead.h
+ create mode 100644 src/Mod/Part/Gui/HoldVisuals.h
+
+diff --git a/src/Gui/CMakeLists.txt b/src/Gui/CMakeLists.txt
+index 6c347802d..c0f2070ab 100644
+--- a/src/Gui/CMakeLists.txt
++++ b/src/Gui/CMakeLists.txt
+@@ -1329,6 +1329,7 @@ SET(FreeCADGui_CPP_SRCS
+     Thumbnail.cpp
+     Utilities.cpp
+     WaitCursor.cpp
++    WorkAhead.cpp
+     ManualAlignment.cpp
+     StartupProcess.cpp
+     TransactionObject.cpp
+@@ -1345,6 +1346,7 @@ SET(FreeCADGui_SRCS
+     BitmapFactory.h
+     Document.h
+     DocumentModel.h
++    WorkAhead.h
+     DocumentObserver.h
+     DocumentObserverPython.h
+     EditableDatumLabel.h
+diff --git a/src/Gui/Document.cpp b/src/Gui/Document.cpp
+index 9588e90f9..331fe23f5 100644
+--- a/src/Gui/Document.cpp
++++ b/src/Gui/Document.cpp
+@@ -58,6 +58,7 @@
+ #include <Base/Tools.h>
+ 
+ #include "Document.h"
++#include "WorkAhead.h"
+ #include "DocumentPy.h"
+ #include "Application.h"
+ #include "Command.h"
+@@ -2155,77 +2156,18 @@ void Document::slotStartRestoreDocument(const App::Document& doc)
+ 
+ void Document::workAhead()
+ {
+-    // Take the work of each view provider here (main thread), then run it on all the cores. A
+-    // work sharing a face or an edge with another shape is left to its view provider (two
+-    // threads must not mesh one face, and the cleaning before a mesh would undo another's):
+     // the meshes of 400 parts were made one part after the other before
+-    if (!App::GetApplication()
+-             .GetParameterGroupByPath("User parameter:BaseApp/Preferences/View")
+-             ->GetBool("MeshAheadOnOpen", true)) {
++    if (!workAheadEnabled()) {
+         return;
+     }
+-    std::vector<std::pair<ViewProviderDocumentObject*, std::function<void()>>> jobs;
+-    std::map<const void*, int> claims;
+-    std::vector<std::vector<const void*>> faces;
++    std::vector<ViewProviderDocumentObject*> vps;
+     for (auto* obj : d->_pcDocument->getObjects()) {
+-        auto vpd = freecad_cast<ViewProviderDocumentObject*>(getViewProvider(obj));
+-        if (!vpd) {
+-            continue;
+-        }
+-        std::vector<const void*> mine;
+-        std::function<void()> job;
+-        try {
+-            job = vpd->workAhead(mine);
+-        }
+-        catch (...) {
+-            job = {};
+-        }
+-        // what it shares counts also when it has no work: its own cleaning would undo another's
+-        std::sort(mine.begin(), mine.end());
+-        mine.erase(std::unique(mine.begin(), mine.end()), mine.end());
+-        for (auto f : mine) {
+-            ++claims[f];
+-        }
+-        if (!job) {
+-            continue;
+-        }
+-        jobs.emplace_back(vpd, std::move(job));
+-        faces.push_back(std::move(mine));
+-    }
+-    std::vector<std::function<void()>*> run;
+-    for (std::size_t i = 0; i < jobs.size(); ++i) {
+-        bool shared = false;
+-        for (auto f : faces[i]) {
+-            shared = shared || claims[f] > 1;
++        if (auto vpd = freecad_cast<ViewProviderDocumentObject*>(getViewProvider(obj))) {
++            vps.push_back(vpd);
+         }
+-        if (!shared) {
+-            run.push_back(&jobs[i].second);
+-        }
+-        d->workedAheadFor.push_back(jobs[i].first);
+-    }
+-    if (run.empty()) {
+-        return;
+-    }
+-    std::atomic<std::size_t> next {0};
+-    auto worker = [&]() {
+-        for (std::size_t i = next++; i < run.size(); i = next++) {
+-            try {
+-                (*run[i])();
+-            }
+-            catch (...) {
+-                // left undone: its view provider does it as before
+-            }
+-        }
+-    };
+-    unsigned n = std::max(1u, std::min<unsigned>(std::thread::hardware_concurrency(), unsigned(run.size())));
+-    std::vector<std::thread> threads;
+-    for (unsigned i = 1; i < n; ++i) {
+-        threads.emplace_back(worker);
+-    }
+-    worker();
+-    for (auto& t : threads) {
+-        t.join();
+     }
++    auto taken = runWorkAhead(vps);
++    d->workedAheadFor.insert(d->workedAheadFor.end(), taken.begin(), taken.end());
+ }
+ 
+ void Document::slotFinishRestoreObject(const App::DocumentObject& obj)
+diff --git a/src/Gui/WorkAhead.cpp b/src/Gui/WorkAhead.cpp
+new file mode 100644
+index 000000000..58a65ff04
+--- /dev/null
++++ b/src/Gui/WorkAhead.cpp
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <algorithm>
++#include <atomic>
++#include <functional>
++#include <map>
++#include <thread>
++#include <utility>
++
++#include <App/Application.h>
++
++#include "ViewProviderDocumentObject.h"
++#include "WorkAhead.h"
++
++using namespace Gui;
++
++bool Gui::workAheadEnabled()
++{
++    return App::GetApplication()
++        .GetParameterGroupByPath("User parameter:BaseApp/Preferences/View")
++        ->GetBool("MeshAheadOnOpen", true);
++}
++
++std::vector<ViewProviderDocumentObject*> Gui::runWorkAhead(
++    const std::vector<ViewProviderDocumentObject*>& viewProviders
++)
++{
++    std::vector<ViewProviderDocumentObject*> taken;
++    std::vector<std::function<void()>> jobs;
++    std::map<const void*, int> claims;
++    std::vector<std::vector<const void*>> faces;
++    for (auto* vpd : viewProviders) {
++        std::vector<const void*> mine;
++        std::function<void()> job;
++        try {
++            job = vpd->workAhead(mine);
++        }
++        catch (...) {
++            job = {};
++        }
++        // what it shares counts also when it has no work: its own cleaning would undo another's
++        std::sort(mine.begin(), mine.end());
++        mine.erase(std::unique(mine.begin(), mine.end()), mine.end());
++        for (auto f : mine) {
++            ++claims[f];
++        }
++        if (!job) {
++            continue;
++        }
++        taken.push_back(vpd);
++        jobs.push_back(std::move(job));
++        faces.push_back(std::move(mine));
++    }
++    std::vector<std::function<void()>*> run;
++    for (std::size_t i = 0; i < jobs.size(); ++i) {
++        bool shared = false;
++        for (auto f : faces[i]) {
++            shared = shared || claims[f] > 1;
++        }
++        if (!shared) {
++            run.push_back(&jobs[i]);
++        }
++    }
++    if (run.empty()) {
++        return taken;
++    }
++    std::atomic<std::size_t> next {0};
++    auto worker = [&]() {
++        for (std::size_t i = next++; i < run.size(); i = next++) {
++            try {
++                (*run[i])();
++            }
++            catch (...) {
++                // left undone: its view provider does it as before
++            }
++        }
++    };
++    unsigned n = std::max(
++        1u,
++        std::min<unsigned>(std::thread::hardware_concurrency(), unsigned(run.size()))
++    );
++    std::vector<std::thread> threads;
++    for (unsigned i = 1; i < n; ++i) {
++        threads.emplace_back(worker);
++    }
++    worker();
++    for (auto& t : threads) {
++        t.join();
++    }
++    return taken;
++}
+diff --git a/src/Gui/WorkAhead.h b/src/Gui/WorkAhead.h
+new file mode 100644
+index 000000000..aa47c1d64
+--- /dev/null
++++ b/src/Gui/WorkAhead.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <vector>
++
++#include <FCGlobal.h>
++
++namespace Gui
++{
++class ViewProviderDocumentObject;
++
++/** Runs the workAhead() of the view providers on all the cores: each view provider gives its
++ * work on the main thread (here), the works then run on threads. A work sharing a face or an
++ * edge with another view provider's shape is not run (two threads must not mesh one face, and
++ * the cleaning before a mesh would undo another's); its view provider does it as before.
++ * Returns the view providers whose work was taken: call workAheadDone() on them once they have
++ * drawn.
++ */
++GuiExport std::vector<ViewProviderDocumentObject*> runWorkAhead(
++    const std::vector<ViewProviderDocumentObject*>& viewProviders
++);
++
++/// Whether the work is done ahead (User parameter:BaseApp/Preferences/View MeshAheadOnOpen)
++GuiExport bool workAheadEnabled();
++
++}  // namespace Gui
+diff --git a/src/Mod/Import/Gui/AppImportGuiPy.cpp b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+index 0e81f5fb6..02b48163d 100644
+--- a/src/Mod/Import/Gui/AppImportGuiPy.cpp
++++ b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+@@ -82,6 +82,7 @@
+ #include <Mod/Part/Gui/DlgImportStep.h>
+ #include <Mod/Part/Gui/ViewProvider.h>
+ #include <Mod/Part/App/ProgressIndicator.h>
++#include <Mod/Part/Gui/HoldVisuals.h>
+ 
+ 
+ FC_LOG_LEVEL_INIT("Import", true, true)
+@@ -430,7 +431,12 @@ private:
+             if (mode >= 0) {
+                 ocaf.setMode(mode);
+             }
+-            auto ret = ocaf.loadShapes();
++            App::DocumentObject* ret = nullptr;
++            {
++                // the parts are meshed for the view together, on all cores, when all are made
++                PartGui::HoldVisuals hold;
++                ret = ocaf.loadShapes();
++            }
+             hApp->Close(hDoc);
+ 
+             if (ret) {
+diff --git a/src/Mod/Part/Gui/CMakeLists.txt b/src/Mod/Part/Gui/CMakeLists.txt
+index 160463cf9..b303edb52 100644
+--- a/src/Mod/Part/Gui/CMakeLists.txt
++++ b/src/Mod/Part/Gui/CMakeLists.txt
+@@ -188,6 +188,7 @@ SET(PartGui_SRCS
+     ViewProviderDatum.h
+     ViewProviderExt.cpp
+     ViewProviderExt.h
++    HoldVisuals.h
+     ViewProviderReference.cpp
+     ViewProviderReference.h
+     ViewProviderBox.cpp
+diff --git a/src/Mod/Part/Gui/HoldVisuals.h b/src/Mod/Part/Gui/HoldVisuals.h
+new file mode 100644
+index 000000000..4866a6a35
+--- /dev/null
++++ b/src/Mod/Part/Gui/HoldVisuals.h
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <Mod/Part/PartGlobal.h>
++
++namespace PartGui
++{
++
++/** While an object of this class lives, a shape set on a part's view provider is not meshed for
++ * the view at once. When the last one goes, the held shapes are meshed on all the cores (as when
++ * a document is opened) and drawn. For many objects made in a row, e.g. by an import: each was
++ * meshed on the main thread as it was made.
++ */
++class PartGuiExport HoldVisuals
++{
++public:
++    HoldVisuals();
++    ~HoldVisuals();
++    HoldVisuals(const HoldVisuals&) = delete;
++    HoldVisuals& operator=(const HoldVisuals&) = delete;
++    HoldVisuals(HoldVisuals&&) = delete;
++    HoldVisuals& operator=(HoldVisuals&&) = delete;
++
++private:
++    bool holding;
++};
++
++}  // namespace PartGui
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index ae74234e9..4197a4158 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -22,6 +22,9 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <algorithm>
++#include <vector>
++
+ #include <Bnd_Box.hxx>
+ #include <BRep_Tool.hxx>
+ #include <BRepTools.hxx>
+@@ -74,21 +77,25 @@
+ 
+ #include <App/Application.h>
+ #include <App/Document.h>
++#include <App/DocumentObserver.h>
+ #include <Base/Console.h>
+ #include <Base/Parameter.h>
+ #include <Base/TimeInfo.h>
+ #include <Base/Tools.h>
+ 
+ #include <Gui/BitmapFactory.h>
++#include <Gui/Application.h>
+ #include <Gui/Control.h>
+ #include <Gui/Selection/SoFCSelectionAction.h>
+ #include <Gui/Selection/SoFCUnifiedSelection.h>
+ #include <Gui/ViewParams.h>
+ #include <Gui/Utilities.h>
++#include <Gui/WorkAhead.h>
+ 
+ #include <Mod/Part/App/ShapeMapHasher.h>
+ #include <Mod/Part/App/Tools.h>
+ 
++#include "HoldVisuals.h"
+ #include "ViewProviderExt.h"
+ #include "ViewProviderPartExtPy.h"
+ #include "SoBrepEdgeSet.h"
+@@ -972,9 +979,68 @@ void ViewProviderPartExt::reload()
+     }
+ }
+ 
++namespace
++{
++// HoldVisuals: how many live, and the objects whose shape came meanwhile
++int visualsHeld = 0;
++std::vector<App::DocumentObjectT> heldObjects;
++}  // namespace
++
++HoldVisuals::HoldVisuals()
++    : holding(Gui::workAheadEnabled())
++{
++    if (holding) {
++        ++visualsHeld;
++    }
++}
++
++HoldVisuals::~HoldVisuals()
++{
++    if (!holding || --visualsHeld > 0) {
++        return;
++    }
++    std::vector<App::DocumentObjectT> objects;
++    objects.swap(heldObjects);
++    std::vector<ViewProviderPartExt*> vps;
++    std::vector<Gui::ViewProviderDocumentObject*> work;
++    for (const auto& objT : objects) {
++        auto obj = objT.getObject();
++        auto vp = obj ? freecad_cast<ViewProviderPartExt*>(
++                            Gui::Application::Instance->getViewProvider(obj)
++                        )
++                      : nullptr;
++        if (vp && std::find(vps.begin(), vps.end(), vp) == vps.end()) {
++            vps.push_back(vp);
++            work.push_back(vp);
++        }
++    }
++    try {
++        auto taken = Gui::runWorkAhead(work);
++        for (auto vp : vps) {
++            // drawn as it would have been when its shape came, now from the mesh made ahead
++            if (auto shape = vp->getObject()->getPropertyByName("Shape")) {
++                vp->updateData(shape);
++            }
++        }
++        for (auto vp : taken) {
++            vp->workAheadDone();
++        }
++    }
++    catch (...) {
++        // a view provider left undrawn draws when it is shown or its shape changes
++    }
++}
++
+ void ViewProviderPartExt::updateData(const App::Property* prop)
+ {
+     const char* propName = prop->getName();
++    if (visualsHeld > 0 && propName && strcmp(propName, "Shape") == 0 && getObject()) {
++        // drawn when the HoldVisuals goes
++        VisualTouched = true;
++        heldObjects.emplace_back(getObject());
++        Gui::ViewProviderGeometryObject::updateData(prop);
++        return;
++    }
+     if (propName && (strcmp(propName, "Shape") == 0 || strstr(propName, "Touched"))) {
+         // calculate the visual only if visible
+         if (isUpdateForced() || Visibility.getValue()) {
+-- 
+2.43.0
+

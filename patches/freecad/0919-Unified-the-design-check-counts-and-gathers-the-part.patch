@@ -1,0 +1,99 @@
+From b1a3ac793d31ebfb245a0c480937dde56935cdf1 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 12 Dec 2026 18:31:59 +0900
+Subject: [PATCH 919/946] Unified: the design check counts and gathers the
+ parts in small steps
+
+count_parts tells the panel whether the document is big without building every
+shape, and iter_parts yields every 50 ms while it gathers them, so the window keeps
+answering while a run starts on a big document.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py    | 38 ++++++++++++++++++++++++++-----
+ src/Mod/Unified/DesignCheckGui.py |  2 +-
+ 2 files changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index c9902b592..d7566b4ae 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -223,10 +223,8 @@ def _global_shape(o):
+         return None
+ 
+ 
+-def parts(doc):
+-    """検査の対象になる「部品」: 見えている部品（Body）と、部品の外にある形（読み込んだ STEP など）と、リンク。
+-    {Name: 全体座標の形}"""
+-    out = {}
++def _part_candidates(doc):
++    """The objects parts() makes shapes of (without making them: cheap, for counting)"""
+     for o in doc.Objects:
+         if not _visible(o):
+             continue
+@@ -241,11 +239,37 @@ def parts(doc):
+                 continue
+         else:
+             continue
++        yield o
++
++
++def count_parts(doc):
++    """About how many parts parts() gives (those without faces counted too), without their shapes:
++    the automatic check counted them by making all their shapes, 400 of them at each start"""
++    return sum(1 for _ in _part_candidates(doc))
++
++
++def parts(doc):
++    """検査の対象になる「部品」: 見えている部品（Body）と、部品の外にある形（読み込んだ STEP など）と、リンク。
++    {Name: 全体座標の形}"""
++    out = {}
++    for _ in iter_parts(doc, out):
++        pass
++    return out
++
++
++def iter_parts(doc, out):
++    """parts() into out, yielding when 50 ms have gone by (the window let go between the shapes)"""
++    import time
++
++    last = time.perf_counter()
++    for o in _part_candidates(doc):
++        if time.perf_counter() - last > 0.05:
++            yield
++            last = time.perf_counter()
+         s = _global_shape(o)
+         if s is None or s.isNull() or not s.Faces:
+             continue
+         out[o.Name] = s
+-    return out
+ 
+ 
+ def _duplicate_key(s, mm=0.01):
+@@ -4719,7 +4743,9 @@ def iter_run(doc=None, **options):
+     issues = []
+     checks = []
+     yield Progress(0, 0, translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
+-    shapes = parts(doc)
++    shapes = {}
++    for _ in iter_parts(doc, shapes):
++        yield Progress(0, 0, translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
+     for name, check in (("loaded", check_loaded), ("features", check_features), ("bodies", check_bodies),
+                         ("hidden", check_hidden), ("shapes", None),
+                         ("sketches", check_sketches), ("drawings", check_drawings),
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index 8302b4a46..13c631a7d 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -930,7 +930,7 @@ class Indicator:
+         # 重なりの計算は別のプロセスで、覚えた組は計算し直さない
+         limit = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Unified/DesignCheck").GetInt("AutoMaxParts", 400)
+         try:
+-            many = len(DesignCheck.parts(doc)) > limit
++            many = DesignCheck.count_parts(doc) > limit
+         except Exception as e:
+             self.stop()
+             self.show_failed(doc, e)
+-- 
+2.43.0
+
