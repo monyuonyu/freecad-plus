@@ -308,8 +308,11 @@ def tidy():
         if w is not mw and w.isVisible() and isinstance(w, QtWidgets.QDialog):
             w.close()
     v = mw.focusWidget() or mw
+    # sendEvent, not postEvent: a posted event belongs to Qt, which deletes it after delivery,
+    # while the Python wrapper also thinks it owns it; that crashed the sweep in releaseWrapper.
     for t in (QtCore.QEvent.KeyPress, QtCore.QEvent.KeyRelease):
-        QtWidgets.QApplication.postEvent(v, QtGui.QKeyEvent(t, QtCore.Qt.Key_Escape, QtCore.Qt.NoModifier))
+        ev = QtGui.QKeyEvent(t, QtCore.Qt.Key_Escape, QtCore.Qt.NoModifier)
+        QtWidgets.QApplication.sendEvent(v, ev)
     QtWidgets.QApplication.processEvents()
 
 
