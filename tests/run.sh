@@ -56,7 +56,8 @@ echo "a file" > afile
 check "--output の書き込み失敗は 1"       1 "not written" -    -- "$CMD" in.step -o afile/dir/o.stl
 check "--output は無いフォルダを作る"     0 - -                -- "$CMD" in.step -o made/dir/o.stl
 [ -s made/dir/o.stl ] && ok "--output の無いフォルダの中に書く" || ng "--output の無いフォルダの中に書く" "made/dir/o.stl が無い"
-check "--help に使い方の例と終了コード"    0 "Exit status" -    -- "$CMD" --help
+# 英語の文面は設定の無い HOME と LANG=C で（この PC の設定が日本語だと日本語で出る。それは別の試験）
+check "--help に使い方の例と終了コード"    0 "Exit status" -    -- env LANG=C LC_ALL=C HOME="$T/plainhome" "$CMD" --help
 ASM=$(ls "$(dirname "$CMD")"/../share/examples/AssemblyExample.FCStd "$(dirname "$CMD")"/../data/examples/AssemblyExample.FCStd 2>/dev/null | head -1)
 if [ -n "$ASM" ]; then
   out=$(timeout 120 "$CMD" -c "import FreeCAD; FreeCAD.openDocument('$ASM'); print('ONLY')" 2>/dev/null)
@@ -116,7 +117,8 @@ check "--export-drawings にページが無ければ図面を作る" 0 "a drawin
 check "--export-drawings に描く物が無ければ 1 行"   1 "--export-drawings: nothing to draw" "Traceback" -- "$CMD" empty.FCStd --export-drawings d.pdf
 out=$(timeout 120 "$CMD" ov.FCStd --render /proc/a.png 2>&1); code=$?
 [ "$code" = 1 ] && [ "$(grep -c 'Cannot write' <<<"$out")" = 1 ] && ! grep -q "<class" <<<"$out" && ok "--render の書けない場所は 1 回だけ言う" || ng "--render の書けない場所は 1 回だけ言う" "code=$code $(tr '\n' '|' <<<"$out" | head -c 120)"
-check "--render の親がファイルなら 1 行"          1 "--render: cannot write afile/a.png: Not a directory" "Traceback" -- "$CMD" ov.FCStd --render afile/a.png
+# 理由の文（Not a directory）は OS の言葉なので LANG=C で
+check "--render の親がファイルなら 1 行"          1 "--render: cannot write afile/a.png: Not a directory" "Traceback" -- env LANG=C LC_ALL=C "$CMD" ov.FCStd --render afile/a.png
 check "--export-web の書けない場所は 1 行"        1 "--export-web: cannot write" "Traceback" -- "$CMD" ov.FCStd --export-web afile/a.html
 check "--render は無いフォルダを作る（--export-web と同じ）" 0 "Wrote new/dir/a.png" - -- "$CMD" ov.FCStd --render new/dir/a.png
 check "DWG に書くものが無ければ 1"               1 "nothing to write" "Traceback" -- "$CMD" sheet.FCStd -o empty.dwg
