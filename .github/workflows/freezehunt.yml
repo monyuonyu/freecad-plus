@@ -98,21 +98,24 @@ jobs:
           ulimit -c unlimited
           python3 tools/freezehunt/sampler.py "$FH_OUT" 300 &
           SAMPLER=$!
+          # the step's shell is bash -e: a crash (139) ended it here, before the core was read
+          rc=0
           timeout 75m xvfb-run -a -s "-screen 0 1600x1000x24" \
-            ./squashfs-root/usr/bin/freecad tools/freezehunt/hunt.py > "$FH_OUT/freecad.log" 2>&1
-          echo "freecad exit $?"
+            ./squashfs-root/usr/bin/freecad tools/freezehunt/hunt.py > "$FH_OUT/freecad.log" 2>&1 || rc=$?
+          echo "freecad exit $rc"
           sleep 2; kill $SAMPLER 2>/dev/null || true
           for core in /tmp/cores/core.*; do
             [ -e "$core" ] || continue
             exe=$(readlink -f ./squashfs-root/usr/bin/freecad)
             gdb -batch -nx -ex "set pagination off" -ex "info signals SIGSEGV" \
-              -ex "thread apply all bt 40" "$exe" "$core" > "$FH_OUT/corebt.txt" 2>&1
-            echo "core: $core"; grep -m1 -A40 '^Thread 1 ' "$FH_OUT/corebt.txt" | head -45
+              -ex "thread apply all bt 40" "$exe" "$core" > "$FH_OUT/corebt.txt" 2>&1 || true
+            echo "core: $core"; grep -m1 -A40 '^Thread 1 ' "$FH_OUT/corebt.txt" | head -45 || true
             rm -f "$core"
           done
-          tail -20 "$FH_OUT/freecad.log"
-          cat "$FH_OUT/steps.jsonl" | cut -c1-200
+          tail -20 "$FH_OUT/freecad.log" || true
+          cut -c1-200 "$FH_OUT/steps.jsonl" || true
           rm -f "$FH_OUT"/saved.FCStd "$FH_OUT"/out.step "$FH_OUT"/out.stl "$FH_OUT"/saved.FCStd1
+          exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
         with:
