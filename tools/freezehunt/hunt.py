@@ -3,7 +3,9 @@
 # 測るもの:
 #   - 各操作そのものにかかった時間（その間、窓は応答していない）
 #   - 操作が終わったあとの待ち時間の間に起きた止まり（後から走る処理・描画）
-# 20 ms ごとの時計が止まっていたら、Python の呼び出し場所を faulthandler で書き出す。
+# FH_PYSTACKS=1 のときだけ、20 ms ごとの時計が止まっていたら Python の呼び出し場所を faulthandler で
+# 書き出す。既定では切ってある: その見張りのスレッドは GIL なしで主スレッドのフレームを読むので、
+# まれにそれ自体が落ちる（Actions の掃引で 2 回、FreeCAD ではなく見張りが SIGSEGV だった）。
 # C++ の呼び出し場所は外の見張り（sampler.py）が gdb で拾う（心拍ファイルを見る）。
 import faulthandler
 import json
@@ -27,6 +29,7 @@ BEAT = os.path.join(OUT, "beat")
 CRASH = open(os.path.join(OUT, "crash.txt"), "w")
 faulthandler.enable(file=CRASH, all_threads=True)
 STEP = os.path.join(OUT, "step")
+PYSTACKS = os.environ.get("FH_PYSTACKS") == "1"
 # Yama の ptrace_scope=1 でも外の見張り（sampler.py）の gdb が覗けるようにする
 try:
     import ctypes
@@ -56,7 +59,8 @@ def tick():
     state["last"] = now
     if gap > 0.1:
         state["gaps"].append(round(gap * 1000))
-    faulthandler.dump_traceback_later(0.5, repeat=True, file=STK)
+    if PYSTACKS:
+        faulthandler.dump_traceback_later(0.5, repeat=True, file=STK)
     state["ticks"] += 1
     if state["ticks"] % 5 == 0:
         with open(BEAT, "w") as f:
