@@ -1,0 +1,237 @@
+From 3b49e26269f1492c2cd4403b55c5194b7e89c506 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 05:22:01 +0900
+Subject: [PATCH 979/982] TechDraw: the views are drawn once after the center
+ lines of a new drawing, not after each
+
+A plate with 400 holes got 800 center lines, the whole view redrawn after
+each: Make Drawing held the window until it was killed. TechDraw.holdPaints
+notes the views asking to be drawn and draws each once when let go. The
+lines made are remembered on the view at once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/AppTechDrawPy.cpp | 14 ++++++++
+ src/Mod/TechDraw/App/DrawView.cpp      | 36 ++++++++++++++++++++
+ src/Mod/TechDraw/App/DrawView.h        |  4 +++
+ src/Mod/Unified/DrawingAuto.py         | 47 +++++++++++++++++---------
+ src/Mod/Unified/TestDrawingAuto.py     | 16 +++++++++
+ 5 files changed, 101 insertions(+), 16 deletions(-)
+
+diff --git a/src/Mod/TechDraw/App/AppTechDrawPy.cpp b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+index d7d91736b..d5e5c595f 100644
+--- a/src/Mod/TechDraw/App/AppTechDrawPy.cpp
++++ b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+@@ -202,6 +202,10 @@ public:
+              "scrubEdges([A, B]) = [a shortened A, an edge for overlap region, a shortened B]."
+         );
+ 
++        add_varargs_method("holdPaints", &Module::holdPaints,
++            "holdPaints(bool) -- True: the views are not redrawn on each change (a script adding many cosmetic "
++            "lines), only noted; False (as many times): each view noted is redrawn once."
++        );
+         initialize("This is a module for making drawings"); // register with Python
+     }
+     ~Module() override {}
+@@ -1370,6 +1374,16 @@ private:
+         return Py::asObject(pyNumAndDen);
+     }
+ 
++    Py::Object holdPaints(const Py::Tuple& args)
++    {
++        PyObject* hold = nullptr;
++        if (!PyArg_ParseTuple(args.ptr(), "O!", &PyBool_Type, &hold)) {
++            throw Py::Exception();
++        }
++        DrawView::holdPaints(hold == Py_True);
++        return Py::None();
++    }
++
+     Py::Object scrubEdges(const Py::Tuple& args)
+     {
+         PyObject *pcObj{nullptr};
+diff --git a/src/Mod/TechDraw/App/DrawView.cpp b/src/Mod/TechDraw/App/DrawView.cpp
+index c9f1c41c1..f095cca60 100644
+--- a/src/Mod/TechDraw/App/DrawView.cpp
++++ b/src/Mod/TechDraw/App/DrawView.cpp
+@@ -30,8 +30,12 @@
+ # include <Precision.hxx>
+ 
+ 
++#include <algorithm>
++#include <vector>
++
+ #include <App/Application.h>
+ #include <App/Document.h>
++#include <App/DocumentObserver.h>
+ #include <App/Link.h>
+ #include <Base/Reader.h>
+ #include <Base/Tools.h>
+@@ -721,12 +725,44 @@ double DrawView::prefScale()
+     return Preferences::getPreferenceGroup("General")->GetFloat("DefaultViewScale", 1.0);
+ }
+ 
++namespace
++{
++int paintHolds = 0;
++std::vector<App::DocumentObjectT> heldPaints;
++}  // namespace
++
+ void DrawView::requestPaint()
+ {
+ //    Base::Console().message("DV::requestPaint() - {}\n", getNameInDocument());
++    if (paintHolds > 0 && isAttachedToDocument()) {
++        App::DocumentObjectT me(this);
++        if (std::find(heldPaints.begin(), heldPaints.end(), me) == heldPaints.end()) {
++            heldPaints.push_back(me);
++        }
++        return;
++    }
+     signalGuiPaint(this);
+ }
+ 
++void DrawView::holdPaints(bool hold)
++{
++    if (hold) {
++        ++paintHolds;
++        return;
++    }
++    if (paintHolds == 0 || --paintHolds > 0) {
++        return;
++    }
++    // (the views are found again by name: one removed meanwhile is not painted)
++    auto noted = std::move(heldPaints);
++    heldPaints.clear();
++    for (auto& name : noted) {
++        if (auto view = freecad_cast<DrawView*>(name.getObject())) {
++            view->signalGuiPaint(view);
++        }
++    }
++}
++
+ void DrawView::showProgressMessage(const char* featureName, std::string text)
+ {
+     // featureName is null once the view has been removed from the document while a
+diff --git a/src/Mod/TechDraw/App/DrawView.h b/src/Mod/TechDraw/App/DrawView.h
+index d6829efef..6d8ad203b 100644
+--- a/src/Mod/TechDraw/App/DrawView.h
++++ b/src/Mod/TechDraw/App/DrawView.h
+@@ -108,6 +108,10 @@ public:
+     fastsignals::signal<void (const DrawView*)> signalGuiPaint;
+     fastsignals::signal<void (const DrawView*, std::string, std::string)> signalProgressMessage;
+     void requestPaint(void);
++    /** While held (holdPaints(true), as many times released), requestPaint() only notes the view:
++     * released, each view noted paints once. A script adding 2400 cosmetic lines to the views of a
++     * plate with 400 holes redrew the whole view after each, the window held for minutes */
++    static void holdPaints(bool hold);
+     void showProgressMessage(const char* featureName, std::string text);
+ 
+     virtual double getScale(void) const;
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index 1136db393..ba6cdb9af 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -161,14 +161,16 @@ def _key_of(e):
+     return "{:.3f},{:.3f},{:.3f}".format(c.x, c.y, e.Curve.Radius)
+ 
+ 
+-def _remember_center_lines(view, tags, circle):
++def _remember_center_lines(view, tags, circles):
++    """tags: the lines made, circles: the holes they were made for (all at once: each set of the
++    lists changes the view)"""
+     for name, doc in (("AutoCenterLines", "Center lines made for the holes"),
+                       ("AutoCenterHoles", "The holes they were made for")):
+         if not hasattr(view, name):
+             view.addProperty("App::PropertyStringList", name, "Unified", doc)
+             view.setPropertyStatus(name, "Hidden")
+     view.AutoCenterLines = list(view.AutoCenterLines) + list(tags)
+-    view.AutoCenterHoles = list(view.AutoCenterHoles) + [_key_of(circle)]
++    view.AutoCenterHoles = list(view.AutoCenterHoles) + [_key_of(c) for c in circles]
+ 
+ 
+ def refresh_center_lines(view):
+@@ -195,20 +197,33 @@ def refresh_center_lines(view):
+ 
+ def center_lines(view, circles):
+     """A cross of thin dash-dot lines through each circle, a little longer than the circle"""
+-    made = 0
+-    for _, e in circles:
+-        c = e.Curve.Location
+-        # The view's edges and cosmetic lines are both in model sizes (not scaled)
+-        cx, cy, er = c.x, c.y, e.Curve.Radius * 1.3
+-        try:
+-            tags = [
+-                view.makeCosmeticLine(App.Vector(cx - er, cy, 0), App.Vector(cx + er, cy, 0), CENTER_LINE_STYLE, THIN),
+-                view.makeCosmeticLine(App.Vector(cx, cy - er, 0), App.Vector(cx, cy + er, 0), CENTER_LINE_STYLE, THIN),
+-            ]
+-            _remember_center_lines(view, [t for t in tags if t], e)
+-            made += 1
+-        except Exception as e:
+-            App.Console.PrintLog("Drawing: center line: {}\n".format(e))
++    import TechDraw
++
++    made, made_tags, made_for = 0, [], []
++    # the view drawn once at the end, not after each line (a plate with 400 holes: 800 lines, the
++    # whole view redrawn after each, the window held for minutes, 2026-12-14)
++    TechDraw.holdPaints(True)
++    try:
++        for _, e in circles:
++            c = e.Curve.Location
++            # The view's edges and cosmetic lines are both in model sizes (not scaled)
++            cx, cy, er = c.x, c.y, e.Curve.Radius * 1.3
++            try:
++                tags = [
++                    view.makeCosmeticLine(App.Vector(cx - er, cy, 0), App.Vector(cx + er, cy, 0), CENTER_LINE_STYLE,
++                                          THIN),
++                    view.makeCosmeticLine(App.Vector(cx, cy - er, 0), App.Vector(cx, cy + er, 0), CENTER_LINE_STYLE,
++                                          THIN),
++                ]
++                made_tags += [t for t in tags if t]
++                made_for.append(e)
++                made += 1
++            except Exception as err:
++                App.Console.PrintLog("Drawing: center line: {}\n".format(err))
++        if made:
++            _remember_center_lines(view, made_tags, made_for)
++    finally:
++        TechDraw.holdPaints(False)
+     return made
+ 
+ 
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 6a1376500..fa41cf463 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -39,6 +39,10 @@ class TestDrawingAuto(unittest.TestCase):
+             doc.recompute()
+             added = DrawingAuto.complete(page, g)
+             self.assertEqual(added["center_lines"], 4)
++            # remembered all at once: two lines a hole, and the holes they were made for
++            front = g.Anchor
++            self.assertEqual(len(front.AutoCenterLines), 8)
++            self.assertEqual(len(front.AutoCenterHoles), 4)
+             self.assertTrue(added["fits"])
+             dims = {(d.Type, round(d.getRawValue(), 3)) for d in doc.Objects if d.isDerivedFrom("TechDraw::DrawViewDimension")}
+             self.assertIn(("Diameter", 6.0), dims)
+@@ -56,6 +60,18 @@ class TestDrawingAuto(unittest.TestCase):
+         finally:
+             App.closeDocument(doc.Name)
+ 
++    def test_paints_held_and_let_go(self):
++        """TechDraw.holdPaints: held as many times as let go; let go once more does nothing"""
++        import TechDraw
++
++        TechDraw.holdPaints(True)
++        TechDraw.holdPaints(True)
++        TechDraw.holdPaints(False)
++        TechDraw.holdPaints(False)
++        TechDraw.holdPaints(False)
++        with self.assertRaises(TypeError):
++            TechDraw.holdPaints(1)
++
+     def test_points_do_not_wait(self):
+         # a drawing of a point waited 20 s per view for lines that never come (3 x 3 x 20 s)
+         import time
+-- 
+2.43.0
+

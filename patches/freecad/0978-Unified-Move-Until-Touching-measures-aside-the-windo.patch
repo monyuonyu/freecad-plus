@@ -1,0 +1,553 @@
+From 1ab8f254b6d4e3c07dee973d6aaa4bad4d9ba04d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 05:19:28 +0900
+Subject: [PATCH 978/982] Unified: Move Until Touching measures aside, the
+ window answering with a button to stop
+
+Two large parts overlapping took minutes of booleans on the main thread
+(280 s for two plates with 400 holes). FreeCADGui.runAside(title, work)
+runs a Python work on another thread through Gui::BackgroundWork, Python
+let go while the window waits; distToShape lets go of Python off the main
+thread as the booleans do. MatePlace.snap takes run= for its measuring,
+which reads no document; stopped, nothing moves.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/ApplicationPy.cpp             | 112 +++++++++++++++++++
+ src/Gui/ApplicationPy.h               |   1 +
+ src/Gui/FreeCADGui.module.pyi         |  11 ++
+ src/Mod/Part/App/TopoShapePyImp.cpp   |  35 ++++--
+ src/Mod/Unified/MatePlace.py          |  66 +++++++----
+ src/Mod/Unified/MatePlaceGui.py       |  10 +-
+ src/Mod/Unified/TestDesignCheckGui.py | 154 ++++++++++++++++++++++++++
+ 7 files changed, 358 insertions(+), 31 deletions(-)
+
+diff --git a/src/Gui/ApplicationPy.cpp b/src/Gui/ApplicationPy.cpp
+index ee0f9c6a9..69af6a032 100644
+--- a/src/Gui/ApplicationPy.cpp
++++ b/src/Gui/ApplicationPy.cpp
+@@ -59,6 +59,7 @@
+ #include <Gui/PreferencePages/DlgSettingsPDF.h>
+ 
+ #include "Application.h"
++#include "BackgroundWork.h"
+ #include "ApplicationPy.h"
+ #include "BitmapFactory.h"
+ #include "Command.h"
+@@ -2035,6 +2036,117 @@ PyObject* ApplicationPy::sSetUserEditMode(PyObject* /*self*/, PyObject* args)
+     return Py::new_reference_to(Py::Boolean(ok));
+ }
+ 
++namespace
++{
++// What a Python work run aside sees of its card. The capsule's context is the card's control while
++// the work runs, null after (a control kept by the work then does nothing)
++BackgroundWork::Control* asideControl(PyObject* capsule)
++{
++    return static_cast<BackgroundWork::Control*>(PyCapsule_GetContext(capsule));
++}
++
++PyObject* asideStopRequested(PyObject* capsule, PyObject* /*args*/)
++{
++    auto control = asideControl(capsule);
++    return Py::new_reference_to(Py::Boolean(control && control->stopRequested()));
++}
++
++PyObject* asideSetProgress(PyObject* capsule, PyObject* args)
++{
++    double value = -1.0;
++    if (!PyArg_ParseTuple(args, "d", &value)) {
++        return nullptr;
++    }
++    if (auto control = asideControl(capsule)) {
++        control->setProgress(value);
++    }
++    Py_RETURN_NONE;
++}
++
++PyObject* asideSetStep(PyObject* capsule, PyObject* args)
++{
++    const char* text = "";
++    if (!PyArg_ParseTuple(args, "s", &text)) {
++        return nullptr;
++    }
++    if (auto control = asideControl(capsule)) {
++        control->setStep(QString::fromUtf8(text));
++    }
++    Py_RETURN_NONE;
++}
++
++PyMethodDef asideMethods[] = {
++    {"stopRequested", asideStopRequested, METH_NOARGS, "Whether the button to stop was pressed"},
++    {"setProgress", asideSetProgress, METH_VARARGS, "How far the work is: 0..1, below 0 not known"},
++    {"setStep", asideSetStep, METH_VARARGS, "What the work does now (shown on the card)"},
++};
++
++// control.stopRequested() and the others, bound to a capsule of the card's control
++Py::Object makeAsideControl(Py::Object capsule)
++{
++    Py::Dict kwds;
++    for (auto& def : asideMethods) {
++        kwds.setItem(def.ml_name, Py::asObject(PyCFunction_New(&def, capsule.ptr())));
++    }
++    Py::Module types(PyImport_ImportModule("types"), true);
++    Py::Callable namespaceType(types.getAttr("SimpleNamespace"));
++    return namespaceType.apply(Py::Tuple(), kwds);
++}
++}  // namespace
++
++PyObject* ApplicationPy::sRunAside(PyObject* /*self*/, PyObject* args)
++{
++    const char* title = "";
++    PyObject* work = nullptr;
++    if (!PyArg_ParseTuple(args, "sO", &title, &work)) {
++        return nullptr;
++    }
++    if (!PyCallable_Check(work)) {
++        PyErr_SetString(PyExc_TypeError, "runAside: the work must be callable");
++        return nullptr;
++    }
++
++    PY_TRY
++    {
++        Py::Object held(work);  // the work stays alive while it runs
++        Py::Object capsule = Py::asObject(PyCapsule_New(&asideMethods, "FreeCADGui.runAside", nullptr));
++        Py::Object result;
++        PyObject* errorType = nullptr;
++        PyObject* errorValue = nullptr;
++        PyObject* errorTrace = nullptr;
++        auto run = [&](BackgroundWork::Control& control) {
++            Base::PyGILStateLocker lock;
++            PyCapsule_SetContext(capsule.ptr(), &control);
++            try {
++                Py::Object controlPy = makeAsideControl(capsule);
++                PyObject* r = PyObject_CallFunctionObjArgs(work, controlPy.ptr(), nullptr);
++                if (r) {
++                    result = Py::asObject(r);
++                }
++                else {
++                    PyErr_Fetch(&errorType, &errorValue, &errorTrace);
++                }
++            }
++            catch (Py::Exception&) {
++                PyErr_Fetch(&errorType, &errorValue, &errorTrace);
++            }
++            PyCapsule_SetContext(capsule.ptr(), nullptr);
++        };
++        {
++            // Python let go while the window waits, so that the work runs. What runs Python on
++            // this thread meanwhile (a timer, a selection observer) takes it again
++            Base::PyGILStateRelease release;
++            BackgroundWork::run(QString::fromUtf8(title), run);
++        }
++        if (errorType) {
++            PyErr_Restore(errorType, errorValue, errorTrace);
++            return nullptr;
++        }
++        return Py::new_reference_to(result);
++    }
++    PY_CATCH
++}
++
+ PyObject* ApplicationPy::sSuspendWaitCursor(PyObject* /*self*/, PyObject* args)
+ {
+     if (!PyArg_ParseTuple(args, "")) {
+diff --git a/src/Gui/ApplicationPy.h b/src/Gui/ApplicationPy.h
+index 5342b0a56..019ef6a2d 100644
+--- a/src/Gui/ApplicationPy.h
++++ b/src/Gui/ApplicationPy.h
+@@ -113,6 +113,7 @@ public:
+     static PyObject* sGetUserEditMode          (PyObject *self,PyObject *args);
+     static PyObject* sSetUserEditMode          (PyObject *self,PyObject *args);
+ 
++    static PyObject* sRunAside                 (PyObject *self, PyObject *args);
+     static PyObject* sSuspendWaitCursor        (PyObject *self, PyObject *args);
+     static PyObject* sResumeWaitCursor         (PyObject *self, PyObject *args);
+     static PyObject* sSubgraphFromObject       (PyObject *self, PyObject *args);
+diff --git a/src/Gui/FreeCADGui.module.pyi b/src/Gui/FreeCADGui.module.pyi
+index 6c3f4600a..62fc1e951 100644
+--- a/src/Gui/FreeCADGui.module.pyi
++++ b/src/Gui/FreeCADGui.module.pyi
+@@ -641,6 +641,17 @@ def clearElementColorOverride(target: object, /) -> None:
+     """Clear secondary element color overrides from one Coin node or path."""
+     ...
+ 
++def runAside(title: str, work: object, /) -> object:
++    """Run work(control) on another thread and return what it returns, the window answering
++    meanwhile: it paints, its 3D views turn, a card shows title, how long it has taken and a button
++    to stop; input that could change the documents waits. control.stopRequested() is true once the
++    button was pressed, control.setProgress(0..1) and control.setStep(text) show how far it is.
++    Python is let go while waiting, so work runs; what holds the window is work that does not let
++    go of Python (Part's booleans and distances do, off the main thread). The work must not change
++    the documents or touch the window. What it raises is raised here. Without the window, or
++    within another, it runs straight away."""
++    ...
++
+ def suspendWaitCursor() -> None:
+     """Temporarily suspend the application's wait cursor and event filter."""
+     ...
+diff --git a/src/Mod/Part/App/TopoShapePyImp.cpp b/src/Mod/Part/App/TopoShapePyImp.cpp
+index 1dece2567..4d009e600 100644
+--- a/src/Mod/Part/App/TopoShapePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapePyImp.cpp
+@@ -2566,10 +2566,14 @@ PyObject* TopoShapePy::distToShape(PyObject* args) const
+         return nullptr;
+     }
+ 
+-    const TopoDS_Shape& s1 = getTopoShapePtr()->getShape();
+-    TopoShape* ts1 = getTopoShapePtr();
+-    const TopoDS_Shape& s2 = static_cast<Part::TopoShapePy*>(ps2)->getTopoShapePtr()->getShape();
+-    TopoShape* ts2 = static_cast<Part::TopoShapePy*>(ps2)->getTopoShapePtr();
++    // held here: off the main thread Python is let go while measuring (below), and the Python
++    // objects may be given other shapes meanwhile
++    TopoShape held1(*getTopoShapePtr());
++    TopoShape held2(*static_cast<Part::TopoShapePy*>(ps2)->getTopoShapePtr());
++    const TopoDS_Shape& s1 = held1.getShape();
++    TopoShape* ts1 = &held1;
++    const TopoDS_Shape& s2 = held2.getShape();
++    TopoShape* ts2 = &held2;
+ 
+     if (s2.IsNull()) {
+         PyErr_SetString(PyExc_TypeError, "distToShape: Shape parameter is invalid");
+@@ -2582,11 +2586,26 @@ PyObject* TopoShapePy::distToShape(PyObject* args) const
+ #endif
+     extss.LoadS1(s1);
+     extss.LoadS2(s2);
+-    try {
+-        extss.Perform();
++    // the distance of two large shapes takes seconds: run off the main thread (a command waiting
++    // with FreeCADGui.runAside), the window is not held meanwhile
++    std::string failure;
++    auto perform = [&]() {
++        try {
++            extss.Perform();
++        }
++        catch (const Standard_Failure& e) {
++            failure = e.GetMessageString() ? e.GetMessageString() : "BRepExtrema_DistShapeShape failed";
++        }
++    };
++    if (offMainThread()) {
++        Base::PyGILStateRelease release;
++        perform();
+     }
+-    catch (const Standard_Failure& e) {
+-        PyErr_SetString(PyExc_RuntimeError, e.GetMessageString());
++    else {
++        perform();
++    }
++    if (!failure.empty()) {
++        PyErr_SetString(PyExc_RuntimeError, failure.c_str());
+         return nullptr;
+     }
+     if (!extss.IsDone()) {
+diff --git a/src/Mod/Unified/MatePlace.py b/src/Mod/Unified/MatePlace.py
+index 267b9e693..f32c4bff8 100644
+--- a/src/Mod/Unified/MatePlace.py
++++ b/src/Mod/Unified/MatePlace.py
+@@ -620,7 +620,11 @@ def _vec_of(direction):
+     return d
+ 
+ 
+-def snap(obj, target, direction=None, tolerance=0.01, apply=True):
++class Stopped(MateError):
++    """The user stopped a snap that was still measuring"""
++
++
++def snap(obj, target, direction=None, tolerance=0.01, apply=True, run=None):
+     """「密着させる」: move obj (straight, without turning it) until it touches target, within
+     `tolerance` mm, without going into it. direction (a vector, "+X", "-Z", ...): along it;
+     None: the shortest way (the nearest points of the two). From a gap it advances by the gap
+@@ -628,9 +632,10 @@ def snap(obj, target, direction=None, tolerance=0.01, apply=True):
+     tolerance; when they overlap, it moves the shortest way out (or along direction) to where they
+     just touch. A feature of a body moves its body. Returns {"object", "target", "move": [x, y, z],
+     "distance", "direction", "gap_before", "gap_after", "overlap_before" (mm³)}; MateError when it
+-    cannot touch along that direction"""
+-    import DesignCheck
+-
++    cannot touch along that direction.
++    run(work): runs the measuring, work(control) -> its result, where it likes (the window runs
++    it aside with FreeCADGui.runAside: two large parts took minutes, the window held); control
++    (or None) has stopRequested(), which makes it raise Stopped. The work reads no document"""
+     doc = _doc_of(obj, target)
+     if isinstance(obj, str):
+         obj = find_object(doc, obj)
+@@ -641,15 +646,42 @@ def snap(obj, target, direction=None, tolerance=0.01, apply=True):
+     if not a.Solids or not b.Solids:
+         raise MateError("密着させるのは立体どうし（%s・%s）" % (mover.Label, target.Label))
+     d = _vec_of(direction)
++    names = (mover.Label, target.Label)
++    work = lambda control: _snap_move(a, b, d, tolerance, names, control)  # noqa: E731
++    vector, g0, v0, g1, v1 = run(work) if run is not None else work(None)
++    import DesignCheck
++
++    result = {"object": mover.Label, "target": target.Label, "move": [round(c, 6) + 0.0 for c in vector],
++              "distance": round(vector.Length, 6), "direction": DesignCheck.direction_text(vector),
++              "gap_before": round(g0, 6), "gap_after": round(g1, 6),
++              "overlap_before": round(v0 or 0.0, 6), "overlap_after": round(v1 or 0.0, 6)}  # fmt: skip
++    if apply and vector.Length > 0:
++        DesignCheck._move_global(mover, vector)
++        doc.recompute()
++    return result
++
++
++def _snap_move(a, b, d, tolerance, names, control=None):
++    """The measuring of snap(), shapes only (another thread may run it): the move of shape a that
++    makes it touch b -> (vector, gap before, overlap before, gap after, overlap after)"""
++    import DesignCheck
++
++    mover_label, target_label = names
+     tol_v = DesignCheck.DEFAULTS["interference_mm3"]
+ 
++    def stop():
++        if control is not None and control.stopRequested():
++            raise Stopped("止めた")
++
+     def overlap(delta):
++        stop()
+         moved = a.copy()
+         moved.translate(delta)
+         v, _ = DesignCheck._common_volume(moved, b)
+         return v
+ 
+     def gap(delta):
++        stop()
+         moved = a.copy()
+         moved.translate(delta)
+         try:
+@@ -662,21 +694,20 @@ def snap(obj, target, direction=None, tolerance=0.01, apply=True):
+     if v0 is not None and v0 > tol_v:
+         # inside: out the shortest way (or along the direction) to where they just touch
+         if d is None:
++            stop()
+             vector, dist = DesignCheck.separation(overlap, a, b, a.common(b), tol_v)
+             if vector is None:
+-                raise MateError("%s を %s から出す短い動きが見つからない" % (mover.Label, target.Label))
++                raise MateError("%s を %s から出す短い動きが見つからない" % (mover_label, target_label))
+         else:
+             t = DesignCheck.separate_along(overlap, a, b, d, tol_v)
+             if t is None:
+-                raise MateError("%s はこの向きでは %s から出ない" % (mover.Label, target.Label))
++                raise MateError("%s はこの向きでは %s から出ない" % (mover_label, target_label))
+             vector = d * t
+     else:
+-        if d is None:
+-            if g0 <= 0 or not pts:
+-                vector = V()
+-            else:
+-                d = DesignCheck._unit(pts[0][1] - pts[0][0])
+-        if d is not None:
++        vector = V()
++        if d is None and g0 > 0 and pts:
++            d = DesignCheck._unit(pts[0][1] - pts[0][0])
++        if d is not None and g0 > 0:
+             # the furthest it could go and still meet the target: all of it past the target
+             lo_a, _ = DesignCheck._extent(a, d)
+             _, hi_b = DesignCheck._extent(b, d)
+@@ -689,18 +720,11 @@ def snap(obj, target, direction=None, tolerance=0.01, apply=True):
+                 g = gap(d * t)[0]
+             if g > tolerance:
+                 raise MateError("%s は %s の向きに動かしても %s に触れない" % (
+-                    mover.Label, DesignCheck.direction_text(d), target.Label))
++                    mover_label, DesignCheck.direction_text(d), target_label))
+             vector = d * t
+     g1 = gap(vector)[0]
+     v1 = overlap(vector)
+-    result = {"object": mover.Label, "target": target.Label, "move": [round(c, 6) + 0.0 for c in vector],
+-              "distance": round(vector.Length, 6), "direction": DesignCheck.direction_text(vector),
+-              "gap_before": round(g0, 6), "gap_after": round(g1, 6),
+-              "overlap_before": round(v0 or 0.0, 6), "overlap_after": round(v1 or 0.0, 6)}  # fmt: skip
+-    if apply and vector.Length > 0:
+-        DesignCheck._move_global(mover, vector)
+-        doc.recompute()
+-    return result
++    return vector, g0, v0, g1, v1
+ 
+ 
+ def snap_text(r):
+diff --git a/src/Mod/Unified/MatePlaceGui.py b/src/Mod/Unified/MatePlaceGui.py
+index f1537c7f9..391d842bb 100644
+--- a/src/Mod/Unified/MatePlaceGui.py
++++ b/src/Mod/Unified/MatePlaceGui.py
+@@ -67,9 +67,15 @@ class SnapContactCommand:
+         (obj, subs), (target, _) = picked
+         doc = obj.Document
+         direction = _direction(obj, subs)
+-        doc.openTransaction(App.Qt.translate("Unified_SnapContact", "Move Until Touching"))
++        title = App.Qt.translate("Unified_SnapContact", "Move Until Touching")
++        doc.openTransaction(title)
+         try:
+-            r = MatePlace.snap(obj, target, direction)
++            # measured aside: two large parts take minutes of booleans, the window answering
++            # meanwhile with a button to stop (it was held 280 s, 2026-12-14)
++            r = MatePlace.snap(obj, target, direction, run=lambda work: Gui.runAside(title, work))
++        except MatePlace.Stopped:
++            doc.abortTransaction()
++            return
+         except MatePlace.MateError as e:
+             doc.abortTransaction()
+             App.Console.PrintWarning("密着させる: %s\n" % e)
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index ebf8424fd..57cfe9ade 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -275,3 +275,157 @@ class MoveAsSuggestedTest(unittest.TestCase):
+         self.assertEqual([i for i in p.issues if i.rule == "interference"], [])
+         self.doc.undo()
+         self.assertAlmostEqual(self.boss.Placement.Base.z, 9.7, places=6)
++
++
++def plate(doc, name, x, holes=100):
++    """A plate with holes, a few hundred faces: its booleans take a while"""
++    import Part
++
++    side = int(holes ** 0.5)
++    cyl = [Part.makeCylinder(1.8, 14, App.Vector(4 + (k % side) * 6, 4 + (k // side) * 6, -2)) for k in range(holes)]
++    o = doc.addObject("Part::Feature", name)
++    o.Shape = Part.makeBox(side * 6 + 6, side * 6 + 6, 10).cut(Part.makeCompound(cyl))
++    o.Placement.Base = App.Vector(x, 0, 0)
++    return o
++
++
++class Ticks:
++    """Counts the window's timer ticks while it is alive, and the longest wait between two"""
++
++    def __init__(self):
++        self.count, self.longest = 0, 0
++        self.clock = QtCore.QElapsedTimer()
++        self.clock.start()
++        self.timer = QtCore.QTimer()
++        self.timer.setInterval(20)
++        self.timer.timeout.connect(self.tick)
++        self.timer.start()
++
++    def tick(self):
++        self.count += 1
++        self.longest = max(self.longest, self.clock.restart())
++
++    def stop(self):
++        self.timer.stop()
++
++
++class RunAsideTest(unittest.TestCase):
++    """FreeCADGui.runAside: a Python work on another thread, the window answering"""
++
++    def test_returns_what_the_work_returns_from_another_thread(self):
++        import threading
++
++        seen = {}
++
++        def work(control):
++            seen["thread"] = threading.get_ident()
++            control.setProgress(0.5)
++            control.setStep("half")
++            return (42, control.stopRequested())
++
++        self.assertEqual(Gui.runAside("aside", work), (42, False))
++        self.assertNotEqual(seen["thread"], threading.get_ident())
++
++    def test_raises_what_the_work_raised(self):
++        def work(control):
++            raise KeyError("lost")
++
++        with self.assertRaises(KeyError):
++            Gui.runAside("aside", work)
++
++    def test_the_window_answers_while_python_works(self):
++        import time
++
++        def work(control):
++            # Python itself working (not only C++ that lets it go)
++            end = time.perf_counter() + 1.5
++            n = 0
++            while time.perf_counter() < end:
++                n += 1
++            return n
++
++        ticks = Ticks()
++        try:
++            self.assertGreater(Gui.runAside("aside", work), 0)
++        finally:
++            ticks.stop()
++        self.assertGreater(ticks.count, 20)
++
++    def test_the_button_stops_it(self):
++        import time
++
++        def press():
++            for card in Gui.getMainWindow().findChildren(QtWidgets.QFrame, "BackgroundWorkCard"):
++                for button in card.findChildren(QtWidgets.QPushButton):
++                    button.click()
++
++        presser = QtCore.QTimer()
++        presser.setInterval(50)
++        presser.timeout.connect(press)
++        presser.start()
++
++        def work(control):
++            end = time.perf_counter() + 30
++            while not control.stopRequested() and time.perf_counter() < end:
++                time.sleep(0.01)
++            return control.stopRequested()
++
++        try:
++            start = time.perf_counter()
++            self.assertTrue(Gui.runAside("aside", work))
++            self.assertLess(time.perf_counter() - start, 10)
++        finally:
++            presser.stop()
++
++
++class SnapContactAsideTest(unittest.TestCase):
++    """密着させる on two large parts: measured aside, the window answering (held 280 s, 2026-12-14)"""
++
++    def setUp(self):
++        self.doc = App.newDocument("SnapAside")
++
++    def tearDown(self):
++        Gui.Selection.clearSelection()
++        App.closeDocument(self.doc.Name)
++
++    def test_snapped_with_the_window_answering(self):
++        a = plate(self.doc, "A", 0, holes=25)
++        b = plate(self.doc, "B", 26, holes=25)  # 36 wide: they overlap by 10 along X
++        self.doc.recompute()
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(a)
++        Gui.Selection.addSelection(b)
++        ticks = Ticks()
++        try:
++            Gui.runCommand("Unified_SnapContact")
++        finally:
++            ticks.stop()
++        self.assertLess(a.Shape.common(b.Shape).Volume, 1.0)
++        self.assertLess(a.Shape.distToShape(b.Shape)[0], 0.02)
++        self.assertGreater(ticks.count, 5)
++        self.assertLess(ticks.longest, 2000)
++
++    def test_stopped_nothing_moved(self):
++        a = plate(self.doc, "A", 0)
++        b = plate(self.doc, "B", 50)  # 60 wide: they overlap by 10, a minute of booleans
++        self.doc.recompute()
++        before = App.Placement(a.Placement)
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(a)
++        Gui.Selection.addSelection(b)
++
++        def press():
++            for card in Gui.getMainWindow().findChildren(QtWidgets.QFrame, "BackgroundWorkCard"):
++                for button in card.findChildren(QtWidgets.QPushButton):
++                    button.click()
++
++        presser = QtCore.QTimer()
++        presser.setInterval(50)
++        presser.timeout.connect(press)
++        presser.start()
++        try:
++            Gui.runCommand("Unified_SnapContact")
++        finally:
++            presser.stop()
++        self.assertTrue(a.Placement.isSame(before, 1e-9))
++        self.assertFalse(self.doc.UndoNames and self.doc.UndoNames[0] == "Move Until Touching")
+-- 
+2.43.0
+

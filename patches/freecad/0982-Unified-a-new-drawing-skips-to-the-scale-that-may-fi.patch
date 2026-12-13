@@ -1,0 +1,166 @@
+From ce391473f1b5197b27358eee782f3559cf16f5bb Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 06:32:39 +0900
+Subject: [PATCH 982/982] Unified: a new drawing skips to the scale that may
+ fit, and the center lines are not looked at after each recompute
+
+A plate with 400 holes went down to 1:1000 one scale after the other, its
+views computed again at each of nine scales (342 s without the window,
+five minutes with it): the views shrink with the scale, the texts beside
+them do not. It now skips to the largest scale that may fit, and stays when
+the texts alone are larger than the sheet. FollowGui looked at all the
+holes of the drawing 900 times while it was being made: only for the
+latest recompute now, and not while a drawing is made.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DrawingAuto.py     | 43 ++++++++++++++++++++++++++++--
+ src/Mod/Unified/FollowGui.py       | 18 +++++++++++--
+ src/Mod/Unified/TestDrawingAuto.py | 25 +++++++++++++++++
+ 3 files changed, 82 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index ba6cdb9af..a73e28b7a 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -1035,14 +1035,39 @@ def arrange(page, group, items, tables=(), rescale=True):
+             group.X, group.Y = at
+             return True
+         smaller = [s for s in SCALES if s < float(group.Scale) - 1e-9]
+-        if not rescale or getattr(group, "ScaleType", "") != "Custom" or not smaller:
++        target = _scale_that_may_fit(group, views, box, frame, smaller) if smaller else None
++        if not rescale or getattr(group, "ScaleType", "") != "Custom" or target is None:
+             App.Console.PrintLog("DrawingAuto: the views and sizes do not fit the sheet\n")
+             # as near the middle as it goes, off the title block if it can
+             at = _position(box, frame, [title]) or _position(box, frame, [])
+             if at is not None:
+                 group.X, group.Y = at
+             return False
+-        _rescale(group, views, smaller[0])
++        _rescale(group, views, target)
++
++
++def _scale_that_may_fit(group, views, box, frame, smaller):
++    """The largest of the smaller scales at which the group may fit, or None when none can: the
++    views shrink with the scale, the texts beside them (sizes, callouts) do not. A plate with
++    400 holes went down to 1:1000 one scale after the other, its views computed again at each of
++    eight scales, five minutes (2026-12-14)"""
++    views_box = _union([view_box(v, group) for v in views])
++    if views_box is None:
++        return smaller[0]
++    margin = 2 * 3.0  # as _position
++    room_w, room_h = frame[2] - frame[0] - margin, frame[3] - frame[1] - margin
++    views_w, views_h = views_box[2] - views_box[0], views_box[3] - views_box[1]
++    texts_w = (box[2] - box[0]) - views_w
++    texts_h = (box[3] - box[1]) - views_h
++    if texts_w >= room_w or texts_h >= room_h:
++        return None  # the texts alone are larger than the sheet
++    ratio = min((room_w - texts_w) / views_w if views_w > 1e-9 else float("inf"),
++                (room_h - texts_h) / views_h if views_h > 1e-9 else float("inf"))
++    want = float(group.Scale) * ratio
++    for scale in smaller:  # largest first
++        if scale <= want + 1e-12:
++            return scale
++    return None
+ 
+ 
+ def overlaps(page, group, items):
+@@ -1111,6 +1136,20 @@ def complete(page, group, name=None, dimensions=True, rescale=True):
+     do not fit the sheet goes to the next smaller standard scale.
+     Returns what was added: {"center_lines", "dimensions", "symbols", "hole_table", "scale",
+     "fits"}"""
++    global making
++    making += 1
++    try:
++        return _complete(page, group, name, dimensions, rescale)
++    finally:
++        making -= 1
++
++
++# While complete() runs: what follows the model (FollowGui) leaves the drawing alone, the center
++# lines are made here (it looked again at all the holes after each of 300 recomputes, 2026-12-14)
++making = 0
++
++
++def _complete(page, group, name, dimensions, rescale):
+     doc = page.Document
+     views = list(group.Views) if group is not None else []
+     front = group.Anchor if group is not None else None
+diff --git a/src/Mod/Unified/FollowGui.py b/src/Mod/Unified/FollowGui.py
+index 197acc963..c9cdc02ee 100644
+--- a/src/Mod/Unified/FollowGui.py
++++ b/src/Mod/Unified/FollowGui.py
+@@ -19,6 +19,7 @@ class _Follow:
+     def __init__(self):
+         self.busy = False
+         self.pending = set()
++        self.lines_asked = {}  # document -> the latest recompute that asked to look at the lines
+ 
+     def slotRecomputedDocument(self, doc):
+         if self.busy:
+@@ -50,11 +51,24 @@ class _Follow:
+             self.busy = False
+         # The drawing's views work out their lines in the background: look at their holes when
+         # they are done (a few times, the larger the model the later)
++        # Only for the latest recompute: 300 recomputes in a row (a drawing being made) looked at
++        # all the holes 900 times
+         if any(v.isDerivedFrom("TechDraw::DrawViewPart") and getattr(v, "AutoCenterLines", None) for v in doc.Objects):
++            asked = self.lines_asked.get(name, 0) + 1
++            self.lines_asked[name] = asked
+             for ms in (400, 1200, 3000):
+-                QtCore.QTimer.singleShot(ms, lambda: self.center_lines(name))
++                QtCore.QTimer.singleShot(ms, lambda: self.center_lines(name, asked))
+ 
+-    def center_lines(self, name):
++    def center_lines(self, name, asked=None):
++        if asked is not None and asked != self.lines_asked.get(name):
++            return  # a later recompute asked again
++        try:
++            import DrawingAuto
++
++            if DrawingAuto.making:
++                return  # the drawing is being made: its center lines too
++        except Exception:
++            pass
+         try:
+             doc = App.getDocument(name)
+         except Exception:
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index fa41cf463..c7d9182ab 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -60,6 +60,31 @@ class TestDrawingAuto(unittest.TestCase):
+         finally:
+             App.closeDocument(doc.Name)
+ 
++    def test_the_scale_that_may_fit(self):
++        """The views shrink with the scale, the texts beside them do not: a scale is skipped to when
++        it may fit, none when the texts alone are larger than the sheet (a plate with 400 holes
++        went down to 1:1000, one scale after the other)"""
++        from types import SimpleNamespace
++
++        group = SimpleNamespace(Scale=1.0)
++        frame = (0.0, 0.0, 406.0, 286.0)  # 400 x 280 inside the margins
++        smaller = [0.5, 0.2, 0.1, 0.05]
++        keep = DrawingAuto.view_box
++        try:
++            DrawingAuto.view_box = lambda v, g: (0.0, 0.0, 1000.0, 400.0)
++            # texts 20 mm beside: 1000 x 400 of views fit at (400 - 20) / 1000: 1:5
++            self.assertEqual(DrawingAuto._scale_that_may_fit(group, [1], (-20.0, -20.0, 1000.0, 400.0), frame,
++                                                             smaller), 0.2)
++            # texts 300 mm high beside views of any size: no scale fits
++            self.assertIsNone(DrawingAuto._scale_that_may_fit(group, [1], (0.0, -300.0, 1000.0, 400.0), frame,
++                                                              smaller))
++            # a little too large: the next scale
++            DrawingAuto.view_box = lambda v, g: (0.0, 0.0, 420.0, 200.0)
++            self.assertEqual(DrawingAuto._scale_that_may_fit(group, [1], (0.0, 0.0, 420.0, 200.0), frame,
++                                                             smaller), 0.5)
++        finally:
++            DrawingAuto.view_box = keep
++
+     def test_paints_held_and_let_go(self):
+         """TechDraw.holdPaints: held as many times as let go; let go once more does nothing"""
+         import TechDraw
+-- 
+2.43.0
+

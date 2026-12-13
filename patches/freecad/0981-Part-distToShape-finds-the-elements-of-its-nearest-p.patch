@@ -1,0 +1,191 @@
+From 0da9bf8c3359a27dedb47d53245862a7643f60d7 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 05:52:39 +0900
+Subject: [PATCH 981/982] Part: distToShape finds the elements of its nearest
+ points by a map
+
+Each nearest point's vertex, edge or face was looked up by name, element
+after element: 16 s holding Python for two plates with 400 holes, the
+window of Move Until Touching held meanwhile. A map of each kind is made
+once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/TopoShapePyImp.cpp     | 57 +++++++++++++------------
+ src/Mod/Part/TestPartApp.py             |  1 +
+ src/Mod/Part/parttests/TopoShapeTest.py | 33 ++++++++++++++
+ 3 files changed, 64 insertions(+), 27 deletions(-)
+
+diff --git a/src/Mod/Part/App/TopoShapePyImp.cpp b/src/Mod/Part/App/TopoShapePyImp.cpp
+index 4d009e600..bce19008d 100644
+--- a/src/Mod/Part/App/TopoShapePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapePyImp.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include <exception>
+ #include <limits>
++#include <map>
+ #include <sstream>
+ #include <boost/regex.hpp>
+ 
+@@ -2479,24 +2480,28 @@ PyObject* TopoShapePy::limitTolerance(PyObject* args) const
+     }
+ }
+ 
+-PyObject* _getSupportIndex(const char* suppStr, TopoShape* ts, TopoDS_Shape suppShape)
++// The index (from 0) of the vertex, edge or face that a distance found its nearest point on, or -1.
++// A map of the shape's elements is made once per kind: looked up by name, element after element,
++// it took 16 s (holding Python) for two plates with 400 holes
++class SupportIndex
+ {
+-    std::stringstream ss;
+-    TopoDS_Shape subShape;
+-
+-    unsigned long nSubShapes = ts->countSubShapes(suppStr);
+-    long supportIndex = -1;
+-    for (unsigned long j = 1; j <= nSubShapes; j++) {
+-        ss.str("");
+-        ss << suppStr << j;
+-        subShape = ts->getSubShape(ss.str().c_str());
+-        if (subShape.IsEqual(suppShape)) {
+-            supportIndex = j - 1;
+-            break;
++public:
++    explicit SupportIndex(const TopoDS_Shape& shape)
++        : shape(shape)
++    {}
++    PyObject* find(TopAbs_ShapeEnum kind, const TopoDS_Shape& support)
++    {
++        auto& map = maps[kind];
++        if (map.IsEmpty()) {
++            TopExp::MapShapes(shape, kind, map);
+         }
++        return PyLong_FromLong(static_cast<long>(map.FindIndex(support)) - 1);
+     }
+-    return PyLong_FromLong(supportIndex);
+-}
++
++private:
++    const TopoDS_Shape& shape;
++    std::map<TopAbs_ShapeEnum, TopTools_IndexedMapOfShape> maps;
++};
+ 
+ PyObject* TopoShapePy::proximity(PyObject* args) const
+ {
+@@ -2568,12 +2573,10 @@ PyObject* TopoShapePy::distToShape(PyObject* args) const
+ 
+     // held here: off the main thread Python is let go while measuring (below), and the Python
+     // objects may be given other shapes meanwhile
+-    TopoShape held1(*getTopoShapePtr());
+-    TopoShape held2(*static_cast<Part::TopoShapePy*>(ps2)->getTopoShapePtr());
+-    const TopoDS_Shape& s1 = held1.getShape();
+-    TopoShape* ts1 = &held1;
+-    const TopoDS_Shape& s2 = held2.getShape();
+-    TopoShape* ts2 = &held2;
++    const TopoDS_Shape s1 = getTopoShapePtr()->getShape();
++    const TopoDS_Shape s2 = static_cast<Part::TopoShapePy*>(ps2)->getTopoShapePtr()->getShape();
++    SupportIndex index1(s1);
++    SupportIndex index2(s2);
+ 
+     if (s2.IsNull()) {
+         PyErr_SetString(PyExc_TypeError, "distToShape: Shape parameter is invalid");
+@@ -2631,18 +2634,18 @@ PyObject* TopoShapePy::distToShape(PyObject* args) const
+             switch (supportType1) {
+                 case BRepExtrema_IsVertex:
+                     suppType1 = Py::String("Vertex");
+-                    suppIndex1 = Py::asObject(_getSupportIndex("Vertex", ts1, suppS1));
++                    suppIndex1 = Py::asObject(index1.find(TopAbs_VERTEX, suppS1));
+                     param1 = Py::None();
+                     break;
+                 case BRepExtrema_IsOnEdge:
+                     suppType1 = Py::String("Edge");
+-                    suppIndex1 = Py::asObject(_getSupportIndex("Edge", ts1, suppS1));
++                    suppIndex1 = Py::asObject(index1.find(TopAbs_EDGE, suppS1));
+                     extss.ParOnEdgeS1(i, t1);
+                     param1 = Py::Float(t1);
+                     break;
+                 case BRepExtrema_IsInFace:
+                     suppType1 = Py::String("Face");
+-                    suppIndex1 = Py::asObject(_getSupportIndex("Face", ts1, suppS1));
++                    suppIndex1 = Py::asObject(index1.find(TopAbs_FACE, suppS1));
+                     extss.ParOnFaceS1(i, u1, v1);
+                     {
+                         Py::Tuple tup(2);
+@@ -2668,18 +2671,18 @@ PyObject* TopoShapePy::distToShape(PyObject* args) const
+             switch (supportType2) {
+                 case BRepExtrema_IsVertex:
+                     suppType2 = Py::String("Vertex");
+-                    suppIndex2 = Py::asObject(_getSupportIndex("Vertex", ts2, suppS2));
++                    suppIndex2 = Py::asObject(index2.find(TopAbs_VERTEX, suppS2));
+                     param2 = Py::None();
+                     break;
+                 case BRepExtrema_IsOnEdge:
+                     suppType2 = Py::String("Edge");
+-                    suppIndex2 = Py::asObject(_getSupportIndex("Edge", ts2, suppS2));
++                    suppIndex2 = Py::asObject(index2.find(TopAbs_EDGE, suppS2));
+                     extss.ParOnEdgeS2(i, t2);
+                     param2 = Py::Float(t2);
+                     break;
+                 case BRepExtrema_IsInFace:
+                     suppType2 = Py::String("Face");
+-                    suppIndex2 = Py::asObject(_getSupportIndex("Face", ts2, suppS2));
++                    suppIndex2 = Py::asObject(index2.find(TopAbs_FACE, suppS2));
+                     extss.ParOnFaceS2(i, u2, v2);
+                     {
+                         Py::Tuple tup(2);
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index af04efeaa..644d35480 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -36,6 +36,7 @@ from parttests.Geom2d_tests import Geom2dTests
+ from parttests.regression_tests import RegressionTests
+ from parttests.TopoShapeListTest import TopoShapeListTest
+ from parttests.TopoShapeTest import TopoShapeTest
++from parttests.TopoShapeTest import DistToShapeSupportTest
+ from parttests.EdgeSort_tests import EdgeSortTests
+ from parttests.TestLinkArrayCircular import TestLinkArrayCircular
+ from parttests.TestLinkArrayLinear import TestLinkArrayLinear
+diff --git a/src/Mod/Part/parttests/TopoShapeTest.py b/src/Mod/Part/parttests/TopoShapeTest.py
+index a3e7a4dd4..8401c1f46 100644
+--- a/src/Mod/Part/parttests/TopoShapeTest.py
++++ b/src/Mod/Part/parttests/TopoShapeTest.py
+@@ -1139,3 +1139,36 @@ class TopoShapeTest(unittest.TestCase, TopoShapeAssertions):
+         import Mesh
+ 
+         self.assertEqual(Mesh.Mesh(comp.tessellate(0.5)).CountFacets, len(boxes) * 12)
++
++
++class DistToShapeSupportTest(unittest.TestCase):
++    """distToShape says on which vertex, edge or face of each shape the nearest points are"""
++
++    def test_the_faces_named(self):
++        a = Part.makeBox(10, 10, 10)
++        b = Part.makeBox(10, 10, 10, App.Vector(0, 0, 15))  # 5 above: top face of a, bottom of b
++        d, pts, info = a.distToShape(b)
++        self.assertAlmostEqual(d, 5.0)
++        self.assertTrue(info)
++        for kind1, i1, _p1, kind2, i2, _p2 in info:
++            for shape, kind, i, z in ((a, kind1, i1, 10.0), (b, kind2, i2, 15.0)):
++                self.assertGreaterEqual(i, 0)
++                element = {"Vertex": shape.Vertexes, "Edge": shape.Edges, "Face": shape.Faces}[kind][i]
++                self.assertAlmostEqual(element.BoundBox.ZMin, z)
++                self.assertAlmostEqual(element.BoundBox.ZMax, z)
++
++    def test_many_faces_quick(self):
++        """the element is found by a map: by name, one after the other, it took seconds"""
++        import time
++
++        cyl = [Part.makeCylinder(1, 14, App.Vector(3 + (k % 15) * 4, 3 + (k // 15) * 4, -2)) for k in range(225)]
++        plate = Part.makeBox(62, 62, 10).cut(Part.makeCompound(cyl))
++        other = plate.copy()
++        other.translate(App.Vector(0, 0, 10.5))
++        start = time.perf_counter()
++        d, pts, info = plate.distToShape(other)
++        self.assertAlmostEqual(d, 0.5)
++        for kind1, i1, _p1, kind2, i2, _p2 in info:
++            self.assertGreaterEqual(i1, 0)
++            self.assertGreaterEqual(i2, 0)
++        self.assertLess(time.perf_counter() - start, 30)
+-- 
+2.43.0
+

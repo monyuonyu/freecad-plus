@@ -1,0 +1,44 @@
+From f11f68bbcac587ad678aaf15dae1c01118ee1305 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 05:22:40 +0900
+Subject: [PATCH 980/982] Gui: runAside asks a Python work to let go of Python
+ after 1 ms
+
+Each event of the window going through Python waited up to 5 ms for a work
+in Python: a timer of 20 ms ticked every 100 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/ApplicationPy.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/Gui/ApplicationPy.cpp b/src/Gui/ApplicationPy.cpp
+index 69af6a032..80f24e237 100644
+--- a/src/Gui/ApplicationPy.cpp
++++ b/src/Gui/ApplicationPy.cpp
+@@ -2132,12 +2132,22 @@ PyObject* ApplicationPy::sRunAside(PyObject* /*self*/, PyObject* args)
+             }
+             PyCapsule_SetContext(capsule.ptr(), nullptr);
+         };
++        // A work in Python keeps Python 5 ms at a time: each event of the window going through
++        // Python (its timers, the event filters of the workbenches) waited for it, a tick of
++        // 20 ms came every 100 ms. Meanwhile it is asked to let go after 1 ms
++        Py::Module sys(PyImport_ImportModule("sys"), true);
++        Py::Tuple interval(1);
++        interval.setItem(0, sys.callMemberFunction("getswitchinterval"));
++        Py::Tuple shorter(1);
++        shorter.setItem(0, Py::Float(0.001));
++        sys.callMemberFunction("setswitchinterval", shorter);
+         {
+             // Python let go while the window waits, so that the work runs. What runs Python on
+             // this thread meanwhile (a timer, a selection observer) takes it again
+             Base::PyGILStateRelease release;
+             BackgroundWork::run(QString::fromUtf8(title), run);
+         }
++        sys.callMemberFunction("setswitchinterval", interval);
+         if (errorType) {
+             PyErr_Restore(errorType, errorValue, errorTrace);
+             return nullptr;
+-- 
+2.43.0
+

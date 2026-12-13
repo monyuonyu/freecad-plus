@@ -1,0 +1,89 @@
+From 3417b6750c11b1aff924e4655ec6da49beaa2d8f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 04:46:46 +0900
+Subject: [PATCH 977/982] Unified: the check on save of a script takes as many
+ parts as the automatic check
+
+A script saving 800 parts waited more than 20 minutes on their pairs. Above
+AutoMaxParts (400, as the automatic check of the window) it says the file
+was not checked, how many parts and how to check it, instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CheckOnSave.py     | 14 ++++++++++++-
+ src/Mod/Unified/TestDesignCheck.py | 33 ++++++++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Unified/CheckOnSave.py b/src/Mod/Unified/CheckOnSave.py
+index beb8d7a16..bf82f2a59 100644
+--- a/src/Mod/Unified/CheckOnSave.py
++++ b/src/Mod/Unified/CheckOnSave.py
+@@ -90,8 +90,20 @@ def check_now(doc, filename=None, stream=None):
+     # 2026-12-05)
+     if any("Touched" in o.State and "Invalid" not in o.State for o in doc.Objects):
+         doc.recompute()
+-    rep = DesignCheck.interference_report(doc)
+     out = stream or sys.stderr
++    # as many parts as the automatic check of the window takes: a script saving 800 parts waited
++    # more than 20 minutes on their pairs. Said, never skipped silently
++    limit = App.ParamGet(PARAM).GetInt("AutoMaxParts", 400)
++    many = DesignCheck.count_parts(doc)
++    if many > limit:
++        import os
++
++        name = os.path.basename(filename or doc.FileName or doc.Name)
++        out.write("design-check: %s not checked on save: %d parts, more than %d (FreeCAD %s --design-check "
++                  "checks them; the limit: AutoMaxParts)\n" % (name, many, limit, name))
++        out.flush()
++        return {"count": 0, "interferences": [], "skipped": [], "not_checked": many}
++    rep = DesignCheck.interference_report(doc)
+     for line in report_lines(doc, filename, rep):
+         out.write(line + "\n")
+     out.flush()
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 045bfd31b..bc7bcb210 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -505,6 +505,39 @@ class DesignCheckOnSaveTest(unittest.TestCase):
+         self.assertTrue(CheckOnSave.enabled())
+ 
+ 
++class DesignCheckOnSaveManyTest(unittest.TestCase):
++    """Saving many parts from a script: said not checked (the pairs of 800 parts took 20 minutes)"""
++
++    def setUp(self):
++        self.doc = App.newDocument("onsavemany")
++        for i in range(12):
++            _feat(self.doc, "Box%d" % i, Part.makeBox(5, 5, 5))  # all in one place
++        self.doc.recompute()
++        self.grp = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Unified/DesignCheck")
++        self.had = self.grp.GetInt("AutoMaxParts", -1)
++        self.grp.SetInt("AutoMaxParts", 10)
++
++    def tearDown(self):
++        if self.had == -1:
++            self.grp.RemInt("AutoMaxParts")
++        else:
++            self.grp.SetInt("AutoMaxParts", self.had)
++        App.closeDocument(self.doc.Name)
++
++    def test_said_not_checked(self):
++        import io
++
++        import CheckOnSave
++
++        out = io.StringIO()
++        rep = CheckOnSave.check_now(self.doc, "many.FCStd", out)
++        self.assertEqual(rep["not_checked"], 12)
++        self.assertIn("many.FCStd not checked on save: 12 parts, more than 10", out.getvalue())
++        self.grp.SetInt("AutoMaxParts", 400)
++        rep = CheckOnSave.check_now(self.doc, "many.FCStd", io.StringIO())
++        self.assertGreater(rep["count"], 0)
++
++
+ class DesignCheckPairsTest(unittest.TestCase):
+     # a line through its eyebolt, a worker and a banner: overlaps on purpose, said every time
+     # (asked from a gate's project on 0.8.2)
+-- 
+2.43.0
+

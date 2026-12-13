@@ -1,0 +1,122 @@
+From 5a91705335672e3457f73762e674c09674eb5a33 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 03:05:53 +0900
+Subject: [PATCH 976/982] Gui: Toggle All Objects meshes the hidden parts on
+ all the cores first
+
+Std_ToggleObjects showed the hidden objects one after the other, each cut
+into triangles on the main thread: 150 PartDesign features held the window
+for 30 s. It now meshes them with showWorkedAhead, as Std_ShowObjects does,
+then toggles all.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/CommandView.cpp     | 35 ++++++++++++++++++++-----------
+ src/Mod/Part/TestPartGui.py | 42 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 65 insertions(+), 12 deletions(-)
+
+diff --git a/src/Gui/CommandView.cpp b/src/Gui/CommandView.cpp
+index 411cee857..606792e62 100644
+--- a/src/Gui/CommandView.cpp
++++ b/src/Gui/CommandView.cpp
+@@ -1292,24 +1292,35 @@ void StdCmdToggleObjects::activated(int iMsg)
+         App::DocumentObject::getClassTypeId()
+     );
+ 
++    // what is shown now is hidden, and the other way round: the hidden ones are meshed on all the
++    // cores first (shown one after the other, 150 PartDesign features held the window for 30 s)
++    std::vector<std::pair<App::DocumentObjectT, bool>> toggles;
++    std::vector<ViewProviderDocumentObject*> vps;
+     for (const auto& it : obj) {
+-        if (doc->isShow(it->getNameInDocument())) {
+-            doCommand(
+-                Gui,
+-                "Gui.getDocument(\"%s\").getObject(\"%s\").Visibility=False",
+-                app->getName(),
+-                it->getNameInDocument()
+-            );
++        bool shown = doc->isShow(it->getNameInDocument());
++        toggles.emplace_back(App::DocumentObjectT(it), !shown);
++        if (!shown) {
++            if (auto vp = freecad_cast<ViewProviderDocumentObject*>(doc->getViewProvider(it))) {
++                vps.push_back(vp);
++            }
+         }
+-        else {
++    }
++    showWorkedAhead(vps, [&toggles]() {
++        for (const auto& [objT, show] : toggles) {
++            // the window answered while the meshes came: an object may have gone meanwhile
++            auto it = objT.getObject();
++            if (!it) {
++                continue;
++            }
+             doCommand(
+                 Gui,
+-                "Gui.getDocument(\"%s\").getObject(\"%s\").Visibility=True",
+-                app->getName(),
+-                it->getNameInDocument()
++                "Gui.getDocument(\"%s\").getObject(\"%s\").Visibility=%s",
++                it->getDocument()->getName(),
++                it->getNameInDocument(),
++                show ? "True" : "False"
+             );
+         }
+-    }
++    });
+ }
+ 
+ bool StdCmdToggleObjects::isActive()
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index e129fc21c..d2cba788e 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -290,3 +290,45 @@ class SectionCutTestCases(unittest.TestCase):
+ 
+     def tearDown(self):
+         FreeCAD.closeDocument("SectionCut")
++
++
++class ToggleAllObjectsTestCases(unittest.TestCase):
++    """Std_ToggleObjects shows what was hidden (meshed on all the cores first) and hides the rest"""
++
++    def setUp(self):
++        self.doc = FreeCAD.newDocument("ToggleAll")
++        self.hidden = []
++        for i in range(12):
++            obj = self.doc.addObject("Part::Feature", "Hidden%d" % i)
++            obj.Shape = Part.makeSphere(3, FreeCAD.Vector(10 * i, 0, 0))
++            obj.Visibility = False
++            self.hidden.append(obj)
++        self.shown = self.doc.addObject("Part::Feature", "Shown")
++        self.shown.Shape = Part.makeBox(5, 5, 5)
++        self.doc.recompute()
++        QtWidgets.QApplication.processEvents()
++
++    def tearDown(self):
++        FreeCAD.closeDocument(self.doc.Name)
++
++    @staticmethod
++    def triangles(obj):
++        from pivy import coin
++
++        action = coin.SoGetPrimitiveCountAction()
++        action.apply(obj.ViewObject.RootNode)
++        return action.getTriangleCount()
++
++    def testToggle(self):
++        FreeCADGui.runCommand("Std_ToggleObjects", 0)
++        for _ in range(5):
++            QtWidgets.QApplication.processEvents()
++        for obj in self.hidden:
++            self.assertTrue(obj.ViewObject.Visibility, obj.Name)
++            self.assertGreater(self.triangles(obj), 0, obj.Name)
++        self.assertFalse(self.shown.ViewObject.Visibility)
++        FreeCADGui.runCommand("Std_ToggleObjects", 0)
++        for _ in range(5):
++            QtWidgets.QApplication.processEvents()
++        self.assertFalse(any(o.ViewObject.Visibility for o in self.hidden))
++        self.assertTrue(self.shown.ViewObject.Visibility)
+-- 
+2.43.0
+
