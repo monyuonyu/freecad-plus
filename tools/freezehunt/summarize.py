@@ -62,8 +62,9 @@ w("# Freeze hunt report\n")
 ok_jobs = sorted({r["job"] for r in rows})
 w("Jobs: %d, steps: %d\n" % (len(ok_jobs), len(rows)))
 w("## Slowest steps (window not answering)\n")
+w("(the sweep's own \"plan\" steps, which try every button with every selection, are left out)\n")
 w("| ms | job | step | where (gdb samples) |\n|---:|---|---|---|")
-for r in sorted(rows, key=lambda r: -r["ms"])[:50]:
+for r in sorted((r for r in rows if not r["step"].startswith("plan ")), key=lambda r: -r["ms"])[:50]:
     if r["ms"] < 300:
         break
     smp = stacks.get((r["job"], r["step"]), [])
