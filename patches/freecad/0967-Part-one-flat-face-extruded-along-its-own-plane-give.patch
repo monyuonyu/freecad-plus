@@ -1,0 +1,84 @@
+From 248037833f8afeb73bed5c095d1054e3dee1b531 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 21:45:32 +0900
+Subject: [PATCH 967/970] Part: one flat face extruded along its own plane
+ gives nothing, with a warning
+
+The refusal (an error) broke code that extrudes the faces of a shape one by
+one and leaves out those of no volume: the subtraction of a BIM roof failed
+whole for its upright faces, and BIM walls and CAM do the same. One face
+now gives an empty shape and a warning (no false volume either); a shape of
+more faces is still refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/TopoShapePyImp.cpp    | 16 ++++++++++++++++
+ src/Mod/Unified/TestPartDesignFixes.py | 10 ++++++++--
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Part/App/TopoShapePyImp.cpp b/src/Mod/Part/App/TopoShapePyImp.cpp
+index 1ce8894a4..370ee52bd 100644
+--- a/src/Mod/Part/App/TopoShapePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapePyImp.cpp
+@@ -61,6 +61,8 @@
+ #include <TopExp_Explorer.hxx>
+ #include <BRepLib_ToolTriangulatedShape.hxx>
+ #include <BRepAdaptor_Surface.hxx>
++#include <BRep_Builder.hxx>
++#include <TopoDS_Compound.hxx>
+ #include <TopLoc_Location.hxx>
+ #include <TopoDS.hxx>
+ #include <TopoDS_Iterator.hxx>
+@@ -678,6 +680,10 @@ PyObject* TopoShapePy::extrude(PyObject* args) const
+         // valid and wrong (a common of it gave false volumes; reported on 0.7.9)
+         if (vec.Length() > 0) {
+             const gp_Dir dir(vec.x, vec.y, vec.z);
++            int faces = 0;
++            for (TopExp_Explorer xp(getTopoShapePtr()->getShape(), TopAbs_FACE); xp.More(); xp.Next()) {
++                ++faces;
++            }
+             int index = 0;
+             for (TopExp_Explorer xp(getTopoShapePtr()->getShape(), TopAbs_FACE); xp.More(); xp.Next()) {
+                 ++index;
+@@ -694,6 +700,16 @@ PyObject* TopoShapePy::extrude(PyObject* args) const
+                         "is (%g, %g, %g)); a face is extruded across its plane",
+                         vec.x + 0.0, vec.y + 0.0, vec.z + 0.0, index, normal.X() + 0.0, normal.Y() + 0.0, normal.Z() + 0.0
+                     );
++                    if (faces == 1) {
++                        // one face: nothing (no volume), with a warning. Code that extrudes the
++                        // faces of a shape one by one and leaves out those of no volume (the
++                        // subtraction of a BIM roof, walls, CAM) worked so before
++                        Base::Console().warning("%s: the result is empty\n", text);
++                        BRep_Builder builder;
++                        TopoDS_Compound empty;
++                        builder.MakeCompound(empty);
++                        return Py::new_reference_to(shape2pyshape(TopoShape(empty)));
++                    }
+                     PyErr_SetString(PartExceptionOCCError, text);
+                     return nullptr;
+                 }
+diff --git a/src/Mod/Unified/TestPartDesignFixes.py b/src/Mod/Unified/TestPartDesignFixes.py
+index b551feae9..2ed67b07a 100644
+--- a/src/Mod/Unified/TestPartDesignFixes.py
++++ b/src/Mod/Unified/TestPartDesignFixes.py
+@@ -100,9 +100,15 @@ class ExtrudeAlongItselfTest(unittest.TestCase):
+ 
+         V = App.Vector
+         triangle = Part.Face(Part.makePolygon([V(0, 0, 0), V(10, 0, 0), V(0, 0, 10), V(0, 0, 0)]))
++        # one face: nothing, with a warning (code extruding faces one by one leaves those out)
++        empty = triangle.extrude(V(0, 0, 40))
++        self.assertEqual(len(empty.Solids), 0)
++        self.assertEqual(len(empty.Faces), 0)
++        # more faces, one of them in the direction: refused
++        other = Part.Face(Part.makePolygon([V(0, 0, 0), V(10, 0, 0), V(0, 10, 0), V(0, 0, 0)]))
+         with self.assertRaises(Part.OCCError) as ctx:
+-            triangle.extrude(V(0, 0, 40))
+-        self.assertIn("lies in the plane of Face1", str(ctx.exception))
++            Part.Compound([other, triangle]).extrude(V(0, 0, 40))
++        self.assertIn("lies in the plane of Face2", str(ctx.exception))
+         self.assertAlmostEqual(triangle.extrude(V(0, 40, 0)).Volume, 2000, places=6)
+         # a wire or an edge in its own plane makes a face, as before
+         self.assertAlmostEqual(Part.makePolygon([V(0, 0, 0), V(10, 0, 0)]).extrude(V(0, 0, 5)).Area, 50, places=6)
+-- 
+2.43.0
+

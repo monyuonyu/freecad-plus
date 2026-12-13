@@ -1,0 +1,319 @@
+From 8ecbb7f8ce7bc2ccedd14381c19406bec6249fa5 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 20:47:28 +0900
+Subject: [PATCH 963/970] Gui: while parts are meshed ahead, the 3D views draw
+ only now and then
+
+While the window waits for the meshes made on all the cores, it catches up
+every 30 ms, and the 3D views drew each time (a STEP file of 200 plates:
+135 drawings). The views now hold meanwhile; when the parts are drawn as
+they come (a STEP file read), they draw them now and then, as often as
+drawing costs four times its time and at least every half second. The
+holding of the views, shared with the progress bar, is Gui::HoldViews.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/CMakeLists.txt               |  2 ++
+ src/Gui/HoldViews.cpp                | 53 ++++++++++++++++++++++++++++
+ src/Gui/HoldViews.h                  | 43 ++++++++++++++++++++++
+ src/Gui/ProgressBar.cpp              | 28 +++------------
+ src/Gui/WorkAhead.cpp                | 19 +++++++++-
+ src/Gui/WorkAhead.h                  |  8 +++--
+ src/Mod/Part/Gui/ViewProviderExt.cpp |  2 +-
+ 7 files changed, 127 insertions(+), 28 deletions(-)
+ create mode 100644 src/Gui/HoldViews.cpp
+ create mode 100644 src/Gui/HoldViews.h
+
+diff --git a/src/Gui/CMakeLists.txt b/src/Gui/CMakeLists.txt
+index c0f2070ab..ea279b07c 100644
+--- a/src/Gui/CMakeLists.txt
++++ b/src/Gui/CMakeLists.txt
+@@ -1133,6 +1133,7 @@ SET(Widget_CPP_SRCS
+     InputField.cpp
+     NumericLocale.cpp
+     ProgressBar.cpp
++    HoldViews.cpp
+     ProgressDialog.cpp
+     QuantitySpinBox.cpp
+     SpinBox.cpp
+@@ -1165,6 +1166,7 @@ SET(Widget_HPP_SRCS
+     PrefWidgets.h
+     InputField.h
+     ProgressBar.h
++    HoldViews.h
+     ProgressDialog.h
+     QuantitySpinBox.h
+     QuantitySpinBox_p.h
+diff --git a/src/Gui/HoldViews.cpp b/src/Gui/HoldViews.cpp
+new file mode 100644
+index 000000000..9ee268a66
+--- /dev/null
++++ b/src/Gui/HoldViews.cpp
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <QElapsedTimer>
++#include <QWidget>
++
++#include "HoldViews.h"
++#include "MainWindow.h"
++#include "View3DInventor.h"
++
++using namespace Gui;
++
++HoldViews::~HoldViews()
++{
++    release();
++}
++
++void HoldViews::hold()
++{
++    auto mw = getMainWindow();
++    if (!mw) {
++        return;
++    }
++    for (auto w : mw->windows()) {
++        if (qobject_cast<View3DInventor*>(w) && w->updatesEnabled()) {
++            w->setUpdatesEnabled(false);
++            views.emplace_back(w);
++        }
++    }
++}
++
++void HoldViews::release()
++{
++    for (auto& w : views) {
++        if (w) {
++            w->setUpdatesEnabled(true);
++        }
++    }
++    views.clear();
++}
++
++long long HoldViews::drawNow()
++{
++    QElapsedTimer timer;
++    timer.start();
++    for (auto& w : views) {
++        if (w) {
++            w->setUpdatesEnabled(true);
++            w->repaint();
++            w->setUpdatesEnabled(false);
++        }
++    }
++    return timer.elapsed();
++}
+diff --git a/src/Gui/HoldViews.h b/src/Gui/HoldViews.h
+new file mode 100644
+index 000000000..4d576ecfd
+--- /dev/null
++++ b/src/Gui/HoldViews.h
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <vector>
++
++#include <QPointer>
++
++#include <FCGlobal.h>
++
++class QWidget;
++
++namespace Gui
++{
++
++/** Holds the 3D views from drawing while work goes on: they draw when it ends (or when
++ * drawNow() asks), not each time the window catches up meanwhile. On a computer drawing with its
++ * CPU a large model takes a quarter of a second to draw: a recompute that drew it 50 times took a
++ * third longer. Views already held (by an outer HoldViews) are left to it. */
++class GuiExport HoldViews
++{
++public:
++    HoldViews() = default;
++    ~HoldViews();
++    HoldViews(const HoldViews&) = delete;
++    HoldViews& operator=(const HoldViews&) = delete;
++
++    /// The 3D views of the main window that draw now stop drawing
++    void hold();
++    /// They draw again (what changed meanwhile is drawn)
++    void release();
++    /// Draws the held views now and holds them again; returns how long it took, in ms
++    long long drawNow();
++    bool holding() const
++    {
++        return !views.empty();
++    }
++
++private:
++    std::vector<QPointer<QWidget>> views;
++};
++
++}  // namespace Gui
+diff --git a/src/Gui/ProgressBar.cpp b/src/Gui/ProgressBar.cpp
+index 9cdad12e8..48c93609d 100644
+--- a/src/Gui/ProgressBar.cpp
++++ b/src/Gui/ProgressBar.cpp
+@@ -27,7 +27,6 @@
+ #include <QKeyEvent>
+ #include <QMessageBox>
+ #include <QMetaObject>
+-#include <QPointer>
+ #include <QThread>
+ #include <QTime>
+ #include <QTimer>
+@@ -38,7 +37,7 @@
+ #include "MainWindow.h"
+ #include "ProgressDialog.h"
+ #include "WaitCursor.h"
+-#include "View3DInventor.h"
++#include "HoldViews.h"
+ 
+ 
+ using namespace Gui;
+@@ -57,26 +56,7 @@ struct SequencerBarPrivate
+     bool guiThread;
+     // The 3D views drawn once at the end, not each time the window catches up during the work:
+     // a large model redrawn 50 times during a recompute made it a third slower (35 s -> 23 s)
+-    std::vector<QPointer<QWidget>> heldViews;
+-
+-    void holdViews()
+-    {
+-        for (auto w : getMainWindow()->windows()) {
+-            if (qobject_cast<View3DInventor*>(w) && w->updatesEnabled()) {
+-                w->setUpdatesEnabled(false);
+-                heldViews.emplace_back(w);
+-            }
+-        }
+-    }
+-    void releaseViews()
+-    {
+-        for (auto& w : heldViews) {
+-            if (w) {
+-                w->setUpdatesEnabled(true);
+-            }
+-        }
+-        heldViews.clear();
+-    }
++    HoldViews views;
+ };
+ 
+ struct ProgressBarPrivate
+@@ -190,7 +170,7 @@ void SequencerBar::startStep()
+         d->checkAbortTime.start();
+         d->measureTime.start();
+         d->waitCursor = new Gui::WaitCursor;
+-        d->holdViews();
++        d->views.hold();
+         d->bar->enterControlEvents(d->guiThread);
+         d->bar->aboutToShow();
+     }
+@@ -396,7 +376,7 @@ void SequencerBar::resetData()
+         d->bar->aboutToHide();
+         delete d->waitCursor;
+         d->waitCursor = nullptr;
+-        d->releaseViews();
++        d->views.release();
+         d->bar->leaveControlEvents(d->guiThread);
+         getMainWindow()->setPaneText(1, QString());
+         getMainWindow()->showMessage(QString());
+diff --git a/src/Gui/WorkAhead.cpp b/src/Gui/WorkAhead.cpp
+index 127f59b80..d693c6ea3 100644
+--- a/src/Gui/WorkAhead.cpp
++++ b/src/Gui/WorkAhead.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "Application.h"
+ 
++#include "HoldViews.h"
+ #include "ViewProviderDocumentObject.h"
+ #include "WorkAhead.h"
+ 
+@@ -100,7 +101,8 @@ bool Gui::workAheadEnabled()
+ 
+ std::vector<ViewProviderDocumentObject*> Gui::runWorkAhead(
+     const std::vector<ViewProviderDocumentObject*>& viewProviders,
+-    const std::function<void(ViewProviderDocumentObject*)>& whenDone
++    const std::function<void(ViewProviderDocumentObject*)>& whenDone,
++    bool drawAsTheyCome
+ )
+ {
+     std::vector<ViewProviderDocumentObject*> taken;
+@@ -176,6 +178,13 @@ std::vector<ViewProviderDocumentObject*> Gui::runWorkAhead(
+             threads.emplace_back(worker);
+         }
+         ++waitingAhead;
++        // the 3D views draw when the window catches up only as often as drawing them costs
++        // four times its time (at least every half second): the parts appear as they come
++        HoldViews views;
++        views.hold();
++        auto lastDrawn = std::chrono::steady_clock::now();
++        std::chrono::milliseconds drawCost {0};
++        bool newParts = false;
+         std::size_t drawn = 0;
+         auto last = std::chrono::steady_clock::now();
+         while (drawn < run.size()) {
+@@ -194,13 +203,21 @@ std::vector<ViewProviderDocumentObject*> Gui::runWorkAhead(
+                 catch (...) {
+                 }
+                 ++drawn;
++                newParts = true;
+             }
+             auto t = std::chrono::steady_clock::now();
++            if (drawAsTheyCome && newParts && views.holding() && drawn < run.size()
++                && t - lastDrawn > std::max(std::chrono::milliseconds(500), 4 * drawCost)) {
++                drawCost = std::chrono::milliseconds(views.drawNow());
++                lastDrawn = std::chrono::steady_clock::now();
++                newParts = false;
++            }
+             if (drawn < run.size() && t - last > std::chrono::milliseconds(30)) {
+                 QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                 last = std::chrono::steady_clock::now();
+             }
+         }
++        views.release();
+         --waitingAhead;
+         for (auto& t : threads) {
+             t.join();
+diff --git a/src/Gui/WorkAhead.h b/src/Gui/WorkAhead.h
+index 83e7ce626..8cc14f039 100644
+--- a/src/Gui/WorkAhead.h
++++ b/src/Gui/WorkAhead.h
+@@ -20,13 +20,17 @@ class ViewProviderDocumentObject;
+  */
+ GuiExport std::vector<ViewProviderDocumentObject*> runWorkAhead(
+     const std::vector<ViewProviderDocumentObject*>& viewProviders,
+-    const std::function<void(ViewProviderDocumentObject*)>& whenDone = {}
++    const std::function<void(ViewProviderDocumentObject*)>& whenDone = {},
++    bool drawAsTheyCome = false
+ );
+ 
+ /** With whenDone, this thread does not mesh: whenDone(vp) is called here for each view provider
+  * as its work ends, and between them the window keeps painting and running its timers (no user
+  * input). workAheadWaiting() is true then: the auto-save waits, it would read the shapes being
+- * meshed. Work not run (shared) is not given to whenDone. */
++ * meshed. Work not run (shared) is not given to whenDone.
++ * The 3D views do not draw meanwhile (a large model drawn with the CPU takes a quarter of a
++ * second each time), but with drawAsTheyCome (whenDone draws the parts): then they draw the parts
++ * come so far now and then, at most a fifth of the time drawing. */
+ GuiExport bool workAheadWaiting();
+ 
+ /// Whether the work is done ahead (User parameter:BaseApp/Preferences/View MeshAheadOnOpen)
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 12966ba64..abac4ee1e 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -1050,7 +1050,7 @@ HoldVisuals::~HoldVisuals()
+     };
+     std::vector<Gui::ViewProviderDocumentObject*> taken;
+     try {
+-        taken = Gui::runWorkAhead(work, draw);
++        taken = Gui::runWorkAhead(work, draw, /*drawAsTheyCome=*/true);
+     }
+     catch (...) {
+         // a view provider left undrawn draws when it is shown or its shape changes
+-- 
+2.43.0
+
