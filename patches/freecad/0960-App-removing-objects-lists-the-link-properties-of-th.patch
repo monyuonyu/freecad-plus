@@ -1,0 +1,293 @@
+From c4a4c47d3a95bbfca1f66ef9342ad709b8297e93 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 20:25:00 +0900
+Subject: [PATCH 960/962] App: removing objects lists the link properties of
+ the document once
+
+Each removed object was unlinked from every property of every object of the
+document, the objects asked again for their properties each time. The
+document now keeps the list of its link properties and keeps it right as
+objects come and go and as properties are added or removed (a number that
+changes with every such change of a property list). An expression engine
+with nothing linked returns at once.
+
+Deleting 1000 objects of 4000: 8.3 s -> 4.3 s; redoing it: 3.1 s -> 0.5 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/Document.cpp                     | 49 +++++++++++++++++++++++-
+ src/App/DynamicProperty.cpp              |  5 +++
+ src/App/ExtensionContainer.cpp           |  2 +
+ src/App/PropertyContainer.cpp            | 16 ++++++++
+ src/App/PropertyLinks.cpp                |  5 +++
+ src/App/private/DocumentP.h              |  7 ++++
+ src/App/private/PropertyListGeneration.h | 16 ++++++++
+ 7 files changed, 99 insertions(+), 1 deletion(-)
+ create mode 100644 src/App/private/PropertyListGeneration.h
+
+diff --git a/src/App/Document.cpp b/src/App/Document.cpp
+index ffd3ae539..afb017070 100644
+--- a/src/App/Document.cpp
++++ b/src/App/Document.cpp
+@@ -72,6 +72,7 @@
+ 
+ #include "Document.h"
+ #include "private/DocumentP.h"
++#include "private/PropertyListGeneration.h"
+ #include "Application.h"
+ #include "DocumentFile.h"
+ #include "AutoTransaction.h"
+@@ -751,6 +752,7 @@ void Document::clearDocument() // NOLINT
+     d->clearRecomputeLog();
+     d->objectLabelManager.clear();
+     d->objectArray.clear();
++    d->linkCacheValid = false;
+     d->objectMap.clear();
+     d->objectNameManager.clear();
+     d->objectIdMap.clear();
+@@ -2256,6 +2258,7 @@ void Document::restore(const char* filename,
+     d->clearRecomputeLog();
+     d->objectLabelManager.clear();
+     d->objectArray.clear();
++    d->linkCacheValid = false;
+     d->objectNameManager.clear();
+     d->objectMap.clear();
+     d->objectIdMap.clear();
+@@ -3612,6 +3615,7 @@ void Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
+     }
+     d->objectIdMap[pcObject->_Id] = pcObject;
+     d->objectArray.push_back(pcObject);
++    d->linkCacheValid = false;
+ 
+      // do no transactions if we do a rollback!
+     if (!d->rollback) {
+@@ -3803,6 +3807,19 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
+             break;
+         }
+     }
++    if (d->linkCacheValid) {
++        if (d->linkCacheBusy) {
++            d->linkCacheValid = false;
++        }
++        else {
++            auto& cache = d->linkCache;
++            cache.erase(std::remove_if(cache.begin(), cache.end(),
++                                       [pcObject](const auto& entry) {
++                                           return entry.first == pcObject;
++                                       }),
++                        cache.end());
++        }
++    }
+ 
+     // In case the object gets deleted the pointer must be nullified
+     if (tobedestroyed) {
+@@ -3822,7 +3839,37 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
+ void Document::breakDependency(DocumentObject* pcObject, const bool clear) // NOLINT
+ {
+     // Nullify all dependent objects
+-    PropertyLinkBase::breakLinks(pcObject, d->objectArray, clear);
++    // Every object of the document is asked for its properties for every removed object:
++    // 1000 objects removed from 4000 took 2.5 s. The link properties are listed once and the
++    // list follows the document (objects added or removed, properties added or removed).
++    if (d->linkCacheBusy) {
++        // removed while another removal unlinks: as before
++        PropertyLinkBase::breakLinks(pcObject, d->objectArray, clear);
++        return;
++    }
++    if (!d->linkCacheValid || d->linkCacheGen != propertyListGeneration()) {
++        d->linkCache.clear();
++        std::vector<Property*> props;
++        for (auto obj : d->objectArray) {
++            props.clear();
++            obj->getPropertyList(props);
++            for (auto prop : props) {
++                if (auto linkProp = freecad_cast<PropertyLinkBase*>(prop)) {
++                    d->linkCache.emplace_back(obj, linkProp);
++                }
++            }
++        }
++        d->linkCacheValid = true;
++        d->linkCacheGen = propertyListGeneration();
++    }
++    {
++        Base::FlagToggler<> busy(d->linkCacheBusy);
++        for (const auto& entry : d->linkCache) {
++            entry.second->breakLink(pcObject, clear);
++        }
++    }
++    // the links from other documents
++    PropertyLinkBase::breakLinks(pcObject, {}, clear);
+ }
+ 
+ std::vector<DocumentObject*>
+diff --git a/src/App/DynamicProperty.cpp b/src/App/DynamicProperty.cpp
+index 61de2e814..ef666889d 100644
+--- a/src/App/DynamicProperty.cpp
++++ b/src/App/DynamicProperty.cpp
+@@ -41,6 +41,7 @@
+ #include "Application.h"
+ #include "Property.h"
+ #include "PropertyContainer.h"
++#include "private/PropertyListGeneration.h"
+ 
+ 
+ FC_LOG_LEVEL_INIT("Property", true, true)
+@@ -290,6 +291,7 @@ Property* DynamicProperty::addDynamicProperty(
+     pcProperty->syncType(attr);
+     pcProperty->StatusBits.set((size_t)Property::PropDynamic);
+ 
++    propertyListChanged();
+     GetApplication().signalAppendDynamicProperty(*pcProperty);
+ 
+     return pcProperty;
+@@ -318,6 +320,7 @@ bool DynamicProperty::addProperty(Property* prop)
+                   prop->getType(),
+                   false,
+                   false);
++    propertyListChanged();
+     return true;
+ }
+ 
+@@ -326,6 +329,7 @@ bool DynamicProperty::removeProperty(const Property* prop)
+     auto& index = impl->props.get<1>();
+     auto it = index.find(const_cast<Property*>(prop));
+     if (it != index.end()) {
++        propertyListChanged();
+         index.erase(it);
+         return true;
+     }
+@@ -344,6 +348,7 @@ bool DynamicProperty::removeDynamicProperty(const char* name)
+             throw Base::RuntimeError("property is not dynamic");
+         }
+         Property* prop = it->property;
++        propertyListChanged();
+         GetApplication().signalRemoveDynamicProperty(*prop);
+ 
+         // Handle possible recursive calls of removeDynamicProperty
+diff --git a/src/App/ExtensionContainer.cpp b/src/App/ExtensionContainer.cpp
+index 7a935ace0..16107ec2d 100644
+--- a/src/App/ExtensionContainer.cpp
++++ b/src/App/ExtensionContainer.cpp
+@@ -33,6 +33,7 @@
+ 
+ #include "Extension.h"
+ #include "ExtensionContainer.h"
++#include "private/PropertyListGeneration.h"
+ 
+ 
+ using namespace App;
+@@ -70,6 +71,7 @@ void ExtensionContainer::registerExtension(Base::Type extension, Extension* ext)
+     }
+ 
+     _extensions[extension] = ext;
++    propertyListChanged();
+ }
+ 
+ bool ExtensionContainer::hasExtension(Base::Type type, bool derived) const
+diff --git a/src/App/PropertyContainer.cpp b/src/App/PropertyContainer.cpp
+index 556285288..2f640e801 100644
+--- a/src/App/PropertyContainer.cpp
++++ b/src/App/PropertyContainer.cpp
+@@ -22,6 +22,7 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <atomic>
+ #include <map>
+ #include <vector>
+ #include <string>
+@@ -39,6 +40,7 @@
+ 
+ #include "Property.h"
+ #include "PropertyContainer.h"
++#include "private/PropertyListGeneration.h"
+ 
+ 
+ FC_LOG_LEVEL_INIT("App",true,true)
+@@ -50,6 +52,20 @@ using namespace std;
+ TYPESYSTEM_SOURCE(App::PropertyContainer,Base::Persistence)
+ 
+ 
++namespace {
++std::atomic<unsigned long> propertyListGen {0};
++}
++
++unsigned long App::propertyListGeneration()
++{
++    return propertyListGen.load(std::memory_order_relaxed);
++}
++
++void App::propertyListChanged()
++{
++    propertyListGen.fetch_add(1, std::memory_order_relaxed);
++}
++
+ PropertyContainer::PropertyContainer()
+ {
+     propertyData.parentPropertyData = nullptr;
+diff --git a/src/App/PropertyLinks.cpp b/src/App/PropertyLinks.cpp
+index 176db920a..a9302fa98 100644
+--- a/src/App/PropertyLinks.cpp
++++ b/src/App/PropertyLinks.cpp
+@@ -5802,6 +5802,11 @@ void PropertyXLinkContainer::afterRestore()
+ 
+ void PropertyXLinkContainer::breakLink(App::DocumentObject* obj, bool clear)
+ {
++    // nothing linked, and not the owner being cleared: nothing to do (most expression engines;
++    // this runs for every property of every object for each removed object)
++    if (_Deps.empty() && !(clear && static_cast<PropertyContainer*>(obj) == getContainer())) {
++        return;
++    }
+     if (!obj || !obj->isAttachedToDocument()) {
+         return;
+     }
+diff --git a/src/App/private/DocumentP.h b/src/App/private/DocumentP.h
+index 9f83dbc5c..0f539e9be 100644
+--- a/src/App/private/DocumentP.h
++++ b/src/App/private/DocumentP.h
+@@ -67,6 +67,7 @@ namespace App
+ {
+ using HasherMap = boost::bimap<StringHasherRef, int>;
+ class Transaction;
++class PropertyLinkBase;
+ 
+ // Pimpl class
+ struct DocumentP
+@@ -92,6 +93,12 @@ struct DocumentP
+     int iTransactionMode {0};
+     bool rollback {false};
+     bool undoing {false};  ///< document in the middle of undo or redo
++    // The link properties of the objects, listed once for the removals of objects
++    // (Document::breakDependency), and kept right as objects and properties come and go
++    bool linkCacheValid {false};
++    bool linkCacheBusy {false};
++    unsigned long linkCacheGen {0};
++    std::vector<std::pair<DocumentObject*, PropertyLinkBase*>> linkCache;
+     bool committing {false};
+     bool definingTransaction {false};
+     bool opentransaction {false};
+diff --git a/src/App/private/PropertyListGeneration.h b/src/App/private/PropertyListGeneration.h
+new file mode 100644
+index 000000000..90e7e1511
+--- /dev/null
++++ b/src/App/private/PropertyListGeneration.h
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++namespace App
++{
++
++/** A number that changes whenever a property is added to or removed from a container that
++ * already exists (dynamic properties, extensions). Code that keeps lists of properties for a
++ * while compares it to know whether its lists are still right. */
++unsigned long propertyListGeneration();
++
++/// Tell the code that keeps lists of properties that a container's list changed.
++void propertyListChanged();
++
++}  // namespace App
+-- 
+2.43.0
+

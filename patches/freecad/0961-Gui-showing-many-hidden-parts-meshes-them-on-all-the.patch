@@ -1,0 +1,236 @@
+From a332523608a98557d16d6109aee607624a483425 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 20:25:00 +0900
+Subject: [PATCH 961/962] Gui: showing many hidden parts meshes them on all the
+ cores, the window painting
+
+A shape hidden since it came is meshed when it is first shown, one after the
+other on the main thread: 200 hidden plates with 40 holes each held the
+window 16 s. Showing the selection, or all objects, now meshes those first on
+all the cores as opening a file does, the window painting meanwhile, and
+draws them from these meshes: 13 s, the window never held more than 0.6 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/CommandView.cpp              | 28 ++++++++++---
+ src/Gui/Selection/Selection.cpp      | 25 ++++++++++++
+ src/Gui/WorkAhead.cpp                | 61 ++++++++++++++++++++++++++++
+ src/Gui/WorkAhead.h                  | 12 ++++++
+ src/Mod/Part/Gui/ViewProviderExt.cpp |  7 +++-
+ 5 files changed, 125 insertions(+), 8 deletions(-)
+
+diff --git a/src/Gui/CommandView.cpp b/src/Gui/CommandView.cpp
+index 6d9862bbf..411cee857 100644
+--- a/src/Gui/CommandView.cpp
++++ b/src/Gui/CommandView.cpp
+@@ -95,6 +95,7 @@
+ #include "ViewParams.h"
+ #include "ViewProviderGeometryObject.h"
+ #include "WaitCursor.h"
++#include "WorkAhead.h"
+ 
+ using namespace Gui;
+ using Gui::Dialog::DlgSettingsImageImp;
+@@ -1343,14 +1344,29 @@ void StdCmdShowObjects::activated(int iMsg)
+         App::DocumentObject::getClassTypeId()
+     );
+ 
++    // the shapes hidden since they came are meshed on all the cores first
++    std::vector<ViewProviderDocumentObject*> vps;
+     for (const auto& it : obj) {
+-        doCommand(
+-            Gui,
+-            "Gui.getDocument(\"%s\").getObject(\"%s\").Visibility=True",
+-            app->getName(),
+-            it->getNameInDocument()
+-        );
++        if (auto vp = freecad_cast<ViewProviderDocumentObject*>(doc->getViewProvider(it))) {
++            vps.push_back(vp);
++        }
+     }
++    std::vector<App::DocumentObjectT> objs(obj.begin(), obj.end());
++    showWorkedAhead(vps, [&objs]() {
++        for (const auto& objT : objs) {
++            // the window answered while the meshes came: an object may have gone meanwhile
++            auto it = objT.getObject();
++            if (!it) {
++                continue;
++            }
++            doCommand(
++                Gui,
++                "Gui.getDocument(\"%s\").getObject(\"%s\").Visibility=True",
++                it->getDocument()->getName(),
++                it->getNameInDocument()
++            );
++        }
++    });
+ }
+ 
+ bool StdCmdShowObjects::isActive()
+diff --git a/src/Gui/Selection/Selection.cpp b/src/Gui/Selection/Selection.cpp
+index dba661737..191fc0148 100644
+--- a/src/Gui/Selection/Selection.cpp
++++ b/src/Gui/Selection/Selection.cpp
+@@ -57,6 +57,7 @@
+ #include "Tree.h"
+ #include "ViewProvider.h"
+ #include "ViewProviderDocumentObject.h"
++#include "WorkAhead.h"
+ 
+ 
+ FC_LOG_LEVEL_INIT("Selection", false, true, true)
+@@ -1934,8 +1935,32 @@ struct SelInfo
+     {}
+ };
+ 
++namespace
++{
++bool settingVisible = false;
++}
++
+ void SelectionSingleton::setVisible(VisibleState vis)
+ {
++    if (vis != VisHide && !settingVisible) {
++        // the shapes hidden since they came are meshed on all the cores first
++        std::vector<ViewProviderDocumentObject*> vps;
++        std::set<ViewProviderDocumentObject*> seen;
++        for (auto& sel : _SelList) {
++            if (!sel.pResolvedObject) {
++                continue;
++            }
++            auto vp = freecad_cast<ViewProviderDocumentObject*>(
++                Application::Instance->getViewProvider(sel.pResolvedObject)
++            );
++            if (vp && seen.insert(vp).second) {
++                vps.push_back(vp);
++            }
++        }
++        Base::FlagToggler<> setting(settingVisible);
++        showWorkedAhead(vps, [this, vis]() { setVisible(vis); });
++        return;
++    }
+     std::set<std::pair<App::DocumentObject*, App::DocumentObject*>> filter;
+     int visible;
+     switch (vis) {
+diff --git a/src/Gui/WorkAhead.cpp b/src/Gui/WorkAhead.cpp
+index b5a3a81ba..127f59b80 100644
+--- a/src/Gui/WorkAhead.cpp
++++ b/src/Gui/WorkAhead.cpp
+@@ -14,6 +14,9 @@
+ #include <QEventLoop>
+ 
+ #include <App/Application.h>
++#include <App/DocumentObserver.h>
++
++#include "Application.h"
+ 
+ #include "ViewProviderDocumentObject.h"
+ #include "WorkAhead.h"
+@@ -23,6 +26,64 @@ using namespace Gui;
+ namespace
+ {
+ std::atomic<int> waitingAhead {0};
++int forShow {0};
++}
++
++bool Gui::workAheadForShow()
++{
++    return forShow > 0;
++}
++
++void Gui::showWorkedAhead(
++    const std::vector<ViewProviderDocumentObject*>& viewProviders,
++    const std::function<void()>& show
++)
++{
++    std::vector<ViewProviderDocumentObject*> taken;
++    std::vector<std::pair<ViewProviderDocumentObject*, App::DocumentObjectT>> owners;
++    // one part meshes on all the cores by itself; nested in another wait, the shapes may be
++    // being meshed already
++    if (viewProviders.size() > 1 && !workAheadWaiting() && forShow == 0 && workAheadEnabled()) {
++        for (auto vp : viewProviders) {
++            if (vp && vp->getObject()) {
++                owners.emplace_back(vp, App::DocumentObjectT(vp->getObject()));
++            }
++        }
++        ++forShow;
++        try {
++            taken = runWorkAhead(viewProviders, [](ViewProviderDocumentObject*) {});
++        }
++        catch (...) {
++            taken.clear();
++        }
++        --forShow;
++    }
++    // the window answered while it waited: an object may have gone meanwhile
++    auto alive = [&owners](ViewProviderDocumentObject* vp) {
++        for (auto& [v, objT] : owners) {
++            if (v == vp) {
++                auto obj = objT.getObject();
++                return obj && Application::Instance->getViewProvider(obj) == vp;
++            }
++        }
++        return false;
++    };
++    try {
++        show();
++    }
++    catch (...) {
++        for (auto vp : taken) {
++            if (alive(vp)) {
++                vp->workAheadDone();
++            }
++        }
++        throw;
++    }
++    for (auto vp : taken) {
++        if (alive(vp)) {
++            vp->workAheadDone();
++        }
++    }
+ }
+ 
+ bool Gui::workAheadWaiting()
+diff --git a/src/Gui/WorkAhead.h b/src/Gui/WorkAhead.h
+index c33cbdfda..83e7ce626 100644
+--- a/src/Gui/WorkAhead.h
++++ b/src/Gui/WorkAhead.h
+@@ -32,4 +32,16 @@ GuiExport bool workAheadWaiting();
+ /// Whether the work is done ahead (User parameter:BaseApp/Preferences/View MeshAheadOnOpen)
+ GuiExport bool workAheadEnabled();
+ 
++/** Shows view providers: show() does the showing. Before, those of them hidden since their
++ * shape came (never drawn) are meshed on all the cores while the window keeps painting, so that
++ * show() draws them from these meshes (200 hidden plates were meshed one after the other, the
++ * window frozen a minute). workAheadForShow() is true while their work is asked for. */
++GuiExport void showWorkedAhead(
++    const std::vector<ViewProviderDocumentObject*>& viewProviders,
++    const std::function<void()>& show
++);
++
++/// Whether showWorkedAhead() asks for the work (of hidden view providers about to be shown)
++GuiExport bool workAheadForShow();
++
+ }  // namespace Gui
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 8aa2cb6fb..12966ba64 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -1275,9 +1275,12 @@ std::function<void()> ViewProviderPartExt::workAhead(std::vector<const void*>& f
+     }
+     // meshed ahead: what updateVisual meshes as the view provider finishes restoring, a shown
+     // shape with faces, of C++ (a Python object may make its shape in Python)
++    // or, about to be shown (Gui::showWorkedAhead), a hidden shape not drawn since it came
+     App::DocumentObject* obj = getObject();
+-    if (!hasFace || !obj || !obj->Visibility.getValue() || obj->getPropertyByName("Proxy")
+-        || getPropertyByName("Proxy")) {
++    bool wanted = obj
++        && (Gui::workAheadForShow() ? !obj->Visibility.getValue() && VisualTouched
++                                    : obj->Visibility.getValue());
++    if (!hasFace || !wanted || obj->getPropertyByName("Proxy") || getPropertyByName("Proxy")) {
+         return {};
+     }
+     double deviation = Deviation.getValue();
+-- 
+2.43.0
+

@@ -1,0 +1,83 @@
+From 6cee6628286ad31572756c85b7c0eb8c6e768a1c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 13 Dec 2026 20:25:00 +0900
+Subject: [PATCH 962/962] Unified: closing the preferences while the API key is
+ checked no longer crashes
+
+The check ran as a child of the preferences page: closed before the check
+ended, the page destroyed it running, and its end then read the deleted
+process (a crash, at times, a little later). The check is kept until it ends;
+closing the page only stops it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AIChatGui.py | 28 ++++++++++++++++++++++++----
+ 1 file changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/Unified/AIChatGui.py b/src/Mod/Unified/AIChatGui.py
+index a585e58ce..54f5ca245 100644
+--- a/src/Mod/Unified/AIChatGui.py
++++ b/src/Mod/Unified/AIChatGui.py
+@@ -130,16 +130,23 @@ def has_key():
+     return out.splitlines()[-1] == "yes"
+ 
+ 
++# 確かめている途中の QProcess（has_key_async）。終わるまでここで持つ
++_key_checks = set()
++
++
+ def has_key_async(callback, parent=None, timeout=60000):
+     """has_key を待たずに。終わったら callback(True/False/None) を画面のスレッドで呼ぶ（設定の画面を開くときに使う）"""
+     py = find_python()
+     if py is None:
+         callback(None)
+         return None
+-    p = QtCore.QProcess(parent)
++    # 画面の子にしない: 確かめ終わる前に画面（設定）を閉じると、動いている QProcess ごと壊れ、
++    # その終わりの知らせが壊れたものを読んで落ちた。終わるまでここで持ち、画面が閉じたら止めるだけ
++    p = QtCore.QProcess()
++    _key_checks.add(p)
+     p.setProcessChannelMode(QtCore.QProcess.MergedChannels)
+     p.setProcessEnvironment(ai_environment())
+-    state = {"called": False}
++    state = {"called": False, "released": False}
+ 
+     def finish(result):
+         if not state["called"]:
+@@ -149,18 +156,31 @@ def has_key_async(callback, parent=None, timeout=60000):
+             except RuntimeError:
+                 pass  # 画面はもう閉じた
+ 
++    def release():
++        if not state["released"]:
++            state["released"] = True
++            _key_checks.discard(p)
++            p.deleteLater()
++
+     def done(*_args):
+         out = bytes(p.readAll()).decode("utf-8", "replace").strip()
+         finish(None if p.exitCode() != 0 or not out else out.splitlines()[-1] == "yes")
+-        p.deleteLater()
++        release()
+ 
+     def failed(err):
+         if err == QtCore.QProcess.FailedToStart:
+             finish(None)
+-            p.deleteLater()
++            release()
++
++    def parent_gone(*_args):
++        state["called"] = True  # 知らせる先はもう無い
++        if p.state() != QtCore.QProcess.NotRunning:
++            p.kill()  # 終わりの知らせ（done）で片づく
+ 
+     p.finished.connect(done)
+     p.errorOccurred.connect(failed)
++    if parent is not None:
++        parent.destroyed.connect(parent_gone)
+     p.start(py, [os.path.join(HERE, "AIAgentBridge.py"), "--has-key", "--datadir", _datadir()])
+     p.closeWriteChannel()
+     QtCore.QTimer.singleShot(timeout, p, lambda: p.kill() if p.state() != QtCore.QProcess.NotRunning else None)
+-- 
+2.43.0
+
