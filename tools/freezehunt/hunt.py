@@ -340,8 +340,8 @@ def plan_workbench(wb):
             for how, sel in selections():
                 if how == "in sketch" and not n.startswith("Sketcher_"):
                     continue
-                sel()
-                QtWidgets.QApplication.processEvents()
+                sel()  # no events here: the selection and the check are synchronous (painting
+                # after each try made the plan take minutes)
                 try:
                     active = Gui.isCommandActive(n)
                 except Exception:  # noqa: BLE001
