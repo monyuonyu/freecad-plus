@@ -1,0 +1,84 @@
+From ccf30a3cc905a1e33ada38d7d5659959e9fdeb30 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 00:25:01 +0900
+Subject: [PATCH 974/975] Mesh: the meshes of a document are written on all the
+ cores as it saves
+
+PropertyMeshKernel is a Base::SaveInThread like the shapes: its file is
+made on another thread from the mesh held as the save begins, while the
+document writes its other files (the meshes were written one after the
+other, holding the window for seconds with large meshes).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Mesh/App/MeshProperties.cpp | 16 ++++++++++++++++
+ src/Mod/Mesh/App/MeshProperties.h   |  5 ++++-
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Mesh/App/MeshProperties.cpp b/src/Mod/Mesh/App/MeshProperties.cpp
+index 298e5847c..b27e0ac3b 100644
+--- a/src/Mod/Mesh/App/MeshProperties.cpp
++++ b/src/Mod/Mesh/App/MeshProperties.cpp
+@@ -23,6 +23,7 @@
+  ***************************************************************************/
+ 
+ 
++#include <App/Application.h>
+ #include <Base/Converter.h>
+ #include <Base/Exception.h>
+ #include <Base/Reader.h>
+@@ -931,6 +932,21 @@ void PropertyMeshKernel::SaveDocFile(Base::Writer& writer) const
+     _meshObject->save(writer.Stream());
+ }
+ 
++std::function<void(Base::Writer&)> PropertyMeshKernel::docFileJob(const Base::Writer&) const
++{
++    // the meshes were written one after the other (a document of large meshes held the window for
++    // seconds as it saved). The mesh is held here: nothing changes it while the document saves
++    if (!App::GetApplication()
++             .GetParameterGroupByPath("User parameter:BaseApp/Preferences/Document")
++             ->GetBool("SaveInThreads", true)) {
++        return {};
++    }
++    Base::Reference<MeshObject> mesh = _meshObject;
++    return [mesh](Base::Writer& out) {
++        mesh->save(out.Stream());
++    };
++}
++
+ void PropertyMeshKernel::RestoreDocFile(Base::Reader& reader)
+ {
+     aboutToSetValue();
+diff --git a/src/Mod/Mesh/App/MeshProperties.h b/src/Mod/Mesh/App/MeshProperties.h
+index 49ff6a699..bf06aced3 100644
+--- a/src/Mod/Mesh/App/MeshProperties.h
++++ b/src/Mod/Mesh/App/MeshProperties.h
+@@ -32,6 +32,7 @@
+ 
+ #include <Base/Handle.h>
+ #include <Base/Matrix.h>
++#include <Base/SaveInThread.h>
+ 
+ #include <Mod/Mesh/App/Core/MeshIO.h>
+ #include <Mod/Mesh/App/Core/MeshKernel.h>
+@@ -231,7 +232,7 @@ private:
+ /** The mesh kernel property class.
+  * @author Werner Mayer
+  */
+-class MeshExport PropertyMeshKernel: public App::PropertyComplexGeoData
++class MeshExport PropertyMeshKernel: public App::PropertyComplexGeoData, public Base::SaveInThread
+ {
+     TYPESYSTEM_HEADER_WITH_OVERRIDE();
+ 
+@@ -315,6 +316,8 @@ public:
+     void Restore(Base::XMLReader& reader) override;
+ 
+     void SaveDocFile(Base::Writer& writer) const override;
++    /// The mesh written on another thread while the document saves its other files
++    std::function<void(Base::Writer&)> docFileJob(const Base::Writer& writer) const override;
+     void RestoreDocFile(Base::Reader& reader) override;
+ 
+     App::Property* Copy() const override;
+-- 
+2.43.0
+

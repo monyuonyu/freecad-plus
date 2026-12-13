@@ -1,0 +1,641 @@
+From bb883ccba7e4caa69481b58441ddfd2e56a2bbfe Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 00:20:14 +0900
+Subject: [PATCH 971/975] Mesh: writing a mesh file makes the triangles and
+ writes aside, the window answering
+
+Mesh.export() held the window while it cut every shape into triangles,
+collected them and wrote the file: 159 PartDesign features took 42 s on a
+laptop, frozen all along.
+
+What to write is gathered from the document on the main thread (Exporter::
+gather); the triangles are made all together, added and, for the formats
+that make one mesh (STL, OBJ, ...), written on another thread through the
+new App::WorkAside, which the GUI runs with Gui::BackgroundWork (a card
+with the progress and a button to stop; without the GUI it runs straight
+away). Stopped, the file is removed. 3MF still writes on the main thread:
+its thumbnail is drawn with Coin.
+
+ComplexGeoData::meshTogether() cuts many shapes in one go (TopoShape: one
+compound, all the cores), as Part._meshTogether did through Python.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/App/CMakeLists.txt         |   2 +
+ src/App/ComplexGeoData.cpp     |   4 +
+ src/App/ComplexGeoData.h       |  12 +++
+ src/App/WorkAside.cpp          |  43 ++++++++++
+ src/App/WorkAside.h            |  50 ++++++++++++
+ src/Gui/Application.cpp        |  27 +++++++
+ src/Mod/Mesh/App/AppMeshPy.cpp |  29 ++++++-
+ src/Mod/Mesh/App/Exporter.cpp  | 143 +++++++++++++++++++++------------
+ src/Mod/Mesh/App/Exporter.h    |  46 ++++++++++-
+ src/Mod/Part/App/TopoShape.cpp |  14 ++++
+ src/Mod/Part/App/TopoShape.h   |   3 +
+ 11 files changed, 314 insertions(+), 59 deletions(-)
+ create mode 100644 src/App/WorkAside.cpp
+ create mode 100644 src/App/WorkAside.h
+
+diff --git a/src/App/CMakeLists.txt b/src/App/CMakeLists.txt
+index 6b65536eb..00be14f7c 100644
+--- a/src/App/CMakeLists.txt
++++ b/src/App/CMakeLists.txt
+@@ -307,6 +307,7 @@ SET(FreeCADApp_CPP_SRCS
+     ${Properties_CPP_SRCS}
+     Application.cpp
+     MainThreadSignal.cpp
++    WorkAside.cpp
+     ApplicationDirectories.cpp
+     ApplicationDirectoriesPyImp.cpp
+     ApplicationPy.cpp
+@@ -368,6 +369,7 @@ SET(FreeCADApp_HPP_SRCS
+     DocumentFile.h
+     StringHasher.h
+     MainThreadSignal.h
++    WorkAside.h
+ )
+ 
+ # auto-generate resource file with all available translations
+diff --git a/src/App/ComplexGeoData.cpp b/src/App/ComplexGeoData.cpp
+index f420bfffa..319041277 100644
+--- a/src/App/ComplexGeoData.cpp
++++ b/src/App/ComplexGeoData.cpp
+@@ -188,6 +188,10 @@ void ComplexGeoData::getFaces(std::vector<Base::Vector3d>& Points,
+     (void)flags;
+ }
+ 
++void ComplexGeoData::meshTogether(const std::vector<const ComplexGeoData*>& /*all*/,
++                                  double /*Accuracy*/) const
++{}
++
+ bool ComplexGeoData::getCenterOfGravity(Base::Vector3d& unused) const
+ {
+     (void)unused;
+diff --git a/src/App/ComplexGeoData.h b/src/App/ComplexGeoData.h
+index 87b550d53..845a3b879 100644
+--- a/src/App/ComplexGeoData.h
++++ b/src/App/ComplexGeoData.h
+@@ -349,6 +349,18 @@ public:
+                           double Accuracy,
+                           uint16_t flags = 0) const;
+ 
++    /**
++     * @brief Cut the faces of many objects in one go, as getFaces() would one after another.
++     *
++     * A small object leaves most cores idle; cut together, getFaces() then finds the faces
++     * ready. Those of another kind than this one are left alone. Touches no Python and no
++     * document, so it may run off the main thread.
++     *
++     * @param[in] all The objects to cut (this one among them or not).
++     * @param[in] Accuracy The accuracy getFaces() will be called with.
++     */
++    virtual void meshTogether(const std::vector<const ComplexGeoData*>& all, double Accuracy) const;
++
+     /**
+      * @brief Get the center of gravity.
+      *
+diff --git a/src/App/WorkAside.cpp b/src/App/WorkAside.cpp
+new file mode 100644
+index 000000000..184a37cd1
+--- /dev/null
++++ b/src/App/WorkAside.cpp
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++/****************************************************************************
++ *                                                                          *
++ *   This file is part of the FreeCAD CAx development system.               *
++ *                                                                          *
++ ****************************************************************************/
++
++#include "WorkAside.h"
++
++using namespace App;
++
++namespace
++{
++WorkAside::Runner& runnerSet()
++{
++    static WorkAside::Runner runner;
++    return runner;
++}
++}  // namespace
++
++void WorkAside::Control::setProgress(double)
++{}
++
++bool WorkAside::Control::stopRequested() const
++{
++    return false;
++}
++
++void WorkAside::run(const char* what, const std::string& subject, const Work& work)
++{
++    const Runner& runner = runnerSet();
++    if (runner) {
++        runner(what, subject, work);
++        return;
++    }
++    Control control;
++    work(control);
++}
++
++void WorkAside::setRunner(Runner runner)
++{
++    runnerSet() = std::move(runner);
++}
+diff --git a/src/App/WorkAside.h b/src/App/WorkAside.h
+new file mode 100644
+index 000000000..7ef1ba013
+--- /dev/null
++++ b/src/App/WorkAside.h
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++/****************************************************************************
++ *                                                                          *
++ *   This file is part of the FreeCAD CAx development system.               *
++ *                                                                          *
++ ****************************************************************************/
++
++#pragma once
++
++#include <functional>
++#include <string>
++
++#include <FCGlobal.h>
++
++namespace App
++{
++
++/// Long work of the App modules (writing a mesh file, cutting shapes into triangles) that need
++/// not hold the window: with the GUI it runs on another thread while the window goes on
++/// answering (Gui::BackgroundWork), without it straight away.
++///
++/// The work must not touch Python, the documents or the GUI: gather what it needs before and
++/// apply its result after.
++class AppExport WorkAside
++{
++public:
++    /// What the work sees: how far it is, and whether it was asked to stop
++    class AppExport Control
++    {
++    public:
++        virtual ~Control() = default;
++        /// 0..1, or below 0 when it is not known
++        virtual void setProgress(double value);
++        /// The user asked to stop: the work ends as soon as it can
++        virtual bool stopRequested() const;
++    };
++
++    using Work = std::function<void(Control&)>;
++    /// what: the title in English with %1 for the subject, translated in the context
++    /// "Gui::BackgroundWork" (e.g. "Writing %1"); subject: what it is done to (a file name)
++    using Runner =
++        std::function<void(const char* what, const std::string& subject, const Work& work)>;
++
++    /// Runs the work and returns when it is done, rethrowing what it threw
++    static void run(const char* what, const std::string& subject, const Work& work);
++    /// Set by the GUI. Without one the work runs straight away.
++    static void setRunner(Runner runner);
++};
++
++}  // namespace App
+diff --git a/src/Gui/Application.cpp b/src/Gui/Application.cpp
+index 6c75b4898..5c224fed0 100644
+--- a/src/Gui/Application.cpp
++++ b/src/Gui/Application.cpp
+@@ -57,6 +57,7 @@
+ #include <App/DocumentFile.h>
+ #include <App/DocumentObjectPy.h>
+ #include <App/MainThreadSignal.h>
++#include <App/WorkAside.h>
+ #include <Base/Console.h>
+ #include <Base/Interpreter.h>
+ #include <Base/Exception.h>
+@@ -71,6 +72,7 @@
+ #include <Quarter/Quarter.h>
+ 
+ #include "Application.h"
++#include "BackgroundWork.h"
+ #include "ApplicationPy.h"
+ #include "AxisOriginPy.h"
+ #include "BitmapFactory.h"
+@@ -521,6 +523,31 @@ Application::Application(bool GUIenabled)
+     // App::GetApplication().Attach(this);
+     if (GUIenabled) {
+         App::MainThreadSignalConfig::setHooks(&qtIsMainThread, &qtInvokeOnMain);
++        // long work of the App modules runs aside while the window answers
++        App::WorkAside::setRunner([](const char* what,
++                                       const std::string& subject,
++                                       const App::WorkAside::Work& work) {
++            QString title = QCoreApplication::translate("Gui::BackgroundWork", what)
++                                .arg(QString::fromStdString(subject));
++            BackgroundWork::run(title, [&](BackgroundWork::Control& control) {
++                struct Bridge: App::WorkAside::Control
++                {
++                    explicit Bridge(BackgroundWork::Control& c)
++                        : c(c)
++                    {}
++                    void setProgress(double value) override
++                    {
++                        c.setProgress(value);
++                    }
++                    bool stopRequested() const override
++                    {
++                        return c.stopRequested();
++                    }
++                    BackgroundWork::Control& c;
++                } bridge(control);
++                work(bridge);
++            });
++        });
+ 
+         // NOLINTBEGIN
+         App::GetApplication().signalNewDocument.connect(
+diff --git a/src/Mod/Mesh/App/AppMeshPy.cpp b/src/Mod/Mesh/App/AppMeshPy.cpp
+index 3364c539e..797319bed 100644
+--- a/src/Mod/Mesh/App/AppMeshPy.cpp
++++ b/src/Mod/Mesh/App/AppMeshPy.cpp
+@@ -30,6 +30,9 @@
+ #include <App/Application.h>
+ #include <App/Document.h>
+ #include <App/DocumentObjectPy.h>
++#include <App/WorkAside.h>
++#include <Base/Exception.h>
++#include <Base/FileInfo.h>
+ #include <Base/GeometryPyCXX.h>
+ #include <Base/Interpreter.h>
+ #include <Base/PlacementPy.h>
+@@ -294,12 +297,32 @@ private:
+             throw Py::ValueError(exStr.c_str());
+         }
+ 
+-        exporter->meshAhead(objectList, fTolerance);
++        // what to write is read from the document here; the triangles are made and the file is
++        // written aside, the window answering meanwhile (a few hundred parts held it for tens of
++        // seconds on a laptop)
++        std::vector<Exporter::Piece> pieces;
+         for (auto it : objectList) {
+-            exporter->addObject(it, fTolerance);
+-        }
++            exporter->gather(it, pieces);
++        }
++        bool stopped = false;
++        App::WorkAside::run(
++            "Writing %1",
++            Base::FileInfo(outputFileName).fileName(),
++            [&](App::WorkAside::Control& control) {
++                exporter->addPieces(pieces, fTolerance, &control);
++                stopped = control.stopRequested();
++                if (!stopped && exporter->finishesAside()) {
++                    exporter->finish();
++                }
++            }
++        );
+ 
+         exporter.reset();  // deletes Exporter, mesh file is written by destructor
++        pieces.clear();
++        if (stopped) {
++            Base::FileInfo(outputFileName).deleteFile();
++            throw Base::AbortException("Stopped by the user");
++        }
+ 
+         return Py::None();
+     }
+diff --git a/src/Mod/Mesh/App/Exporter.cpp b/src/Mod/Mesh/App/Exporter.cpp
+index 951587ea5..652fab6df 100644
+--- a/src/Mod/Mesh/App/Exporter.cpp
++++ b/src/Mod/Mesh/App/Exporter.cpp
+@@ -92,19 +92,26 @@ static std::vector<std::string> expandSubObjectNames(
+ 
+ Exporter::Exporter() = default;
+ 
+-// static
+ int Exporter::addObject(App::DocumentObject* obj, float tol)
+ {
+-    int count = 0;
++    std::vector<Piece> pieces;
++    gather(obj, pieces);
++    return addPieces(pieces, tol);
++}
++
++void Exporter::gather(App::DocumentObject* obj, std::vector<Piece>& pieces)
++{
+     for (std::string& sub : expandSubObjectNames(obj, subObjectNameCache, 0)) {
+         Base::Matrix4D matrix;
+         auto sobj = obj->getSubObject(sub.c_str(), nullptr, &matrix);
+         auto linked = sobj->getLinkedObject(true, &matrix, false);
+-        auto it = meshCache.find(linked);
+-        if (it == meshCache.end()) {
++        auto it = gathered.find(linked);
++        if (it == gathered.end()) {
++            Piece piece;
+             if (linked->isDerivedFrom<Mesh::Feature>()) {
+-                it = meshCache.emplace(linked, static_cast<Mesh::Feature*>(linked)->Mesh.getValue()).first;
+-                it->second.setTransform(matrix);
++                piece.mesh = std::make_shared<MeshObject>(
++                    static_cast<Mesh::Feature*>(linked)->Mesh.getValue()
++                );
+             }
+             else {
+                 Base::PyGILStateLocker lock;
+@@ -113,64 +120,78 @@ int Exporter::addObject(App::DocumentObject* obj, float tol)
+                 if (!pyobj) {
+                     continue;
+                 }
+-                if (PyObject_TypeCheck(pyobj, &Data::ComplexGeoDataPy::Type)) {
+-                    std::vector<Base::Vector3d> aPoints;
+-                    std::vector<Data::ComplexGeoData::Facet> aTopo;
+-                    auto geoData = static_cast<Data::ComplexGeoDataPy*>(pyobj)->getComplexGeoDataPtr();
+-                    geoData->getFaces(aPoints, aTopo, tol);
+-                    it = meshCache.emplace(linked, MeshObject()).first;
+-                    it->second.setFacets(aTopo, aPoints);
+-                    it->second.setTransform(matrix);
++                if (!PyObject_TypeCheck(pyobj, &Data::ComplexGeoDataPy::Type)) {
++                    Py_DECREF(pyobj);
++                    continue;
+                 }
+-                Py_DECREF(pyobj);
+-            }
+-        }
+-        else if (it->second.getTransform() != matrix) {
+-            it->second.setTransform(matrix);
+-        }
+-
+-        // Add a new mesh
+-        if (it != meshCache.end()) {
+-            if (addMesh(sobj->Label.getValue(), it->second)) {
+-                ++count;
++                // the geometry is the Python object's: kept alive while the piece is
++                auto geoData = static_cast<Data::ComplexGeoDataPy*>(pyobj)->getComplexGeoDataPtr();
++                piece.data = std::shared_ptr<const Data::ComplexGeoData>(
++                    geoData,
++                    [pyobj](const Data::ComplexGeoData*) {
++                        Base::PyGILStateLocker lock;
++                        Py_DECREF(pyobj);
++                    }
++                );
+             }
++            it = gathered.emplace(linked, std::move(piece)).first;
+         }
++        Piece piece = it->second;
++        piece.name = sobj->Label.getValue();
++        piece.matrix = matrix;
++        pieces.push_back(std::move(piece));
+     }
+-    return count;
+ }
+ 
+-void Exporter::meshAhead(const std::vector<App::DocumentObject*>& objs, float tol)
++int Exporter::addPieces(const std::vector<Piece>& pieces, float tol, App::WorkAside::Control* control)
+ {
+-    // addObject() cuts one shape after another, and a small shape leaves most cores idle.
+-    // Part cuts them all in one go here; getFaces() then finds the triangles ready.
+-    Base::PyGILStateLocker lock;
+-    try {
+-        Py::List shapes;
+-        std::set<const App::DocumentObject*> seen;
+-        for (auto obj : objs) {
+-            for (std::string& sub : expandSubObjectNames(obj, subObjectNameCache, 0)) {
+-                auto sobj = obj->getSubObject(sub.c_str());
+-                auto linked = sobj ? sobj->getLinkedObject(true) : nullptr;
+-                if (!linked || linked->isDerivedFrom<Mesh::Feature>() || !seen.insert(linked).second) {
+-                    continue;
+-                }
+-                PyObject* pyobj = nullptr;
+-                linked->getSubObject("", &pyobj, nullptr, false);
+-                if (pyobj) {
+-                    shapes.append(Py::asObject(pyobj));
+-                }
++    // cutting one shape after another leaves most cores idle with small shapes: all at once,
++    // getFaces() then finds the triangles ready
++    std::vector<const Data::ComplexGeoData*> shapes;
++    std::set<const Data::ComplexGeoData*> once;
++    for (const auto& piece : pieces) {
++        if (piece.data && once.insert(piece.data.get()).second) {
++            shapes.push_back(piece.data.get());
++        }
++    }
++    if (shapes.size() > 1) {
++        shapes.front()->meshTogether(shapes, tol);
++    }
++
++    int count = 0;
++    std::map<const void*, MeshObject> meshes;
++    for (std::size_t i = 0; i < pieces.size(); ++i) {
++        if (control) {
++            if (control->stopRequested()) {
++                break;
++            }
++            control->setProgress(double(i) / double(pieces.size()));
++        }
++        const Piece& piece = pieces[i];
++        const void* key = piece.data ? static_cast<const void*>(piece.data.get())
++                                     : static_cast<const void*>(piece.mesh.get());
++        auto it = meshes.find(key);
++        if (it == meshes.end()) {
++            if (piece.mesh) {
++                it = meshes.emplace(key, *piece.mesh).first;
++            }
++            else if (piece.data) {
++                std::vector<Base::Vector3d> aPoints;
++                std::vector<Data::ComplexGeoData::Facet> aTopo;
++                piece.data->getFaces(aPoints, aTopo, tol);
++                it = meshes.emplace(key, MeshObject()).first;
++                it->second.setFacets(aTopo, aPoints);
++            }
++            else {
++                continue;
+             }
+         }
+-        if (shapes.size() < 2) {
+-            return;
++        it->second.setTransform(piece.matrix);
++        if (addMesh(piece.name.c_str(), it->second)) {
++            ++count;
+         }
+-        Py::Module part(PyImport_ImportModule("Part"), true);
+-        part.callMemberFunction("_meshTogether", Py::TupleN(shapes, Py::Float(tol)));
+-    }
+-    catch (Py::Exception&) {
+-        // addObject() cuts each shape itself
+-        PyErr_Clear();
+     }
++    return count;
+ }
+ 
+ void Exporter::throwIfNoPermission(const std::string& filename)
+@@ -191,6 +212,14 @@ MergeExporter::MergeExporter(std::string fileName, MeshIO::Format)
+ 
+ MergeExporter::~MergeExporter()
+ {
++    if (!written) {
++        write();
++    }
++}
++
++void MergeExporter::finish()
++{
++    written = true;
+     write();
+ }
+ 
+@@ -409,6 +438,14 @@ ExporterAMF::ExporterAMF(std::string fileName, const std::map<std::string, std::
+ 
+ ExporterAMF::~ExporterAMF()
+ {
++    if (!written) {
++        write();
++    }
++}
++
++void ExporterAMF::finish()
++{
++    written = true;
+     write();
+ }
+ 
+diff --git a/src/Mod/Mesh/App/Exporter.h b/src/Mod/Mesh/App/Exporter.h
+index a8682ab0d..8ba76ec20 100644
+--- a/src/Mod/Mesh/App/Exporter.h
++++ b/src/Mod/Mesh/App/Exporter.h
+@@ -25,9 +25,12 @@
+ #pragma once
+ 
+ #include <map>
++#include <memory>
+ #include <ostream>
+ #include <vector>
+ 
++#include <App/WorkAside.h>
++
+ #include "MeshFeature.h"
+ #include "Core/MeshIO.h"
+ #include "Core/IO/Writer3MF.h"
+@@ -50,6 +53,17 @@ public:
+     Exporter();
+     virtual ~Exporter() = default;
+ 
++    /// A shape or a mesh to write, gathered from the document by gather()
++    struct Piece
++    {
++        std::string name;
++        Base::Matrix4D matrix;
++        /// a shape (or other geometry with faces), or
++        std::shared_ptr<const Data::ComplexGeoData> data;
++        /// a mesh
++        std::shared_ptr<const MeshObject> mesh;
++    };
++
+     /// Add object and all subobjects and links etc. Returns the number of stuff added.
+     /*!
+      * @param obj The object to export. If this is a group like object, its
+@@ -59,8 +73,21 @@ public:
+                See the parameter `accuracy` of ComplexGeoData::getFaces
+      */
+     int addObject(App::DocumentObject* obj, float tol);
+-    /// Cuts the shapes of all objects into triangles in one go before they are added one by one
+-    void meshAhead(const std::vector<App::DocumentObject*>& objs, float tol);
++
++    /// What to write of the object, its sub-objects and links (main thread: reads the document)
++    void gather(App::DocumentObject* obj, std::vector<Piece>& pieces);
++    /// Cuts the shapes of the pieces into triangles all together, then adds them one by one. Reads
++    /// no document and no Python: it may run off the main thread (App::WorkAside). Stops early
++    /// when the control asks. Returns the number of pieces added.
++    int addPieces(const std::vector<Piece>& pieces, float tol, App::WorkAside::Control* control = nullptr);
++    /// Whether finish() may run off the main thread
++    virtual bool finishesAside() const
++    {
++        return false;
++    }
++    /// Writes the file now instead of in the destructor (nothing to do by default)
++    virtual void finish()
++    {}
+ 
+     virtual bool addMesh(const char* name, const MeshObject& mesh) = 0;
+ 
+@@ -73,7 +100,8 @@ protected:
+     void throwIfNoPermission(const std::string&);
+ 
+     std::map<const App::DocumentObject*, std::vector<std::string>> subObjectNameCache;
+-    std::map<const App::DocumentObject*, MeshObject> meshCache;
++    /// one shape or mesh per object, however often it is placed
++    std::map<const App::DocumentObject*, Piece> gathered;
+ };
+ 
+ /// Creates a single mesh, in a file, from one or more objects
+@@ -89,10 +117,16 @@ public:
+     MergeExporter& operator=(MergeExporter&&) = delete;
+ 
+     bool addMesh(const char* name, const MeshObject& mesh) override;
++    bool finishesAside() const override
++    {
++        return true;
++    }
++    void finish() override;
+ 
+ private:
+     /// Write the meshes of the added objects to the output file
+     void write();
++    bool written = false;
+ 
+ protected:
+     // NOLINTBEGIN
+@@ -258,10 +292,16 @@ public:
+     ExporterAMF& operator=(ExporterAMF&&) = delete;
+ 
+     bool addMesh(const char* name, const MeshObject& mesh) override;
++    bool finishesAside() const override
++    {
++        return true;
++    }
++    void finish() override;
+ 
+ private:
+     /// Write the meshes of the added objects to the output file
+     void write();
++    bool written = false;
+ 
+ private:
+     std::ostream* outputStreamPtr {nullptr};
+diff --git a/src/Mod/Part/App/TopoShape.cpp b/src/Mod/Part/App/TopoShape.cpp
+index 4e2d40e59..4b6fcba4c 100644
+--- a/src/Mod/Part/App/TopoShape.cpp
++++ b/src/Mod/Part/App/TopoShape.cpp
+@@ -3753,6 +3753,20 @@ void TopoShape::meshFaces(double accuracy) const
+     }
+ }
+ 
++void TopoShape::meshTogether(const std::vector<const Data::ComplexGeoData*>& all, double accuracy) const
++{
++    TopoDS_Compound comp;
++    BRep_Builder builder;
++    builder.MakeCompound(comp);
++    for (auto data : all) {
++        auto shape = dynamic_cast<const TopoShape*>(data);
++        if (shape && !shape->getShape().IsNull()) {
++            builder.Add(comp, shape->getShape());
++        }
++    }
++    TopoShape(comp).meshFaces(accuracy);
++}
++
+ void TopoShape::
+     getFaces(std::vector<Base::Vector3d>& aPoints, std::vector<Facet>& aTopo, double accuracy, uint16_t /*flags*/) const
+ {
+diff --git a/src/Mod/Part/App/TopoShape.h b/src/Mod/Part/App/TopoShape.h
+index f0710a37e..6574ce591 100644
+--- a/src/Mod/Part/App/TopoShape.h
++++ b/src/Mod/Part/App/TopoShape.h
+@@ -379,6 +379,9 @@ public:
+     ) const override;
+     /// Cuts the faces into triangles as getFaces() does, without collecting them
+     void meshFaces(double Accuracy) const;
++    /// Cuts the faces of all the shapes in one go (one compound, all the cores)
++    void meshTogether(const std::vector<const Data::ComplexGeoData*>& all,
++                      double Accuracy) const override;
+     void setFaces(
+         const std::vector<Base::Vector3d>& Points,
+         const std::vector<Facet>& faces,
+-- 
+2.43.0
+

@@ -1,0 +1,190 @@
+From 204f8f62dc46b64327803b9f8c7cde743e11df24 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 00:24:09 +0900
+Subject: [PATCH 973/975] Unified: the automatic design check checks a large
+ shape on another thread
+
+isValid() of one plate with 1500 faces took 10 s on a laptop, and the
+automatic check, which lets the window go every 20 ms, could not cut it:
+the window was held after each opening or recompute.
+
+TopoShape.isValid() now lets Python go while it checks (holding the shape
+itself). The check runs it on another thread for shapes of more than 200
+faces, on a copy of its own (the window may cut the shape into triangles
+meanwhile), and yields until it is known.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/TopoShapePyImp.cpp | 20 ++++++++++-
+ src/Mod/Unified/DesignCheck.py      | 46 ++++++++++++++++++++++++-
+ src/Mod/Unified/TestDesignCheck.py  | 53 +++++++++++++++++++++++++++++
+ 3 files changed, 117 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Part/App/TopoShapePyImp.cpp b/src/Mod/Part/App/TopoShapePyImp.cpp
+index 370ee52bd..1dece2567 100644
+--- a/src/Mod/Part/App/TopoShapePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapePyImp.cpp
+@@ -22,6 +22,7 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <exception>
+ #include <limits>
+ #include <sstream>
+ #include <boost/regex.hpp>
+@@ -1722,7 +1723,24 @@ PyObject* TopoShapePy::isValid(PyObject* args) const
+ 
+     PY_TRY
+     {
+-        return Py_BuildValue("O", (getTopoShapePtr()->isValid() ? Py_True : Py_False));
++        // checking a large shape takes seconds (10 s for 1500 faces on a laptop): Python is let
++        // go meanwhile, so that a check run on another thread does not hold the window. The shape
++        // is held here: the Python object may be given another one meanwhile
++        TopoShape shape(*getTopoShapePtr());
++        bool valid = false;
++        std::exception_ptr error;
++        Py_BEGIN_ALLOW_THREADS
++        try {
++            valid = shape.isValid();
++        }
++        catch (...) {
++            error = std::current_exception();
++        }
++        Py_END_ALLOW_THREADS
++        if (error) {
++            std::rethrow_exception(error);
++        }
++        return Py_BuildValue("O", (valid ? Py_True : Py_False));
+     }
+     PY_CATCH_OCC
+ }
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index fd41a43ff..f820cce2a 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -636,6 +636,46 @@ def _valid(s, fp=None):
+     return _VALID_CACHE[key]
+ 
+ 
++# Above this many faces isValid() runs on another thread while the automatic check lets the window
++# go (1500 faces took 10 s on a laptop, the window held all along)
++_VALID_ASIDE_FACES = 200
++
++
++# {fingerprint: (thread, result)} of the checks running aside: a check started again (after each
++# recompute) waits for the same one instead of starting a second
++_VALID_RUNNING = {}
++
++
++def _valid_aside(s, key):
++    """_valid() of a large shape on another thread: yields until it is known (isValid lets Python
++    go while it checks)"""
++    import threading
++
++    running = _VALID_RUNNING.get(key)
++    if running is None:
++        # its own copy: the window may cut the shape into triangles meanwhile, writing into it
++        copy = s.copy()
++        out = {}
++
++        def work():
++            try:
++                out["valid"] = copy.isValid()
++            except Exception:
++                out["valid"] = False
++
++        t = threading.Thread(target=work, name="DesignCheck isValid", daemon=True)
++        running = _VALID_RUNNING[key] = (t, out)
++        t.start()
++    t, out = running
++    while t.is_alive():
++        t.join(0.005)
++        yield
++    _VALID_RUNNING.pop(key, None)
++    if len(_VALID_CACHE) > 5000:
++        _VALID_CACHE.clear()
++    _VALID_CACHE[key] = out.get("valid", False)
++
++
+ def check_shapes(doc, issues, opt, shapes):
+     for _ in iter_check_shapes(doc, issues, opt, shapes):
+         pass
+@@ -652,7 +692,11 @@ def iter_check_shapes(doc, issues, opt, shapes):
+             yield
+             last = time.perf_counter()
+         o = doc.getObject(n)
+-        if not _valid(s):
++        key = _fingerprint(s)
++        if key not in _VALID_CACHE and len(s.Faces) > _VALID_ASIDE_FACES:
++            yield from _valid_aside(s, key)
++            last = time.perf_counter()
++        if not _valid(s, key):
+             issues.append(Issue(ERROR, "invalid_shape",
+                                 translate("DesignCheck", "{0}: the shape is broken (isValid is false)").format(o.Label), [n]))
+         sol = s.Solids
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index be7cb15d7..045bfd31b 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -2062,5 +2062,58 @@ class DesignCheckTrialFalseAlarmsTest(unittest.TestCase):
+         self.assertEqual(len([i for i in found if i.rule == "interference"]), 1)
+ 
+ 
++class DesignCheckLargeShapeTest(unittest.TestCase):
++    """isValid() of a shape with many faces runs on another thread: the automatic check goes on
++    yielding (the window answering) instead of holding it for seconds"""
++
++    def setUp(self):
++        self.doc = App.newDocument("DesignCheckLarge")
++        plate = Part.makeBox(400, 400, 5)
++        holes = [Part.makeCylinder(2, 10, App.Vector(10 + 15 * (i % 25), 10 + 15 * (i // 25), -2)) for i in range(400)]
++        self.shape = plate.cut(Part.makeCompound(holes))
++        _feat(self.doc, "Plate", self.shape)
++        DesignCheck._VALID_CACHE.clear()
++        DesignCheck._VALID_RUNNING.clear()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        DesignCheck._VALID_CACHE.clear()
++
++    def testCheckedAside(self):
++        self.assertGreater(len(self.shape.Faces), DesignCheck._VALID_ASIDE_FACES)
++        issues = []
++        shapes = {"Plate": self.shape}
++        steps = sum(1 for _ in DesignCheck.iter_check_shapes(self.doc, issues, dict(DesignCheck.DEFAULTS), shapes))
++        self.assertGreater(steps, 0)
++        self.assertEqual([i.rule for i in issues if i.rule == "invalid_shape"], [])
++        self.assertIn(DesignCheck._fingerprint(self.shape), DesignCheck._VALID_CACHE)
++        self.assertEqual(DesignCheck._VALID_RUNNING, {})
++        # known now: no thread the second time
++        self.assertEqual(sum(1 for _ in DesignCheck.iter_check_shapes(self.doc, [], dict(DesignCheck.DEFAULTS), shapes)), 0)
++
++    def testStartedAgainWaitsForTheSame(self):
++        # the automatic check is started again after each recompute: one thread per shape
++        shapes = {"Plate": self.shape}
++        first = DesignCheck.iter_check_shapes(self.doc, [], dict(DesignCheck.DEFAULTS), shapes)
++        next(first)
++        running = dict(DesignCheck._VALID_RUNNING)
++        self.assertEqual(len(running), 1)
++        first.close()
++        issues = []
++        for _ in DesignCheck.iter_check_shapes(self.doc, issues, dict(DesignCheck.DEFAULTS), shapes):
++            self.assertLessEqual(len(DesignCheck._VALID_RUNNING), 1)
++        self.assertEqual([i.rule for i in issues if i.rule == "invalid_shape"], [])
++
++    def testBrokenFoundAside(self):
++        # a face whose wire is open: isValid() is false, found on the other thread too
++        broken = Part.makeCompound([self.shape, Part.Face(Part.Plane(), Part.makePolygon(
++            [App.Vector(0, 0, 50), App.Vector(10, 0, 50), App.Vector(10, 10, 50)]))])
++        self.assertFalse(broken.isValid())
++        issues = []
++        for _ in DesignCheck.iter_check_shapes(self.doc, issues, dict(DesignCheck.DEFAULTS), {"Plate": broken}):
++            pass
++        self.assertEqual(len([i for i in issues if i.rule == "invalid_shape"]), 1)
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+

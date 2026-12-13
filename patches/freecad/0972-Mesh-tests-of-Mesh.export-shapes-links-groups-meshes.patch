@@ -1,0 +1,141 @@
+From 0bffe6a120de58668f33bcf29f7ea5169e1d5916 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 00:24:09 +0900
+Subject: [PATCH 972/975] Mesh: tests of Mesh.export (shapes, links, groups,
+ meshes; STL, OBJ, AMF) and of the window answering meanwhile
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Mesh/App/MeshTestsApp.py | 67 ++++++++++++++++++++++++++++++++
+ src/Mod/Mesh/MeshTestsGui.py     | 43 ++++++++++++++++++++
+ 2 files changed, 110 insertions(+)
+
+diff --git a/src/Mod/Mesh/App/MeshTestsApp.py b/src/Mod/Mesh/App/MeshTestsApp.py
+index b8f18a140..76a409fe9 100644
+--- a/src/Mod/Mesh/App/MeshTestsApp.py
++++ b/src/Mod/Mesh/App/MeshTestsApp.py
+@@ -715,3 +715,70 @@ class MeshProperty(unittest.TestCase):
+         self.assertEqual(len(material2["emissiveColor"]), len1 + len2)
+         self.assertEqual(len(material2["shininess"]), len1 + len2)
+         self.assertEqual(len(material2["transparency"]), len1 + len2)
++
++class MeshExportCases(unittest.TestCase):
++    """Mesh.export() gathers the shapes, links and groups, makes their triangles and writes them"""
++
++    def setUp(self):
++        import Part
++
++        self.doc = FreeCAD.newDocument("MeshExport")
++        self.dir = tempfile.mkdtemp()
++        box = self.doc.addObject("Part::Feature", "Box")
++        cube = Part.makeBox(10, 10, 10)
++        box.Shape = cube.makeFillet(1.0, cube.Edges)
++        cyl = self.doc.addObject("Part::Feature", "Cylinder")
++        cyl.Shape = Part.makeCylinder(3, 8, FreeCAD.Vector(30, 0, 0))
++        link = self.doc.addObject("App::Link", "Link")
++        link.LinkedObject = box
++        link.Placement.Base = FreeCAD.Vector(0, 50, 0)
++        part = self.doc.addObject("App::Part", "Group")
++        inner = self.doc.addObject("Part::Feature", "Inner")
++        inner.Shape = Part.makeBox(2, 2, 2)
++        part.addObject(inner)
++        part.Placement.Base = FreeCAD.Vector(0, 0, 40)
++        mesh = self.doc.addObject("Mesh::Feature", "Mesh")
++        mesh.Mesh = Mesh.createSphere(4.0)
++        mesh.Placement.Base = FreeCAD.Vector(-30, 0, 0)
++        self.doc.recompute()
++        self.objs = [box, cyl, link, part, mesh]
++        self.facets = 2 * self.count(box.Shape) + self.count(cyl.Shape) + self.count(inner.Shape)
++        self.facets += mesh.Mesh.CountFacets
++
++    def tearDown(self):
++        import shutil
++
++        FreeCAD.closeDocument(self.doc.Name)
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    @staticmethod
++    def count(shape):
++        return len(shape.tessellate(0.1)[1])
++
++    def testStl(self):
++        name = os.path.join(self.dir, "all.stl")
++        Mesh.export(self.objs, name)
++        back = Mesh.Mesh(name)
++        self.assertEqual(back.CountFacets, self.facets)
++        box = back.BoundBox
++        self.assertAlmostEqual(box.XMin, -34.0, delta=0.5)  # the sphere where it is placed
++        self.assertAlmostEqual(box.YMax, 60.0, delta=0.01)  # the link
++        self.assertAlmostEqual(box.ZMax, 42.0, delta=0.01)  # inside the group
++
++    def testObjAndAmf(self):
++        for ext in ("obj", "amf"):
++            name = os.path.join(self.dir, "all." + ext)
++            Mesh.export(self.objs, name)
++            self.assertTrue(os.path.getsize(name) > 0, ext)
++        self.assertEqual(Mesh.Mesh(os.path.join(self.dir, "all.obj")).CountFacets, self.facets)
++
++    def testOneShape(self):
++        name = os.path.join(self.dir, "one.stl")
++        Mesh.export([self.objs[1]], name)
++        self.assertEqual(Mesh.Mesh(name).CountFacets, self.count(self.objs[1].Shape))
++
++    def testNothingToWrite(self):
++        name = os.path.join(self.dir, "none.stl")
++        with self.assertRaises(TypeError):
++            Mesh.export([1], name)
++        self.assertFalse(os.path.exists(name))
+diff --git a/src/Mod/Mesh/MeshTestsGui.py b/src/Mod/Mesh/MeshTestsGui.py
+index 979bc9d81..8e2284bf6 100644
+--- a/src/Mod/Mesh/MeshTestsGui.py
++++ b/src/Mod/Mesh/MeshTestsGui.py
+@@ -105,3 +105,46 @@ class InventorReadTestCases(unittest.TestCase):
+             self.assertIsNone(self._read(path))
+         finally:
+             os.remove(path)
++
++
++class ExportAnswersCases(unittest.TestCase):
++    """Mesh.export() makes the triangles and writes aside: the window goes on answering"""
++
++    def setUp(self):
++        import Part
++
++        self.doc = FreeCAD.newDocument("MeshExportAnswers")
++        self.objs = []
++        for i in range(40):
++            obj = self.doc.addObject("Part::Feature", "Ball%d" % i)
++            obj.Shape = Part.makeSphere(5 + i % 3, FreeCAD.Vector(12 * i, 0, 0))
++            self.objs.append(obj)
++        import tempfile
++
++        self.dir = tempfile.mkdtemp()
++
++    def tearDown(self):
++        import shutil
++
++        FreeCAD.closeDocument(self.doc.Name)
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def testWindowAnswers(self):
++        import os
++        import time
++        from PySide import QtCore
++
++        ticks = []
++        timer = QtCore.QTimer()
++        timer.setInterval(20)
++        timer.timeout.connect(lambda: ticks.append(time.perf_counter()))
++        timer.start()
++        name = os.path.join(self.dir, "balls.stl")
++        start = time.perf_counter()
++        Mesh.export(self.objs, name, 0.002)
++        took = time.perf_counter() - start
++        timer.stop()
++        self.assertGreater(Mesh.Mesh(name).CountFacets, 40 * 1000)
++        if took > 0.3:
++            # the timer could only fire if the event loop turned while the file was written
++            self.assertGreater(len(ticks), 0, "export took %.1f s without answering" % took)
+-- 
+2.43.0
+
