@@ -1,0 +1,149 @@
+From f1c470bbd28fedc89be6f54f9ffd61e875eee6d3 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 02:08:57 +0900
+Subject: [PATCH 1023/1023] Gui: a move of the camera found too heavy on its
+ way goes to its end
+
+Whether a move of the camera is animated is decided from the time the last picture took, and
+that picture was of another view.  The front of a model with a mesh of 300,000 triangles drew
+in 90 ms and its isometric view in 130: the move to the front went straight to its end (one
+picture, 0.1 s) and the move back was animated through all of its half second (6 pictures,
+0.63 s of a window that does not answer), every other time.
+
+The first picture of the animation is the first to tell.  A fixed-time animation that finds
+the scene too heavy now goes to its end with the next picture (two pictures instead of six).
+
+NavigationStyle::canAnimate() gives the animation the view's answer.
+
+Test: HeavySceneIsNotAnimatedTestCases.testSceneFoundHeavyOnTheWayIsCutShort (7 pictures in
+1.5 s before, and not at its end; at most 3 now).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Navigation/NavigationAnimation.cpp | 20 +++++++++++++++++++
+ src/Gui/Navigation/NavigationAnimation.h   |  2 ++
+ src/Gui/Navigation/NavigationStyle.cpp     |  9 +++++++++
+ src/Gui/Navigation/NavigationStyle.h       |  1 +
+ src/Mod/Part/TestPartGui.py                | 23 ++++++++++++++++++++++
+ 5 files changed, 55 insertions(+)
+
+diff --git a/src/Gui/Navigation/NavigationAnimation.cpp b/src/Gui/Navigation/NavigationAnimation.cpp
+index 62a9acdd3..a57b15420 100644
+--- a/src/Gui/Navigation/NavigationAnimation.cpp
++++ b/src/Gui/Navigation/NavigationAnimation.cpp
+@@ -76,6 +76,7 @@ void FixedTimeAnimation::initialize()
+ 
+     prevAngle = 0;
+     prevTranslation = SbVec3f(0, 0, 0);
++    cutShort = false;
+ 
+     // Find an axis and angle to rotate from the camera orientation to the target orientation using
+     // post-multiplication
+@@ -104,6 +105,25 @@ void FixedTimeAnimation::update(const QVariant& value)
+         return;
+     }
+ 
++    // The scene turned out too heavy to animate: the move goes to its end with the next
++    // picture. Whether it is too heavy is known from the last picture drawn, and that was of
++    // another view (the front of a model may draw in 90 ms and its isometric view in 130): the
++    // first picture of the animation is the first to tell, and each further one of the half
++    // second would keep the window from the user as long.
++    if (!cutShort && currentTime() < duration() && !navigation->canAnimate()) {
++        cutShort = true;
++        QMetaObject::invokeMethod(
++            this,
++            [this]() {
++                if (state() == QAbstractAnimation::State::Running) {
++                    setCurrentTime(duration());
++                }
++            },
++            Qt::QueuedConnection
++        );
++        return;
++    }
++
+     float angle = value.toFloat() * angularVelocity;
+     SbVec3f translation = value.toFloat() * linearVelocity;
+ 
+diff --git a/src/Gui/Navigation/NavigationAnimation.h b/src/Gui/Navigation/NavigationAnimation.h
+index a59e5fdca..951f4c85a 100644
+--- a/src/Gui/Navigation/NavigationAnimation.h
++++ b/src/Gui/Navigation/NavigationAnimation.h
+@@ -82,6 +82,8 @@ private:
+     SbVec3f rotationCenter;
+     SbVec3f rotationAxis;
+ 
++    bool cutShort {false};  // found too heavy on the way: it goes to its end
++
+     void initialize() override;
+     void update(const QVariant& value) override;
+     void onStop(bool finished) override;
+diff --git a/src/Gui/Navigation/NavigationStyle.cpp b/src/Gui/Navigation/NavigationStyle.cpp
+index 21b3ac0ca..20bad7eca 100644
+--- a/src/Gui/Navigation/NavigationStyle.cpp
++++ b/src/Gui/Navigation/NavigationStyle.cpp
+@@ -1972,6 +1972,15 @@ SbBool NavigationStyle::isAnimationEnabled() const
+     return animationEnabled;
+ }
+ 
++/**
++ * @return Whether a move of the camera is animated now: animations are on and the scene is not
++ * too heavy for one (View3DInventorViewer::canAnimate())
++ */
++bool NavigationStyle::canAnimate() const
++{
++    return viewer ? viewer->canAnimate() : isAnimationEnabled();
++}
++
+ /**
+  * @return Whether or not it is possible to start a spinning animation e.g. after dragging
+  */
+diff --git a/src/Gui/Navigation/NavigationStyle.h b/src/Gui/Navigation/NavigationStyle.h
+index bf549464b..a53a3424c 100644
+--- a/src/Gui/Navigation/NavigationStyle.h
++++ b/src/Gui/Navigation/NavigationStyle.h
+@@ -188,6 +188,7 @@ public:
+     void setAnimationEnabled(const SbBool enable);
+     void setSpinningAnimationEnabled(const SbBool enable);
+     SbBool isAnimationEnabled() const;
++    bool canAnimate() const;
+     SbBool isSpinningAnimationEnabled() const;
+     SbBool isAnimating() const;
+     SbBool isSpinning() const;
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 547257bf2..f87ba6a97 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -917,6 +917,29 @@ class HeavySceneIsNotAnimatedTestCases(unittest.TestCase):
+         self.assertGreater(self.drawings(lambda: FreeCADGui.runCommand("Std_ViewFront", 0)), 3)
+         self.assertAlmostEqual(self.view.getViewDirection().y, 1.0, places=4)
+ 
++    def testSceneFoundHeavyOnTheWayIsCutShort(self):
++        """How heavy the scene is, is known from the last picture drawn, and that was of another
++        view: the front of a model drew in 90 ms and its isometric view in 130, and the move to
++        the isometric view was animated through all of its half second (6 pictures, 0.63 s of
++        a window that does not answer, where the move back took one picture). The first picture
++        of the animation tells, and the move goes to its end with the next."""
++        grp = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/View")
++        duration = grp.GetInt("AnimationDuration", -1)
++        grp.SetInt("AnimationDuration", 3000)
++        try:
++            self.oneFrame()  # light: the move is begun as an animation
++            self.slow = 0.15
++            self.assertLessEqual(
++                self.drawings(lambda: FreeCADGui.runCommand("Std_ViewFront", 0)), 3
++            )
++            # at its end after 1.5 of the 3 seconds
++            self.assertAlmostEqual(self.view.getViewDirection().y, 1.0, places=4)
++        finally:
++            if duration < 0:
++                grp.RemInt("AnimationDuration")
++            else:
++                grp.SetInt("AnimationDuration", duration)
++
+     def testAnimatedAgainOnceTheSceneDrawsFast(self):
+         self.slow = 0.15
+         self.oneFrame()
+-- 
+2.43.0
+

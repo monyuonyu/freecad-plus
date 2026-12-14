@@ -1,0 +1,337 @@
+From 27f402a153f9b6533215aae4df6ae7db3bc92b24 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 01:59:57 +0900
+Subject: [PATCH 1022/1023] Unified: the rows of a tool panel are found without
+ wrapping the items of its layouts
+
+To fold a panel under "Details", its layouts were asked for their items (layout.itemAt()).
+An item of a layout is no QObject: PySide keeps the wrapper of each item handed out for as long
+as the wrapper of the layout lives, and is not told when the panel closes.  The wrappers of the
+items of every panel opened stayed in Shiboken's table of pointers: 41 after a pad, 89 after a
+pad, a fillet and a hole, 253 after ten panels, each for an address that the next thing made
+could be given.
+
+Seen as:
+- the panel of a hole opened a second time, after other panels, had nothing folded and no
+  "Details" button, one run in two: the layout was handed wrappers of items of panels closed
+  before;
+- it is the ground of the crash in Shiboken::BindingManager::releaseWrapper met twice in the
+  sweeps of the GUI (0.10.19, and 0.10.23 in "Other tools" clearing its list after eleven
+  such panels), which could not be made to happen at will.
+
+The layout is now asked where the widgets and the layouts it is the parent of are
+(indexOf, getItemPosition, getWidgetPosition), which wraps QObjects only.  The same in the
+bar of measures; the list of holes took its cells out with takeAt(), which left every item
+behind for nobody to delete, and takes the widgets out instead.
+
+TestTaskPanelsGui: nothing of a closed panel is left wrapped, and the same fields are folded
+each time a panel opens.  On 0.10.23 the first fails always ({'QWidgetItem': 89}), the second
+one run in two.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt       |   2 +
+ src/Mod/Unified/HoleMultiGui.py      |   8 +-
+ src/Mod/Unified/MeasureBarGui.py     |   8 +-
+ src/Mod/Unified/TaskPanelsGui.py     |  91 +++++++++++++--------
+ src/Mod/Unified/TestTaskPanelsGui.py | 117 +++++++++++++++++++++++++++
+ 5 files changed, 185 insertions(+), 41 deletions(-)
+ create mode 100644 src/Mod/Unified/TestTaskPanelsGui.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 27cdc2a88..9b1475e24 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -159,6 +159,8 @@ if(BUILD_GUI)
+     list(APPEND Unified_Scripts TestFreezeMeterGui.py)
+     # the design check's exclusions on the status button and in the list: "FreeCAD -t TestDesignCheckGui"
+     list(APPEND Unified_Scripts TestDesignCheckGui.py)
++    # the short tool panels on the panels themselves: "FreeCAD -t TestTaskPanelsGui"
++    list(APPEND Unified_Scripts TestTaskPanelsGui.py)
+ endif(BUILD_GUI)
+ 
+ # The rough estimates (目安の計算): the temperature rise in an enclosure (--thermal), a beam and a
+diff --git a/src/Mod/Unified/HoleMultiGui.py b/src/Mod/Unified/HoleMultiGui.py
+index 4093cecab..f4eddc21f 100644
+--- a/src/Mod/Unified/HoleMultiGui.py
++++ b/src/Mod/Unified/HoleMultiGui.py
+@@ -122,9 +122,11 @@ class HolePositions(QtCore.QObject):
+             else:
+                 return
+         lay = self.box.layout()
+-        while lay.count():
+-            w = lay.takeAt(0).widget()
+-            if w is not None:
++        # (taken out by the widget, not as items of the layout: an item taken with takeAt() was
++        # nobody's to delete any more, one left behind for every cell at every rebuild)
++        for w in self.box.children():
++            if isinstance(w, QtWidgets.QWidget):
++                lay.removeWidget(w)
+                 w.deleteLater()
+         lay.addWidget(QtWidgets.QLabel(""), 0, 0)
+         lay.addWidget(QtWidgets.QLabel(translate("Unified_Hole", "From the left edge")), 0, 1)
+diff --git a/src/Mod/Unified/MeasureBarGui.py b/src/Mod/Unified/MeasureBarGui.py
+index 3fc25f288..e5ff63ae9 100644
+--- a/src/Mod/Unified/MeasureBarGui.py
++++ b/src/Mod/Unified/MeasureBarGui.py
+@@ -159,9 +159,11 @@ def decorate():
+         _measure_tags(mw, result)
+         if result.keep is not None:
+             # after the first tool (the grip is at 0)
+-            tools = [i for i in range(layout.count())
+-                     if layout.itemAt(i).widget() is not None
+-                     and layout.itemAt(i).widget().property("unifiedCommand")]
++            # (the layout is asked where its widgets are, not for its items: see
++            # TaskPanelsGui._direct)
++            tools = sorted(i for i in (layout.indexOf(w) for w in bar.children()
++                                       if isinstance(w, QtWidgets.QWidget) and w.property("unifiedCommand"))
++                           if i >= 0)
+             layout.insertWidget(tools[0] + 1 if tools else layout.count(), _keep_button(bar, result, picked))
+         # The numbers are there: "Measure" / "Distance" would only say them again
+         for b in bar.findChildren(QtWidgets.QToolButton):
+diff --git a/src/Mod/Unified/TaskPanelsGui.py b/src/Mod/Unified/TaskPanelsGui.py
+index b72f0a3c6..e51d85126 100644
+--- a/src/Mod/Unified/TaskPanelsGui.py
++++ b/src/Mod/Unified/TaskPanelsGui.py
+@@ -20,41 +20,62 @@ def params():
+     return App.ParamGet(TP.PARAM_PATH)
+ 
+ 
++def _direct(layout):
++    """What a layout holds itself, in its order: (index, widget or None, nested layout or None).
++
++    The layout is asked about the widgets and layouts it is the parent of, never for its items
++    (layout.itemAt()). An item is no QObject: PySide keeps its wrapper for as long as the
++    wrapper of the layout lives and never learns that the panel has closed, so the wrappers of
++    the items of every panel opened stayed in its table of pointers (5 after one fillet, 14
++    after a chamfer too), each for an address that the next thing made could be given. That
++    is the ground of the crash in Shiboken::BindingManager::releaseWrapper met twice in the
++    sweeps (0.10.19, 0.10.23: "Other tools" clearing its list after such panels)."""
++    out = []
++    host = layout.parentWidget()
++    if host is not None:
++        for w in host.children():
++            if isinstance(w, QtWidgets.QWidget):
++                i = layout.indexOf(w)
++                if i >= 0:
++                    out.append((i, w, None))
++    for sub in layout.children():
++        if isinstance(sub, QtWidgets.QLayout):
++            i = layout.indexOf(sub)
++            if i >= 0:
++                out.append((i, None, sub))
++    out.sort(key=lambda t: t[0])
++    return out
++
++
+ def _rows(layout):
+-    """The rows of a layout: lists of layout items"""
+-    rows = []
++    """The rows of a layout: lists of (widget or None, nested layout or None)"""
++    things = _direct(layout)
+     if isinstance(layout, QtWidgets.QGridLayout):
+         by_row = {}
+-        for i in range(layout.count()):
+-            r, _c, _rs, _cs = layout.getItemPosition(i)
+-            by_row.setdefault(r, []).append(layout.itemAt(i))
+-        rows = [by_row[r] for r in sorted(by_row)]
+-    elif isinstance(layout, QtWidgets.QFormLayout):
+-        for r in range(layout.rowCount()):
+-            items = [
+-                layout.itemAt(r, role)
+-                for role in (QtWidgets.QFormLayout.LabelRole, QtWidgets.QFormLayout.FieldRole,
+-                             QtWidgets.QFormLayout.SpanningRole)
+-            ]
+-            items = [i for i in items if i is not None]
+-            if items:
+-                rows.append(items)
+-    else:
+-        rows = [[layout.itemAt(i)] for i in range(layout.count())]
+-    return rows
+-
+-
+-def _widgets_of_item(item):
+-    """The widgets an item of a layout holds (directly or in its nested layouts)"""
+-    w = item.widget()
+-    if w is not None:
+-        return [w]
+-    lay = item.layout()
+-    if lay is None:
+-        return []
++        for i, w, sub in things:
++            by_row.setdefault(layout.getItemPosition(i)[0], []).append((w, sub))
++        return [by_row[r] for r in sorted(by_row)]
++    if isinstance(layout, QtWidgets.QFormLayout):
++        by_row = {}
++        for _i, w, sub in things:
++            where = layout.getWidgetPosition(w) if w is not None else layout.getLayoutPosition(sub)
++            by_row.setdefault(where[0], []).append((w, sub))
++        return [by_row[r] for r in sorted(by_row)]
++    return [[(w, sub)] for _i, w, sub in things]
++
++
++def _widgets_in(layout):
++    """The widgets a layout holds (directly or in its nested layouts)"""
++    out = []
++    for _i, w, sub in _direct(layout):
++        out += [w] if w is not None else _widgets_in(sub)
++    return out
++
++
++def _widgets_of_row(row):
+     out = []
+-    for i in range(lay.count()):
+-        out += _widgets_of_item(lay.itemAt(i))
++    for w, sub in row:
++        out += [w] if w is not None else _widgets_in(sub)
+     return out
+ 
+ 
+@@ -125,7 +146,7 @@ class Fold(QtCore.QObject):
+ 
+     def collect(self, layout, keep, out):
+         for row in _rows(layout):
+-            widgets = [w for item in row for w in _widgets_of_item(item)]
++            widgets = _widgets_of_row(row)
+             if not widgets:
+                 continue
+             inside = set()
+@@ -141,9 +162,9 @@ class Fold(QtCore.QObject):
+                     continue
+                 if _names_inside(w) & keep and _stacked(w.layout()):
+                     self.collect(w.layout(), keep, out)
+-            for item in row:
+-                if item.widget() is None and _stacked(item.layout()):
+-                    self.collect(item.layout(), keep, out)
++            for _w, sub in row:
++                if sub is not None and _stacked(sub):
++                    self.collect(sub, keep, out)
+ 
+     def apply(self):
+         proxy = self.proxy()
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+new file mode 100644
+index 000000000..fe18c2ba2
+--- /dev/null
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -0,0 +1,117 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The short tool panels (TaskPanelsGui.py) on the panels themselves: what is folded under
++# "Details" is the same each time a panel opens, and nothing of a closed panel is left wrapped
++# for Python. Needs the GUI (a screen, or xvfb):
++#   FreeCAD -t TestTaskPanelsGui
++
++import collections
++import gc
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++import Part
++from PySide import QtCore, QtWidgets
++
++
++def wait(ms):
++    timer = QtCore.QElapsedTimer()
++    timer.start()
++    while timer.elapsed() < ms:
++        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
++        # what was closed is ended now (a test runs before the event loop that would do it)
++        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
++
++
++def wrapped_layout_items():
++    """The items of layouts that Python holds a wrapper of, by kind"""
++    import shiboken6
++
++    gc.collect()
++    count = collections.Counter()
++    for w in shiboken6.getAllValidWrappers():
++        if isinstance(w, QtWidgets.QLayoutItem) and not isinstance(w, QtCore.QObject):
++            count[type(w).__name__] += 1
++    return count
++
++
++class ShortPanelsTest(unittest.TestCase):
++    def setUp(self):
++        self.workbench = Gui.activeWorkbench().name()
++        Gui.activateWorkbench("UnifiedWorkbench")
++        self.doc = App.newDocument("ShortPanels")
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        sketch = body.newObject("Sketcher::SketchObject", "Sketch")
++        sketch.AttachmentSupport = [(body.Origin.OriginFeatures[3], "")]
++        sketch.MapMode = "FlatFace"
++        corners = [(0, 0), (40, 0), (40, 30), (0, 30), (0, 0)]
++        for a, b in zip(corners, corners[1:]):
++            sketch.addGeometry(Part.LineSegment(App.Vector(a[0], a[1], 0), App.Vector(b[0], b[1], 0)))
++        pad = body.newObject("PartDesign::Pad", "Pad")
++        pad.Profile = sketch
++        pad.Length = 10
++        self.doc.recompute()
++        fillet = body.newObject("PartDesign::Fillet", "Fillet")
++        fillet.Base = (pad, ["Edge1"])
++        fillet.Radius = 1
++        self.doc.recompute()
++        circle = body.newObject("Sketcher::SketchObject", "Circle")
++        circle.AttachmentSupport = [(body.Origin.OriginFeatures[3], "")]
++        circle.MapMode = "FlatFace"
++        circle.addGeometry(Part.Circle(App.Vector(20, 15, 0), App.Vector(0, 0, 1), 3))
++        hole = body.newObject("PartDesign::Hole", "Hole")
++        hole.Profile = circle
++        hole.Diameter = 6
++        hole.Depth = 5
++        self.doc.recompute()
++        wait(1500)
++
++    def tearDown(self):
++        if Gui.ActiveDocument and Gui.ActiveDocument.getInEdit():
++            Gui.ActiveDocument.resetEdit()
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        App.closeDocument(self.doc.Name)
++        Gui.activateWorkbench(self.workbench)
++        wait(300)
++
++    def open_and_close(self, name):
++        """The panel of a step opened and closed again: (the fields folded, the "Details" buttons)"""
++        Gui.Selection.clearSelection()
++        Gui.ActiveDocument.setEdit(name)
++        wait(1500)
++        panel = Gui.getMainWindow().findChild(QtWidgets.QWidget, "Tasks")
++        folds = [o for o in panel.findChildren(QtCore.QObject) if type(o).__name__ == "Fold"]
++        folded = sorted(w.objectName() for fold in folds for w in fold.folded)
++        buttons = len(panel.findChildren(QtWidgets.QToolButton, "UnifiedDetails"))
++        Gui.ActiveDocument.resetEdit()
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        wait(800)
++        return folded, buttons
++
++    def test_nothing_of_a_closed_panel_is_left_wrapped(self):
++        """The rows of a panel are found without wrapping the items of its layouts. PySide keeps
++        the wrapper of an item for as long as that of its layout and is not told when the panel
++        closes: 5 wrappers of things that were gone stayed after one fillet, 41 after a pad,
++        each for an address the next thing made could be given (the crash in
++        Shiboken::BindingManager::releaseWrapper of the sweeps of 0.10.19 and 0.10.23)"""
++        before = wrapped_layout_items()
++        for name in ("Pad", "Fillet", "Hole"):
++            folded, buttons = self.open_and_close(name)
++            self.assertEqual(buttons, 1, name)
++            self.assertTrue(folded, name)
++        after = wrapped_layout_items()
++        self.assertEqual({k: after[k] - before[k] for k in after if after[k] != before[k]}, {})
++
++    def test_same_fields_folded_each_time(self):
++        """The second time the panel of a hole opened, after other panels, nothing of it was
++        folded and it had no "Details" button (the layout was asked for its items and was
++        handed wrappers of items of panels closed before)"""
++        first = self.open_and_close("Hole")
++        self.assertEqual(first[1], 1)
++        self.assertIn("HoleCutType", first[0])
++        for _ in range(2):
++            for name in ("Pad", "Fillet"):
++                self.open_and_close(name)
++            self.assertEqual(self.open_and_close("Hole"), first)
+-- 
+2.43.0
+
