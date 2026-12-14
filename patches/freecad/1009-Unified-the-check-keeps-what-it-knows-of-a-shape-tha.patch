@@ -1,0 +1,273 @@
+From 5b99b7fbafdf6cfb0a945b46e4c519c2dc40320b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 19:18:04 +0900
+Subject: [PATCH 1009/1010] Unified: the check keeps what it knows of a shape
+ that did not change
+
+After each recompute the check copied every part of the model, counted the
+faces of each through Python objects, and measured the volume, the area and
+the centre of the parts sharing a box (the centre twice: hasattr() measures
+it too). The copy is kept while the shape of the object stays the one it was
+made from, the rest by the fingerprint of the shape.
+
+A model of 15 parts, the check after a recompute that changed no shape, on
+the thread of the window: 0.31 s -> 0.06 s.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py     | 85 ++++++++++++++++++++++++------
+ src/Mod/Unified/DesignCheckGui.py  |  1 +
+ src/Mod/Unified/TestDesignCheck.py | 82 ++++++++++++++++++++++++++++
+ 3 files changed, 152 insertions(+), 16 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index e375bd410..f651195e0 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -213,16 +213,41 @@ def _global_placement(o):
+     return parent.getGlobalPlacement().multiply(pl) if parent is not None else pl
+ 
+ 
++# {(document, object): (the shape it was copied from, its copy)}: see _global_shape
++_SHAPE_COPIES = {}
++
++
+ def _global_shape(o):
+-    """o の形を全体の座標で（入れ物の中にあっても、リンクでも）"""
++    """o の形を全体の座標で（入れ物の中にあっても、リンクでも）。
++    A copy of its own (the threads of the check read it while the window cuts the shape of the
++    object into triangles), made again only when the shape of the object is another one: the
++    check after each recompute copied every part of the model (15 parts, 0.05 to 0.3 s on the
++    thread of the window)"""
+     try:
+-        s = Part.getShape(o, "", needSubElement=False, transform=False).copy()
++        src = Part.getShape(o, "", needSubElement=False, transform=False)
++        at = (o.Document.Name, o.Name)
++        kept = _SHAPE_COPIES.get(at)
++        # the same shape underneath (where it is does not count: the place is set below, and
++        # two calls of getShape hand out two locations that are not the same one). kept[0] holds
++        # on to it, so that nothing else can come to be at its address
++        if kept is None or not kept[0].isPartner(src):
++            if len(_SHAPE_COPIES) > 2000:
++                _SHAPE_COPIES.clear()
++            kept = _SHAPE_COPIES[at] = (src, src.copy())
++        s = kept[1].translated(App.Vector(0, 0, 0))  # its own place, the geometry shared with the copy
+         s.Placement = _global_placement(o)
+         return s
+     except Exception:
+         return None
+ 
+ 
++def forget_document(name):
++    """The copies kept of the shapes of a document that closes"""
++    for at in [at for at in _SHAPE_COPIES if at[0] == name]:
++        del _SHAPE_COPIES[at]
++
++
++
+ def _part_candidates(doc):
+     """The objects parts() makes shapes of (without making them: cheap, for counting)"""
+     for o in doc.Objects:
+@@ -276,7 +301,10 @@ def _duplicate_box_key(s, mm=0.01):
+     """The cheap part of _duplicate_key: the box and the number of faces"""
+     bb = s.BoundBox
+     return (tuple(round(v / mm) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax))
+-            + (len(s.Faces),))  # fmt: skip
++            + (s.countElement("Face"),))  # fmt: skip
++
++
++_DUPLICATE_KEYS = {}  # {(fingerprint, mm): _duplicate_key}
+ 
+ 
+ def _duplicate_key(s, mm=0.01):
+@@ -285,13 +313,26 @@ def _duplicate_key(s, mm=0.01):
+     def r(x, step):
+         return round(x / step)
+ 
++    # kept by the fingerprint: the volume, the area and the centre were measured again after each
++    # recompute for every part sharing a box (and the centre twice: hasattr() measures it too)
++    at = (_fingerprint(s), mm)
++    hit = _DUPLICATE_KEYS.get(at)
++    if hit is not None:
++        return hit
+     bb = s.BoundBox
+     try:
+-        c = s.CenterOfGravity if hasattr(s, "CenterOfGravity") else s.CenterOfMass
++        c = s.CenterOfGravity
+     except Exception:  # noqa: BLE001
+-        c = bb.Center
+-    return (tuple(r(v, mm) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax))
+-            + (r(s.Volume, mm), r(s.Area, mm), r(c.x, mm), r(c.y, mm), r(c.z, mm), len(s.Faces)))  # fmt: skip
++        try:
++            c = s.CenterOfMass
++        except Exception:  # noqa: BLE001
++            c = bb.Center
++    if len(_DUPLICATE_KEYS) > 5000:
++        _DUPLICATE_KEYS.clear()
++    hit = _DUPLICATE_KEYS[at] = (
++        tuple(r(v, mm) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax))
++        + (r(s.Volume, mm), r(s.Area, mm), r(c.x, mm), r(c.y, mm), r(c.z, mm), s.countElement("Face")))  # fmt: skip
++    return hit
+ 
+ 
+ def check_duplicates(doc, issues, opt, shapes):
+@@ -316,7 +357,7 @@ def iter_check_duplicates(doc, issues, opt, shapes):
+         if time.perf_counter() - last > STEP_SECONDS:
+             yield
+             last = time.perf_counter()
+-        if not s.Solids:
++        if not s.countElement("Solid"):
+             continue
+         try:
+             boxes.setdefault(_duplicate_box_key(s), []).append(n)
+@@ -702,15 +743,15 @@ def iter_check_shapes(doc, issues, opt, shapes):
+         if not _valid(s, key):
+             issues.append(Issue(ERROR, "invalid_shape",
+                                 translate("DesignCheck", "{0}: the shape is broken (isValid is false)").format(o.Label), [n]))
+-        sol = s.Solids
++        solids = key[0]  # as the fingerprint counts them
+         # 分かれていて困るのは部品（Body）だけ。組み合わせ・配列・読み込んだ形は、わざと分かれていることが多い
+-        if len(sol) > 1 and o.isDerivedFrom("PartDesign::Body") and not _touching(sol, opt["touch_mm"]):
+-            issues.append(Issue(ERROR, "split",
+-                                translate("DesignCheck", "{0} consists of {1} separate pieces").format(o.Label, len(sol)),
+-                                [n], sol[1].BoundBox.Center))
+-        shells = s.Shells
+-        closed = all(x.isClosed() for x in shells) if shells else False
+-        if (shells and not closed) or not sol:
++        if solids > 1 and o.isDerivedFrom("PartDesign::Body"):
++            sol = s.Solids
++            if not _touching(sol, opt["touch_mm"]):
++                issues.append(Issue(ERROR, "split",
++                                    translate("DesignCheck", "{0} consists of {1} separate pieces").format(o.Label, len(sol)),
++                                    [n], sol[1].BoundBox.Center))
++        if _open_shells(s, key) or not solids:
+             issues.append(Issue(WARNING, "not_solid",
+                                 translate("DesignCheck", "{0} has open surfaces (not a closed solid)").format(o.Label), [n]))
+         # 球や楕円体の極にできる長さ 0 の辺（Degenerated）は作図のミスではないので除く。
+@@ -726,6 +767,18 @@ def iter_check_shapes(doc, issues, opt, shapes):
+                                 [n], center))
+ 
+ 
++_OPEN_SHELLS = {}  # {fingerprint: whether a shell of the shape is open}
++
++
++def _open_shells(s, key):
++    hit = _OPEN_SHELLS.get(key)
++    if hit is None:
++        if len(_OPEN_SHELLS) > 5000:
++            _OPEN_SHELLS.clear()
++        hit = _OPEN_SHELLS[key] = any(not x.isClosed() for x in s.Shells)
++    return hit
++
++
+ _TINY_CACHE = {}  # {(fingerprint, mm): (how many edges shorter, where the first is)}
+ 
+ 
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index 13c631a7d..d8e993ec0 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -909,6 +909,7 @@ class Indicator:
+ 
+     def slotDeletedDocument(self, doc):
+         self.results.pop(doc.Name, None)
++        DesignCheck.forget_document(doc.Name)
+         self.timer.start()
+ 
+     def slotActivateDocument(self, doc):
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index bea3a84b8..435f8763a 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -755,6 +755,88 @@ class FingerprintTest(unittest.TestCase):
+         self.assertEqual(Part.shapeFingerprint(plane), Part.shapeFingerprint(plane.copy()))
+ 
+ 
++class KeptOfUnchangedShapesTest(unittest.TestCase):
++    """What the check keeps of a shape that did not change: after each recompute it copied every
++    part of the model and measured the parts sharing a box again, on the thread of the window"""
++
++    def setUp(self):
++        self.doc = App.newDocument("DesignCheckKept")
++        self.box = self.doc.addObject("Part::Box", "Box")
++        self.other = self.doc.addObject("Part::Box", "Other")
++        self.doc.recompute()
++
++    def tearDown(self):
++        DesignCheck.forget_document(self.doc.Name)
++        App.closeDocument(self.doc.Name)
++
++    def _copy_of(self, o):
++        return DesignCheck._SHAPE_COPIES[(self.doc.Name, o.Name)][1]
++
++    def test_a_shape_is_copied_once(self):
++        first = DesignCheck._global_shape(self.box)
++        copy = self._copy_of(self.box)
++        self.other.Length = 20
++        self.doc.recompute()
++        again = DesignCheck._global_shape(self.box)
++        self.assertIs(self._copy_of(self.box), copy)
++        self.assertIsNot(again, first)
++        self.assertTrue(again.isPartner(first))
++        self.assertEqual(type(again), type(self.box.Shape))
++        self.assertAlmostEqual(again.Volume, 1000.0)
++        # a copy of its own: not the shape the window cuts into triangles
++        self.assertFalse(again.isPartner(self.box.Shape))
++
++    def test_a_changed_shape_is_copied_again(self):
++        DesignCheck._global_shape(self.box)
++        copy = self._copy_of(self.box)
++        self.box.Length = 30
++        self.doc.recompute()
++        s = DesignCheck._global_shape(self.box)
++        self.assertIsNot(self._copy_of(self.box), copy)
++        self.assertAlmostEqual(s.Volume, 3000.0)
++
++    def test_a_moved_part_is_where_it_is(self):
++        first = DesignCheck._global_shape(self.box)
++        self.box.Placement.Base = App.Vector(100, 0, 0)
++        self.doc.recompute()
++        s = DesignCheck._global_shape(self.box)
++        self.assertAlmostEqual(s.BoundBox.XMin, 100.0)
++        self.assertAlmostEqual(first.BoundBox.XMin, 0.0)  # what was handed out before stays
++        # in a container
++        part = self.doc.addObject("App::Part", "Part")
++        part.addObject(self.box)
++        part.Placement.Base = App.Vector(0, 50, 0)
++        self.doc.recompute()
++        s = DesignCheck._global_shape(self.box)
++        self.assertAlmostEqual(s.BoundBox.XMin, 100.0)
++        self.assertAlmostEqual(s.BoundBox.YMin, 50.0)
++
++    def test_what_is_handed_out_can_be_moved(self):
++        s = DesignCheck._global_shape(self.box)
++        s.Placement = App.Placement(App.Vector(7, 0, 0), App.Rotation())
++        self.assertAlmostEqual(DesignCheck._global_shape(self.box).BoundBox.XMin, 0.0)
++
++    def test_forgotten_with_its_document(self):
++        DesignCheck._global_shape(self.box)
++        DesignCheck.forget_document(self.doc.Name)
++        self.assertFalse([at for at in DesignCheck._SHAPE_COPIES if at[0] == self.doc.Name])
++
++    def test_the_same_parts_in_the_same_place_are_still_found(self):
++        self.other.Placement = self.box.Placement
++        self.doc.recompute()
++        for _ in range(2):  # the second from what was kept
++            self.assertIn("duplicate", [i.rule for i in DesignCheck.run(self.doc)])
++        self.other.Length = 11
++        self.doc.recompute()
++        self.assertNotIn("duplicate", [i.rule for i in DesignCheck.run(self.doc)])
++
++    def test_an_open_surface_is_still_found(self):
++        face = self.doc.addObject("Part::Plane", "Plane")
++        self.doc.recompute()
++        for _ in range(2):
++            self.assertIn("not_solid", [i.rule for i in DesignCheck.run(self.doc)])
++
++
+ class WindowNotHeldTest(unittest.TestCase):
+     """The check of the window (background=True) does not sleep while a thread measures: its
+     timer looks again. It slept 50 ms at each look, 50 ms of every 80 with the window held"""
+-- 
+2.43.0
+

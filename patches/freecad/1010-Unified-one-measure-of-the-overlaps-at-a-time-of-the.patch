@@ -1,0 +1,324 @@
+From 5fcb8704d5fcb412c4318f6d459befad82324902 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 19:35:13 +0900
+Subject: [PATCH 1010/1010] Unified: one measure of the overlaps at a time, of
+ the wanted pairs, and what it finds is kept
+
+A check started again (after each recompute) dropped the measure that ran.
+That one ran on to its end for nothing, while the new check measured the same
+pairs from the start: 7 screws put into a model one after the other had 7
+measures of the same heavy pairs running on all cores at once. A check now
+waits for the measure that runs and takes from it the pairs it needs; what a
+measure found is kept until a check has gone through it.
+
+The measure was given every part that is in one of the wanted pairs, and
+measured all the pairs among them: a screw put into a model of 14 parts had
+the 91 pairs of the 14 measured again and dropped. Only the pairs with one of
+the parts that cover the wanted pairs are measured (findInterferences moving=).
+
+A plate with 400 holes and 6 more parts, 7 screws put in 3 s apart: until the
+check is done 77 s -> 23 s; the stops of the window after the 6th screw
+1.9 s -> 0.4 s.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py     | 109 ++++++++++++++++++++-----
+ src/Mod/Unified/TestDesignCheck.py | 126 +++++++++++++++++++++++++++++
+ 2 files changed, 215 insertions(+), 20 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index f651195e0..bac57ec74 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -1238,6 +1238,29 @@ def worker_main(jobfile):
+         sys.stdout.flush()
+ 
+ 
++# One measure of the overlaps at a time, and what it found is kept until a check has gone through
++# it. A check started again (after each recompute) dropped the measure that ran: that one ran on
++# to its end for nothing, while the new check measured the same pairs from the start (7 screws
++# put into a model one after the other: 7 measures of the same heavy pairs, on all cores at once)
++_MEASURING = {}  # "worker": the thread that measures now
++_MEASURED = {}  # {pair key: (what it was told, result, thread fits, lengths, evals)}
++
++
++def _parts_covering(pairs):
++    """A few of the parts such that each of the pairs has one of them (the part in most pairs
++    first: the one new part of a model is in all the pairs to measure)"""
++    left, out = set(pairs), set()
++    while left:
++        count = {}
++        for a, b in left:
++            count[a] = count.get(a, 0) + 1
++            count[b] = count.get(b, 0) + 1
++        most = max(sorted(count), key=count.get)
++        out.add(most)
++        left = {pair for pair in left if most not in pair}
++    return out
++
++
+ def _measure_overlaps(items, wanted, opt):
+     """The overlaps of the pairs `wanted` ({(name a, name b)}) of items [(name, shape)], all at
+     once in C++ threads (Part.findInterferences: boxes first, then the booleans on all cores;
+@@ -1252,11 +1275,13 @@ def _measure_overlaps(items, wanted, opt):
+         for x in shape.Solids or [shape]:
+             solids.append(x)
+             owner.append(n)
+-    try:
+-        # with the centre of mass of each overlap, from the boolean that measured it
+-        found = Part.findInterferences(solids, minVolume=opt["interference_mm3"], centers=True)
+-    except TypeError:  # an older Part without centers=
+-        found = [(i, j, v, None) for i, j, v in Part.findInterferences(solids, minVolume=opt["interference_mm3"])]
++    # only the pairs with one of these parts are measured: a screw put into a model of 14 parts
++    # had the 91 pairs of the 14 measured again and dropped (56 s of all cores for a model of
++    # heavy plates that overlap, after each screw; the 14 wanted pairs take a few)
++    among = _parts_covering(wanted)
++    moving = [i for i, n in enumerate(owner) if n in among] if len(among) < len(names) else None
++    # with the centre of mass of each overlap, from the boolean that measured it
++    found = Part.findInterferences(solids, minVolume=opt["interference_mm3"], centers=True, moving=moving)
+     out = {pair: [0.0, None, False] for pair in wanted}
+     fits, faces = opt.setdefault("thread_fits", {}), {}
+     for i, j, volume, at in found:
+@@ -1430,21 +1455,64 @@ def iter_interference(doc, issues, opt, shapes):
+     todo = {(na, nb) for (na, _), (nb, _) in pairs
+             if _PAIR_CACHE.get(key(na, nb)) is None and not one[na] & one[nb]}
+     measured = {}
+-    if todo:
+-        import threading
+-
+-        # in a thread: C++ lets go of the GIL, the screen stays alive while it runs
+-        box = {}
+-        worker = threading.Thread(target=lambda: box.update(r=_measure_overlaps(items, todo, opt)), daemon=True)
+-        _WORKERS.add(worker)
+-        worker.start()
+-        while worker.is_alive():
+-            p = Progress(0, len(pairs), translate("DesignCheck", "Checking whether {0} pairs of parts overlap").format(
+-                len(todo)))  # fmt: skip
+-            p.waiting = True
+-            yield p
+-            _wait_a_little(worker, opt)
+-        measured = box.get("r", {})
++    said = opt["said_screws"]
++
++    def told(na, nb):
++        # what the measure of a pair depends on besides the two shapes
++        return ((na, nb), na in said, nb in said, bool(opt.get("screws_by_shape")))
++
++    def take():
++        # what a measure found of the pairs still to do: the one of this check, or the one of a
++        # check that was dropped before it had gone through its pairs
++        for pair in list(todo):
++            got = _MEASURED.get(key(*pair))
++            if got is None or got[0] != told(*pair):
++                continue
++            _, result, fits, lengths, evals = got
++            measured[pair] = result
++            if fits:
++                opt.setdefault("thread_fits", {})[pair] = fits
++            if lengths:
++                opt.setdefault("thread_lengths", {})[pair] = list(lengths)
++            if evals:
++                opt.setdefault("thread_evals", {})[pair] = [dict(e) for e in evals]
++            todo.discard(pair)
++
++    mine = None
++    while True:
++        take()
++        if not todo:
++            break
++        running = _MEASURING.get("worker")
++        if running is None or not running.is_alive():
++            if mine is not None:
++                break  # its measure ended without these (it failed): one by one below
++            import threading
++
++            # in a thread: C++ lets go of the GIL, the screen stays alive while it runs
++            asked = {pair: (key(*pair), told(*pair)) for pair in todo}
++            own = {k: v for k, v in opt.items() if not k.startswith("thread_")}
++
++            def work(asked=asked, own=own, wanted=set(todo)):
++                found = _measure_overlaps(items, wanted, own)
++                if len(_MEASURED) > 20000:
++                    _MEASURED.clear()
++                for pair, (k, cond) in asked.items():
++                    if pair in found:
++                        _MEASURED[k] = (cond, found[pair], own.get("thread_fits", {}).get(pair),
++                                        own.get("thread_lengths", {}).get(pair),
++                                        own.get("thread_evals", {}).get(pair))
++
++            mine = running = _MEASURING["worker"] = threading.Thread(target=work, daemon=True)
++            _WORKERS.add(mine)
++            mine.start()
++        # (a measure running for a check that was dropped is waited for: some of these pairs may
++        # be among its own, and two at once take the cores from each other)
++        p = Progress(0, len(pairs), translate("DesignCheck", "Checking whether {0} pairs of parts overlap").format(
++            len(todo)))  # fmt: skip
++        p.waiting = True
++        yield p
++        _wait_a_little(running, opt)
+     def excluded(start, where):
+         # what this pair's check found is excluded (the note of a thread that fits is not a problem)
+         if where:
+@@ -1482,6 +1550,7 @@ def iter_interference(doc, issues, opt, shapes):
+             elif pair_touch:
+                 t = _touches(prep(na), prep(nb), opt["touch_mm"])
+             _remember(k_ab, (v, center, t))
++            _MEASURED.pop(k_ab, None)
+         if v is None:
+             issues.append(Issue(WARNING, "interference_unchecked",
+                                 translate("DesignCheck", "Could not check whether {0} and {1} overlap (the boolean "
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 435f8763a..2b022beca 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -837,6 +837,129 @@ class KeptOfUnchangedShapesTest(unittest.TestCase):
+             self.assertIn("not_solid", [i.rule for i in DesignCheck.run(self.doc)])
+ 
+ 
++class OnlyTheWantedPairsTest(unittest.TestCase):
++    """The overlaps are measured of the pairs that are asked for: a part put into a model had all
++    the pairs of the parts already there measured again and dropped"""
++
++    def test_parts_covering(self):
++        new = [("Screw", n) for n in "ABCDE"]
++        self.assertEqual(DesignCheck._parts_covering(new), {"Screw"})
++        self.assertEqual(DesignCheck._parts_covering([("A", "Screw"), ("Screw", "B"), ("C", "D")]) & {"Screw"},
++                         {"Screw"})
++        every = [(a, b) for a in "ABCD" for b in "ABCD" if a < b]
++        cover = DesignCheck._parts_covering(every)
++        self.assertTrue(all(a in cover or b in cover for a, b in every))
++        self.assertEqual(DesignCheck._parts_covering([]), set())
++
++    def test_the_pairs_of_the_new_part_only(self):
++        boxes = [("A", Part.makeBox(10, 10, 10)),
++                 ("B", Part.makeBox(10, 10, 10, App.Vector(5, 0, 0))),
++                 ("C", Part.makeBox(10, 10, 10, App.Vector(8, 0, 0)))]
++        opt = dict(DesignCheck.DEFAULTS)
++        every = DesignCheck._measure_overlaps(boxes, {("A", "B"), ("A", "C"), ("B", "C")}, dict(opt))
++        asked, kept = [], Part.findInterferences
++
++        def find(shapes, **kwargs):
++            asked.append(kwargs.get("moving"))
++            return kept(shapes, **kwargs)
++
++        Part.findInterferences = find
++        try:
++            some = DesignCheck._measure_overlaps(boxes, {("A", "C"), ("B", "C")}, dict(opt))
++        finally:
++            Part.findInterferences = kept
++        self.assertEqual(asked, [[2]])  # C: the pair of A and B is not measured
++        self.assertEqual(set(some), {("A", "C"), ("B", "C")})
++        for pair in some:
++            self.assertAlmostEqual(some[pair][0], every[pair][0], places=6)
++            self.assertAlmostEqual(some[pair][1].x, every[pair][1].x, places=6)
++        self.assertAlmostEqual(some[("A", "C")][0], 200.0, places=6)
++        self.assertAlmostEqual(some[("B", "C")][0], 700.0, places=6)
++
++
++class DroppedMeasureTest(unittest.TestCase):
++    """A check dropped while its overlaps are measured (the model was changed again): the measure
++    is not started a second time, and what it finds is taken by the check that follows"""
++
++    def setUp(self):
++        import time
++
++        self.doc = App.newDocument("DesignCheckDropped")
++        for i, name in enumerate("ABC"):
++            box = self.doc.addObject("Part::Box", name)
++            box.Placement.Base = App.Vector(4 * i, 0, 0)
++        self.doc.recompute()
++        DesignCheck._PAIR_CACHE.clear()
++        DesignCheck._MEASURED.clear()
++        self.asked, self.kept = [], DesignCheck._measure_overlaps
++
++        def slow(items, wanted, opt):
++            self.asked.append(set(wanted))
++            time.sleep(0.3)
++            return self.kept(items, wanted, opt)
++
++        DesignCheck._measure_overlaps = slow
++
++    def tearDown(self):
++        DesignCheck._measure_overlaps = self.kept
++        DesignCheck.stop_background()
++        DesignCheck._PAIR_CACHE.clear()
++        DesignCheck._MEASURED.clear()
++        App.closeDocument(self.doc.Name)
++
++    def _to_the_end(self, steps):
++        import time
++
++        result = None
++        for r in steps:
++            if isinstance(r, DesignCheck.Issues):
++                result = r
++            elif r.waiting:
++                time.sleep(0.02)
++        return result
++
++    def _overlaps(self, result):
++        return sorted(tuple(sorted(i.objects)) for i in result if i.rule == "interference")
++
++    def test_the_measure_of_a_dropped_check_is_taken(self):
++        first = DesignCheck.iter_run(self.doc, background=True)
++        for r in first:
++            if getattr(r, "waiting", False):
++                break
++        first.close()  # the model was changed again
++        result = self._to_the_end(DesignCheck.iter_run(self.doc, background=True))
++        self.assertEqual(len(self.asked), 1)
++        self.assertEqual(self._overlaps(result), [("A", "B"), ("A", "C"), ("B", "C")])
++        self.assertFalse(DesignCheck._MEASURED)  # gone through: kept by the pairs from here on
++
++    def test_a_part_added_meanwhile_is_measured_after_it(self):
++        first = DesignCheck.iter_run(self.doc, background=True)
++        for r in first:
++            if getattr(r, "waiting", False):
++                break
++        first.close()
++        d = self.doc.addObject("Part::Box", "D")
++        d.Placement.Base = App.Vector(2, 0, 0)
++        self.doc.recompute()
++        result = self._to_the_end(DesignCheck.iter_run(self.doc, background=True))
++        self.assertEqual(len(self.asked), 2)
++        self.assertEqual(self.asked[1], {("A", "D"), ("B", "D"), ("C", "D")})
++        self.assertEqual(len(self._overlaps(result)), 6)
++
++    def test_as_a_check_that_was_not_dropped(self):
++        dropped = DesignCheck.iter_run(self.doc)
++        for r in dropped:
++            if getattr(r, "waiting", False):
++                break
++        dropped.close()
++        after = self._to_the_end(DesignCheck.iter_run(self.doc))
++        DesignCheck._PAIR_CACHE.clear()
++        DesignCheck._MEASURED.clear()
++        whole = DesignCheck.run(self.doc)
++        self.assertEqual([(i.rule, i.objects, i.message) for i in after],
++                         [(i.rule, i.objects, i.message) for i in whole])
++
++
+ class WindowNotHeldTest(unittest.TestCase):
+     """The check of the window (background=True) does not sleep while a thread measures: its
+     timer looks again. It slept 50 ms at each look, 50 ms of every 80 with the window held"""
+@@ -852,6 +975,7 @@ class WindowNotHeldTest(unittest.TestCase):
+             b.Placement.Base = App.Vector(5, 5, 5)
+             doc.recompute()
+             DesignCheck._PAIR_CACHE.clear()
++            DesignCheck._MEASURED.clear()
+ 
+             def slow(*args):
+                 time.sleep(0.4)
+@@ -876,7 +1000,9 @@ class WindowNotHeldTest(unittest.TestCase):
+             return waits, result
+         finally:
+             DesignCheck._measure_overlaps = kept
++            DesignCheck.stop_background()
+             DesignCheck._PAIR_CACHE.clear()
++            DesignCheck._MEASURED.clear()
+             App.closeDocument(doc.Name)
+ 
+     def test_the_window_is_not_put_to_sleep(self):
+-- 
+2.43.0
+
