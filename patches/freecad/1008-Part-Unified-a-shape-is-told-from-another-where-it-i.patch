@@ -1,0 +1,262 @@
+From 142ea9caab53c4f5893f329e95050b049befef59 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 18:51:52 +0900
+Subject: [PATCH 1008/1008] Part, Unified: a shape is told from another where
+ it is, not through Python objects
+
+The key under which a check keeps what it found of a shape (its numbers of
+solids, faces and edges, where its vertices are) made a Python object of each
+edge, face and vertex: 0.1 s of a plate with 400 holes, twice a check, on the
+thread of the window. Part.shapeFingerprint counts them where the shape is.
+The edges shorter than the limit are kept by that key, the faces are counted
+without being made.
+
+The check after a recompute that changed no shape, on the thread of the
+window: 0.59 s -> 0.18 s, its longest step 0.135 s -> 0.055 s.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/ViewToolsPy.cpp   | 76 ++++++++++++++++++++++++++++++
+ src/Mod/Unified/DesignCheck.py     | 44 ++++++++++++-----
+ src/Mod/Unified/TestDesignCheck.py | 36 ++++++++++++++
+ 3 files changed, 143 insertions(+), 13 deletions(-)
+
+diff --git a/src/Mod/Part/App/ViewToolsPy.cpp b/src/Mod/Part/App/ViewToolsPy.cpp
+index 3b47cd4d0..d5cc3e079 100644
+--- a/src/Mod/Part/App/ViewToolsPy.cpp
++++ b/src/Mod/Part/App/ViewToolsPy.cpp
+@@ -6,9 +6,17 @@
+ #include <Python.h>
+ 
+ #include <array>
++#include <cmath>
++#include <cstdint>
+ #include <string>
+ #include <vector>
+ 
++#include <BRep_Tool.hxx>
++#include <TopExp.hxx>
++#include <TopTools_IndexedMapOfShape.hxx>
++#include <TopoDS.hxx>
++#include <gp_Pnt.hxx>
++
+ #include <CXX/Objects.hxx>
+ 
+ #include <Base/Exception.h>
+@@ -556,6 +564,68 @@ PyObject* projectVisible(PyObject* /*self*/, PyObject* args, PyObject* kwds)
+     }
+ }
+ 
++// What tells one shape from another without measuring it: how many solids, faces and edges it
++// has and where its vertices are (to 0.1 um, in any order). In Python the same took 0.1 s of a
++// plate with 400 holes: a Python object was made of each of its 1200 edges, 400 faces and 800
++// vertices to count them and to read three numbers.
++PyObject* shapeFingerprintPy(PyObject* /*self*/, PyObject* args)
++{
++    PyObject* pyShape = nullptr;
++    if (!PyArg_ParseTuple(args, "O!", &Part::TopoShapePy::Type, &pyShape)) {
++        return nullptr;
++    }
++    try {
++        const TopoDS_Shape& shape = static_cast<Part::TopoShapePy*>(pyShape)->getTopoShapePtr()->getShape();
++        std::array<int, 3> counts {0, 0, 0};
++        std::uint64_t sum = 0;
++        std::uint64_t mixed = 0;
++        if (!shape.IsNull()) {
++            const std::array<TopAbs_ShapeEnum, 3> kinds {TopAbs_SOLID, TopAbs_FACE, TopAbs_EDGE};
++            for (std::size_t i = 0; i < kinds.size(); ++i) {
++                TopTools_IndexedMapOfShape found;
++                TopExp::MapShapes(shape, kinds[i], found);
++                counts[i] = found.Extent();
++            }
++            // a number as far as 1e12 mm is told to 0.1 um; beyond (a plane without end) it is
++            // only told to be beyond
++            auto rounded = [](double v) -> std::uint64_t {
++                if (!std::isfinite(v) || std::fabs(v) > 1e12) {
++                    return v > 0 ? 0x7fffffffffffffffULL : 0x8000000000000001ULL;
++                }
++                return static_cast<std::uint64_t>(std::llround(v * 1e4));
++            };
++            auto stirred = [](std::uint64_t v) {  // splitmix64
++                v += 0x9e3779b97f4a7c15ULL;
++                v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
++                v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
++                return v ^ (v >> 31);
++            };
++            TopTools_IndexedMapOfShape vertices;
++            TopExp::MapShapes(shape, TopAbs_VERTEX, vertices);
++            for (int i = 1; i <= vertices.Extent(); ++i) {
++                const gp_Pnt at = BRep_Tool::Pnt(TopoDS::Vertex(vertices(i)));
++                const std::uint64_t one = stirred(
++                    stirred(stirred(rounded(at.X())) ^ rounded(at.Y())) ^ rounded(at.Z())
++                );
++                // in any order: the sum and the sum of the stirred
++                sum += one;
++                mixed += stirred(one);
++            }
++        }
++        Py::Tuple out(5);
++        out.setItem(0, Py::Long(counts[0]));
++        out.setItem(1, Py::Long(counts[1]));
++        out.setItem(2, Py::Long(counts[2]));
++        out.setItem(3, Py::asObject(PyLong_FromUnsignedLongLong(sum)));
++        out.setItem(4, Py::asObject(PyLong_FromUnsignedLongLong(mixed)));
++        return Py::new_reference_to(out);
++    }
++    catch (const Standard_Failure& e) {
++        PyErr_SetString(Part::PartExceptionOCCError, e.GetMessageString());
++        return nullptr;
++    }
++}
++
+ PyObject* cancelInterferencesPy(PyObject* /*self*/, PyObject* /*args*/)
+ {
+     cancelInterferences();
+@@ -791,6 +861,12 @@ PyMethodDef methods[] = {
+      "Write an SVG with the visible faces filled and hidden parts removed; groups become\n"
+      "nested <g> with inkscape:label.  Arguments as for exportPptx; lineWidth in pixels of\n"
+      "the width.  Returns {'faces', 'edges', 'groups'}."},
++    {"shapeFingerprint",
++     reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(shapeFingerprintPy)),
++     METH_VARARGS,
++     "shapeFingerprint(shape) -> (solids, faces, edges, a, b)\n"
++     "The numbers of solids, faces and edges of a shape and two sums over where its vertices are "
++     "(to 0.1 um, in any order): the same for the same shape, without measuring it."},
+     {"cancelInterferences",
+      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(cancelInterferencesPy)),
+      METH_NOARGS,
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index bbd1179ae..e375bd410 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -267,7 +267,7 @@ def iter_parts(doc, out):
+             yield
+             last = time.perf_counter()
+         s = _global_shape(o)
+-        if s is None or s.isNull() or not s.Faces:
++        if s is None or s.isNull() or not s.countElement("Face"):
+             continue
+         out[o.Name] = s
+ 
+@@ -696,7 +696,7 @@ def iter_check_shapes(doc, issues, opt, shapes):
+             last = time.perf_counter()
+         o = doc.getObject(n)
+         key = _fingerprint(s)
+-        if key not in _VALID_CACHE and len(s.Faces) > _VALID_ASIDE_FACES:
++        if key not in _VALID_CACHE and key[1] > _VALID_ASIDE_FACES:  # its faces, as the fingerprint counts them
+             yield from _valid_aside(s, key, wait=not opt.get("background"))
+             last = time.perf_counter()
+         if not _valid(s, key):
+@@ -708,21 +708,38 @@ def iter_check_shapes(doc, issues, opt, shapes):
+             issues.append(Issue(ERROR, "split",
+                                 translate("DesignCheck", "{0} consists of {1} separate pieces").format(o.Label, len(sol)),
+                                 [n], sol[1].BoundBox.Center))
+-        closed = all(x.isClosed() for x in s.Shells) if s.Shells else False
+-        if (s.Shells and not closed) or not sol:
++        shells = s.Shells
++        closed = all(x.isClosed() for x in shells) if shells else False
++        if (shells and not closed) or not sol:
+             issues.append(Issue(WARNING, "not_solid",
+                                 translate("DesignCheck", "{0} has open surfaces (not a closed solid)").format(o.Label), [n]))
+         # 球や楕円体の極にできる長さ 0 の辺（Degenerated）は作図のミスではないので除く。
+         # 履歴の無い形（読み込んだ STEP、置いただけの形）は直しようが無いので数えない（メーカーの STEP のキャスターや
+         # T ナットで出ていた。opt["tiny_edge_imported"] で数える）
+         imported = o.TypeId == "Part::Feature" and not getattr(o, "Proxy", None)
+-        tiny = [] if imported and not opt.get("tiny_edge_imported") else \
+-            [e for e in s.Edges if e.Length < opt["tiny_edge_mm"] and not getattr(e, "Degenerated", False)]
+-        if tiny:
++        count, center = (0, None) if imported and not opt.get("tiny_edge_imported") else \
++            _tiny_edges(s, key, opt["tiny_edge_mm"])
++        if count:
+             issues.append(Issue(WARNING, "tiny_edge",
+                                 translate("DesignCheck", "{0} has {1} edges shorter than {2} mm").format(
+-                                    o.Label, len(tiny), opt["tiny_edge_mm"]),
+-                                [n], tiny[0].BoundBox.Center))
++                                    o.Label, count, opt["tiny_edge_mm"]),
++                                [n], center))
++
++
++_TINY_CACHE = {}  # {(fingerprint, mm): (how many edges shorter, where the first is)}
++
++
++def _tiny_edges(s, key, mm):
++    """How many edges of the shape are shorter than mm, and where the first is. Kept by the
++    fingerprint: the check after each recompute measured every edge of every part again (1200
++    edges of a plate with 400 holes, each a Python object, on the thread of the window)"""
++    hit = _TINY_CACHE.get((key, mm))
++    if hit is None:
++        tiny = [e for e in s.Edges if e.Length < mm and not getattr(e, "Degenerated", False)]
++        if len(_TINY_CACHE) > 5000:
++            _TINY_CACHE.clear()
++        hit = _TINY_CACHE[(key, mm)] = (len(tiny), tiny[0].BoundBox.Center if tiny else None)
++    return hit
+ 
+ 
+ # 部品の組ごとの結果を覚えておく（形と位置が同じなら計算し直さない）。{(指紋 a, 指紋 b): (重なり体積, 重なりの中心, 接しているか)}
+@@ -735,11 +752,12 @@ _FIT_CACHE = {}
+ 
+ 
+ def _fingerprint(s):
+-    # the vertices, counts and box: the volume and area (computed each time) took most of it
++    # the vertices, counts and box: the volume and area (computed each time) took most of it.
++    # Counted where the shape is: s.Vertexes, s.Faces and s.Edges made a Python object of each
++    # (0.1 s of a plate with 400 holes, on the thread of the window, twice a check)
+     bb = s.BoundBox
+-    verts = hash(tuple(sorted((round(v.X, 4), round(v.Y, 4), round(v.Z, 4)) for v in s.Vertexes)))
+-    return (len(s.Solids), len(s.Faces), len(s.Edges), verts,
+-            tuple(round(v, 3) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)))
++    return Part.shapeFingerprint(s) + (
++        tuple(round(v, 3) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)),)
+ 
+ 
+ def _pair_key(a, b, opt=None):
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index b9ab2fe72..bea3a84b8 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -719,6 +719,42 @@ class StopBackgroundTest(unittest.TestCase):
+         self.assertIn("r", done)  # returned, the pairs not done left out
+ 
+ 
++class FingerprintTest(unittest.TestCase):
++    """What tells one shape from another without measuring it (the key of what a check found)"""
++
++    def _plate(self, x):
++        plate = Part.makeBox(40, 30, 5)
++        return plate.cut(Part.makeCylinder(3, 5, App.Vector(x, 15, 0)))
++
++    def test_counts(self):
++        box = Part.makeBox(1, 2, 3)
++        self.assertEqual(Part.shapeFingerprint(box)[:3], (1, 6, 12))
++        self.assertEqual(Part.shapeFingerprint(box)[:3], (len(box.Solids), len(box.Faces), len(box.Edges)))
++        self.assertEqual(Part.shapeFingerprint(Part.Shape()), (0, 0, 0, 0, 0))
++
++    def test_the_same_shape_has_the_same(self):
++        a = self._plate(10)
++        self.assertEqual(DesignCheck._fingerprint(a), DesignCheck._fingerprint(a.copy()))
++        self.assertEqual(DesignCheck._fingerprint(a), DesignCheck._fingerprint(self._plate(10)))
++        # in any order of its parts
++        boxes = [Part.makeBox(1, 1, 1, App.Vector(3 * i, 0, 0)) for i in range(4)]
++        self.assertEqual(Part.shapeFingerprint(Part.makeCompound(boxes)),
++                         Part.shapeFingerprint(Part.makeCompound(boxes[::-1])))
++
++    def test_a_hole_moved_is_another_shape(self):
++        # as many faces, edges and vertices, in the same box
++        a, b = self._plate(10), self._plate(10.001)
++        self.assertEqual(Part.shapeFingerprint(a)[:3], Part.shapeFingerprint(b)[:3])
++        self.assertNotEqual(DesignCheck._fingerprint(a), DesignCheck._fingerprint(b))
++        moved = a.copy()
++        moved.translate(App.Vector(0, 0, 0.001))
++        self.assertNotEqual(DesignCheck._fingerprint(a), DesignCheck._fingerprint(moved))
++
++    def test_a_shape_without_end(self):
++        plane = Part.Plane().toShape()
++        self.assertEqual(Part.shapeFingerprint(plane), Part.shapeFingerprint(plane.copy()))
++
++
+ class WindowNotHeldTest(unittest.TestCase):
+     """The check of the window (background=True) does not sleep while a thread measures: its
+     timer looks again. It slept 50 ms at each look, 50 ms of every 80 with the window held"""
+-- 
+2.43.0
+

@@ -1,0 +1,192 @@
+From 3dde2688d8442f9421e63a87290d86f73ed24a72 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 18:42:57 +0900
+Subject: [PATCH 1007/1008] Unified: the check of the window does not sleep
+ while a thread measures
+
+While the overlaps of a model were measured on another thread, each look of
+the window's timer at that thread slept up to 50 ms on the main thread: the
+window was held 50 ms of every 80 for as long as the measure ran, after each
+change of the model. A plate with 400 holes, the 14 s after its drawing was
+made: 157 stops of more than 40 ms (11.2 s in all) -> 12 (2.7 s).
+
+The timer of the window looks again in 30 ms; a caller with nothing else to
+do (the command line, a script) still sleeps between its looks.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py     | 38 +++++++++++++++------
+ src/Mod/Unified/TestDesignCheck.py | 55 ++++++++++++++++++++++++++++++
+ 2 files changed, 82 insertions(+), 11 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index b8143b965..bbd1179ae 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -646,9 +646,10 @@ _VALID_ASIDE_FACES = 200
+ _VALID_RUNNING = {}
+ 
+ 
+-def _valid_aside(s, key):
+-    """_valid() of a large shape on another thread: yields until it is known (isValid lets Python
+-    go while it checks)"""
++def _valid_aside(s, key, wait=True):
++    """_valid() of a large shape on another thread: yields True until it is known (isValid lets
++    Python go while it checks). wait: the caller has nothing else to do and sleeps here between
++    the looks; the window has, and looks again from its timer (see _wait_a_little)"""
+     import threading
+ 
+     running = _VALID_RUNNING.get(key)
+@@ -668,8 +669,9 @@ def _valid_aside(s, key):
+         t.start()
+     t, out = running
+     while t.is_alive():
+-        t.join(0.005)
+-        yield
++        if wait:
++            t.join(0.005)
++        yield True
+     _VALID_RUNNING.pop(key, None)
+     if len(_VALID_CACHE) > 5000:
+         _VALID_CACHE.clear()
+@@ -683,7 +685,8 @@ def check_shapes(doc, issues, opt, shapes):
+ 
+ def iter_check_shapes(doc, issues, opt, shapes):
+     """check_shapes a few shapes at a time: yields when 50 ms have gone by, so that the automatic
+-    check lets the window go between them (all at once held it 5 s for 120 parts, 2026-12-12)"""
++    check lets the window go between them (all at once held it 5 s for 120 parts, 2026-12-12).
++    Yields True while it only waits for another thread"""
+     import time
+ 
+     last = time.perf_counter()
+@@ -694,7 +697,7 @@ def iter_check_shapes(doc, issues, opt, shapes):
+         o = doc.getObject(n)
+         key = _fingerprint(s)
+         if key not in _VALID_CACHE and len(s.Faces) > _VALID_ASIDE_FACES:
+-            yield from _valid_aside(s, key)
++            yield from _valid_aside(s, key, wait=not opt.get("background"))
+             last = time.perf_counter()
+         if not _valid(s, key):
+             issues.append(Issue(ERROR, "invalid_shape",
+@@ -1266,6 +1269,15 @@ def stop_background(seconds=10.0):
+     return len(alive)
+ 
+ 
++def _wait_a_little(worker, opt):
++    """Between two looks at a thread that computes. A caller with nothing else to do (the command
++    line, a script) sleeps here. The window does not: its timer looks again in 30 ms, and
++    sleeping here held the window 50 ms of every 80 for as long as the overlaps of a model were
++    measured (seconds after each change of a plate with 400 holes, 2026-12-14)"""
++    if not opt.get("background"):
++        worker.join(0.05)
++
++
+ class Progress:
+     """検査の途中経過（iter_run が yield する）: done / total 組目、いま何をしているか。
+     waiting が真なら、別のプロセスの計算を待っているだけ（呼ぶ側は少し間を空けてよい）"""
+@@ -1360,7 +1372,7 @@ def iter_interference(doc, issues, opt, shapes):
+                 len(todo)))  # fmt: skip
+             p.waiting = True
+             yield p
+-            worker.join(0.05)
++            _wait_a_little(worker, opt)
+         measured = box.get("r", {})
+     def excluded(start, where):
+         # what this pair's check found is excluded (the note of a thread that fits is not a problem)
+@@ -1434,11 +1446,13 @@ def iter_interference(doc, issues, opt, shapes):
+                 worker = threading.Thread(target=work, daemon=True)
+                 _WORKERS.add(worker)
+                 worker.start()
++                # most are done in no time: no round of the timer for those
++                worker.join(0.004)
+                 while worker.is_alive():
+                     p = Progress(k, len(pairs), message(k))
+                     p.waiting = True
+                     yield p
+-                    worker.join(0.05)
++                    _wait_a_little(worker, opt)
+                 _WORKERS.discard(worker)
+                 if "e" in box:
+                     raise box["e"]
+@@ -4866,8 +4880,10 @@ def iter_run(doc=None, **options):
+                         ("assemblies", check_assemblies)):  # fmt: skip
+         start = time.perf_counter()
+         if check is None:
+-            for _ in iter_check_shapes(doc, issues, opt, shapes):
+-                yield Progress(0, 0, translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
++            for waits in iter_check_shapes(doc, issues, opt, shapes):
++                p = Progress(0, 0, translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
++                p.waiting = bool(waits)
++                yield p
+         else:
+             check(doc, issues, opt)
+         checks.append({"check": name, "rules": CHECK_RULES[name], "seconds": round(time.perf_counter() - start, 3)})
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 42c1c6a5e..b9ab2fe72 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -719,6 +719,61 @@ class StopBackgroundTest(unittest.TestCase):
+         self.assertIn("r", done)  # returned, the pairs not done left out
+ 
+ 
++class WindowNotHeldTest(unittest.TestCase):
++    """The check of the window (background=True) does not sleep while a thread measures: its
++    timer looks again. It slept 50 ms at each look, 50 ms of every 80 with the window held"""
++
++    def _steps(self, **options):
++        import time
++
++        doc = App.newDocument("DesignCheckNotHeld")
++        kept = DesignCheck._measure_overlaps
++        try:
++            a = doc.addObject("Part::Box", "A")
++            b = doc.addObject("Part::Box", "B")
++            b.Placement.Base = App.Vector(5, 5, 5)
++            doc.recompute()
++            DesignCheck._PAIR_CACHE.clear()
++
++            def slow(*args):
++                time.sleep(0.4)
++                return kept(*args)
++
++            DesignCheck._measure_overlaps = slow
++            waits, result, waited = [], None, False
++            steps = DesignCheck.iter_run(doc, **options)
++            while True:
++                start = time.perf_counter()
++                try:
++                    r = next(steps)
++                except StopIteration:
++                    break
++                if waited:
++                    waits.append(time.perf_counter() - start)
++                waited = getattr(r, "waiting", False)
++                if isinstance(r, DesignCheck.Issues):
++                    result = r
++                elif waited and options.get("background"):
++                    time.sleep(0.03)  # the timer of the window
++            return waits, result
++        finally:
++            DesignCheck._measure_overlaps = kept
++            DesignCheck._PAIR_CACHE.clear()
++            App.closeDocument(doc.Name)
++
++    def test_the_window_is_not_put_to_sleep(self):
++        waits, result = self._steps(background=True)
++        self.assertGreater(len(waits), 5)
++        # all but the last look (the measure done, the pairs gone through)
++        self.assertLess(sorted(waits)[-2], 0.02)
++        self.assertIn("interference", [i.rule for i in result])
++
++    def test_a_script_sleeps_between_the_looks(self):
++        waits, result = self._steps()
++        self.assertLess(len(waits), 12)  # 0.4 s, 50 ms each: not a loop that spins
++        self.assertIn("interference", [i.rule for i in result])
++
++
+ class DesignCheckTrialReportTest(unittest.TestCase):
+     """Trial report 2026-12: a shape not read from a damaged file, floating with one part or on the
+     floor, what was checked"""
+-- 
+2.43.0
+
