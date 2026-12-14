@@ -446,6 +446,10 @@ def run(i=0):
 
 
 def begin():
+    # once more, now that the application has put its own handler of a crash in place (it did so
+    # after the one above, and crash.txt stayed empty): the Python lines first, then its C++ ones
+    faulthandler.disable()
+    faulthandler.enable(file=CRASH, all_threads=True)
     mw = Gui.getMainWindow()
     mw.resize(1500, 950)
     mw.show()
