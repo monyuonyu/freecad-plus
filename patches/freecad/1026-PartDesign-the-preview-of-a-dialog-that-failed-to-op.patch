@@ -1,0 +1,120 @@
+From e9ec56505073969c41594e886ab2f84c0ee754ed Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 03:12:59 +0900
+Subject: [PATCH 1026/1027] PartDesign: the preview of a dialog that failed to
+ open does not stay
+
+TaskDlgFeatureParameters makes the preview and the classes deriving from
+it give it to the dialog's content at the end of their constructors.
+When the parameters fail before that (a Thickness on a Fillet that has
+no shape), the preview stayed without a parent, once for each try.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../PartDesign/Gui/TaskFeatureParameters.cpp  | 12 ++++-
+ .../PartDesignTests/TestTaskPanelsGui.py      | 49 +++++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignGui.py       |  1 +
+ 3 files changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/PartDesign/Gui/TaskFeatureParameters.cpp b/src/Mod/PartDesign/Gui/TaskFeatureParameters.cpp
+index fbad7b39b..0eae95a99 100644
+--- a/src/Mod/PartDesign/Gui/TaskFeatureParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskFeatureParameters.cpp
+@@ -22,6 +22,8 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <algorithm>
++
+ #include <QApplication>
+ #include <QMessageBox>
+ 
+@@ -186,7 +188,15 @@ TaskDlgFeatureParameters::TaskDlgFeatureParameters(PartDesignGui::ViewProvider*
+     assert(vp);
+ }
+ 
+-TaskDlgFeatureParameters::~TaskDlgFeatureParameters() = default;
++TaskDlgFeatureParameters::~TaskDlgFeatureParameters()
++{
++    // The preview is made here and given to the dialog's content by the classes that derive
++    // from this one, at the end of their constructors. When one of them fails before that
++    // (the parameters of a dress-up on a feature that has no shape), nobody ended it.
++    if (std::ranges::find(Content, static_cast<QWidget*>(preview)) == Content.end()) {
++        delete preview;
++    }
++}
+ 
+ bool TaskDlgFeatureParameters::accept()
+ {
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+index 9b6a5300d..f2c804d9a 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+@@ -336,3 +336,52 @@ class TestSprocketPanelGui(unittest.TestCase):
+         self.assertAlmostEqual(sprocket.Pitch.Value, 13)
+         self.assertAlmostEqual(sprocket.RollerDiameter.Value, 8)
+         self.assertAlmostEqual(sprocket.Thickness.Value, 7)
++
++
++class TestDialogThatFailsToOpenGui(unittest.TestCase):
++    """The preview of a feature's dialog is made first and given to the dialog at the end. When
++    the parameters fail in between (a dress-up on a feature that has no shape), the preview
++    stayed, without a parent, each time the dialog was tried."""
++
++    def setUp(self):
++        Gui.activateWorkbench("PartDesignWorkbench")
++        self.doc = App.newDocument("DialogThatFailsToOpen")
++
++    def tearDown(self):
++        Gui.Selection.clearSelection()
++        if Gui.getDocument(self.doc.Name).getInEdit():
++            Gui.getDocument(self.doc.Name).resetEdit()
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        App.closeDocument(self.doc.Name)
++
++    @staticmethod
++    def previews():
++        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
++        return sum(
++            1
++            for w in QtWidgets.QApplication.allWidgets()
++            if w.metaObject().className() == "PartDesignGui::TaskPreviewParameters"
++        )
++
++    def testNothingStaysOfIt(self):
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        box = body.newObject("PartDesign::AdditiveBox", "Box")
++        self.doc.recompute()
++        fillet = body.newObject("PartDesign::Fillet", "Fillet")
++        fillet.Base = (box, [])
++        self.doc.recompute()
++        self.assertFalse(fillet.isValid())
++        before = self.previews()
++        for _ in range(3):
++            thickness = body.newObject("PartDesign::Thickness", "Thickness")
++            thickness.Base = (fillet, [])
++            opened = Gui.getDocument(self.doc.Name).setEdit(thickness.Name)
++            processEvents(300)
++            if opened:
++                # were it to open one day, closing it has to end the preview as well
++                Gui.getDocument(self.doc.Name).resetEdit()
++                if Gui.Control.activeDialog():
++                    Gui.Control.closeDialog()
++                processEvents(300)
++            self.assertEqual(self.previews(), before)
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index e47641d01..fafbba4e3 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -47,6 +47,7 @@ from PartDesignTests.TestTaskPanelsGui import TestTransformedModeSwitchGui, Test
+ from PartDesignTests.TestTaskPanelsGui import TestDressUpDeleteKeyGui, TestDressUpBrokenReferenceGui
+ from PartDesignTests.TestTaskPanelsGui import TestPadShapeFaceButtonGui
+ from PartDesignTests.TestTaskPanelsGui import TestSprocketPanelGui
++from PartDesignTests.TestTaskPanelsGui import TestDialogThatFailsToOpenGui
+ 
+ 
+ # timer runs this class in order to access modal dialog
+-- 
+2.43.0
+

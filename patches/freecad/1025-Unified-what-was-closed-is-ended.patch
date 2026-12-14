@@ -1,0 +1,324 @@
+From 01afa65d9de58aad2352bb8e4ce9001f5c0c906e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 03:06:29 +0900
+Subject: [PATCH 1025/1027] Unified: what was closed is ended
+
+The band of a step emptied its bar with clear(), which ends neither the
+widgets put with addWidget nor the actions made by others: a title and
+a hint stayed for each command. Dialogs with a parent stayed after
+exec(), and the column of the design check kept each list it had shown.
+They are ended when they close.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AIChatGui.py         |   2 +
+ src/Mod/Unified/BoardMechGui.py      |   1 +
+ src/Mod/Unified/DesignCheckGui.py    |  15 +++-
+ src/Mod/Unified/DwgPlanGui.py        |   6 +-
+ src/Mod/Unified/TestTaskPanelsGui.py | 113 ++++++++++++++++++++++++++-
+ src/Mod/Unified/UnifiedChrome.py     |  16 +++-
+ src/Mod/Unified/UnifiedCommands.py   |   4 +-
+ src/Mod/Unified/UnifiedFiles.py      |   5 +-
+ src/Mod/Unified/UnifiedSettings.py   |   4 +-
+ 9 files changed, 155 insertions(+), 11 deletions(-)
+
+diff --git a/src/Mod/Unified/AIChatGui.py b/src/Mod/Unified/AIChatGui.py
+index 54f5ca245..5cbd0c551 100644
+--- a/src/Mod/Unified/AIChatGui.py
++++ b/src/Mod/Unified/AIChatGui.py
+@@ -480,6 +480,7 @@ class ChatPanel(QtWidgets.QWidget):
+         run.setDefault(True)
+         dlg.resize(720, 480)
+         ok = dlg.exec() == QtWidgets.QDialog.Accepted
++        dlg.deleteLater()  # closed is not ended: it would stay a child of the window
+         if ok and chose_always:
+             self.auto_box.setChecked(True)   # 注意を出し、「いいえ」ならこの 1 回だけ実行する
+         return ok
+@@ -497,6 +498,7 @@ class ChatPanel(QtWidgets.QWidget):
+             v.addWidget(t)
+             dlg.resize(700, 450)
+             dlg.exec()
++            dlg.deleteLater()
+ 
+     def _set_busy(self, busy):
+         self.busy = busy
+diff --git a/src/Mod/Unified/BoardMechGui.py b/src/Mod/Unified/BoardMechGui.py
+index 8c48d3081..ca6d745f2 100644
+--- a/src/Mod/Unified/BoardMechGui.py
++++ b/src/Mod/Unified/BoardMechGui.py
+@@ -89,6 +89,7 @@ class ImportBoardCommand:
+         page = box.addButton("使い方", QtWidgets.QMessageBox.HelpRole)
+         page.clicked.connect(lambda: HelpPages.open_page("board.md", mw))
+         box.exec()
++        box.deleteLater()  # closed is not ended: it would stay a child of the window
+ 
+ 
+ class BoardHolesCommand:
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index d8e993ec0..9a5dff01d 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -324,16 +324,25 @@ class CheckDock:
+         close.clicked.connect(self.hide)
+         row.addWidget(close)
+         lay.addLayout(row)
+-        self.dock.setWidget(box)
++        self.put(box)
+         self.dock.show()
+         self.dock.raise_()
+ 
++    def put(self, box):
++        """The list into the column, and the one that was there ended: setWidget() only takes it
++        out, and the list of every time the check was opened stayed (33 widgets each)"""
++        old = self.dock.widget()
++        self.dock.setWidget(box)
++        if old is not None and old is not box:
++            old.deleteLater()
++
+     def hide(self):
+         if self.panel is not None:
+             self.panel.closing()
+             self.panel = None
+         if self.dock is not None:
+             self.dock.hide()
++            self.put(None)
+ 
+ 
+ check_dock = CheckDock()
+@@ -663,7 +672,9 @@ class Panel:
+             return
+         box = RegionDialog(self.doc, issue, self.form)
+         self.region_dialog = box  # for the tests
+-        if box.exec() == QtWidgets.QDialog.Accepted:
++        accepted = box.exec() == QtWidgets.QDialog.Accepted
++        box.deleteLater()  # closed is not ended: it would stay a child of the list
++        if accepted:
+             marker.clear()
+             self.refresh()
+             self._report([translate("DesignCheck", "Allowed only inside the region; outside it the overlap is "
+diff --git a/src/Mod/Unified/DwgPlanGui.py b/src/Mod/Unified/DwgPlanGui.py
+index 7a8b88426..56251dee1 100644
+--- a/src/Mod/Unified/DwgPlanGui.py
++++ b/src/Mod/Unified/DwgPlanGui.py
+@@ -111,6 +111,6 @@ def ask(objects):
+ 
+     buttons.accepted.connect(accept)
+     buttons.rejected.connect(dlg.reject)
+-    if dlg.exec() != QtWidgets.QDialog.Accepted:
+-        return None
+-    return chosen
++    accepted = dlg.exec() == QtWidgets.QDialog.Accepted
++    dlg.deleteLater()  # closed is not ended: it would stay a child of the window
++    return chosen if accepted else None
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index fe18c2ba2..d0d5c8e62 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -1,7 +1,8 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+ # The short tool panels (TaskPanelsGui.py) on the panels themselves: what is folded under
+ # "Details" is the same each time a panel opens, and nothing of a closed panel is left wrapped
+-# for Python. Needs the GUI (a screen, or xvfb):
++# for Python. And what is closed is ended: the band of the step, the list of the design check
++# and the messages of an assembly leave no widgets behind. Needs the GUI (a screen, or xvfb):
+ #   FreeCAD -t TestTaskPanelsGui
+ 
+ import collections
+@@ -11,7 +12,7 @@ import unittest
+ import FreeCAD as App
+ import FreeCADGui as Gui
+ import Part
+-from PySide import QtCore, QtWidgets
++from PySide import QtCore, QtGui, QtWidgets
+ 
+ 
+ def wait(ms):
+@@ -115,3 +116,111 @@ class ShortPanelsTest(unittest.TestCase):
+             for name in ("Pad", "Fillet"):
+                 self.open_and_close(name)
+             self.assertEqual(self.open_and_close("Hole"), first)
++
++
++def widgets(match):
++    """How many widgets there are that the function says yes to"""
++    return sum(1 for w in QtWidgets.QApplication.allWidgets() if match(w))
++
++
++class ClosedIsEndedTest(unittest.TestCase):
++    """What was shown for a step and is closed does not stay. Each of these stayed, hidden and
++    with no parent or as a child of the window, for every time it was opened: 688 widgets more
++    after three rounds through the tools of the unified workbench (2026-12-15)"""
++
++    def setUp(self):
++        self.workbench = Gui.activeWorkbench().name()
++        Gui.activateWorkbench("UnifiedWorkbench")
++        self.doc = App.newDocument("ClosedIsEnded")
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        sketch = body.newObject("Sketcher::SketchObject", "Sketch")
++        sketch.AttachmentSupport = [(body.Origin.OriginFeatures[3], "")]
++        sketch.MapMode = "FlatFace"
++        corners = [(0, 0), (40, 0), (40, 30), (0, 30), (0, 0)]
++        for a, b in zip(corners, corners[1:]):
++            sketch.addGeometry(Part.LineSegment(App.Vector(a[0], a[1], 0), App.Vector(b[0], b[1], 0)))
++        pad = body.newObject("PartDesign::Pad", "Pad")
++        pad.Profile = sketch
++        pad.Length = 10
++        self.doc.recompute()
++        wait(1500)
++
++    def tearDown(self):
++        if Gui.ActiveDocument and Gui.ActiveDocument.getInEdit():
++            Gui.ActiveDocument.resetEdit()
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        App.closeDocument(self.doc.Name)
++        Gui.activateWorkbench(self.workbench)
++        wait(300)
++
++    def edit_and_leave(self, name):
++        Gui.ActiveDocument.setEdit(name)
++        wait(1200)
++        Gui.ActiveDocument.resetEdit()
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        wait(800)
++
++    def test_band_of_the_step(self):
++        """QToolBar.clear() takes the actions out and ends nothing: the title and the hint of
++        every tool opened stayed (and Done / Cancel and the actions of every sketch)"""
++
++        def of_the_band(w):
++            return w.objectName().startswith("UnifiedStep")
++
++        self.edit_and_leave("Pad")
++        self.edit_and_leave("Sketch")
++        once = widgets(of_the_band)
++        for _ in range(3):
++            self.edit_and_leave("Pad")
++            self.edit_and_leave("Sketch")
++        self.assertEqual(widgets(of_the_band), once)
++        import UnifiedChrome
++
++        band = UnifiedChrome.band()
++        # and the actions made for the tools of the sketch (the band is empty now)
++        self.assertEqual([a.objectName() for a in band.findChildren(QtGui.QAction)
++                          if a.objectName().startswith("UnifiedStep_")], [])
++
++    def test_list_of_the_design_check(self):
++        """A new list was put into the column each time the check was opened, and the one before
++        stayed (33 widgets)"""
++        import DesignCheckGui
++
++        def in_the_column(w):
++            dock = DesignCheckGui.check_dock.dock
++            return dock is not None and dock.isAncestorOf(w)
++
++        DesignCheckGui.check_dock.show()
++        wait(800)
++        once = widgets(in_the_column)
++        DesignCheckGui.check_dock.hide()
++        wait(300)
++        closed = widgets(in_the_column)  # the column's own (its title bar)
++        self.assertGreater(once, closed + 10)
++        for _ in range(3):
++            DesignCheckGui.check_dock.show()
++            wait(800)
++            self.assertEqual(widgets(in_the_column), once)
++            DesignCheckGui.check_dock.hide()
++            wait(300)
++            self.assertEqual(widgets(in_the_column), closed)
++
++    def test_messages_of_an_assembly(self):
++        """The panel of the solver's messages is made when an assembly begins to be edited. The
++        task view takes it only when it has a panel of that document to put it in; one it did
++        not take was nobody's (14 widgets for every time the assembly was edited)"""
++
++        def messages(w):
++            return w.metaObject().className() == "AssemblyGui::TaskAssemblyMessages"
++
++        self.doc.addObject("Assembly::AssemblyObject", "Assembly")
++        self.doc.recompute()
++        wait(500)
++        self.edit_and_leave("Assembly")
++        once = widgets(messages)
++        for _ in range(3):
++            self.edit_and_leave("Assembly")
++        self.assertEqual(widgets(messages), once)
++        self.assertLessEqual(once, 1)
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index cbc761b7c..17699ea62 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -1139,8 +1139,22 @@ class StepBand(QtWidgets.QToolBar):
+                     Gui.getMainWindow().addActions([a for a in bar.actions() if not a.isSeparator()])
+                     bar.hide()
+ 
++    def empty(self):
++        """Everything out of the band, and ended. QToolBar.clear() only takes the actions out:
++        the labels and buttons put in with addWidget() stayed behind, hidden and with no parent
++        (two for every tool opened), and so did every action made for the band (those of the
++        sketch tools and of the "More" menu, for every sketch opened)"""
++        for action in self.actions():
++            widget = self.widgetForAction(action)
++            self.removeAction(action)
++            if isinstance(action, QtWidgets.QWidgetAction):
++                if widget is not None:
++                    widget.deleteLater()
++            else:
++                action.deleteLater()
++
+     def rebuild(self):
+-        self.clear()
++        self.empty()
+         key = self.key
+         if key is None:
+             self.undo_start = None
+diff --git a/src/Mod/Unified/UnifiedCommands.py b/src/Mod/Unified/UnifiedCommands.py
+index 242d8a45d..d7f9f4014 100644
+--- a/src/Mod/Unified/UnifiedCommands.py
++++ b/src/Mod/Unified/UnifiedCommands.py
+@@ -328,7 +328,9 @@ class AboutCommand:
+         return d
+ 
+     def Activated(self):
+-        self.dialog().exec()
++        d = self.dialog()
++        d.exec()
++        d.deleteLater()  # closed is not ended: it would stay a child of the window
+ 
+ 
+ FreeCADGui.addCommand("Unified_About", AboutCommand())
+diff --git a/src/Mod/Unified/UnifiedFiles.py b/src/Mod/Unified/UnifiedFiles.py
+index e96f3639e..498e4facd 100644
+--- a/src/Mod/Unified/UnifiedFiles.py
++++ b/src/Mod/Unified/UnifiedFiles.py
+@@ -249,7 +249,10 @@ class PrintDialog:
+         self.dialog.accept()
+ 
+     def exec(self):
+-        return self.dialog.exec()
++        try:
++            return self.dialog.exec()
++        finally:
++            self.dialog.deleteLater()  # closed is not ended: it would stay a child of the window
+ 
+ 
+ def _picked():
+diff --git a/src/Mod/Unified/UnifiedSettings.py b/src/Mod/Unified/UnifiedSettings.py
+index eadc8b93d..684895410 100644
+--- a/src/Mod/Unified/UnifiedSettings.py
++++ b/src/Mod/Unified/UnifiedSettings.py
+@@ -283,7 +283,9 @@ class SettingsCommand:
+         return True
+ 
+     def Activated(self):
+-        SettingsWindow(Gui.getMainWindow()).exec()
++        window = SettingsWindow(Gui.getMainWindow())
++        window.exec()
++        window.deleteLater()  # closed is not ended: it would stay a child of the window
+ 
+ 
+ Gui.addCommand("Unified_Settings", SettingsCommand())
+-- 
+2.43.0
+

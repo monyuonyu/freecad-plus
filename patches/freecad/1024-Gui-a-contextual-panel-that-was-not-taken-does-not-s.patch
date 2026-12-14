@@ -1,0 +1,138 @@
+From c1260d31613dbbc3e66d36ab75264450448342f6 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 03:06:29 +0900
+Subject: [PATCH 1024/1027] Gui: a contextual panel that was not taken does not
+ stay
+
+addContextualPanel and removeContextualPanel tell whether they did it.
+ViewProviderAssembly made its messages anew at each edit while a dialog
+was open: the task view did not take them and nobody ended them (14
+widgets each time). They are ended when not taken, and held by a
+QPointer.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/TaskView/TaskView.cpp                 | 10 ++++++----
+ src/Gui/TaskView/TaskView.h                   |  6 ++++--
+ src/Mod/Assembly/Gui/ViewProviderAssembly.cpp | 17 ++++++++++++++---
+ src/Mod/Assembly/Gui/ViewProviderAssembly.h   |  3 ++-
+ 4 files changed, 26 insertions(+), 10 deletions(-)
+
+diff --git a/src/Gui/TaskView/TaskView.cpp b/src/Gui/TaskView/TaskView.cpp
+index 5fc8c52d6..89be2c959 100644
+--- a/src/Gui/TaskView/TaskView.cpp
++++ b/src/Gui/TaskView/TaskView.cpp
+@@ -1120,12 +1120,12 @@ void TaskView::restoreActionStyle()
+     panel->actionPanel->setScheme(QSint::ActionPanelScheme::defaultScheme());
+ }
+ 
+-void TaskView::addContextualPanel(QWidget* panel, App::Document* doc)
++bool TaskView::addContextualPanel(QWidget* panel, App::Document* doc)
+ {
+     auto foundTaskInfo = std::ranges::find(taskInfos, doc, &TaskInfo::Document);
+     if (!panel || foundTaskInfo == taskInfos.end() || !foundTaskInfo->taskPanel
+         || foundTaskInfo->taskPanel->contextualPanels.contains(panel)) {
+-        return;
++        return false;
+     }
+ 
+     foundTaskInfo->taskPanel->contextualPanelsLayout->addWidget(panel);
+@@ -1133,14 +1133,15 @@ void TaskView::addContextualPanel(QWidget* panel, App::Document* doc)
+     panel->show();
+     triggerMinimumSizeHint();
+     Q_EMIT taskUpdate();
++    return true;
+ }
+ 
+-void TaskView::removeContextualPanel(QWidget* panel, App::Document* doc)
++bool TaskView::removeContextualPanel(QWidget* panel, App::Document* doc)
+ {
+     auto foundTaskInfo = std::ranges::find(taskInfos, doc, &TaskInfo::Document);
+     if (!panel || foundTaskInfo == taskInfos.end() || !foundTaskInfo->taskPanel
+         || !foundTaskInfo->taskPanel->contextualPanels.contains(panel)) {
+-        return;
++        return false;
+     }
+ 
+ 
+@@ -1149,6 +1150,7 @@ void TaskView::removeContextualPanel(QWidget* panel, App::Document* doc)
+     panel->deleteLater();
+     triggerMinimumSizeHint();
+     Q_EMIT taskUpdate();
++    return true;
+ }
+ 
+ #include "moc_TaskView.cpp"
+diff --git a/src/Gui/TaskView/TaskView.h b/src/Gui/TaskView/TaskView.h
+index 89f66e649..9eaa14c38 100644
+--- a/src/Gui/TaskView/TaskView.h
++++ b/src/Gui/TaskView/TaskView.h
+@@ -178,8 +178,10 @@ public:
+     void restoreActionStyle();
+ 
+     /// Add a persistent panel at the top of the task view, independent of the active dialog.
+-    void addContextualPanel(QWidget* panel, App::Document* doc);
+-    void removeContextualPanel(QWidget* panel, App::Document* doc);
++    /// False when there is no place for it (no panel of that document): the panel stays the
++    /// caller's then, and so does one that removeContextualPanel() did not find.
++    bool addContextualPanel(QWidget* panel, App::Document* doc);
++    bool removeContextualPanel(QWidget* panel, App::Document* doc);
+ 
+     QSize minimumSizeHint() const override;
+ 
+diff --git a/src/Mod/Assembly/Gui/ViewProviderAssembly.cpp b/src/Mod/Assembly/Gui/ViewProviderAssembly.cpp
+index 93bddbeee..2d44328dc 100644
+--- a/src/Mod/Assembly/Gui/ViewProviderAssembly.cpp
++++ b/src/Mod/Assembly/Gui/ViewProviderAssembly.cpp
+@@ -1975,13 +1975,24 @@ void ViewProviderAssembly::updateTaskPanel(bool show)
+         return;
+     }
+ 
++    // The task view takes the panel only when it has a panel of this document to put it in
++    // (and ends it with that panel). One it did not take, or does not find any more, is still
++    // ours to end: left alone, each start of editing the assembly made a new one (14 widgets,
++    // hidden and with no parent) that nothing ever deleted.
+     if (show && !taskSolver) {
+         taskSolver = new TaskAssemblyMessages(this);
+-        taskView->addContextualPanel(taskSolver, this->getObject()->getDocument());
+-        UpdateSolverInformation();
++        if (taskView->addContextualPanel(taskSolver, this->getObject()->getDocument())) {
++            UpdateSolverInformation();
++        }
++        else {
++            delete taskSolver.data();
++        }
+     }
+     else if (!show && taskSolver) {
+-        taskView->removeContextualPanel(taskSolver, this->getObject()->getDocument());
++        if (!taskView->removeContextualPanel(taskSolver, this->getObject()->getDocument())
++            && !taskSolver->parentWidget()) {
++            taskSolver->deleteLater();
++        }
+         taskSolver = nullptr;
+     }
+ }
+diff --git a/src/Mod/Assembly/Gui/ViewProviderAssembly.h b/src/Mod/Assembly/Gui/ViewProviderAssembly.h
+index f9965b8d0..b593e2d13 100644
+--- a/src/Mod/Assembly/Gui/ViewProviderAssembly.h
++++ b/src/Mod/Assembly/Gui/ViewProviderAssembly.h
+@@ -25,6 +25,7 @@
+ 
+ #include <QCoreApplication>
+ #include <QMetaObject>
++#include <QPointer>
+ #include <fastsignals/signal.h>
+ 
+ #include <Mod/Assembly/AssemblyGlobal.h>
+@@ -299,7 +300,7 @@ private:
+         std::set<App::DocumentObject*>& visited
+     );
+ 
+-    TaskAssemblyMessages* taskSolver {nullptr};
++    QPointer<TaskAssemblyMessages> taskSolver;
+ 
+     QMetaObject::Connection workbenchConnection;
+     fastsignals::connection connectActivatedVP;
+-- 
+2.43.0
+

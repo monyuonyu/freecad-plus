@@ -1,0 +1,118 @@
+From 9580db73fea2c824b2f62dea97c60f1fc6937043 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 03:33:13 +0900
+Subject: [PATCH 1027/1027] Unified: the band of an opened drawing is emptied
+ as the band of a step is
+
+It was emptied with QToolBar.clear() too: its title, its spacer and its
+actions stayed each time a drawing or a mesh became the active document.
+The emptying is one function for both bands.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/TestTaskPanelsGui.py | 33 ++++++++++++++++++++++++++++
+ src/Mod/Unified/UnifiedChrome.py     |  9 +-------
+ src/Mod/Unified/UnifiedFiles.py      | 16 +++++++++++++-
+ 3 files changed, 49 insertions(+), 9 deletions(-)
+
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index d0d5c8e62..dbe22409c 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -182,6 +182,39 @@ class ClosedIsEndedTest(unittest.TestCase):
+         # and the actions made for the tools of the sketch (the band is empty now)
+         self.assertEqual([a.objectName() for a in band.findChildren(QtGui.QAction)
+                           if a.objectName().startswith("UnifiedStep_")], [])
++        # nor those that addWidget() makes to hold the title, the hint and the buttons
++        self.assertEqual(len(band.findChildren(QtWidgets.QWidgetAction)), 0)
++
++    def test_band_of_an_opened_drawing(self):
++        """The band that tells what can be done with a drawing or a mesh that was opened was
++        emptied with clear() as well: its title, its spacer and its actions stayed each time"""
++        import UnifiedFiles
++
++        band = UnifiedFiles._band
++        self.assertIsNotNone(band)
++        band.timer.stop()
++        try:
++            def of_the_band(w):
++                return w is not band.bar and (w.objectName() == "UnifiedOpenedTitle"
++                                              or band.bar.isAncestorOf(w))
++
++            band.show("2d", self.doc)
++            wait(200)
++            once = widgets(of_the_band)
++            actions = len(band.bar.findChildren(QtGui.QAction))
++            self.assertGreater(once, 2)
++            for kind in ("mesh", "2d", "mesh", "2d"):
++                band.show(kind, self.doc)
++                wait(200)
++            self.assertEqual(widgets(of_the_band), once)
++            self.assertEqual(len(band.bar.findChildren(QtGui.QAction)), actions)
++            band.show(None, None)
++            wait(200)
++            self.assertEqual(widgets(lambda w: w.objectName() == "UnifiedOpenedTitle"), 0)
++        finally:
++            band.show(None, None)
++            band.doc_name = None
++            band.timer.start(700)
+ 
+     def test_list_of_the_design_check(self):
+         """A new list was put into the column each time the check was opened, and the one before
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 17699ea62..a41c5ef12 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -1144,14 +1144,7 @@ class StepBand(QtWidgets.QToolBar):
+         the labels and buttons put in with addWidget() stayed behind, hidden and with no parent
+         (two for every tool opened), and so did every action made for the band (those of the
+         sketch tools and of the "More" menu, for every sketch opened)"""
+-        for action in self.actions():
+-            widget = self.widgetForAction(action)
+-            self.removeAction(action)
+-            if isinstance(action, QtWidgets.QWidgetAction):
+-                if widget is not None:
+-                    widget.deleteLater()
+-            else:
+-                action.deleteLater()
++        UnifiedFiles.empty_toolbar(self)
+ 
+     def rebuild(self):
+         self.empty()
+diff --git a/src/Mod/Unified/UnifiedFiles.py b/src/Mod/Unified/UnifiedFiles.py
+index 498e4facd..958fe852c 100644
+--- a/src/Mod/Unified/UnifiedFiles.py
++++ b/src/Mod/Unified/UnifiedFiles.py
+@@ -347,6 +347,20 @@ class Export2DCommand:
+ 
+ 
+ # --------------------------------------------------------------------------- after opening
++def empty_toolbar(bar):
++    """Everything out of a tool bar, and ended. QToolBar.clear() only takes the actions out:
++    the labels and buttons put in with addWidget() stay behind, hidden and with no parent, and
++    so does every action that was made for the bar (those that hold the widgets too)"""
++    Gui, QtCore, QtGui, QtWidgets = _gui()
++    for action in bar.actions():
++        widget = bar.widgetForAction(action)
++        bar.removeAction(action)
++        # addWidget() makes an action of its own to hold the widget: it goes with the widget
++        if isinstance(action, QtWidgets.QWidgetAction) and widget is not None:
++            widget.deleteLater()
++        action.deleteLater()
++
++
+ class OpenedBand:
+     """A band under the tool strip after a 2D drawing or a mesh was opened: what can be done with it"""
+ 
+@@ -380,7 +394,7 @@ class OpenedBand:
+ 
+     def show(self, kind, doc):
+         Gui, QtCore, QtGui, QtWidgets = _gui()
+-        self.bar.clear()
++        empty_toolbar(self.bar)
+         if kind is None:
+             self.bar.hide()
+             return
+-- 
+2.43.0
+
