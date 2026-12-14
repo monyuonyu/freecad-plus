@@ -1,0 +1,141 @@
+From e3ce8e86a73f6d3f99d325632e8db2681f86073f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 17:24:43 +0900
+Subject: [PATCH 1003/1005] Unified: a child that shows nothing is told of no
+ display
+
+-o x.pdf, --export-drawings, --gui-script and the catalog start a child FreeCADCmd with the
+GUI offscreen.  The child kept DISPLAY: Qt's offscreen platform then connects to that X
+server for OpenGL (QOffscreenX11Integration), and FreeCAD asks for an OpenGL context when
+its window is made.  With a server that does not answer (a stale socket here; a forwarded
+display whose ssh is gone does the same) the child waited in connect(), nothing said, about
+100 s for each drawing.  DrawingPdf.offscreen_env() gives the child neither DISPLAY nor
+WAYLAND_DISPLAY; the four places use it.
+
+Test: test_offscreen_child_is_given_no_display.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CliWriters.py      |  3 +--
+ src/Mod/Unified/DrawingPdf.py      | 17 +++++++++++++++--
+ src/Mod/Unified/GuiScript.py       |  3 +--
+ src/Mod/Unified/TestDrawingAuto.py | 22 ++++++++++++++++++++++
+ src/Mod/Unified/make_catalog.py    |  4 ++++
+ 5 files changed, 43 insertions(+), 6 deletions(-)
+
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index 853e2047b..bf277baf8 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -653,8 +653,7 @@ def _drawing_pdf(doc, path):
+                 "r.render(p)\n"
+                 "p.end()\n") % (svg, os.path.abspath(path), width / ratio, height / ratio,
+                                  os.path.splitext(os.path.basename(path))[0])  # fmt: skip
+-        env = dict(os.environ)
+-        env["QT_QPA_PLATFORM"] = "offscreen"
++        env = DrawingPdf.offscreen_env()
+         script = os.path.join(folder, "svg_to_pdf.py")
+         with open(script, "w", encoding="utf-8") as f:
+             f.write(code)
+diff --git a/src/Mod/Unified/DrawingPdf.py b/src/Mod/Unified/DrawingPdf.py
+index a123ad511..4af856d5b 100644
+--- a/src/Mod/Unified/DrawingPdf.py
++++ b/src/Mod/Unified/DrawingPdf.py
+@@ -55,6 +55,20 @@ def _freecadcmd():
+     raise RuntimeError("FreeCADCmd was not found next to " + home)
+ 
+ 
++def offscreen_env(env=None):
++    """The environment of a child FreeCADCmd that shows nothing (its GUI offscreen).
++
++    No display is named to it: with DISPLAY set, Qt's offscreen platform connects to that X server
++    for OpenGL, and FreeCAD asks for an OpenGL context when its window is made. A server that
++    does not answer (a forwarded display whose ssh is gone, a stale socket) held -o x.pdf for
++    100 s per drawing, the child waiting in connect() with nothing said (2026-12-14)."""
++    env = dict(os.environ if env is None else env)
++    env["QT_QPA_PLATFORM"] = "offscreen"
++    env.pop("DISPLAY", None)
++    env.pop("WAYLAND_DISPLAY", None)
++    return env
++
++
+ def export(path, out, pages=None, seconds=120, line_width=None, check_layout=False):
+     """Write the drawing pages of the file `path` (all, or the names/labels in `pages`) as PDF.
+     line_width: the visible lines in mm (hidden and thin lines half of it, dimensions too);
+@@ -75,9 +89,8 @@ def export(path, out, pages=None, seconds=120, line_width=None, check_layout=Fal
+         job = {"path": os.path.abspath(path), "out": os.path.abspath(out), "pages": pages,
+                "seconds": seconds, "result": result, "line_width": line_width,
+                "check_layout": check_layout}  # fmt: skip
+-        env = dict(os.environ)
++        env = offscreen_env()
+         env[JOB_ENV] = json.dumps(job)
+-        env["QT_QPA_PLATFORM"] = "offscreen"
+         code = "import DrawingPdf\nDrawingPdf._child()\n"
+         proc = subprocess.run([_freecadcmd(), "-c", code], env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=seconds + 120,
+diff --git a/src/Mod/Unified/GuiScript.py b/src/Mod/Unified/GuiScript.py
+index c2f46f076..b7b2fd330 100644
+--- a/src/Mod/Unified/GuiScript.py
++++ b/src/Mod/Unified/GuiScript.py
+@@ -40,9 +40,8 @@ def run(path, args=(), seconds=None):
+     with tempfile.TemporaryDirectory() as tmp:
+         result = os.path.join(tmp, "result.json")
+         startup = os.path.join(tmp, "startup.log")
+-        env = dict(os.environ)
++        env = DrawingPdf.offscreen_env()
+         env[JOB_ENV] = json.dumps({"path": path, "args": list(args), "result": result, "startup": startup})
+-        env["QT_QPA_PLATFORM"] = "offscreen"
+         env.setdefault("PYTHONIOENCODING", "utf-8")
+         sys.stdout.flush()
+         sys.stderr.flush()
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 0ee43b213..b5abb2280 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -659,6 +659,28 @@ class TestDrawingCommandLine(unittest.TestCase):
+         self.assertEqual(clash, [])
+         return [w[4] for w in words]
+ 
++    def test_offscreen_child_is_given_no_display(self):
++        """The child that writes the PDF shows nothing, and is told of no display: with DISPLAY
++        set Qt's offscreen platform connects to that X server, and one that does not answer held
++        each drawing for 100 s"""
++        import DrawingPdf
++
++        env = DrawingPdf.offscreen_env({"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0", "HOME": "/h"})
++        self.assertEqual(env["QT_QPA_PLATFORM"], "offscreen")
++        self.assertNotIn("DISPLAY", env)
++        self.assertNotIn("WAYLAND_DISPLAY", env)
++        self.assertEqual(env["HOME"], "/h")
++        keep = os.environ.get("DISPLAY")
++        os.environ["DISPLAY"] = ":0"
++        try:
++            self.assertNotIn("DISPLAY", DrawingPdf.offscreen_env())
++            self.assertEqual(os.environ["DISPLAY"], ":0")  # this process keeps its own
++        finally:
++            if keep is None:
++                del os.environ["DISPLAY"]
++            else:
++                os.environ["DISPLAY"] = keep
++
+     def test_o_pdf_with_sizes(self):
+         pdf = os.path.join(self.folder, "plate.pdf")
+         code, out = self.run_cmd("-o", pdf, "--check-layout")
+diff --git a/src/Mod/Unified/make_catalog.py b/src/Mod/Unified/make_catalog.py
+index cfeb037a6..9a4040c9d 100644
+--- a/src/Mod/Unified/make_catalog.py
++++ b/src/Mod/Unified/make_catalog.py
+@@ -51,6 +51,10 @@ def main():
+     with tempfile.TemporaryDirectory(prefix="fc-catalog-") as home:
+         tmp_out = os.path.join(home, "catalog.json")
+         env = dict(os.environ)
++        # nothing is shown: no display is named either (Qt's offscreen platform connects to the
++        # X server of DISPLAY for OpenGL, and waits for one that does not answer)
++        env.pop("DISPLAY", None)
++        env.pop("WAYLAND_DISPLAY", None)
+         env.update({
+             "QT_QPA_PLATFORM": "offscreen",
+             "FREECAD_USER_HOME": home,
+-- 
+2.43.0
+

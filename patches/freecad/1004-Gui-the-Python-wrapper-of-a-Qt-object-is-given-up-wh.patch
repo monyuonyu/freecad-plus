@@ -1,0 +1,177 @@
+From ed681e93b44a79b52b503b463bcafe6efc0d9632 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 18:16:48 +0900
+Subject: [PATCH 1004/1005] Gui: the Python wrapper of a Qt object is given up
+ when the object ends
+
+FreeCAD wraps the Qt objects it hands to Python (a 3D view's graphicsView(), the widgets of
+UiLoader) and marks the wrapper as wrapping nothing when the object is destroyed.  It did
+so one turn of the event loop later (a helper QObject, deleteLater), and left the wrapper
+in Shiboken's table of pointers.  A Qt object made in between at the address the dead one
+left was given the dead one's wrapper, and the next turn of the event loop marked the
+wrapper of this living object as deleted: "Internal C++ object
+(PySide6.QtWidgets.QGraphicsView) already deleted" for a 3D view just opened, and for every
+view opened after it at that address.
+
+Seen as: one run in four of TestSketcherGui raised this at every window closed (85 times)
+and then stopped at an "Unsaved Document" question nobody could answer; and it fits the
+crash in Shiboken::BindingManager::releaseWrapper of 0.10.17 that was not explained (a
+wrapper released for an address another object had taken).
+
+The wrapper is now given up in the slot of QObject::destroyed itself:
+Shiboken::Object::invalidate (out of the table, its children with it) and setValidCpp.
+One connection per wrapper, kept in a map; no helper objects.
+
+Test: WrapperOfLivingWidgetTest (a wrapper said it was valid after its widget was deleted).
+TestSketcherGui ten times in a row: no "already deleted", no stop.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/PythonWrapper.cpp         | 74 ++++++++++++++++---------------
+ src/Mod/Unified/TestEditionGui.py | 37 ++++++++++++++++
+ 2 files changed, 76 insertions(+), 35 deletions(-)
+
+diff --git a/src/Gui/PythonWrapper.cpp b/src/Gui/PythonWrapper.cpp
+index 67d2e76ec..31e75b22a 100644
+--- a/src/Gui/PythonWrapper.cpp
++++ b/src/Gui/PythonWrapper.cpp
+@@ -341,50 +341,54 @@ public:
+      * \brief addQObject
+      * \param obj
+      * \param pyobj
+-     * Connects destruction event of a QObject with invalidation of its PythonWrapper via a helper
+-     * QObject.
++     * The wrapper is given up at the moment its QObject ends: it is marked as wrapping nothing
++     * and taken out of the table of Shiboken (pointer -> wrapper).
++     *
++     * This was done one turn of the event loop later (through a helper QObject and deleteLater),
++     * with the wrapper left in the table. A QObject made meanwhile at the same address was given
++     * the wrapper of the dead one, and the next turn of the event loop then marked the wrapper
++     * of this living object as deleted: "Internal C++ object (QGraphicsView) already deleted"
++     * for a 3D view just opened, for as long as it lived (a test run that stopped at a question
++     * nobody could answer, 2026-12-14).
+      */
+     void addQObject(QObject* obj, PyObject* pyobj)
+     {
+-        // static array to contain created connections so they can be safely disconnected later
+-        static std::map<QObject*, QMetaObject::Connection> connections = {};
+-
+-        const auto PyW_uniqueName = QString::number(reinterpret_cast<quintptr>(pyobj));
+-        auto PyW_invalidator = findChild<QObject*>(PyW_uniqueName, Qt::FindDirectChildrenOnly);
+-
+-        if (!PyW_invalidator) {
+-            PyW_invalidator = new QObject(this);
+-            PyW_invalidator->setObjectName(PyW_uniqueName);
+-
+-            Py_INCREF(pyobj);
++        auto it = wrapped.find(pyobj);
++        if (it != wrapped.end()) {
++            if (it->second.object == obj) {
++                return;  // watched already
++            }
++            disconnect(it->second.connection);
+         }
+-        else if (connections.contains(PyW_invalidator)) {
+-            disconnect(connections[PyW_invalidator]);
+-            connections.erase(PyW_invalidator);
++        else {
++            Py_INCREF(pyobj);
+         }
++        auto connection = connect(obj, &QObject::destroyed, this, [this, pyobj]() {
++            giveUp(pyobj);
++        });
++        wrapped[pyobj] = Watched {obj, connection};
++    }
+ 
+-        auto destroyedFun = [pyobj]() {
+-            Base::PyGILStateLocker lock;
+-
+-            if (auto sbkPtr = reinterpret_cast<SbkObject*>(pyobj); sbkPtr) {
+-                Shiboken::Object::setValidCpp(sbkPtr, false);
+-            }
+-            else {
+-                Base::Console().developerError(
+-                    "WrapperManager",
+-                    "A QObject has just been destroyed after its Pythonic wrapper.\n"
+-                );
+-            }
+-
+-            Py_DECREF(pyobj);
+-        };
++private:
++    struct Watched
++    {
++        QObject* object {nullptr};
++        QMetaObject::Connection connection;
++    };
++    std::unordered_map<PyObject*, Watched> wrapped;
+ 
+-        connections[PyW_invalidator]
+-            = connect(PyW_invalidator, &QObject::destroyed, this, destroyedFun);
+-        connect(obj, &QObject::destroyed, PyW_invalidator, &QObject::deleteLater);
++    void giveUp(PyObject* pyobj)
++    {
++        wrapped.erase(pyobj);
++        Base::PyGILStateLocker lock;
++        if (auto sbkPtr = reinterpret_cast<SbkObject*>(pyobj); sbkPtr) {
++            // out of the table (and the wrappers of its children with it), then marked
++            Shiboken::Object::invalidate(sbkPtr);
++            Shiboken::Object::setValidCpp(sbkPtr, false);
++        }
++        Py_DECREF(pyobj);
+     }
+ 
+-private:
+     void wrapQApplication()
+     {
+         // We have to explicitly hold a reference to the wrapper of the QApplication
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index fc3086110..cb1784e28 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -194,5 +194,42 @@ class BrokenFileTest(unittest.TestCase):
+         self.check(self.truncated(), "the file is cut short or damaged (its zip archive cannot be read)")
+ 
+ 
++
++class WrapperOfLivingWidgetTest(unittest.TestCase):
++    """The Python wrapper of a Qt object made by FreeCAD (a 3D view's graphicsView()) says "already
++    deleted" only of an object that is gone. It was marked so one turn of the event loop after
++    its object ended, and a new object at the same address had been given the same wrapper by
++    then: the 3D view just opened was "already deleted" for as long as it lived, and what looks
++    at the views (FollowGui) raised at every window closed (2026-12-14)"""
++
++    def test_wrapper_is_given_up_when_its_widget_ends(self):
++        """At that moment, not a turn of the event loop later: in between, a widget made at the
++        address the dead one left was given its wrapper, which was then marked deleted"""
++        import shiboken6
++
++        ui = Gui.UiLoader()
++        box = QtWidgets.QWidget()
++        child = ui.createWidget("QLineEdit", box)  # made by FreeCAD, wrapped by FreeCAD
++        child.setText("alive")
++        self.assertTrue(shiboken6.isValid(child))
++        shiboken6.delete(box)  # and its child with it, now; no event loop turns
++        self.assertFalse(shiboken6.isValid(child))
++        with self.assertRaises(RuntimeError):
++            child.text()
++        self.assertNotIn(child, shiboken6.getAllValidWrappers())
++        # the same wrapper for the same living widget, asked twice
++        keep = QtWidgets.QWidget()
++        try:
++            one = ui.createWidget("QLineEdit", keep)
++            again = [w for w in keep.children() if isinstance(w, QtWidgets.QLineEdit)]
++            self.assertEqual(len(again), 1)
++            self.assertIs(again[0], one)
++            QtWidgets.QApplication.processEvents()
++            self.assertTrue(shiboken6.isValid(one))
++        finally:
++            shiboken6.delete(keep)
++        self.assertFalse(shiboken6.isValid(one))
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+

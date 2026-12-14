@@ -1,0 +1,205 @@
+From 3ba61b5034fab1de2245762aa24c3bff231da3ed Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 18:16:48 +0900
+Subject: [PATCH 1005/1005] Unified: closing the last 3D view closes that file,
+ not the next of its name
+
+Closing the last 3D view of a file closes the file 300 ms later.  The file was looked up by
+its name then: a file closed and made again under the same name in between was the one
+closed (a file without a view at once, with nothing asked).  The 3D view brought in front
+of a drawing for up to 6 s after a file is made was looked up by name too.
+
+- The Uid of the file is taken when the view is closed, and when the file is made.
+- A file closed by the program (App.closeDocument) is not the user closing a view: nothing
+  more is closed and nothing is asked (slotDeletedDocument notes its Uid).
+- A view that is going away raises in isAncestorOf: it is no view of the file (the exception
+  ended the event filter, for every window closed).
+
+Tests: FollowGuiTest (two of the three fail without this).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/FollowGui.py      | 48 ++++++++++++++++++---
+ src/Mod/Unified/TestEditionGui.py | 71 +++++++++++++++++++++++++++++++
+ 2 files changed, 112 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Unified/FollowGui.py b/src/Mod/Unified/FollowGui.py
+index c9cdc02ee..9eefa668b 100644
+--- a/src/Mod/Unified/FollowGui.py
++++ b/src/Mod/Unified/FollowGui.py
+@@ -90,10 +90,16 @@ class _Follow:
+                 self.busy = False
+ 
+     def slotCreatedDocument(self, doc):  # also when a file is opened
+-        name = doc.Name
++        name, uid = doc.Name, doc.Uid
+         # The drawing's page opens its view a little later: its 3D view in front once it has
++        # (this file's: another of the same name may have taken its place by then)
+         for ms in (300, 1200, 2500, 4000, 6000):
+-            QtCore.QTimer.singleShot(ms, lambda: show_3d_first(name, only_over_page=True))
++            QtCore.QTimer.singleShot(ms, lambda: show_3d_first(name, only_over_page=True, uid=uid))
++
++    def slotDeletedDocument(self, doc):
++        # closed by the program (App.closeDocument), its views closing with it: not the user
++        # closing its last 3D view, nothing to ask and nothing more to close
++        _closing.add(doc.Uid)
+ 
+ 
+ def _mdi():
+@@ -116,9 +122,16 @@ def _3d_subwindows(doc_name):
+             views.append(v.graphicsView())
+         except Exception:
+             pass
++
++    def holds(w, g):
++        try:
++            return w.isAncestorOf(g)
++        except RuntimeError:  # a view that is going away
++            return False
++
+     for sub in mdi.subWindowList():
+         w = sub.widget()
+-        if w is not None and any(w.isAncestorOf(g) for g in views):
++        if w is not None and any(holds(w, g) for g in views):
+             out.append(sub)
+     return out
+ 
+@@ -130,7 +143,19 @@ def _doc_of_subwindow(sub):
+     return None
+ 
+ 
+-def show_3d_first(doc_name, only_over_page=False):
++def _is(doc_name, uid):
++    """The file of this name is still the one meant (not another of the same name since)"""
++    if uid is None:
++        return True
++    try:
++        return App.getDocument(doc_name).Uid == uid
++    except Exception:
++        return False
++
++
++def show_3d_first(doc_name, only_over_page=False, uid=None):
++    if not _is(doc_name, uid):
++        return
+     subs = _3d_subwindows(doc_name)
+     mdi = _mdi()
+     if not subs or mdi is None:
+@@ -148,14 +173,22 @@ class _CloseWatcher(QtCore.QObject):
+     def eventFilter(self, obj, event):
+         if event.type() == QtCore.QEvent.Close and isinstance(obj, QtWidgets.QMdiSubWindow):
+             doc = _doc_of_subwindow(obj)
+-            if doc is not None and len(_3d_subwindows(doc)) == 1:
++            uid = None
++            if doc is not None:
++                try:
++                    uid = App.getDocument(doc).Uid
++                except Exception:
++                    doc = None
++            if doc is not None and uid not in _closing and len(_3d_subwindows(doc)) == 1:
+                 mdi = _mdi()
+                 others = [s for s in mdi.subWindowList() if s is not obj and _belongs(s, doc)]
+                 for s in others:
+                     s.close()
+                 # Saved or not as the user answered: a file without any view left is closed
+-                # (Cancel keeps the view, and the file)
+-                QtCore.QTimer.singleShot(300, lambda: _close_if_viewless(doc))
++                # (Cancel keeps the view, and the file). This file: by its Uid, not the next
++                # one of the same name (it was looked up by name 300 ms later, and a file made
++                # in between under that name was the one closed)
++                QtCore.QTimer.singleShot(300, lambda: _close_if_viewless(doc, uid))
+         return False
+ 
+     def watch(self, sub):
+@@ -204,6 +237,7 @@ def _belongs(sub, doc_name):
+ 
+ _follow = None
+ _close = None
++_closing = set()  # the Uid of the files the program is closing, or has closed
+ 
+ 
+ def install():
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index cb1784e28..ce936ddfd 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -231,5 +231,76 @@ class WrapperOfLivingWidgetTest(unittest.TestCase):
+         self.assertFalse(shiboken6.isValid(one))
+ 
+ 
++
++class FollowGuiTest(unittest.TestCase):
++    """Closing the last 3D view of a file closes the file: that file, and only when the user
++    closes the view"""
++
++    def pump(self, ms):
++        loop = QtCore.QEventLoop()
++        QtCore.QTimer.singleShot(ms, loop.quit)
++        loop.exec_()
++
++    def setUp(self):
++        import FollowGui
++
++        FollowGui.install()
++        self.pump(50)
++
++    def test_the_file_of_the_same_name_made_since_is_left_alone(self):
++        import FollowGui
++
++        first = App.newDocument("FollowSame")
++        self.pump(50)
++        subs = FollowGui._3d_subwindows(first.Name)
++        self.assertEqual(len(subs), 1)
++        subs[0].close()  # the user closes its only view: the file is closed 300 ms later
++        App.closeDocument("FollowSame")  # ... and it is gone before that
++        second = App.newDocument("FollowSame", hidden=True)  # no view: nothing would keep it
++        try:
++            self.assertEqual(second.Name, "FollowSame")
++            self.pump(900)
++            self.assertIn("FollowSame", App.listDocuments())
++        finally:
++            if "FollowSame" in App.listDocuments():
++                App.closeDocument("FollowSame")
++
++    def test_closed_by_the_program_is_not_the_user_closing_a_view(self):
++        import FollowGui
++
++        asked = []
++        keep = FollowGui._close_if_viewless
++        FollowGui._close_if_viewless = lambda *a, **k: asked.append(a)
++        try:
++            doc = App.newDocument("FollowProgram")
++            self.pump(50)
++            App.closeDocument(doc.Name)
++            self.pump(500)
++            self.assertEqual(asked, [])
++        finally:
++            FollowGui._close_if_viewless = keep
++
++    def test_a_view_that_is_going_away_is_not_a_view_of_the_file(self):
++        import FollowGui
++
++        class Gone:
++            def isAncestorOf(self, g):
++                raise RuntimeError("Internal C++ object (PySide6.QtWidgets.QGraphicsView) already deleted.")
++
++        doc = App.newDocument("FollowGone")
++        try:
++            self.pump(50)
++            mdi = FollowGui._mdi()
++            sub = FollowGui._3d_subwindows(doc.Name)[0]
++            keep = sub.widget
++            sub.widget = lambda: Gone()
++            try:
++                self.assertNotIn(sub, FollowGui._3d_subwindows(doc.Name))  # and no exception
++            finally:
++                sub.widget = keep
++        finally:
++            App.closeDocument(doc.Name)
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+

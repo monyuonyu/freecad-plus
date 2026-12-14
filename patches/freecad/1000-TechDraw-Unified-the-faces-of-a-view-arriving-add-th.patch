@@ -1,0 +1,704 @@
+From d2f99b91bc122b6dfac5a8c25ab3c6993b73ba32 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 15:33:54 +0900
+Subject: [PATCH 1000/1005] TechDraw, Unified: the faces of a view arriving add
+ the faces only
+
+The faces of a view come from a thread, seconds after its lines.  When they came the view
+was asked to paint twice, each time removing and drawing again every line and vertex, and
+all its dimensions were worked out again: 1.5 s of the window not answering for a plate
+with 400 holes, five seconds after its drawing was made.
+
+- DrawViewPart::onFacesFinished asks for one paint (postFaceExtractionTasks asked already).
+- That paint says it is for the faces (DrawViewPart::paintForFaces); a QGIViewPart that drew
+  these very lines and vertices (geometryStamp, now in C++) removes and draws the faces and
+  the decorations only.
+- A dimension worked out from these very lines and vertices, reading no face and not
+  touched since, is left alone (DrawViewDimension::isCurrentFor).
+- A QGIFace makes its svg renderer and the two items of an svg hatch when a hatch asks for
+  them; every face made them and showed none.
+- DrawingAuto lets the window answer while it reads the lines of a view (every 40 ms, no
+  input), and reads them again if they changed meanwhile.
+
+1.5 s -> 0.3-0.4 s.  Test: test_faces_arriving_leave_a_current_size_alone (fails without
+the dimension part).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/DrawViewDimension.cpp | 24 +++++-
+ src/Mod/TechDraw/App/DrawViewDimension.h   |  7 ++
+ src/Mod/TechDraw/App/DrawViewPart.cpp      | 48 +++++++++++-
+ src/Mod/TechDraw/App/DrawViewPart.h        |  8 ++
+ src/Mod/TechDraw/App/DrawViewPartPyImp.cpp | 22 +-----
+ src/Mod/TechDraw/Gui/QGIFace.cpp           | 77 +++++++++++++------
+ src/Mod/TechDraw/Gui/QGIFace.h             | 10 ++-
+ src/Mod/TechDraw/Gui/QGIViewPart.cpp       | 40 +++++++++-
+ src/Mod/TechDraw/Gui/QGIViewPart.h         |  4 +
+ src/Mod/Unified/DrawingAuto.py             | 34 +++++++++
+ src/Mod/Unified/TestDrawingAuto.py         | 88 ++++++++++++++++++++++
+ 11 files changed, 310 insertions(+), 52 deletions(-)
+
+diff --git a/src/Mod/TechDraw/App/DrawViewDimension.cpp b/src/Mod/TechDraw/App/DrawViewDimension.cpp
+index ccd01e49d..7baf3b6bd 100644
+--- a/src/Mod/TechDraw/App/DrawViewDimension.cpp
++++ b/src/Mod/TechDraw/App/DrawViewDimension.cpp
+@@ -480,6 +480,7 @@ short DrawViewDimension::mustExecute() const
+ 
+ App::DocumentObjectExecReturn* DrawViewDimension::execute()
+ {
++    m_executedOk = false;
+     if (!okToProceed()) {
+         // if we set an error here, it will be triggered many times during
+         // document load.
+@@ -546,7 +547,28 @@ App::DocumentObjectExecReturn* DrawViewDimension::execute()
+     }
+ 
+     overrideKeepUpdated(false);
+-    return DrawView::execute();
++    auto* result = DrawView::execute();
++    if (result == App::DocumentObject::StdReturn && m_referencesCorrect) {
++        m_executedStamp = getViewPart()->geometryStamp();
++        m_executedOk = true;
++    }
++    return result;
++}
++
++bool DrawViewDimension::isCurrentFor(std::size_t viewGeometryStamp) const
++{
++    if (!m_executedOk || m_executedStamp != viewGeometryStamp || isTouched() || isError()) {
++        return false;
++    }
++    if (Type.isValue("Area")) {
++        return false;  // reads a face of the view
++    }
++    for (const auto& name : References2D.getSubValues()) {
++        if (name.rfind("Face", 0) == 0) {
++            return false;
++        }
++    }
++    return true;
+ }
+ 
+ // true if we have enough information to execute, false otherwise
+diff --git a/src/Mod/TechDraw/App/DrawViewDimension.h b/src/Mod/TechDraw/App/DrawViewDimension.h
+index 19262ba5d..f66963d34 100644
+--- a/src/Mod/TechDraw/App/DrawViewDimension.h
++++ b/src/Mod/TechDraw/App/DrawViewDimension.h
+@@ -167,6 +167,10 @@ public:
+         return m_referencesCorrect;
+     }
+ 
++    /// true if this dimension was worked out from exactly these lines and vertices of its view
++    /// (DrawViewPart::geometryStamp), and nothing it reads has changed since
++    bool isCurrentFor(std::size_t viewGeometryStamp) const;
++
+     void setAll3DMeasurement();
+     void clear3DMeasurements();
+     virtual bool checkReferences2D() const;
+@@ -290,6 +294,9 @@ private:
+ 
+     bool m_referencesCorrect {false};
+ 
++    bool m_executedOk {false};
++    std::size_t m_executedStamp {0};
++
+     std::set<std::string> m_3dObjectCache;
+ };
+ 
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.cpp b/src/Mod/TechDraw/App/DrawViewPart.cpp
+index 2cc1a9bb6..d3384fe4a 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPart.cpp
+@@ -500,14 +500,57 @@ void DrawViewPart::postFaceExtractionTasks()
+ 
+     // Dimensions need to be recomputed because their references will be invalid
+     //  until all the geometry (including centerlines dependent on faces) exists.
++    // A dimension worked out from these very lines and vertices, reading no face, comes out the
++    // same: it is left alone (44 of them on a plate were 0.3 s of the window not answering).
++    const std::size_t stamp = geometryStamp();
+     std::vector<TechDraw::DrawViewDimension*> dimsAll = getDimensions();
+     for (auto& dim : dimsAll) {
++        if (dim->isCurrentFor(stamp)) {
++            continue;
++        }
+         dim->recomputeFeature();
+     }
+ 
++    // the faces came: a view that drew these lines and vertices adds the faces only (it drew
++    // everything again, half a second for a plate with 400 holes, the window not answering)
++    struct ForFaces
++    {
++        bool& flag;
++        explicit ForFaces(bool& f)
++            : flag(f)
++        {
++            flag = true;
++        }
++        ~ForFaces()
++        {
++            flag = false;
++        }
++    } forFaces(m_paintForFaces);
+     requestPaint();
+ }
+ 
++std::size_t DrawViewPart::geometryStamp() const
++{
++    constexpr std::size_t prime = 1099511628211ULL;
++    std::size_t stamp = 1469598103934665603ULL;
++    auto mix = [&stamp](const boost::uuids::uuid& tag) {
++        for (auto byte : tag) {
++            stamp = (stamp ^ byte) * prime;
++        }
++    };
++    const auto edges = getEdgeGeometry();
++    const auto vertices = getVertexGeometry();
++    for (const auto& edge : edges) {
++        mix(edge->getTag());
++    }
++    stamp = (stamp ^ edges.size()) * prime;
++    for (const auto& vertex : vertices) {
++        mix(vertex->getTag());
++    }
++    stamp = (stamp ^ vertices.size()) * prime;
++    return stamp;
++}
++
+ 
+ //! make faces from the edge geometry
+ void DrawViewPart::extractFaces()
+@@ -821,10 +864,9 @@ void DrawViewPart::onFacesFinished()
+     QObject::disconnect(connectFaceWatcher);
+     showProgressMessage(getNameInDocument(), "has finished extracting faces");
+ 
+-    // Now we can recompute Dimensions and do other tasks possibly depending on Face extraction
++    // Now we can recompute Dimensions and do other tasks possibly depending on Face extraction;
++    // it asks for the paint itself (asking here again drew the whole view a second time)
+     postFaceExtractionTasks();
+-
+-    requestPaint();
+ }
+ 
+ void DrawViewPart::assignFaceRepresentations(const std::vector<TechDraw::FacePtr>& faces,
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.h b/src/Mod/TechDraw/App/DrawViewPart.h
+index c2fa2f69e..0f121432d 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.h
++++ b/src/Mod/TechDraw/App/DrawViewPart.h
+@@ -237,6 +237,13 @@ public:
+     bool waitingForHlr() const { return m_waitingForHlr; }
+     void waitingForHlr(bool s) { m_waitingForHlr = s; }
+     virtual bool waitingForResult() const;
++
++    /// A number that is the same as long as the lines and vertices are the same ones (each has
++    /// its own tag, made with it)
++    std::size_t geometryStamp() const;
++    /// True while the paint asked for is the one for the faces that just came: lines and
++    /// vertices drawn for the same geometryStamp() are those of now
++    bool paintForFaces() const { return m_paintForFaces; }
+     void progressValueChanged(int v);
+ 
+     bool isCosmeticVertex(const std::string& element);
+@@ -289,6 +296,7 @@ private:
+     bool nowUnsetting;
+     bool m_waitingForFaces;
+     bool m_waitingForHlr;
++    bool m_paintForFaces {false};
+ 
+     QMetaObject::Connection connectHlrWatcher;
+     QFutureWatcher<void> m_hlrWatcher;
+diff --git a/src/Mod/TechDraw/App/DrawViewPartPyImp.cpp b/src/Mod/TechDraw/App/DrawViewPartPyImp.cpp
+index 6f06f96e9..2b0b185a2 100644
+--- a/src/Mod/TechDraw/App/DrawViewPartPyImp.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPartPyImp.cpp
+@@ -74,25 +74,9 @@ PyObject* DrawViewPartPy::geometryStamp(PyObject *args)
+     if (!PyArg_ParseTuple(args, "")) {
+         return nullptr;
+     }
+-    // each line and vertex has its own tag (made with it): the same stamp, the same lines
+-    DrawViewPart* dvp = getDrawViewPartPtr();
+-    std::size_t stamp = 1469598103934665603ULL;
+-    auto mix = [&stamp](const boost::uuids::uuid& tag) {
+-        for (auto byte : tag) {
+-            stamp = (stamp ^ byte) * 1099511628211ULL;
+-        }
+-    };
+-    const auto edges = dvp->getEdgeGeometry();
+-    const auto vertices = dvp->getVertexGeometry();
+-    for (const auto& edge : edges) {
+-        mix(edge->getTag());
+-    }
+-    stamp = (stamp ^ edges.size()) * 1099511628211ULL;
+-    for (const auto& vertex : vertices) {
+-        mix(vertex->getTag());
+-    }
+-    stamp = (stamp ^ vertices.size()) * 1099511628211ULL;
+-    return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(stamp));
++    return PyLong_FromUnsignedLongLong(
++        static_cast<unsigned long long>(getDrawViewPartPtr()->geometryStamp())
++    );
+ }
+ 
+ PyObject* DrawViewPartPy::getVisibleEdges(PyObject *args)
+diff --git a/src/Mod/TechDraw/Gui/QGIFace.cpp b/src/Mod/TechDraw/Gui/QGIFace.cpp
+index dbbf1ac94..adf9613b9 100644
+--- a/src/Mod/TechDraw/Gui/QGIFace.cpp
++++ b/src/Mod/TechDraw/Gui/QGIFace.cpp
+@@ -69,10 +69,8 @@ QGIFace::QGIFace(int index) :
+ 
+     m_texture = QPixmap();                      //empty texture
+ 
+-    m_svgHatchArea = new QGCustomRect();
+-    m_svgHatchArea->setParentItem(this);
+-    m_imageSvgHatchArea = new QGCustomImage();
+-    m_imageSvgHatchArea->setParentItem(this);
++    // the pieces of an svg hatch are made when a hatch asks for them: a plate with 400 holes
++    // has 400 faces and no hatch, and each face made a renderer and two items nobody showed
+ 
+     getParameters();
+ 
+@@ -82,7 +80,6 @@ QGIFace::QGIFace(int index) :
+     }
+     setFill(getDefaultFillColor(), getDefaultFillStyle());
+ 
+-    m_sharedRender = new QSvgRenderer();
+     m_patMaker = new PATPathMaker(this, 1.0, 1.0);
+     setHatchColor(PreferencesGui::getAccessibleQColor(QColor(Qt::black)));
+     m_patMaker->setLineWidth(0.5);
+@@ -139,6 +136,32 @@ void QGIFace::mouseReleaseEvent(QGraphicsSceneMouseEvent* event)
+     QGIPrimPath::mouseReleaseEvent(event);
+ }
+ 
++QGCustomRect* QGIFace::svgHatchArea()
++{
++    if (!m_svgHatchArea) {
++        m_svgHatchArea = new QGCustomRect();
++        m_svgHatchArea->setParentItem(this);
++    }
++    return m_svgHatchArea;
++}
++
++QGCustomImage* QGIFace::imageSvgHatchArea()
++{
++    if (!m_imageSvgHatchArea) {
++        m_imageSvgHatchArea = new QGCustomImage();
++        m_imageSvgHatchArea->setParentItem(this);
++    }
++    return m_imageSvgHatchArea;
++}
++
++QSvgRenderer* QGIFace::sharedRender()
++{
++    if (!m_sharedRender) {
++        m_sharedRender = new QSvgRenderer();
++    }
++    return m_sharedRender;
++}
++
+ QGIFace::~QGIFace()
+ {
+     delete m_sharedRender;
+@@ -156,8 +179,12 @@ QColor QGIFace::getDefaultFillColor()
+ /// redraw this face
+ void QGIFace::draw()
+ {
+-    m_svgHatchArea->hide();
+-    m_imageSvgHatchArea->hide();
++    if (m_svgHatchArea) {
++        m_svgHatchArea->hide();
++    }
++    if (m_imageSvgHatchArea) {
++        m_imageSvgHatchArea->hide();
++    }
+ 
+     if (isHatched()) {
+         if (m_mode == FillMode::GeomHatchFill) {
+@@ -180,10 +207,10 @@ void QGIFace::draw()
+             loadSvgHatch(m_fileSpec);
+             if (exporting()) {
+                 buildPixHatch();
+-                m_imageSvgHatchArea->show();
++                imageSvgHatchArea()->show();
+             } else {
+                 buildSvgHatch();
+-                m_svgHatchArea->show();
++                svgHatchArea()->show();
+             }
+         } else if (m_mode == FillMode::BitmapFill) {
+             // setTexture() sets the style; setStyle(Qt::TexturePattern) is not allowed and
+@@ -341,13 +368,13 @@ void QGIFace::buildSvgHatch()
+ 
+     double overlayWidth = tilesWide * wTile;
+     double overlayHeight = tilesHigh * hTile;
+-    m_svgHatchArea->setRect(0., 0., overlayWidth,-overlayHeight);
+-    m_svgHatchArea->centerAt(faceCenter);
++    svgHatchArea()->setRect(0., 0., overlayWidth,-overlayHeight);
++    svgHatchArea()->centerAt(faceCenter);
+ 
+     QByteArray before = QString::fromStdString(SVGCOLPREFIX + SVGCOLDEFAULT).toUtf8();
+     QByteArray after = QString::fromStdString(SVGCOLPREFIX + m_svgCol).toUtf8();
+     QByteArray colorXML = m_svgXML.replace(before, after);
+-    if (!m_sharedRender->load(colorXML)) {
++    if (!sharedRender()->load(colorXML)) {
+         Base::Console().message("QGIF::buildSvgHatch - failed to load svg string\n");
+         return;
+     }
+@@ -356,8 +383,8 @@ void QGIFace::buildSvgHatch()
+         for (int ih = 0; ih < int(tilesHigh); ih++) {
+             QGCustomSvg* tile = new QGCustomSvg();
+             tile->setScale(m_fillScale);
+-            tile->setSharedRenderer(m_sharedRender);
+-            tile->setParentItem(m_svgHatchArea);
++            tile->setSharedRenderer(sharedRender());
++            tile->setParentItem(svgHatchArea());
+             tile->setPos(iw*wTile + getHatchOffset().x,
+                          -overlayWidth + ih*hTile + getHatchOffset().y);
+             tileCount++;
+@@ -370,9 +397,9 @@ void QGIFace::buildSvgHatch()
+             break;
+         }
+     }
+-    QPointF faceCenterToMRect = mapToItem(m_svgHatchArea, faceCenter);
+-    m_svgHatchArea->setTransformOriginPoint(faceCenterToMRect);
+-    m_svgHatchArea->setRotation(m_hatchRotation);
++    QPointF faceCenterToMRect = mapToItem(svgHatchArea(), faceCenter);
++    svgHatchArea()->setTransformOriginPoint(faceCenterToMRect);
++    svgHatchArea()->setRotation(m_hatchRotation);
+ }
+ 
+ //! similar to svg hatch, but using pixmaps. we do this because QGraphicsSvgItems are not clipped
+@@ -400,7 +427,7 @@ void QGIFace::buildPixHatch()
+     // TODO: there is a lot of switching back and forth between svg, QPixmap and QImage here that I
+     //       don't really understand.
+     // render svg tile onto a QImage
+-    if (!m_sharedRender->load(colorXML)) {
++    if (!sharedRender()->load(colorXML)) {
+         Base::Console().message("QGIF::buildSvgHatch - failed to load svg string\n");
+         return;
+     }
+@@ -413,7 +440,7 @@ void QGIFace::buildPixHatch()
+         return;
+     }
+ 
+-    m_sharedRender->render(&painter);
++    sharedRender()->render(&painter);
+ 
+     // convert the QImage into a QPixmap
+     QPixmap tilePixmap(round(wTile), round(hTile));
+@@ -470,12 +497,12 @@ void QGIFace::buildPixHatch()
+     // the pixmap itself is not rotated (that looks bad); the item showing it is rotated about
+     // the face center instead, as buildSvgHatch does for the screen (#29989)
+     QPixmap nothing;
+-    m_imageSvgHatchArea->setRotation(0.0);
+-    m_imageSvgHatchArea->setPixmap(nothing);
+-    m_imageSvgHatchArea->load(fieldPixmap);
+-    m_imageSvgHatchArea->centerAt(faceCenter);
+-    m_imageSvgHatchArea->setTransformOriginPoint(m_imageSvgHatchArea->mapFromParent(faceCenter));
+-    m_imageSvgHatchArea->setRotation(m_hatchRotation);
++    imageSvgHatchArea()->setRotation(0.0);
++    imageSvgHatchArea()->setPixmap(nothing);
++    imageSvgHatchArea()->load(fieldPixmap);
++    imageSvgHatchArea()->centerAt(faceCenter);
++    imageSvgHatchArea()->setTransformOriginPoint(imageSvgHatchArea()->mapFromParent(faceCenter));
++    imageSvgHatchArea()->setRotation(m_hatchRotation);
+ }
+ 
+ 
+diff --git a/src/Mod/TechDraw/Gui/QGIFace.h b/src/Mod/TechDraw/Gui/QGIFace.h
+index 2daa2cd81..752d11816 100644
+--- a/src/Mod/TechDraw/Gui/QGIFace.h
++++ b/src/Mod/TechDraw/Gui/QGIFace.h
+@@ -162,8 +162,12 @@ private:
+ 
+     int projIndex;                              //index of face in Projection. -1 for SectionFace.
+ 
+-    QGCustomRect* m_svgHatchArea;
+-    QGCustomImage* m_imageSvgHatchArea;
++    QGCustomRect* svgHatchArea();
++    QGCustomImage* imageSvgHatchArea();
++    QSvgRenderer* sharedRender();
++
++    QGCustomRect* m_svgHatchArea{nullptr};
++    QGCustomImage* m_imageSvgHatchArea{nullptr};
+ 
+     QByteArray m_svgXML;
+     std::string m_svgCol{SVGCOLDEFAULT};
+@@ -177,7 +181,7 @@ private:
+     double m_hatchRotation{0.0};
+     Base::Vector3d m_hatchOffset;
+ 
+-    QSvgRenderer *m_sharedRender;
++    QSvgRenderer *m_sharedRender{nullptr};
+ 
+     PATPathMaker* m_patMaker;
+ 
+diff --git a/src/Mod/TechDraw/Gui/QGIViewPart.cpp b/src/Mod/TechDraw/Gui/QGIViewPart.cpp
+index 357d1661b..f7f4adc45 100644
+--- a/src/Mod/TechDraw/Gui/QGIViewPart.cpp
++++ b/src/Mod/TechDraw/Gui/QGIViewPart.cpp
+@@ -294,6 +294,7 @@ void QGIViewPart::drawViewPart()
+     if (!viewPart->hasGeometry()) {
+         removePrimitives();//clean the slate
+         removeDecorations();
++        m_drawn = false;
+         return;
+     }
+ 
+@@ -302,17 +303,33 @@ void QGIViewPart::drawViewPart()
+         return;
+     }
+ 
++    const std::size_t stamp = viewPart->geometryStamp();
++    const bool withFaces = viewPart->handleFaces() && !viewPart->CoarseView.getValue();
++    if (viewPart->paintForFaces() && m_drawn && m_drawnStamp == stamp) {
++        // only the faces came: the lines and vertices drawn are those of now
++        prepareGeometryChange();
++        removeFaces();
++        removeDecorations();
++        if (withFaces) {
++            drawAllFaces();
++        }
++        return;
++    }
++
+     prepareGeometryChange();
+     removePrimitives();//clean the slate
+     removeDecorations();
+ 
+-    if (viewPart->handleFaces() && !viewPart->CoarseView.getValue()) {
++    if (withFaces) {
+         drawAllFaces();
+     }
+ 
+     drawAllEdges();
+ 
+     drawAllVertexes();
++
++    m_drawn = true;
++    m_drawnStamp = stamp;
+ }
+ 
+ void QGIViewPart::drawAllFaces(void)
+@@ -685,6 +702,27 @@ void QGIViewPart::removePrimitives()
+     }
+ }
+ 
++//! Remove the faces only (the lines and vertices stay)
++void QGIViewPart::removeFaces()
++{
++    QList<QGraphicsItem*> children = childItems();
++    MDIViewPage* mdi = getMDIViewPage();
++    if (mdi) {
++        mdi->blockSceneSelection(true);
++    }
++    for (auto& c : children) {
++        auto* face = dynamic_cast<QGIFace*>(c);
++        if (face) {
++            face->hide();
++            scene()->removeItem(face);
++            delete face;
++        }
++    }
++    if (mdi) {
++        mdi->blockSceneSelection(false);
++    }
++}
++
+ //! Remove all existing QGIDecoration items(SectionLine, SectionMark, ...)
+ void QGIViewPart::removeDecorations()
+ {
+diff --git a/src/Mod/TechDraw/Gui/QGIViewPart.h b/src/Mod/TechDraw/Gui/QGIViewPart.h
+index dab7d4c92..661afbd12 100644
+--- a/src/Mod/TechDraw/Gui/QGIViewPart.h
++++ b/src/Mod/TechDraw/Gui/QGIViewPart.h
+@@ -145,6 +145,7 @@ protected:
+     TechDraw::DrawGeomHatch* faceIsGeomHatched(int i, std::vector<TechDraw::DrawGeomHatch*> geomObjs) const;
+     void dumpPath(const char* text, QPainterPath path);
+     void removePrimitives();
++    void removeFaces();
+     void removeDecorations();
+     bool prefFaceEdges();
+     Base::Color prefBreaklineColor();
+@@ -162,6 +163,9 @@ private:
+     QList<QGraphicsItem*> deleteItems;
+     PathBuilder* m_pathBuilder;
+     TechDraw::LineGenerator* m_dashedLineGenerator;
++    // the lines and vertices drawn: those of this stamp (DrawViewPart::geometryStamp)
++    bool m_drawn {false};
++    std::size_t m_drawnStamp {0};
+     QMetaObject::Connection m_selectionChangedConnection;
+ 
+ };
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index 704771836..9c9e2de78 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -77,12 +77,43 @@ def _read_once(what, view, read):
+     if got is not None and got[0] == stamp:
+         return list(got[1])
+     value = read()
++    # the window answered while they were read (_breathe): lines that came meanwhile are read
++    # again, not mixed with those of before
++    for _ in range(5):
++        try:
++            now = view.geometryStamp()
++        except Exception:
++            return value
++        if now == stamp:
++            break
++        stamp, value = now, read()
+     if len(_READ) > 200:
+         _READ.clear()
+     _READ[key] = (stamp, value)
+     return list(value)
+ 
+ 
++_breathed = 0.0
++
++
++def _breathe():
++    """While a drawing is made, in its long loops: the window paints and its timers run every
++    40 ms (not the mouse or the keys: nothing else is started meanwhile)"""
++    global _breathed
++    if not making or not App.GuiUp:
++        return
++    now = time.time()
++    if now - _breathed < 0.04:
++        return
++    try:
++        from PySide import QtCore, QtWidgets
++
++        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.ExcludeUserInputEvents)
++    except Exception:
++        pass
++    _breathed = time.time()
++
++
+ def edges_of(view):
+     return _read_once("edges", view, lambda: _edges_of(view))
+ 
+@@ -99,6 +130,7 @@ def _edges_of(view):
+             break
+         out.append((i, e))
+         i += 1
++        _breathe()
+     return out
+ 
+ 
+@@ -153,6 +185,7 @@ def _hole_radii_of(shape):
+             pass
+     radii = []
+     for f in shape.Faces:
++        _breathe()
+         if type(f.Surface).__name__ != "Cylinder":
+             continue
+         c = f.Surface
+@@ -344,6 +377,7 @@ def _vertices_of(view):
+             break
+         out.append((i, v.Point if hasattr(v, "Point") else App.Vector(v.X, v.Y, v.Z)))
+         i += 1
++        _breathe()
+     return out
+ 
+ 
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index e166e32f5..762d0e37a 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -145,6 +145,94 @@ class TestDrawingAuto(unittest.TestCase):
+         finally:
+             App.closeDocument(doc.Name)
+ 
++    def test_faces_arriving_leave_a_current_size_alone(self):
++        """When the faces of a view arrive, a size worked out from these very lines is not worked
++        out again (44 of them were 0.3 s of the window not answering); one worked out from the
++        lines of before is, and shows the new length"""
++        if not App.GuiUp:
++            self.skipTest("the faces come in a thread only with the window")
++        import time
++
++        import Part
++        from PySide import QtWidgets
++
++        def plate(length):
++            shape = Part.makeBox(length, 150, 5)
++            holes = [
++                Part.makeCylinder(2, 9, App.Vector(10 + 12 * i, 10 + 12 * j, -2))
++                for i in range(12)
++                for j in range(12)
++            ]
++            return shape.cut(Part.makeCompound(holes))
++
++        def pump(until, seconds=60.0):
++            end = time.time() + seconds
++            while time.time() < end:
++                QtWidgets.QApplication.processEvents()
++                if until():
++                    return True
++                time.sleep(0.002)
++            return False
++
++        class Seen:
++            def __init__(self):
++                self.names = []
++
++            def slotRecomputedObject(self, obj):
++                self.names.append(obj.Name)
++
++        doc = App.newDocument("DrawingAutoFaces")
++        seen = Seen()
++        try:
++            part = doc.addObject("Part::Feature", "Plate")
++            part.Shape = plate(160)
++            page = _page(doc)
++            view = doc.addObject("TechDraw::DrawViewPart", "View")
++            page.addView(view)
++            view.Source = [part]
++            view.Direction = App.Vector(0, 0, 1)
++            view.XDirection = App.Vector(1, 0, 0)
++            doc.recompute()
++            self.assertTrue(pump(lambda: view.getVisibleEdges() and not view.isComputing()))
++            name = next(
++                "Edge%d" % i
++                for i, e in DrawingAuto.edges_of(view)
++                if DrawingAuto.curve_name(e) == "Line" and abs(e.Length - 160) < 1e-6
++            )
++            dim = DrawingAuto.add_dimension(page, view, "DistanceX", [name])
++            doc.recompute()
++            self.assertAlmostEqual(dim.getRawValue(), 160.0, places=4)
++
++            # the lines again, the faces still to come: a size worked out now is current
++            stamp = view.geometryStamp()
++            view.touch()
++            doc.recompute()
++            self.assertTrue(pump(lambda: view.geometryStamp() != stamp))
++            if not view.isComputing():
++                self.skipTest("the faces came with the lines")
++            dim.recompute()
++            App.addDocumentObserver(seen)
++            self.assertTrue(pump(lambda: not view.isComputing()))
++            pump(lambda: False, 0.2)
++            self.assertNotIn(dim.Name, seen.names)
++            self.assertAlmostEqual(dim.getRawValue(), 160.0, places=4)
++
++            # a longer plate: the size was worked out from the old lines, and is worked out again
++            del seen.names[:]
++            stamp = view.geometryStamp()
++            part.Shape = plate(180)
++            doc.recompute()
++            self.assertTrue(pump(lambda: view.geometryStamp() != stamp and not view.isComputing()))
++            pump(lambda: False, 0.2)
++            self.assertIn(dim.Name, seen.names)
++            self.assertAlmostEqual(dim.getRawValue(), 180.0, places=4)
++        finally:
++            try:
++                App.removeDocumentObserver(seen)
++            except Exception:
++                pass
++            App.closeDocument(doc.Name)
++
+     def test_points_do_not_wait(self):
+         # a drawing of a point waited 20 s per view for lines that never come (3 x 3 x 20 s)
+         import time
+-- 
+2.43.0
+

@@ -1,0 +1,597 @@
+From ac7f42be8095f0d5a600b5081325f76291f59196 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 14:33:38 +0900
+Subject: [PATCH 0998/1005] TechDraw, Unified: a drawing being made paints its
+ views once and reads their lines once
+
+- Unified: the views of a new drawing are painted when it is made
+  (TechDraw.holdPaints around the whole of DrawingAuto.complete), the
+  lines and vertices of a view are read again only when they changed
+  (DrawViewPart.geometryStamp(), new), the radii of the holes of a shape
+  are found once, and the holes of a view are not looked at again after
+  each recompute while its shapes are the same ones. The wait for the
+  lines lets the window answer every 10 ms.
+- TechDraw: the line standards and the line group record are read again
+  only when their folder or file changed (they were read for each edge
+  drawn); a view of a document object is found among the views alive,
+  not among all the items of the scene.
+
+A plate with 400 holes: 15.5 s to 9.5 s, the window not answering for
+17 s to 10 s in all.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/DrawViewPart.pyi      |   7 +
+ src/Mod/TechDraw/App/DrawViewPartPyImp.cpp |  26 ++++
+ src/Mod/TechDraw/App/LineGenerator.cpp     |  31 +++-
+ src/Mod/TechDraw/App/LineGroup.cpp         |  45 ++++++
+ src/Mod/TechDraw/Gui/QGIView.cpp           |  32 ++++
+ src/Mod/TechDraw/Gui/QGIView.h             |   5 +
+ src/Mod/TechDraw/Gui/QGSPage.cpp           |   6 +-
+ src/Mod/Unified/DrawingAuto.py             | 163 ++++++++++++++++++---
+ src/Mod/Unified/TestDrawingAuto.py         |  48 ++++++
+ 9 files changed, 336 insertions(+), 27 deletions(-)
+
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.pyi b/src/Mod/TechDraw/App/DrawViewPart.pyi
+index 3b47dcafa..7bb64da48 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.pyi
++++ b/src/Mod/TechDraw/App/DrawViewPart.pyi
+@@ -34,6 +34,13 @@ class DrawViewPart(DrawView):
+         """
+         ...
+ 
++    def geometryStamp(self) -> int:
++        """
++        geometryStamp() - a number that is the same as long as the view's lines and vertices are
++        the same ones (a script that reads them many times reads them again only when it changed).
++        """
++        ...
++
+     def getVisibleEdges(self, conventional_coords: bool = False, /) -> Any:
+         """
+         getVisibleEdges([conventionalCoords]) - get the visible edges in the View as Part::TopoShapeEdges. Edges are returned
+diff --git a/src/Mod/TechDraw/App/DrawViewPartPyImp.cpp b/src/Mod/TechDraw/App/DrawViewPartPyImp.cpp
+index f48035659..6f06f96e9 100644
+--- a/src/Mod/TechDraw/App/DrawViewPartPyImp.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPartPyImp.cpp
+@@ -69,6 +69,32 @@ PyObject* DrawViewPartPy::isComputing(PyObject *args)
+     return Py::new_reference_to(Py::Boolean(getDrawViewPartPtr()->waitingForResult()));
+ }
+ 
++PyObject* DrawViewPartPy::geometryStamp(PyObject *args)
++{
++    if (!PyArg_ParseTuple(args, "")) {
++        return nullptr;
++    }
++    // each line and vertex has its own tag (made with it): the same stamp, the same lines
++    DrawViewPart* dvp = getDrawViewPartPtr();
++    std::size_t stamp = 1469598103934665603ULL;
++    auto mix = [&stamp](const boost::uuids::uuid& tag) {
++        for (auto byte : tag) {
++            stamp = (stamp ^ byte) * 1099511628211ULL;
++        }
++    };
++    const auto edges = dvp->getEdgeGeometry();
++    const auto vertices = dvp->getVertexGeometry();
++    for (const auto& edge : edges) {
++        mix(edge->getTag());
++    }
++    stamp = (stamp ^ edges.size()) * 1099511628211ULL;
++    for (const auto& vertex : vertices) {
++        mix(vertex->getTag());
++    }
++    stamp = (stamp ^ vertices.size()) * 1099511628211ULL;
++    return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(stamp));
++}
++
+ PyObject* DrawViewPartPy::getVisibleEdges(PyObject *args)
+ {
+     //NOLINTNEXTLINE
+diff --git a/src/Mod/TechDraw/App/LineGenerator.cpp b/src/Mod/TechDraw/App/LineGenerator.cpp
+index c6eafc74e..66bff401e 100644
+--- a/src/Mod/TechDraw/App/LineGenerator.cpp
++++ b/src/Mod/TechDraw/App/LineGenerator.cpp
+@@ -37,9 +37,14 @@
+ //! the graphical elements and line definitions are stored in csv files.
+ //! these values only change if ISO128.20 or ANSI Y14.2 change
+ 
++#include <filesystem>
++#include <mutex>
++#include <system_error>
++
+ #include <QVector>
+ 
+ #include <Base/Console.h>
++#include <Base/FileInfo.h>
+ #include <Base/Stream.h>
+ 
+ #include <Mod/TechDraw/App/Preferences.h>
+@@ -273,9 +278,26 @@ std::vector< std::vector<std::string> > LineGenerator::getLineDefinitions()
+ //! retrieve a sorted list of available line definition files.
+ std::vector<std::string> LineGenerator::getAvailableLineStandards()
+ {
++    // asked for each pen of each edge drawn: the folder is listed again only when it changed
++    // (its files were listed and looked at for each of the thousands of edges of a view)
++    static std::mutex cacheMutex;
++    static std::string cachedLocation;
++    static std::filesystem::file_time_type cachedTime;
++    static std::vector<std::string> cached;
++    static bool haveCache = false;
++    std::string location = Preferences::lineDefinitionLocation();
++    std::error_code ec;
++    auto changed = std::filesystem::last_write_time(Base::FileInfo::stringToPath(location), ec);
++    if (!ec) {
++        std::lock_guard<std::mutex> lock(cacheMutex);
++        if (haveCache && cachedLocation == location && cachedTime == changed) {
++            return cached;
++        }
++    }
++
+     std::vector<std::string> result;
+     std::string lineDefToken{"LineDef"};
+-    Base::FileInfo fi(Preferences::lineDefinitionLocation());
++    Base::FileInfo fi(location);
+     auto fiAll = fi.getDirectoryContent();
+     for (auto& entry : fiAll) {
+         if (!entry.isFile()) {
+@@ -288,6 +310,13 @@ std::vector<std::string> LineGenerator::getAvailableLineStandards()
+         }
+     }
+     std::sort(result.begin(),result.end());
++    if (!ec) {
++        std::lock_guard<std::mutex> lock(cacheMutex);
++        cachedLocation = location;
++        cachedTime = changed;
++        cached = result;
++        haveCache = true;
++    }
+     return result;
+ }
+ 
+diff --git a/src/Mod/TechDraw/App/LineGroup.cpp b/src/Mod/TechDraw/App/LineGroup.cpp
+index a75feadac..4b0d9bf64 100644
+--- a/src/Mod/TechDraw/App/LineGroup.cpp
++++ b/src/Mod/TechDraw/App/LineGroup.cpp
+@@ -23,7 +23,11 @@
+  ***************************************************************************/
+ 
+ 
++# include <filesystem>
+ # include <fstream>
++# include <map>
++# include <mutex>
++# include <system_error>
+ # include <iomanip>
+ # include <sstream>
+ # include <stdexcept>
+@@ -126,8 +130,48 @@ std::vector<double> LineGroup::split(std::string line)
+     return result;
+ }
+ 
++namespace
++{
++// the records read, until the file changes: the widths are asked for each edge drawn (the file
++// was opened and read for each of the thousands of edges of a view)
++struct ReadRecord
++{
++    std::filesystem::file_time_type changed;
++    std::string record;
++};
++std::mutex readRecordsMutex;
++std::map<std::pair<std::string, int>, ReadRecord> readRecords;
++
++std::string readRecordFromFile(const std::string& parmFile, int groupNumber);
++}  // namespace
++
+ //static support function: find group definition in file
+ std::string LineGroup::getRecordFromFile(std::string parmFile, int groupNumber)
++{
++    std::error_code ec;
++    auto changed = std::filesystem::last_write_time(Base::FileInfo::stringToPath(parmFile), ec);
++    if (ec) {
++        return readRecordFromFile(parmFile, groupNumber);
++    }
++    auto key = std::make_pair(parmFile, groupNumber);
++    {
++        std::lock_guard<std::mutex> lock(readRecordsMutex);
++        auto it = readRecords.find(key);
++        if (it != readRecords.end() && it->second.changed == changed) {
++            return it->second.record;
++        }
++    }
++    std::string record = readRecordFromFile(parmFile, groupNumber);
++    if (!record.empty()) {
++        std::lock_guard<std::mutex> lock(readRecordsMutex);
++        readRecords[key] = {changed, record};
++    }
++    return record;
++}
++
++namespace
++{
++std::string readRecordFromFile(const std::string& parmFile, int groupNumber)
+ {
+     std::string record;
+     Base::FileInfo fi(parmFile);
+@@ -156,6 +200,7 @@ std::string LineGroup::getRecordFromFile(std::string parmFile, int groupNumber)
+         , std::to_string(groupNumber));
+     return std::string(); // return an empty string
+ }
++}  // namespace
+ 
+ //static LineGroup maker
+ LineGroup* LineGroup::lineGroupFactory(int groupNumber)
+diff --git a/src/Mod/TechDraw/Gui/QGIView.cpp b/src/Mod/TechDraw/Gui/QGIView.cpp
+index 3046d6c21..47ecabf13 100644
+--- a/src/Mod/TechDraw/Gui/QGIView.cpp
++++ b/src/Mod/TechDraw/Gui/QGIView.cpp
+@@ -31,6 +31,9 @@
+ # include <QTransform>
+ 
+ 
++#include <cstring>
++#include <unordered_set>
++
+ #include <App/Application.h>
+ #include <App/Document.h>
+ #include <App/DocumentObject.h>
+@@ -77,6 +80,34 @@ using namespace TechDrawGui;
+ using namespace TechDraw;
+ using DU = DrawUtil;
+ 
++namespace
++{
++// the views alive (made and deleted on the GUI thread)
++std::unordered_set<QGIView*>& liveViews()
++{
++    static std::unordered_set<QGIView*> views;
++    return views;
++}
++}  // namespace
++
++QGIView::~QGIView()
++{
++    liveViews().erase(this);
++}
++
++QGIView* QGIView::findInScene(const QGraphicsScene* scene, const char* viewName)
++{
++    if (!scene || !viewName) {
++        return nullptr;
++    }
++    for (QGIView* view : liveViews()) {
++        if (view->scene() == scene && strcmp(viewName, view->getViewName()) == 0) {
++            return view;
++        }
++    }
++    return nullptr;
++}
++
+ QGIView::QGIView()
+     :QGraphicsItemGroup(),
+     viewObj(nullptr),
+@@ -89,6 +120,7 @@ QGIView::QGIView()
+     m_lock(new QGCustomImage()),
+     m_inhibitSnapOnPosChange(false)
+ {
++    liveViews().insert(this);
+     setCacheMode(QGraphicsItem::NoCache);
+     setHandlesChildEvents(false);
+     setAcceptHoverEvents(true);
+diff --git a/src/Mod/TechDraw/Gui/QGIView.h b/src/Mod/TechDraw/Gui/QGIView.h
+index ef29658bb..35e369952 100644
+--- a/src/Mod/TechDraw/Gui/QGIView.h
++++ b/src/Mod/TechDraw/Gui/QGIView.h
+@@ -94,6 +94,11 @@ class TechDrawGuiExport QGIView : public QObject, public QGraphicsItemGroup
+     Q_OBJECT
+ public:
+     QGIView();
++    ~QGIView() override;
++
++    /// The view of that name in a scene, among the views alive (not among all the items of the
++    /// scene: the lines and vertices of a view with many holes are thousands)
++    static QGIView* findInScene(const QGraphicsScene* scene, const char* viewName);
+ 
+     enum {Type = UserType::QGIView};
+     int type() const override { return Type;}
+diff --git a/src/Mod/TechDraw/Gui/QGSPage.cpp b/src/Mod/TechDraw/Gui/QGSPage.cpp
+index 1c23d8f65..d8a51228d 100644
+--- a/src/Mod/TechDraw/Gui/QGSPage.cpp
++++ b/src/Mod/TechDraw/Gui/QGSPage.cpp
+@@ -755,11 +755,7 @@ void QGSPage::setViewParents()
+ QGIView* QGSPage::findQViewForDocObj(App::DocumentObject* obj) const
+ {
+     if (obj) {
+-        const std::vector<QGIView*> qviews = getViews();
+-        for (std::vector<QGIView*>::const_iterator it = qviews.begin(); it != qviews.end(); ++it) {
+-            if (strcmp(obj->getNameInDocument(), (*it)->getViewName()) == 0)
+-                return *it;
+-        }
++        return QGIView::findInScene(this, obj->getNameInDocument());
+     }
+     return nullptr;
+ }
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index f9306c6ee..704771836 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -48,18 +48,46 @@ def wait_for_geometry(view, seconds=20.0):
+                 return True
+         except Exception:
+             pass
+-        try:
+-            from PySide import QtWidgets
++        # the window answers while the lines are computed (it was asked once, then slept 50 ms)
++        for _ in range(5):
++            try:
++                from PySide import QtWidgets
+ 
+-            QtWidgets.QApplication.processEvents()
+-        except Exception:
+-            pass
+-        time.sleep(0.05)
++                QtWidgets.QApplication.processEvents()
++            except Exception:
++                pass
++            time.sleep(0.01)
+         view.Document.recompute()
+     return False
+ 
+ 
++# {(what, document, view): (stamp of the view's lines, value)}: the lines of a view are read once
++# as long as they are the same ones (they were read one by one some twenty times while a drawing
++# was made, each time making every edge again: a second or more for a plate with 400 holes)
++_READ = {}
++
++
++def _read_once(what, view, read):
++    try:
++        stamp = view.geometryStamp()
++        key = (what, view.Document.Name, view.Name)
++    except Exception:
++        return read()  # (a FreeCAD without the stamp, a view that is not of a part)
++    got = _READ.get(key)
++    if got is not None and got[0] == stamp:
++        return list(got[1])
++    value = read()
++    if len(_READ) > 200:
++        _READ.clear()
++    _READ[key] = (stamp, value)
++    return list(value)
++
++
+ def edges_of(view):
++    return _read_once("edges", view, lambda: _edges_of(view))
++
++
++def _edges_of(view):
+     out = []
+     i = 0
+     while True:
+@@ -107,24 +135,43 @@ def hole_radii(view):
+             shape = Part.getShape(src)
+         except Exception:
+             continue
+-        for f in shape.Faces:
+-            if type(f.Surface).__name__ != "Cylinder":
+-                continue
+-            c = f.Surface
+-            try:
+-                u0, u1, v0, v1 = f.ParameterRange
+-                p = f.valueAt((u0 + u1) / 2, (v0 + v1) / 2)
+-                n = f.normalAt((u0 + u1) / 2, (v0 + v1) / 2)
+-            except Exception:
+-                continue
+-            a = App.Vector(c.Axis)
+-            r = p - c.Center
+-            radial = r - a * r.dot(a)
+-            if radial.Length > 1e-9 and n.dot(radial) < 0:
+-                radii.append(c.Radius)
++        radii += _hole_radii_of(shape)
+     return radii
+ 
+ 
++# [(shape, radii)]: the radii of a shape are found once. The shape is kept, and asked whether it
++# is the one (isPartner): its address alone could be that of another shape made since.
++_RADII = []
++
++
++def _hole_radii_of(shape):
++    for known, found in _RADII:
++        try:
++            if known.isPartner(shape):
++                return list(found)
++        except Exception:
++            pass
++    radii = []
++    for f in shape.Faces:
++        if type(f.Surface).__name__ != "Cylinder":
++            continue
++        c = f.Surface
++        try:
++            u0, u1, v0, v1 = f.ParameterRange
++            p = f.valueAt((u0 + u1) / 2, (v0 + v1) / 2)
++            n = f.normalAt((u0 + u1) / 2, (v0 + v1) / 2)
++        except Exception:
++            continue
++        a = App.Vector(c.Axis)
++        r = p - c.Center
++        radial = r - a * r.dot(a)
++        if radial.Length > 1e-9 and n.dot(radial) < 0:
++            radii.append(c.Radius)
++    del _RADII[:-20]
++    _RADII.append((shape, radii))
++    return list(radii)
++
++
+ def hole_groups(view):
+     """Circles of the view that are holes, by diameter: {diameter: [(index, edge)]}. Only whole
+     circles, and only of the holes of the parts (not a rounded corner seen end on)."""
+@@ -173,13 +220,67 @@ def _remember_center_lines(view, tags, circles):
+     view.AutoCenterHoles = list(view.AutoCenterHoles) + [_key_of(c) for c in circles]
+ 
+ 
++# {(document, view): what its holes were last looked at for (_seen_as)}
++_LOOKED = {}
++
++
++def _seen_as(view):
++    """What the lines of a view come from: its shapes (kept, to ask whether they are the same
++    ones: isPartner) with where they are, and how it looks at them. None when that cannot be
++    told."""
++    try:
++        import Part
++
++        shapes = []
++        for src in list(getattr(view, "Source", []) or []) + list(getattr(view, "XSource", []) or []):
++            shape = Part.getShape(src)
++            p = shape.Placement
++            shapes.append((shape, tuple(round(x, 7) for x in tuple(p.Base) + tuple(p.Rotation.Q))))
++        looks = []
++        for name in ("Direction", "XDirection"):
++            v = getattr(view, name, None)
++            looks.append(tuple(round(x, 7) for x in v) if v is not None else None)
++        return (shapes, (tuple(looks), round(float(view.getScale()), 9), str(getattr(view, "Rotation", "")),
++                         str(getattr(view, "Perspective", ""))))
++    except Exception:
++        return None
++
++
++def _same_seen(a, b):
++    if a is None or b is None or a[1] != b[1] or len(a[0]) != len(b[0]):
++        return False
++    try:
++        return all(x[1] == y[1] and x[0].isPartner(y[0]) for x, y in zip(a[0], b[0]))
++    except Exception:
++        return False
++
++
++def looked_at_now(view):
++    """The center lines of view were just made from its lines as they are: not looked at again
++    until its shapes change"""
++    seen = _seen_as(view)
++    if seen is not None:
++        _LOOKED[(view.Document.Name, view.Name)] = seen
++
++
+ def refresh_center_lines(view):
+     """The center lines made for the holes, again where the holes are now (a hole moved in the
+     model: its cross moves with it). Returns True if they changed."""
+     old = list(getattr(view, "AutoCenterLines", []) or [])
+     if not old:
+         return False
++    # not looked at again for the same shapes seen the same way (each recompute looked at all the
++    # holes three times, the window held a second for a plate with 400 holes)
++    key, seen = (view.Document.Name, view.Name), _seen_as(view)
++    if _same_seen(_LOOKED.get(key), seen):
++        return False
+     groups = hole_groups(view)
++    try:
++        computing = view.isComputing()
++    except Exception:
++        computing = True
++    if seen is not None and not computing:
++        _LOOKED[key] = seen  # (while the lines are computed, they may be those of before)
+     now = sorted(_key_of(e) for c in groups.values() for _, e in c)
+     if now == sorted(getattr(view, "AutoCenterHoles", []) or []):
+         return False
+@@ -228,6 +329,10 @@ def center_lines(view, circles):
+ 
+ 
+ def vertices_of(view):
++    return _read_once("vertices", view, lambda: _vertices_of(view))
++
++
++def _vertices_of(view):
+     out = []
+     i = 0
+     while True:
+@@ -1139,10 +1244,26 @@ def complete(page, group, name=None, dimensions=True, rescale=True):
+     global making
+     making += 1
+     held = _hold_3d_views(page.Document)
++    # the views of the drawing are drawn once, when it is made: each was drawn again as its
++    # lines came, as its faces came and after each recompute (a plate with 400 holes, a second
++    # each time; the window did not answer for most of 15 s)
++    import TechDraw
++
++    paints = hasattr(TechDraw, "holdPaints")
++    if paints:
++        TechDraw.holdPaints(True)
+     try:
+         return _complete(page, group, name, dimensions, rescale)
+     finally:
+         making -= 1
++        try:
++            for v in (group.Views if group is not None else []):
++                if getattr(v, "AutoCenterLines", None):
++                    looked_at_now(v)
++        except Exception:  # noqa: BLE001
++            pass
++        if paints:
++            TechDraw.holdPaints(False)
+         for widget in held:
+             try:
+                 widget.setUpdatesEnabled(True)  # drawn once now
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index c7d9182ab..e166e32f5 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -97,6 +97,54 @@ class TestDrawingAuto(unittest.TestCase):
+         with self.assertRaises(TypeError):
+             TechDraw.holdPaints(1)
+ 
++    def test_lines_read_once_and_holes_not_looked_at_again(self):
++        """The lines of a view are read again only when they changed (geometryStamp), and its
++        holes are looked at again only when its shapes changed"""
++        import Part
++
++        doc = App.newDocument("DrawingAutoOnce")
++        try:
++            def plate(radius):
++                return Part.makeBox(60, 40, 5).cut(Part.makeCylinder(radius, 9, App.Vector(20, 20, -2)))
++
++            part = doc.addObject("Part::Feature", "Plate")
++            part.Shape = plate(4)
++            page = _page(doc)
++            group = _three_views(doc, page, [part])
++            front = group.Anchor
++            DrawingAuto.complete(page, group, dimensions=False)
++            self.assertTrue(front.AutoCenterLines)
++            stamp = front.geometryStamp()
++            self.assertEqual(front.geometryStamp(), stamp)
++            reads = []
++            keep_edges, keep_groups = DrawingAuto._edges_of, DrawingAuto.hole_groups
++            DrawingAuto._edges_of = lambda v: reads.append(v.Name) or keep_edges(v)
++            looked = []
++            DrawingAuto.hole_groups = lambda v: looked.append(v.Name) or keep_groups(v)
++            try:
++                a = DrawingAuto.edges_of(front)
++                b = DrawingAuto.edges_of(front)
++                self.assertEqual(len(a), len(b))
++                self.assertLessEqual(len(reads), 1)
++                # made just now: not looked at again
++                self.assertFalse(DrawingAuto.refresh_center_lines(front))
++                self.assertEqual(looked, [])
++                # a larger hole: other lines, read and looked at again
++                part.Shape = plate(6)
++                doc.recompute()
++                DrawingAuto.wait_for_geometry(front)
++                self.assertNotEqual(front.geometryStamp(), stamp)
++                del reads[:]
++                DrawingAuto.edges_of(front)
++                self.assertEqual(len(reads), 1)
++                self.assertEqual(DrawingAuto.hole_radii(front), [6.0])
++                self.assertTrue(DrawingAuto.refresh_center_lines(front))
++                self.assertEqual(looked, [front.Name])
++            finally:
++                DrawingAuto._edges_of, DrawingAuto.hole_groups = keep_edges, keep_groups
++        finally:
++            App.closeDocument(doc.Name)
++
+     def test_points_do_not_wait(self):
+         # a drawing of a point waited 20 s per view for lines that never come (3 x 3 x 20 s)
+         import time
+-- 
+2.43.0
+

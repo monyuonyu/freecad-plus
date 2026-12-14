@@ -1,0 +1,240 @@
+From 3670045aed434dd8b65a0ca68adf4597b97767a2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 16:34:38 +0900
+Subject: [PATCH 1001/1005] TechDraw, Unified: a view asked to recompute while
+ computing does it afterwards
+
+A view finds its lines in a thread.  A recompute asked meanwhile could not start and was
+dropped: the view kept the lines of before the change and said it was done (a plate made
+longer while its view was computing stayed 160 mm wide for 180).  DrawingAuto worked around
+it by touching every view and computing all again, four times while a drawing is made, each
+time finding all lines and faces again and preparing the shapes in the main thread.
+
+- DrawViewPart::askedWhileComputing notes the request (DrawViewPart, DrawProjGroupItem,
+  DrawViewSection, DrawViewDetail); DrawViewPart::onHlrFinished runs it once the lines in
+  the making have come, and makes the faces and the rest for the lines it brings.
+- DrawingAuto no longer touches the views to be sure.
+
+Making the drawing of a plate with 400 holes: 9.0 s -> 7.3 s, the window not answering
+8.1 s -> 6.2 s of it, and nothing after it (the faces came 5 s later, 1.5 s; now 0.13 s).
+
+Test: test_changed_while_computing_is_computed_again (160 != 180 without the C++ part).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/DrawProjGroupItem.cpp |  1 +
+ src/Mod/TechDraw/App/DrawViewDetail.cpp    |  1 +
+ src/Mod/TechDraw/App/DrawViewPart.cpp      | 11 +++++
+ src/Mod/TechDraw/App/DrawViewPart.h        |  5 +++
+ src/Mod/TechDraw/App/DrawViewSection.cpp   |  1 +
+ src/Mod/Unified/DrawingAuto.py             | 29 +++----------
+ src/Mod/Unified/TestDrawingAuto.py         | 49 ++++++++++++++++++++++
+ 7 files changed, 73 insertions(+), 24 deletions(-)
+
+diff --git a/src/Mod/TechDraw/App/DrawProjGroupItem.cpp b/src/Mod/TechDraw/App/DrawProjGroupItem.cpp
+index e611ad016..c6580b1e9 100644
+--- a/src/Mod/TechDraw/App/DrawProjGroupItem.cpp
++++ b/src/Mod/TechDraw/App/DrawProjGroupItem.cpp
+@@ -114,6 +114,7 @@ App::DocumentObjectExecReturn *DrawProjGroupItem::execute()
+     }
+ 
+     if (waitingForHlr()) {
++        askedWhileComputing();
+         return DrawView::execute();
+     }
+ 
+diff --git a/src/Mod/TechDraw/App/DrawViewDetail.cpp b/src/Mod/TechDraw/App/DrawViewDetail.cpp
+index 1ca5c6ac7..0387196e7 100644
+--- a/src/Mod/TechDraw/App/DrawViewDetail.cpp
++++ b/src/Mod/TechDraw/App/DrawViewDetail.cpp
+@@ -228,6 +228,7 @@ App::DocumentObjectExecReturn* DrawViewDetail::execute()
+ void DrawViewDetail::detailExec(TopoDS_Shape& shape, DrawViewPart* dvp, DrawViewSection* dvs)
+ {
+     if (waitingForHlr() || waitingForDetail()) {
++        askedWhileComputing();
+         return;
+     }
+ 
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.cpp b/src/Mod/TechDraw/App/DrawViewPart.cpp
+index d3384fe4a..6b234c43f 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPart.cpp
+@@ -247,6 +247,7 @@ App::DocumentObjectExecReturn* DrawViewPart::execute()
+     }
+ 
+     if (waitingForHlr()) {
++        askedWhileComputing();
+         return DrawView::execute();
+     }
+ 
+@@ -423,6 +424,16 @@ void DrawViewPart::onHlrFinished()
+     QObject::disconnect(connectHlrWatcher);
+     showProgressMessage(getNameInDocument(), "has finished finding hidden lines");
+ 
++    if (m_askedWhileComputing) {
++        // these are the lines of before a change: the recompute that could not start runs now,
++        // and the faces and the rest are made for the lines it brings
++        m_askedWhileComputing = false;
++        recomputeFeature();
++        if (waitingForResult()) {
++            return;
++        }
++    }
++
+     postHlrTasks();//application level tasks that depend on HLR/GO being complete
+ 
+     //start face finding in a separate thread.  We don't find faces when using the polygon
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.h b/src/Mod/TechDraw/App/DrawViewPart.h
+index 0f121432d..b33b0f164 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.h
++++ b/src/Mod/TechDraw/App/DrawViewPart.h
+@@ -237,6 +237,10 @@ public:
+     bool waitingForHlr() const { return m_waitingForHlr; }
+     void waitingForHlr(bool s) { m_waitingForHlr = s; }
+     virtual bool waitingForResult() const;
++    /// A recompute asked while the lines are being found cannot start; it is not dropped
++    /// either (it was: the view then kept the lines of before the change and said it was
++    /// done). It is noted here and run when the lines in the making have come.
++    void askedWhileComputing() { m_askedWhileComputing = true; }
+ 
+     /// A number that is the same as long as the lines and vertices are the same ones (each has
+     /// its own tag, made with it)
+@@ -297,6 +301,7 @@ private:
+     bool m_waitingForFaces;
+     bool m_waitingForHlr;
+     bool m_paintForFaces {false};
++    bool m_askedWhileComputing {false};
+ 
+     QMetaObject::Connection connectHlrWatcher;
+     QFutureWatcher<void> m_hlrWatcher;
+diff --git a/src/Mod/TechDraw/App/DrawViewSection.cpp b/src/Mod/TechDraw/App/DrawViewSection.cpp
+index 858e11885..6ed1549ec 100644
+--- a/src/Mod/TechDraw/App/DrawViewSection.cpp
++++ b/src/Mod/TechDraw/App/DrawViewSection.cpp
+@@ -416,6 +416,7 @@ App::DocumentObjectExecReturn* DrawViewSection::execute()
+     }
+ 
+     if (waitingForCut() || waitingForHlr()) {
++        askedWhileComputing();
+         return DrawView::execute();     //NOLINT
+     }
+ 
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index 9c9e2de78..93a160567 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -1098,22 +1098,12 @@ def _position(content, frame, obstacles):
+ 
+ def _rescale(group, views, scale):
+     doc = group.Document
+-    # A view still computing drops a recompute asked meanwhile, and then keeps the lines of the
+-    # old scale while it says it is done (with the GUI the sizes of a slot were placed on a
+-    # front view of twice its size, 16 for 8): what runs is let finish first, and once the views
+-    # have their new lines they are computed once more, which costs little and catches a drop.
++    # A view still computing ran again by itself for a recompute asked meanwhile (it dropped it,
++    # and the sizes of a slot were placed on a front view of twice its size, 16 for 8)
+     for v in views:
+         wait_for_geometry(v)
+     group.Scale = scale
+     doc.recompute()
+-    for v in views:
+-        v.touch()
+-    doc.recompute()
+-    for v in views:
+-        wait_for_geometry(v)
+-    for v in views:
+-        v.touch()
+-    doc.recompute()
+     for v in views:
+         wait_for_geometry(v)
+ 
+@@ -1338,15 +1328,9 @@ def _complete(page, group, name, dimensions, rescale):
+     added = {"center_lines": 0, "dimensions": 0, "symbols": 0}
+     if front is None:
+         return added
+-    for v in views:
+-        wait_for_geometry(v)
+-    # Once more, now that no view is computing: a view does not start again while it is
+-    # computing, so one changed meanwhile (the group's scale set just after it was made) kept the
+-    # lines of before (the top and right views of a plate at half size, its depth measured 2.5 for
+-    # 5; only with the GUI, where the lines are computed in a thread)
+-    for v in views:
+-        v.touch()
+-    doc.recompute()
++    # A view changed while it was computing (the group's scale set just after it was made) runs
++    # again by itself when its lines have come (DrawViewPart::askedWhileComputing; it kept the
++    # lines of before, and every view was touched and computed again here and three times more)
+     for v in views:
+         wait_for_geometry(v)
+     place_clear_of_title_block(page, group)
+@@ -1415,7 +1399,4 @@ def _complete(page, group, name, dimensions, rescale):
+     title = name or doc.Label
+     fill_title_block(page, title, group.Scale)
+     doc.recompute()
+-    for v in views:
+-        v.touch()
+-    doc.recompute()
+     return added
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 762d0e37a..0ee43b213 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -233,6 +233,55 @@ class TestDrawingAuto(unittest.TestCase):
+                 pass
+             App.closeDocument(doc.Name)
+ 
++    def test_changed_while_computing_is_computed_again(self):
++        """A view asked to recompute while its lines are being found does it when they have come
++        (it dropped the request, kept the lines of before and said it was done: every caller
++        touched its views and computed them again, to be sure)"""
++        if not App.GuiUp:
++            self.skipTest("the lines come in a thread only with the window")
++        import time
++
++        import Part
++        from PySide import QtWidgets
++
++        def plate(length):
++            shape = Part.makeBox(length, 150, 5)
++            holes = [
++                Part.makeCylinder(2, 9, App.Vector(10 + 12 * i, 10 + 12 * j, -2))
++                for i in range(12)
++                for j in range(12)
++            ]
++            return shape.cut(Part.makeCompound(holes))
++
++        def width(view):
++            xs = [p.x for e in view.getVisibleEdges() for p in (e.BoundBox.getPoint(0), e.BoundBox.getPoint(6))]
++            return max(xs) - min(xs)
++
++        doc = App.newDocument("DrawingAutoAgain")
++        try:
++            part = doc.addObject("Part::Feature", "Plate")
++            part.Shape = plate(160)
++            longer = plate(180)
++            page = _page(doc)
++            view = doc.addObject("TechDraw::DrawViewPart", "View")
++            page.addView(view)
++            view.Source = [part]
++            view.Direction = App.Vector(0, 0, 1)
++            view.XDirection = App.Vector(1, 0, 0)
++            doc.recompute()
++            if not view.isComputing():
++                self.skipTest("the lines came at once")
++            part.Shape = longer
++            doc.recompute()  # the view is computing: this one cannot start
++            end = time.time() + 60
++            while time.time() < end and (view.isComputing() or not view.getVisibleEdges()):
++                QtWidgets.QApplication.processEvents()
++                time.sleep(0.002)
++            self.assertFalse(view.isComputing())
++            self.assertAlmostEqual(width(view), 180.0, places=3)
++        finally:
++            App.closeDocument(doc.Name)
++
+     def test_points_do_not_wait(self):
+         # a drawing of a point waited 20 s per view for lines that never come (3 x 3 x 20 s)
+         import time
+-- 
+2.43.0
+
