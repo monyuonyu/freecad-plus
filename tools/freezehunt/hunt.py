@@ -233,6 +233,18 @@ SKIP = ("Quit", "Restart", "Close", "Print", "Website", "Forum", "OnlineHelp", "
         "Std_TestConsoleOutput", "Std_SendToPythonConsole", "Std_DlgCustomize", "Std_ProjectUtil",
         "Spaceball", "Std_ToggleFreeze", "Std_UserEditMode")
 GUI_WB = os.environ.get("FH_WB", "")  # one workbench, or all
+# only the buttons whose name holds one of these (comma separated); for a quick look at a few
+ONLY = [w for w in os.environ.get("FH_ONLY", "").split(",") if w]
+# FH_SIGNAL=1: SIGUSR2 to itself when a button is about to be pressed and again when its step is
+# over, for a debugger the application runs under (it switches its breakpoints on and off there
+# and does not pass the signal on)
+SIGNAL = os.environ.get("FH_SIGNAL") == "1"
+
+
+def signal_debugger(name):
+    if SIGNAL and not name.startswith(("open", "plan", "close")):
+        import signal
+        os.kill(os.getpid(), signal.SIGUSR2)
 pressed = set()
 
 
@@ -351,6 +363,8 @@ def plan_workbench(wb):
         for n in names:
             if n in pressed or any(w in n for w in SKIP):
                 continue
+            if ONLY and not any(w in n for w in ONLY):
+                continue
             pressed.add(n)
             for how, sel in selections():
                 if how == "in sketch" and not n.startswith("Sketcher_"):
@@ -384,6 +398,37 @@ if KIND.startswith("gui"):
     STEPS = [("open", open_model)] + gui_steps() + [("close", close_all)]
 
 
+RENDERS = [0]
+
+
+def count_renders():
+    """Count how often the 3D views are really drawn: a node at the end of each scene that is
+    reached once per drawing. (A view that a step opens is counted from the next step on.)"""
+    try:
+        from pivy import coin
+    except ImportError:
+        return
+
+    def drawn(_, action):
+        if action.isOfType(coin.SoGLRenderAction.getClassTypeId()):
+            RENDERS[0] += 1
+
+    for name in App.listDocuments():
+        try:
+            views = Gui.getDocument(name).mdiViewsOfType("Gui::View3DInventor")
+        except Exception:  # noqa: BLE001
+            continue
+        for v in views:
+            sg = v.getSceneGraph()
+            n = sg.getNumChildren()
+            if n and sg.getChild(n - 1).getName().getString() == "fh_drawn":
+                continue
+            cb = coin.SoCallback()
+            cb.setName("fh_drawn")
+            cb.setCallback(drawn, None)
+            sg.addChild(cb)
+
+
 def gdb_paused(w0, w1):
     """外の見張りが gdb で止めていた時間のうち、[w0, w1] に重なる分（ms）。"""
     total = 0.0
@@ -408,7 +453,14 @@ def run(i=0):
     name, fn = STEPS[i]
     current["step"] = STEPS[i]
     state["gaps"] = []
+    if KIND.startswith("gui"):
+        try:
+            count_renders()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+    r0 = RENDERS[0]
     set_phase("step: " + name)
+    signal_debugger(name)
     t = time.perf_counter()
     w0 = time.time()
     err = ""
@@ -421,6 +473,7 @@ def run(i=0):
     ms = round((time.perf_counter() - t) * 1000)
     w1 = time.time()
     state["last"] = time.perf_counter()
+    r1 = RENDERS[0]
     set_phase("after: " + name)
     inside = list(state["gaps"])
     state["gaps"] = []
@@ -433,11 +486,12 @@ def run(i=0):
         return [g for g in left if g > 100]
 
     def finish():
+        signal_debugger(name)
         paused = gdb_paused(w0, w1)
         rec = {"kind": KIND, "step": name, "ms": max(ms - paused, 0), "gdb_ms": paused,
                "inside": own(inside),
                "after": own(state["gaps"]), "after_small": round(state["small"]), "after_ms": AFTER_MS,
-               "modals": list(state["modals"])}
+               "modals": list(state["modals"]), "renders": [r1 - r0, RENDERS[0] - r1]}
         if err:
             rec["error"] = err
         state["modals"] = []
