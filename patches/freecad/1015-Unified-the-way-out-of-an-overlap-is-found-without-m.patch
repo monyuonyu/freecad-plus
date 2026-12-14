@@ -1,0 +1,334 @@
+From 39cc3cf11ff654aff170c4b39d3fecd7564ce0c9 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 22:01:18 +0900
+Subject: [PATCH 1015/1015] Unified: the way out of an overlap is found without
+ measuring the overlap again and again
+
+Move Until Touching of two overlapping parts looks for the shortest way out: along a dozen
+directions it asks whether the parts still overlap after the move, each time by the boolean
+operation of the two shapes. Of two plates with 400 holes a second each: 17 of them and four
+distances, 18.6 s (40 s on a 15 W laptop).
+
+- clash_probe: a ball inside the overlap, moved along, that lies inside the other part too is
+  in both, so they still overlap by more than the tolerance. Asked of a few points spread over
+  the overlap (Part.insidePoints and the distance of a point to the other's skin): 0.03 s. It
+  says only what is sure; where it says nothing the overlap is measured as before
+- from where the boxes of the parts lie side by side the distance is measured at once, without
+  the margin that made every flat contact take two distances
+- the overlap of the parts as they are is computed once (it was computed again for the
+  directions to try), the distance is not measured while they overlap, and what was measured
+  at a place is not measured there again
+
+The same move found: 18.6 s -> 3.4 s (14 overlaps and 2 distances in the search -> 0 and 1);
+along a given direction 9.8 s -> 1.1 s.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py     | 79 +++++++++++++++++++++++++++---
+ src/Mod/Unified/MatePlace.py       | 50 ++++++++++++++-----
+ src/Mod/Unified/TestDesignCheck.py | 79 ++++++++++++++++++++++++++++++
+ 3 files changed, 189 insertions(+), 19 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 8f7d61f2c..d3c564a62 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -2768,7 +2768,67 @@ def _extent(shape_or_box, d):
+     return min(ts), max(ts)
+ 
+ 
+-def separate_along(measure, mover, other, d, tol, best=None, gap=None):
++def _ball_radius(volume):
++    """The radius of a ball of more than this volume (a little more: 0.05 mm at least)"""
++    import math
++
++    return max(0.05, 1.3 * (3 * max(volume, 0.0) / (4 * math.pi)) ** (1 / 3))
++
++
++def clash_probe(common, other, tol):
++    """clashing(delta) for separate_along: True when the mover, moved by delta, surely still
++    overlaps `other` by more than tol, told without measuring the overlap. `common` is their
++    overlap as they are (a part of the mover). A ball inside it, moved, that lies inside the
++    other as well is in both: its volume overlaps. Asked of a few points deep in the overlap:
++    two questions about points instead of a boolean operation of the two shapes (of two plates
++    with 400 holes a second each, and the search asks at a dozen places). None when there is
++    nothing to ask with (the other of several solids, a thin overlap)."""
++    try:
++        if common is None or common.isNull() or len(other.Solids) != 1 or not other.Shells:
++            return None
++        r = _ball_radius(tol)
++        deep = []
++        for solid in sorted(common.Solids, key=lambda x: -x.Volume)[:2]:
++            bb = solid.BoundBox
++            n = 5
++            grid = [App.Vector(bb.XMin + bb.XLength * (i + 0.5) / n, bb.YMin + bb.YLength * (j + 0.5) / n,
++                               bb.ZMin + bb.ZLength * (k + 0.5) / n)
++                    for i in range(n) for j in range(n) for k in range(n)]  # fmt: skip
++            inside = [q for q, yes in zip(grid, Part.insidePoints(solid, grid, 1e-7, False)) if yes]
++            skin = Part.Compound(solid.Shells)
++            for q in inside[:: max(1, len(inside) // 30)]:
++                depth = Part.Vertex(q).distToShape(skin)[0]
++                if depth >= r:
++                    deep.append((depth, q))
++        if not deep:
++            return None
++        # spread over the overlap rather than the deepest: after a move it is the ones near
++        # the far side that are still inside the other
++        deep = [q for depth, q in deep[:: max(1, len(deep) // 16)]]
++        other_skin = Part.Compound(other.Shells)
++    except Exception:
++        return None
++
++    def clashing(delta):
++        try:
++            moved = [q + delta for q in deep]
++            asked = 0
++            for q, yes in zip(moved, Part.insidePoints(other, moved, 1e-7, False)):
++                if not yes:
++                    continue
++                if Part.Vertex(q).distToShape(other_skin)[0] >= r:
++                    return True
++                asked += 1
++                if asked >= 3:
++                    break
++        except Exception:
++            pass
++        return False
++
++    return clashing
++
++
++def separate_along(measure, mover, other, d, tol, best=None, gap=None, clashing=None):
+     """The distance along the unit vector d that takes `mover` out of `other`: measure(delta) is
+     the clash volume with mover moved by delta (None: not measured). Bracketed from the overlap's
+     thickness, then halved to 0.0001 mm; a direction that is not clear at `best` is not searched
+@@ -2777,7 +2837,9 @@ def separate_along(measure, mover, other, d, tol, best=None, gap=None):
+     volume, no region let off), the bracket is not halved: from its clear end it comes back by
+     the gap (a move by it cannot make them meet), a few distances to where they touch (a flat
+     contact at once) instead of fifteen clash volumes (of two plates with 400 holes, a second
+-    each)"""
++    each).
++    With clashing(delta) (clash_probe; same condition), where it says they still overlap the
++    clash volume is not measured"""
+     lo_m, _ = _extent(mover, d)
+     _, hi_o = _extent(other, d)
+     far = hi_o - lo_m + 1e-3  # all of the mover beyond all of the other: clear
+@@ -2785,6 +2847,8 @@ def separate_along(measure, mover, other, d, tol, best=None, gap=None):
+         return None
+ 
+     def clear(t):
++        if clashing is not None and clashing(d * t):
++            return False
+         v = measure(d * t)
+         return v is not None and v <= tol
+ 
+@@ -2804,8 +2868,11 @@ def separate_along(measure, mover, other, d, tol, best=None, gap=None):
+         lo = t
+         t *= 4
+     if gap is not None:
+-        # clear at hi, not at lo: back from hi it touches before lo
+-        t, touching = _back_to_contact(gap, d, hi)
++        # clear at hi, not at lo: back from hi it touches before lo. From `far` without its
++        # margin: their boxes side by side there, still clear, and two flat parts touch at once
++        # (one distance instead of two; of two plates with 400 holes 3 s each)
++        start = far - 1e-3 if hi >= far and far - 1e-3 > lo else hi
++        t, touching = _back_to_contact(gap, d, start)
+         if touching:
+             import math
+ 
+@@ -2837,7 +2904,7 @@ def _back_to_contact(gap, d, t, steps=12):
+     return t, False
+ 
+ 
+-def separation(measure, mover, other, common=None, tol=None, gap=None):
++def separation(measure, mover, other, common=None, tol=None, gap=None, clashing=None):
+     """The shortest translation found that takes `mover` out of `other` (measure and gap as in
+     separate_along). Tried: the axes both ways, the normals of the overlap's faces on other's
+     boundary and its principal axes; the shortest kept. -> (vector, distance) or (None, None)"""
+@@ -2852,7 +2919,7 @@ def separation(measure, mover, other, common=None, tol=None, gap=None):
+         dirs.sort(key=lambda d: (lambda r: r[1] - r[0])(_extent(common, d)))
+     best = None
+     for d in dirs:
+-        t = separate_along(measure, mover, other, d, tol, best[0] if best else None, gap)
++        t = separate_along(measure, mover, other, d, tol, best[0] if best else None, gap, clashing)
+         if t is not None and (best is None or t < best[0]):
+             best = (t, d)
+     if best is None:
+diff --git a/src/Mod/Unified/MatePlace.py b/src/Mod/Unified/MatePlace.py
+index f43b4bb35..b558d2da3 100644
+--- a/src/Mod/Unified/MatePlace.py
++++ b/src/Mod/Unified/MatePlace.py
+@@ -673,21 +673,31 @@ def _snap_move(a, b, d, tolerance, names, control=None):
+         if control is not None and control.stopRequested():
+             raise Stopped("止めた")
+ 
++    # what was measured at a place is not measured there again (the place found is measured
++    # once more at the end, to tell the result)
++    overlaps, gaps = {}, {}
++
++    def at(delta):
++        return (round(delta.x, 7), round(delta.y, 7), round(delta.z, 7))
++
+     def overlap(delta):
+         stop()
+-        moved = a.copy()
+-        moved.translate(delta)
+-        v, _ = DesignCheck._common_volume(moved, b)
+-        return v
++        if at(delta) not in overlaps:
++            moved = a.copy()
++            moved.translate(delta)
++            overlaps[at(delta)] = DesignCheck._common_volume(moved, b)[0]
++        return overlaps[at(delta)]
+ 
+     def gap(delta):
+         stop()
+-        moved = a.copy()
+-        moved.translate(delta)
+-        try:
+-            return moved.distToShape(b)
+-        except Exception as e:  # noqa: BLE001
+-            raise MateError("距離を測れない: %s" % e) from None
++        if at(delta) not in gaps:
++            moved = a.copy()
++            moved.translate(delta)
++            try:
++                gaps[at(delta)] = moved.distToShape(b)
++            except Exception as e:  # noqa: BLE001
++                raise MateError("距離を測れない: %s" % e) from None
++        return gaps[at(delta)]
+ 
+     def distance(delta):
+         # how far apart (the clash here is the shapes' own volume: from where they are clear, a
+@@ -699,21 +709,35 @@ def _snap_move(a, b, d, tolerance, names, control=None):
+         except MateError:
+             return None  # measured by the clash volumes instead
+ 
++    common = None
++    if len(a.Solids) == 1 and len(b.Solids) == 1:
++        # one solid each: their overlap itself, kept for the way out (it was computed a second
++        # time for that)
++        try:
++            common = DesignCheck._common(a, b)
++            overlaps[at(V())] = common.Volume
++        except Exception:
++            common = None
+     v0 = overlap(V())
+-    g0, pts, _ = gap(V())
+     if v0 is not None and v0 > tol_v:
++        g0, pts = 0.0, None  # they overlap: no distance between them to measure
+         # inside: out the shortest way (or along the direction) to where they just touch
++        stop()
++        if common is None:
++            common = a.common(b)
++        clashing = DesignCheck.clash_probe(common, b, tol_v)
+         if d is None:
+             stop()
+-            vector, dist = DesignCheck.separation(overlap, a, b, a.common(b), tol_v, distance)
++            vector, dist = DesignCheck.separation(overlap, a, b, common, tol_v, distance, clashing)
+             if vector is None:
+                 raise MateError("%s を %s から出す短い動きが見つからない" % (mover_label, target_label))
+         else:
+-            t = DesignCheck.separate_along(overlap, a, b, d, tol_v, gap=distance)
++            t = DesignCheck.separate_along(overlap, a, b, d, tol_v, gap=distance, clashing=clashing)
+             if t is None:
+                 raise MateError("%s はこの向きでは %s から出ない" % (mover_label, target_label))
+             vector = d * t
+     else:
++        g0, pts, _ = gap(V())
+         vector = V()
+         if d is None and g0 > 0 and pts:
+             d = DesignCheck._unit(pts[0][1] - pts[0][0])
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 8eeedc476..bad6e06ee 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -2585,6 +2585,85 @@ class SeparateAlongGapTest(unittest.TestCase):
+         self.assertGreater(moved.common(wedge).Volume, 1e-6)  # and touching, not far off
+ 
+ 
++class ClashProbeTest(unittest.TestCase):
++    """The search for the way out of an overlap asks at a dozen places whether the parts still
++    overlap. Where a ball inside the overlap, moved along, lies inside the other part too, they
++    surely do: told by two questions about points, without the boolean operation"""
++
++    def setUp(self):
++        self.a = Part.makeBox(20, 20, 10)
++        self.b = Part.makeBox(20, 20, 10, App.Vector(8, 8, 6))  # 12 x 12 x 4 of a inside
++        self.common = self.a.common(self.b)
++
++    def test_says_only_what_is_sure(self):
++        clashing = DesignCheck.clash_probe(self.common, self.b, 1e-3)
++        self.assertIsNotNone(clashing)
++        for delta in ((0, 0, 0), (0, 0, 3), (0, 0, -2), (-5, 0, 0), (3, 3, 0), (0, 0, -3.5), (-11, 0, 0)):
++            delta = App.Vector(*delta)
++            if clashing(delta):
++                self.assertGreater(self.a.translated(delta).common(self.b).Volume, 1e-3, delta)
++        self.assertTrue(clashing(App.Vector(0, 0, 0)))
++        self.assertTrue(clashing(App.Vector(0, 0, 3)))
++        self.assertTrue(clashing(App.Vector(-4, 0, 0)))
++        self.assertFalse(clashing(App.Vector(0, 0, -4)))  # touching
++        self.assertFalse(clashing(App.Vector(0, 0, -3.97)))  # 0.03 left: no ball in it, not told
++        self.assertFalse(clashing(App.Vector(0, 0, -30)))
++
++    def test_nothing_to_ask_with(self):
++        self.assertIsNone(DesignCheck.clash_probe(None, self.b, 1e-3))
++        self.assertIsNone(DesignCheck.clash_probe(Part.Shape(), self.b, 1e-3))
++        two = Part.makeCompound([self.b, Part.makeBox(1, 1, 1, App.Vector(50, 0, 0))])
++        self.assertIsNone(DesignCheck.clash_probe(self.common, two, 1e-3))
++        thin = Part.makeBox(5, 5, 0.01)  # no ball of the tolerance's size inside
++        self.assertIsNone(DesignCheck.clash_probe(thin, self.b, 1e-3))
++
++    def test_the_same_way_out_with_few_volumes(self):
++        counts, volume, gap = SeparateAlongGapTest.measures(self.a, self.b)
++        plain = DesignCheck.separation(volume, self.a, self.b, self.common, 1e-3, gap)
++        plain_volumes = counts["volume"]
++        counts, volume, gap = SeparateAlongGapTest.measures(self.a, self.b)
++        clashing = DesignCheck.clash_probe(self.common, self.b, 1e-3)
++        quick = DesignCheck.separation(volume, self.a, self.b, self.common, 1e-3, gap, clashing)
++        self.assertAlmostEqual(plain[1], 4.0, places=3)
++        self.assertAlmostEqual(quick[1], plain[1], places=4)
++        self.assertLess((quick[0] - plain[0]).Length, 1e-4)
++        self.assertGreater(plain_volumes, 8)
++        self.assertLessEqual(counts["volume"], 2)
++
++    def test_two_flat_parts_touch_at_the_first_distance(self):
++        counts, volume, gap = SeparateAlongGapTest.measures(self.a, self.b)
++        t = DesignCheck.separate_along(volume, self.a, self.b, App.Vector(0, 0, -1), 1e-3, gap=gap)
++        self.assertAlmostEqual(t, 4.0, places=3)
++        self.assertEqual(counts["gap"], 1)
++
++    def test_the_snap_measures_each_place_once(self):
++        import MatePlace
++
++        kept = (DesignCheck._common_volume, DesignCheck._common)
++        calls = []
++
++        def volume(x, y):
++            calls.append("volume")
++            return kept[0](x, y)
++
++        def common(x, y):
++            calls.append("common")
++            return kept[1](x, y)
++
++        DesignCheck._common_volume, DesignCheck._common = volume, common
++        try:
++            vector, g0, v0, g1, v1 = MatePlace._snap_move(self.a, self.b, None, 0.01, ("a", "b"))
++        finally:
++            DesignCheck._common_volume, DesignCheck._common = kept
++        self.assertLess((vector - App.Vector(0, 0, -4)).Length, 1e-3)
++        self.assertEqual(g0, 0.0)
++        self.assertAlmostEqual(v0, 576.0, places=3)
++        self.assertLessEqual(g1, 1e-3)
++        self.assertLessEqual(v1, 1e-3)
++        # the overlap as they are, and the overlap where it ends (20 before)
++        self.assertLessEqual(calls.count("common"), 3, calls)
++
++
+ class CommonVolumeEmptyTest(unittest.TestCase):
+     """An overlap the boolean gave back empty is measured once more with a fuzzy value"""
+ 
+-- 
+2.43.0
+

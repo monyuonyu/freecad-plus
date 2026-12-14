@@ -1,0 +1,277 @@
+From 2d38c039d2ff14b103f8e38dc9c64e81307a3e0d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 21:46:36 +0900
+Subject: [PATCH 1013/1015] Part, Unified: whether points are inside a solid,
+ of many at once and with the interpreter free
+
+The check asks of every round face of a solid whether it is a shank or a hole: is the middle of
+its axis inside the solid? It asked Shape.isInside face by face. isInside prepares the solid
+for each point anew (BRepClass3d_SolidClassifier), 8 to 14 ms of a screw with its thread, and
+such a screw has 200 round faces: 804 questions and 6.2 s after one screw was added, in the
+check's thread but with the interpreter held, so the window's Python slots waited 45 ms at a
+time, 80 to 100 times.
+
+- Part.insidePoints(solid, points, tolerance, checkFace): the solid prepared once, the
+  interpreter free meanwhile; DesignCheck._round_faces asks through it (0.004 s of the same)
+- Shape.isInside leaves the interpreter free while it classifies
+
+After a screw is added to the heavy model the check settles in 2.1 s instead of 7.8 s, and the
+window is held over 30 ms 3 times (0.22 s) instead of 16 times (0.67 s).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/TopoShapePyImp.cpp | 19 +++++---
+ src/Mod/Part/App/ViewToolsPy.cpp    | 74 +++++++++++++++++++++++++++++
+ src/Mod/Unified/DesignCheck.py      | 25 ++++++----
+ src/Mod/Unified/TestDesignCheck.py  | 68 ++++++++++++++++++++++++++
+ 4 files changed, 172 insertions(+), 14 deletions(-)
+
+diff --git a/src/Mod/Part/App/TopoShapePyImp.cpp b/src/Mod/Part/App/TopoShapePyImp.cpp
+index 4539b88a7..1f8dfce4c 100644
+--- a/src/Mod/Part/App/TopoShapePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapePyImp.cpp
+@@ -2238,12 +2238,19 @@ PyObject* TopoShapePy::isInside(PyObject* args) const
+             return Py_BuildValue("O", (test ? Py_True : Py_False));
+         }
+         else {
+-            BRepClass3d_SolidClassifier solidClassifier(shape);
+-            solidClassifier.Perform(vertex, tolerance);
+-            Standard_Boolean test = (solidClassifier.State() == stateIn);
+-
+-            if (Base::asBoolean(checkFace) && solidClassifier.IsOnAFace()) {
+-                test = Standard_True;
++            const bool onFace = Base::asBoolean(checkFace);
++            Standard_Boolean test = Standard_False;
++            {
++                // The interpreter is free while the solid is classified (14 ms of a screw with
++                // its thread): a thread that asks this of many points held the window, whose
++                // Python slots waited for each answer
++                Base::PyGILStateRelease release;
++                BRepClass3d_SolidClassifier solidClassifier(shape);
++                solidClassifier.Perform(vertex, tolerance);
++                test = (solidClassifier.State() == stateIn);
++                if (onFace && solidClassifier.IsOnAFace()) {
++                    test = Standard_True;
++                }
+             }
+             return Py_BuildValue("O", (test ? Py_True : Py_False));
+         }
+diff --git a/src/Mod/Part/App/ViewToolsPy.cpp b/src/Mod/Part/App/ViewToolsPy.cpp
+index d5cc3e079..9121d4472 100644
+--- a/src/Mod/Part/App/ViewToolsPy.cpp
++++ b/src/Mod/Part/App/ViewToolsPy.cpp
+@@ -11,6 +11,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include <BRepClass3d_SolidClassifier.hxx>
+ #include <BRep_Tool.hxx>
+ #include <TopExp.hxx>
+ #include <TopTools_IndexedMapOfShape.hxx>
+@@ -564,6 +565,73 @@ PyObject* projectVisible(PyObject* /*self*/, PyObject* args, PyObject* kwds)
+     }
+ }
+ 
++// Which of the points are inside a solid (or on a face of it, with checkFace): what
++// Shape.isInside tells of one point, of many at once. isInside prepares the solid for each
++// point anew, 14 ms of a screw with its thread, and the 200 round faces of such a screw were
++// asked one by one: 3 s. Here the solid is prepared once. The interpreter is free meanwhile.
++PyObject* insidePointsPy(PyObject* /*self*/, PyObject* args)
++{
++    PyObject* pyShape = nullptr;
++    PyObject* pyPoints = nullptr;
++    double tolerance = 1e-6;
++    PyObject* checkFace = Py_True;
++    if (!PyArg_ParseTuple(
++            args,
++            "O!O|dO!",
++            &Part::TopoShapePy::Type,
++            &pyShape,
++            &pyPoints,
++            &tolerance,
++            &PyBool_Type,
++            &checkFace
++        )) {
++        return nullptr;
++    }
++    try {
++        TopoDS_Shape shape = static_cast<Part::TopoShapePy*>(pyShape)->getTopoShapePtr()->getShape();
++        if (shape.IsNull()) {
++            PyErr_SetString(Part::PartExceptionOCCError, "Cannot handle null shape");
++            return nullptr;
++        }
++        std::vector<gp_Pnt> points;
++        for (const auto& item : Py::Sequence(pyPoints)) {
++            Py::Object obj(item);
++            if (!PyObject_TypeCheck(obj.ptr(), &Base::VectorPy::Type)) {
++                PyErr_SetString(PyExc_TypeError, "insidePoints: the points are Vectors");
++                return nullptr;
++            }
++            Base::Vector3d v = static_cast<Base::VectorPy*>(obj.ptr())->value();
++            points.emplace_back(v.x, v.y, v.z);
++        }
++        const bool onFace = PyObject_IsTrue(checkFace) != 0;
++        std::vector<char> inside(points.size(), 0);
++        {
++            Base::PyGILStateRelease release;
++            BRepClass3d_SolidClassifier classifier(shape);
++            for (std::size_t i = 0; i < points.size(); ++i) {
++                classifier.Perform(points[i], tolerance);
++                inside[i] = classifier.State() == TopAbs_IN || (onFace && classifier.IsOnAFace());
++            }
++        }
++        Py::List out;
++        for (char in : inside) {
++            out.append(Py::Boolean(in != 0));
++        }
++        return Py::new_reference_to(out);
++    }
++    catch (Standard_Failure& e) {
++        PyErr_SetString(Part::PartExceptionOCCError, e.GetMessageString());
++        return nullptr;
++    }
++    catch (const Py::Exception&) {
++        return nullptr;
++    }
++    catch (const std::exception& e) {
++        PyErr_SetString(Part::PartExceptionOCCError, e.what());
++        return nullptr;
++    }
++}
++
+ // What tells one shape from another without measuring it: how many solids, faces and edges it
+ // has and where its vertices are (to 0.1 um, in any order). In Python the same took 0.1 s of a
+ // plate with 400 holes: a Python object was made of each of its 1200 edges, 400 faces and 800
+@@ -861,6 +929,12 @@ PyMethodDef methods[] = {
+      "Write an SVG with the visible faces filled and hidden parts removed; groups become\n"
+      "nested <g> with inkscape:label.  Arguments as for exportPptx; lineWidth in pixels of\n"
+      "the width.  Returns {'faces', 'edges', 'groups'}."},
++    {"insidePoints",
++     reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(insidePointsPy)),
++     METH_VARARGS,
++     "insidePoints(solid, points, tolerance=1e-6, checkFace=True) -> [bool]\n"
++     "Which of the points are inside the solid (with checkFace also those on a face of it): "
++     "Shape.isInside of many points, the solid prepared once."},
+     {"shapeFingerprint",
+      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(shapeFingerprintPy)),
+      METH_VARARGS,
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index bac57ec74..8f7d61f2c 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -916,16 +916,25 @@ def _thread_in_hole(oa, ob, volume):
+ def _round_faces(solid):
+     """The round faces of a solid: [(face, cylinder, shaft)]; shaft is true for a face around
+     material (a screw's shank), false for a hole"""
+-    out = []
++    round_faces, mids = [], []
+     for f, surf in _cylinders(solid):
+         lo, hi = f.ParameterRange[2:]
+-        mid = surf.Center + surf.Axis * ((lo + hi) / 2)
+-        try:
+-            shaft = solid.isInside(mid, 1e-6, True)
+-        except Exception:
+-            continue
+-        out.append((f, surf, shaft))
+-    return out
++        round_faces.append((f, surf))
++        mids.append(surf.Center + surf.Axis * ((lo + hi) / 2))
++    if not mids:
++        return []
++    try:
++        # All at once: the solid is prepared for the question once, not for each face (3 s of a
++        # screw with its thread, with the interpreter held), and the interpreter is free meanwhile
++        shafts = Part.insidePoints(solid, mids, 1e-6, True)
++    except Exception:
++        shafts = []
++        for mid in mids:
++            try:
++                shafts.append(solid.isInside(mid, 1e-6, True))
++            except Exception:
++                shafts.append(None)
++    return [(f, surf, shaft) for (f, surf), shaft in zip(round_faces, shafts) if shaft is not None]
+ 
+ 
+ def _round_faces_cached(solid, faces):
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 2b022beca..8eeedc476 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -719,6 +719,74 @@ class StopBackgroundTest(unittest.TestCase):
+         self.assertIn("r", done)  # returned, the pairs not done left out
+ 
+ 
++class InsidePointsTest(unittest.TestCase):
++    """Whether points are inside a solid: of many at once (Part.insidePoints), the solid prepared
++    once, and with the interpreter free, so that a thread asking does not hold the window"""
++
++    @classmethod
++    def setUpClass(cls):
++        holes = [Part.makeCylinder(1, 5, App.Vector(4 + 4 * i, 4 + 4 * j, 0)) for i in range(20) for j in range(20)]
++        cls.plate = Part.makeBox(84, 84, 5).cut(Part.makeCompound(holes))
++
++    def test_the_same_as_one_by_one(self):
++        points = [App.Vector(4, 4, 2), App.Vector(6, 6, 2), App.Vector(5, 4, 2), App.Vector(6, 6, 5),
++                  App.Vector(6, 6, 9), App.Vector(-1, 0, 0), App.Vector(30, 30, 2.5)]
++        for on_face in (True, False):
++            self.assertEqual(Part.insidePoints(self.plate, points, 1e-6, on_face),
++                             [self.plate.isInside(p, 1e-6, on_face) for p in points])
++        self.assertEqual(Part.insidePoints(self.plate, points), Part.insidePoints(self.plate, points, 1e-6, True))
++        self.assertEqual(Part.insidePoints(self.plate, []), [])
++        with self.assertRaises(TypeError):
++            Part.insidePoints(self.plate, [(0, 0, 0)])
++
++    def test_round_faces_told_shank_from_hole(self):
++        peg = Part.makeBox(20, 20, 5).cut(Part.makeCylinder(2, 5, App.Vector(5, 5, 0)))
++        peg = peg.fuse(Part.makeCylinder(3, 12, App.Vector(14, 14, 5))).removeSplitter()
++        told = sorted((round(surf.Radius, 3), shaft) for f, surf, shaft in DesignCheck._round_faces(peg))
++        self.assertEqual(told, [(2.0, False), (3.0, True)])
++        self.assertEqual(len(DesignCheck._round_faces(self.plate)), 400)
++        self.assertFalse(any(shaft for f, surf, shaft in DesignCheck._round_faces(self.plate)))
++        self.assertEqual(DesignCheck._round_faces(Part.makeBox(1, 1, 1)), [])
++
++    def _others_run_while(self, work):
++        """How often this thread got to run while another did the work"""
++        import threading
++        import time
++
++        begun, done = threading.Event(), threading.Event()
++
++        def run():
++            begun.set()
++            try:
++                work()
++            finally:
++                done.set()
++
++        thread = threading.Thread(target=run)
++        thread.start()
++        begun.wait()
++        turns = 0
++        while not done.is_set():
++            time.sleep(0.001)
++            turns += 1
++        thread.join()
++        return turns
++
++    def test_the_interpreter_is_free_meanwhile(self):
++        points = [App.Vector(4 + 0.3 * i, 6, 2) for i in range(60)]
++        self.assertGreater(self._others_run_while(lambda: Part.insidePoints(self.plate, points)), 5)
++
++    def test_one_point_leaves_the_interpreter_free_too(self):
++        point = App.Vector(6, 6, 2)
++
++        def ask():
++            for _ in range(8):
++                self.plate.isInside(point, 1e-6, True)
++
++        # eight questions: the others ran during them, not only between two of them
++        self.assertGreater(self._others_run_while(ask), 16)
++
++
+ class FingerprintTest(unittest.TestCase):
+     """What tells one shape from another without measuring it (the key of what a check found)"""
+ 
+-- 
+2.43.0
+

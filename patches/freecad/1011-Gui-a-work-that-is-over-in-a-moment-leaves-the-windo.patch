@@ -1,0 +1,355 @@
+From 3d2eb79de58fe5d98659ae5b225b9f325c62aab8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 21:09:34 +0900
+Subject: [PATCH 1011/1015] Gui: a work that is over in a moment leaves the
+ window as it is
+
+A boolean operation reports its progress, and the sequencer answered each report by showing
+the progress bar at once, whatever the bar's delay, and by writing the work's text in the
+status bar; when the work ended the bar was hidden and the text cleared. So every short
+boolean changed the window twice, and each change is drawn: with a software renderer drawing
+any part of a window that holds a 3D view puts the view together with the rest again.
+
+- setProgress shows the bar only once the work has lasted the bar's delay, as the timer does
+- the text goes to the status bar when the bar comes up, and is cleared only if it was put
+  there (a text of someone else's is no longer wiped by a short work)
+- the window catches up every 100 ms as before, but no more often than ten times what the
+  catching up took (up to once a second), so it never costs more than a tenth of the work
+
+Twelve unions of 14 spheres with a heavy model on screen (llvmpipe): 1.44 s, against 1.50 s
+with the bar coming up at once.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/ProgressBar.cpp     | 101 +++++++++++++++++++++++++-----------
+ src/Gui/ProgressBar.h       |   6 +++
+ src/Mod/Part/TestPartGui.py |  74 ++++++++++++++++++++++++++
+ 3 files changed, 151 insertions(+), 30 deletions(-)
+
+diff --git a/src/Gui/ProgressBar.cpp b/src/Gui/ProgressBar.cpp
+index 48c93609d..ee6107f8d 100644
+--- a/src/Gui/ProgressBar.cpp
++++ b/src/Gui/ProgressBar.cpp
+@@ -32,6 +32,8 @@
+ #include <QTimer>
+ #include <QWindow>
+ 
++#include <algorithm>
++
+ 
+ #include "ProgressBar.h"
+ #include "MainWindow.h"
+@@ -54,6 +56,19 @@ struct SequencerBarPrivate
+     QElapsedTimer checkAbortTime;
+     QString text;
+     bool guiThread;
++    // The text is put in the status bar when the bar comes up, and taken away only if it was
++    // put there: a work shorter than the bar's delay leaves the window as it is, and a window
++    // left as it is has nothing to draw (with a software renderer every such drawing puts the
++    // 3D view together with the rest of the window again)
++    bool textShown {false};
++    // The window catches up at most this often (ms). It grows with what the catching up costs,
++    // so that the catching up never takes more than a tenth of the work's time
++    int updateEvery {100};
++
++    void caughtUp(qint64 took)
++    {
++        updateEvery = static_cast<int>(std::clamp<qint64>(took * 10, 100, 1000));
++    }
+     // The 3D views drawn once at the end, not each time the window catches up during the work:
+     // a large model redrawn 50 times during a recompute made it a third slower (35 s -> 23 s)
+     HoldViews views;
+@@ -150,6 +165,7 @@ void SequencerBar::startStep()
+     QThread* thr = d->bar->thread();  // this is the main thread
+     if (thr != currentThread) {
+         d->guiThread = false;
++        d->updateEvery = 100;
+         QMetaObject::invokeMethod(
+             d->bar,
+             "setRangeEx",
+@@ -165,6 +181,7 @@ void SequencerBar::startStep()
+     }
+     else {
+         d->guiThread = true;
++        d->updateEvery = 100;
+         d->bar->setRangeEx(0, (int)nTotalSteps);
+         d->progressTime.start();
+         d->checkAbortTime.start();
+@@ -248,11 +265,15 @@ void SequencerBar::setProgress(size_t step)
+ {
+     QThread* currentThread = QThread::currentThread();
+     QThread* thr = d->bar->thread();  // this is the main thread
+-    if (thr != currentThread) {
+-        QMetaObject::invokeMethod(d->bar, "show", Qt::QueuedConnection);
+-    }
+-    else {
+-        d->bar->show();
++    // The bar comes up after its delay, here as everywhere else: a work that reports its progress
++    // and is over in a moment (a boolean operation of two small shapes) does not flash it
++    if (d->measureTime.isValid() && d->measureTime.elapsed() >= d->bar->minimumDuration()) {
++        if (thr != currentThread) {
++            QMetaObject::invokeMethod(d->bar, "show", Qt::QueuedConnection);
++        }
++        else {
++            d->bar->show();
++        }
+     }
+ 
+     setValue((int)step);
+@@ -266,7 +287,7 @@ void SequencerBar::setValue(int step)
+     if (nTotalSteps == 0) {
+         int elapsed = d->progressTime.elapsed();
+         // allow an update every 100 milliseconds only
+-        if (elapsed > 100) {
++        if (elapsed > d->updateEvery) {
+             d->progressTime.restart();
+             if (thr != currentThread) {
+                 QMetaObject::invokeMethod(
+@@ -279,13 +300,14 @@ void SequencerBar::setValue(int step)
+             else {
+                 d->bar->setValueEx(d->bar->value() + 1);
+                 qApp->processEvents();
++                d->caughtUp(d->progressTime.restart());
+             }
+         }
+     }
+     else {
+         int elapsed = d->progressTime.elapsed();
+         // allow an update every 100 milliseconds only
+-        if (elapsed > 100) {
++        if (elapsed > d->updateEvery) {
+             d->progressTime.restart();
+             if (thr != currentThread) {
+                 QMetaObject::invokeMethod(
+@@ -305,6 +327,7 @@ void SequencerBar::setValue(int step)
+                 }
+                 d->bar->resetObserveEventFilter();
+                 qApp->processEvents();
++                d->caughtUp(d->progressTime.restart());
+             }
+         }
+     }
+@@ -333,14 +356,14 @@ void SequencerBar::showRemainingTime()
+ 
+             if (thr != currentThread) {
+                 QMetaObject::invokeMethod(
+-                    getMainWindow(),
+-                    "showMessage",
+-                    Qt::/*Blocking*/ QueuedConnection,
++                    d->bar,
++                    "tellText",
++                    Qt::QueuedConnection,
+                     Q_ARG(QString, status)
+                 );
+             }
+             else {
+-                getMainWindow()->showMessage(status);
++                tellText(status);
+             }
+         }
+     }
+@@ -353,19 +376,7 @@ void SequencerBar::resetData()
+     if (thr != currentThread) {
+         QMetaObject::invokeMethod(d->bar, "resetEx", Qt::QueuedConnection);
+         QMetaObject::invokeMethod(d->bar, "aboutToHide", Qt::QueuedConnection);
+-        QMetaObject::invokeMethod(
+-            getMainWindow(),
+-            "showMessage",
+-            Qt::/*Blocking*/ QueuedConnection,
+-            Q_ARG(QString, QString())
+-        );
+-        QMetaObject::invokeMethod(
+-            getMainWindow(),
+-            "setPaneText",
+-            Qt::/*Blocking*/ QueuedConnection,
+-            Q_ARG(int, 1),
+-            Q_ARG(QString, QString())
+-        );
++        QMetaObject::invokeMethod(d->bar, "clearText", Qt::QueuedConnection);
+         d->bar->leaveControlEvents(d->guiThread);
+     }
+     else {
+@@ -378,9 +389,9 @@ void SequencerBar::resetData()
+         d->waitCursor = nullptr;
+         d->views.release();
+         d->bar->leaveControlEvents(d->guiThread);
+-        getMainWindow()->setPaneText(1, QString());
+-        getMainWindow()->showMessage(QString());
++        clearText();
+     }
++    d->text.clear();
+ 
+     SequencerBase::resetData();
+ }
+@@ -404,14 +415,33 @@ void SequencerBar::setText(const char* pszTxt)
+     d->text = pszTxt ? QCoreApplication::translate("Gui::SequencerBar", pszTxt) : QLatin1String("");
+     if (thr != currentThread) {
+         QMetaObject::invokeMethod(
+-            getMainWindow(),
+-            "showMessage",
+-            Qt::/*Blocking*/ QueuedConnection,
++            d->bar,
++            "tellText",
++            Qt::QueuedConnection,
+             Q_ARG(QString, d->text)
+         );
+     }
+     else {
+-        getMainWindow()->showMessage(d->text);
++        tellText(d->text);
++    }
++}
++
++void SequencerBar::tellText(const QString& text)
++{
++    // (window's thread) Not before the bar is there: see SequencerBarPrivate::textShown
++    if (d->bar->isVisible() && !text.isEmpty()) {
++        getMainWindow()->showMessage(text);
++        d->textShown = true;
++    }
++}
++
++void SequencerBar::clearText()
++{
++    // (window's thread)
++    if (d->textShown) {
++        d->textShown = false;
++        getMainWindow()->setPaneText(1, QString());
++        getMainWindow()->showMessage(QString());
+     }
+ }
+ 
+@@ -525,6 +555,16 @@ void ProgressBar::setValueEx(int value)
+ #endif
+ }
+ 
++void ProgressBar::tellText(const QString& text)
++{
++    sequencer->tellText(text);
++}
++
++void ProgressBar::clearText()
++{
++    sequencer->clearText();
++}
++
+ void ProgressBar::setMinimumDuration(int ms)
+ {
+     if (value() == 0) {
+@@ -578,6 +618,7 @@ void ProgressBar::showEvent(QShowEvent* e)
+ {
+     QProgressBar::showEvent(e);
+     d->delayShowTimer->stop();
++    sequencer->tellText(sequencer->d->text);
+ }
+ 
+ void ProgressBar::hideEvent(QHideEvent* e)
+diff --git a/src/Gui/ProgressBar.h b/src/Gui/ProgressBar.h
+index 78620ad2c..ab12baec9 100644
+--- a/src/Gui/ProgressBar.h
++++ b/src/Gui/ProgressBar.h
+@@ -132,6 +132,10 @@ private:
+     /** @name for internal use only */
+     //@{
+     void setValue(int step);
++    /** Puts the text in the status bar, once the bar is there. */
++    void tellText(const QString& text);
++    /** Takes the text out of the status bar, if it was put there. */
++    void clearText();
+     /** Throws an exception to stop the pending operation. */
+     void abort();
+     //@}
+@@ -170,6 +174,8 @@ private Q_SLOTS:
+     void resetEx();
+     void setRangeEx(int minimum, int maximum);
+     void setValueEx(int value);
++    void tellText(const QString& text);
++    void clearText();
+ 
+ 
+ public Q_SLOTS:
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 9279f42b0..b2ff6c1aa 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -425,3 +425,77 @@ class ToggleAllObjectsTestCases(unittest.TestCase):
+             QtWidgets.QApplication.processEvents()
+         self.assertFalse(any(o.ViewObject.Visibility for o in self.hidden))
+         self.assertTrue(self.shown.ViewObject.Visibility)
++
++class ProgressBarOfShortWorkTestCases(unittest.TestCase):
++    """A boolean operation reports its progress. One that is over in a moment leaves the window
++    as it is: the bar does not come up and go again and the status bar keeps its text. Every
++    change of the window is drawn, and drawing it puts the 3D view together with the rest again,
++    which a software renderer takes long for."""
++
++    def setUp(self):
++        from PySide import QtCore
++
++        self.mw = FreeCADGui.getMainWindow()
++        self.bar = [
++            b
++            for b in self.mw.statusBar().findChildren(QtWidgets.QProgressBar)
++            if b.metaObject().className() == "Gui::ProgressBar"
++        ][0]
++
++        class Shows(QtCore.QObject):
++            count = 0
++
++            def eventFilter(self, obj, event):
++                if event.type() == QtCore.QEvent.Show:
++                    self.count += 1
++                return False
++
++        self.shows = Shows()
++        self.bar.installEventFilter(self.shows)
++
++    def tearDown(self):
++        self.bar.removeEventFilter(self.shows)
++        self.setDelay(2000)
++        self.say("")
++
++    def setDelay(self, ms):
++        from PySide import QtCore
++
++        QtCore.QMetaObject.invokeMethod(
++            self.bar, "setMinimumDuration", QtCore.Qt.DirectConnection, QtCore.Q_ARG(int, ms)
++        )
++
++    def say(self, text):
++        from PySide import QtCore
++
++        QtCore.QMetaObject.invokeMethod(
++            self.mw,
++            "showMessage",
++            QtCore.Qt.DirectConnection,
++            QtCore.Q_ARG(str, text),
++            QtCore.Q_ARG(int, 0),
++        )
++
++    def said(self):
++        return [l.text() for l in self.mw.statusBar().findChildren(QtWidgets.QLabel)]
++
++    @staticmethod
++    def fuse():
++        return Part.makeBox(10, 10, 10).fuse(Part.makeCylinder(3, 20))
++
++    def testBarNotShown(self):
++        self.assertTrue(self.fuse().isValid())
++        self.assertEqual(self.shows.count, 0)
++        self.assertFalse(self.bar.isVisible())
++
++    def testStatusTextKept(self):
++        self.say("kept through the work")
++        self.assertIn("kept through the work", self.said())
++        self.fuse()
++        self.assertIn("kept through the work", self.said())
++
++    def testBarShownAfterItsDelay(self):
++        self.setDelay(0)
++        self.fuse()
++        self.assertGreater(self.shows.count, 0)
++        self.assertFalse(self.bar.isVisible())
+-- 
+2.43.0
+

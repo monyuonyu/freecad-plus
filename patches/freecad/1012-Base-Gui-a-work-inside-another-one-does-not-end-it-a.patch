@@ -1,0 +1,344 @@
+From 74be044c74fe387a52a7731354654f474d242772 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 21:41:48 +0900
+Subject: [PATCH 1012/1015] Base, Gui: a work inside another one does not end
+ it, and a held 3D view draws nothing
+
+A boolean operation reports its progress through a sequencer launcher of its own. Inside a
+recompute, which has its launcher, the inner one is not the top launcher, yet its stop()
+stopped the sequencer: the bar was hidden, the wait cursor gone and the 3D views let go in
+the middle of the recompute, while the recompute kept reporting and let the window catch up
+every 100 ms, now with the views drawing each time. Of 40 fasteners inserted one after the
+other, 13 had the scene drawn in the middle of the command (llvmpipe).
+
+- SequencerLauncher::stop, setText and setProgress of a launcher that is not the top one
+  leave the running work alone, as next() already did; setProgress still lets the window
+  catch up (SequencerBase::keepUp shows the progress as it is)
+- a held view (HoldViews) also refuses the drawing that reaches it anyway: Qt's
+  setUpdatesEnabled(false) drops new requests, but a drawing asked for before the hold, or
+  one of the whole window, still came to the view's paintEvent. QuarterWidget::holdRedraw
+  keeps the last picture and asks for one drawing when the hold is over
+
+The 40 fasteners: no drawing inside a command any more, 5.6 s -> 4.2 s inside the commands.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Base/Sequencer.cpp             | 20 +++++++
+ src/Base/Sequencer.h               |  5 ++
+ src/Gui/HoldViews.cpp              | 10 +++-
+ src/Gui/Quarter/QuarterWidget.cpp  | 21 +++++++
+ src/Gui/Quarter/QuarterWidget.h    | 12 ++++
+ src/Gui/Quarter/QuarterWidgetP.cpp |  5 ++
+ src/Mod/Part/TestPartGui.py        | 90 ++++++++++++++++++++++++++++++
+ 7 files changed, 162 insertions(+), 1 deletion(-)
+
+diff --git a/src/Base/Sequencer.cpp b/src/Base/Sequencer.cpp
+index b29ebe73b..8002203f5 100644
+--- a/src/Base/Sequencer.cpp
++++ b/src/Base/Sequencer.cpp
+@@ -139,6 +139,11 @@ bool SequencerBase::next(bool canAbort)
+ void SequencerBase::nextStep(bool /*next*/)
+ {}
+ 
++void SequencerBase::keepUp()
++{
++    setProgress(this->nProgress);
++}
++
+ void SequencerBase::setProgress(size_t /*value*/)
+ {}
+ 
+@@ -258,6 +263,9 @@ SequencerLauncher::~SequencerLauncher()
+ void SequencerLauncher::setText(const char* pszTxt)
+ {
+     std::lock_guard<std::recursive_mutex> locker(SequencerP::mutex);
++    if (SequencerP::_topLauncher != this) {
++        return;  // the text is that of the work around this one
++    }
+     SequencerBase::Instance().setText(pszTxt);
+ }
+ 
+@@ -273,6 +281,12 @@ bool SequencerLauncher::next(bool canAbort)
+ void SequencerLauncher::setProgress(size_t pos)
+ {
+     std::lock_guard<std::recursive_mutex> locker(SequencerP::mutex);
++    if (SequencerP::_topLauncher != this) {
++        // A work inside another one: the progress shown is that of the work around it, which
++        // this one only gives the occasion to show
++        SequencerBase::Instance().keepUp();
++        return;
++    }
+     SequencerBase::Instance().setProgress(pos);
+ }
+ 
+@@ -290,5 +304,11 @@ bool SequencerLauncher::wasCanceled() const
+ void SequencerLauncher::stop()
+ {
+     std::lock_guard<std::recursive_mutex> locker(SequencerP::mutex);
++    if (SequencerP::_topLauncher != this) {
++        // A work inside another one ends: the one around it goes on. Stopping the sequencer here
++        // ended the outer work's progress in the middle (the bar gone, the 3D views no longer
++        // held and drawn each time the window caught up) while the outer work kept reporting
++        return;
++    }
+     SequencerBase::Instance().stop();
+ }
+diff --git a/src/Base/Sequencer.h b/src/Base/Sequencer.h
+index 0cb0978bc..90f69c0f9 100644
+--- a/src/Base/Sequencer.h
++++ b/src/Base/Sequencer.h
+@@ -237,6 +237,11 @@ protected:
+      * Sets the progress indicator to a certain position.
+      */
+     virtual void setProgress(size_t);
++    /**
++     * Shows the progress as it is once more. For a work inside the running one, whose own
++     * progress is not shown: the window still catches up while it lasts.
++     */
++    void keepUp();
+     /**
+      * Resets internal data.
+      * If you want to reimplement this method, it is very important to call it in
+diff --git a/src/Gui/HoldViews.cpp b/src/Gui/HoldViews.cpp
+index 9ee268a66..8747430bf 100644
+--- a/src/Gui/HoldViews.cpp
++++ b/src/Gui/HoldViews.cpp
+@@ -6,6 +6,7 @@
+ #include "HoldViews.h"
+ #include "MainWindow.h"
+ #include "View3DInventor.h"
++#include "View3DInventorViewer.h"
+ 
+ using namespace Gui;
+ 
+@@ -21,8 +22,11 @@ void HoldViews::hold()
+         return;
+     }
+     for (auto w : mw->windows()) {
+-        if (qobject_cast<View3DInventor*>(w) && w->updatesEnabled()) {
++        auto view = qobject_cast<View3DInventor*>(w);
++        if (view && w->updatesEnabled()) {
++            // Both: no new drawing is asked for, and one asked for before is not done either
+             w->setUpdatesEnabled(false);
++            view->getViewer()->holdRedraw(true);
+             views.emplace_back(w);
+         }
+     }
+@@ -33,6 +37,7 @@ void HoldViews::release()
+     for (auto& w : views) {
+         if (w) {
+             w->setUpdatesEnabled(true);
++            static_cast<View3DInventor*>(w.data())->getViewer()->holdRedraw(false);
+         }
+     }
+     views.clear();
+@@ -44,9 +49,12 @@ long long HoldViews::drawNow()
+     timer.start();
+     for (auto& w : views) {
+         if (w) {
++            auto viewer = static_cast<View3DInventor*>(w.data())->getViewer();
+             w->setUpdatesEnabled(true);
++            viewer->holdRedraw(false);
+             w->repaint();
+             w->setUpdatesEnabled(false);
++            viewer->holdRedraw(true);
+         }
+     }
+     return timer.elapsed();
+diff --git a/src/Gui/Quarter/QuarterWidget.cpp b/src/Gui/Quarter/QuarterWidget.cpp
+index fc55dc602..797d4db91 100644
+--- a/src/Gui/Quarter/QuarterWidget.cpp
++++ b/src/Gui/Quarter/QuarterWidget.cpp
+@@ -837,10 +837,30 @@ void QuarterWidget::resizeEvent(QResizeEvent* event)
+ /*!
+   Overridden from QGLWidget to render the scenegraph
+ */
++void QuarterWidget::holdRedraw(bool on)
++{
++    if (on) {
++        ++redrawHolders;
++        return;
++    }
++    if (redrawHolders > 0 && --redrawHolders == 0 && redrawAsked) {
++        redrawAsked = false;
++        this->viewport()->update();
++    }
++}
++
+ void QuarterWidget::paintEvent(QPaintEvent* event)
+ {
+     ZoneScoped;
+ 
++    // Held: what was drawn last stays (the viewport's texture is put together with the window
++    // as it is). Qt's setUpdatesEnabled(false) is not enough for this: it refuses new requests,
++    // but a drawing that was asked for before, or one of the whole window, still comes here
++    if (redrawHolders > 0 && initialized && drawnSize == this->viewport()->size()) {
++        redrawAsked = true;
++        return;
++    }
++
+     if (updateDevicePixelRatio()) {
+         qreal dev_pix_ratio = devicePixelRatio();
+         int width = static_cast<int>(dev_pix_ratio * this->width());
+@@ -893,6 +913,7 @@ void QuarterWidget::paintEvent(QPaintEvent* event)
+     w->makeCurrent();
+     PRIVATE(this)->timesincelastframe.restart();
+     this->actualRedraw();
++    drawnSize = w->size();
+ 
+     QOpenGLFunctions* functions = w->context() ? w->context()->functions() : nullptr;
+     const bool multisampleEnabled = functions && functions->glIsEnabled(GL_MULTISAMPLE) == GL_TRUE;
+diff --git a/src/Gui/Quarter/QuarterWidget.h b/src/Gui/Quarter/QuarterWidget.h
+index e362c8d29..2477fea0a 100644
+--- a/src/Gui/Quarter/QuarterWidget.h
++++ b/src/Gui/Quarter/QuarterWidget.h
+@@ -194,6 +194,12 @@ public Q_SLOTS:
+   void setStereoMode(SIM::Coin3D::Quarter::QuarterWidget::StereoMode mode);
+   void setTransparencyType(SIM::Coin3D::Quarter::QuarterWidget::TransparencyType type);
+ 
++  /** While held the view keeps showing what it drew last: a drawing asked for, also one asked
++   * for before the hold, waits until the last holder lets go. For a work that lets the window
++   * catch up from time to time and must not pay for a drawing of the scene each time. */
++  void holdRedraw(bool on);
++  bool redrawHeld() const { return redrawHolders > 0; }
++
+ Q_SIGNALS:
+   void devicePixelRatioChanged(qreal dev_pixel_ratio);
+ 
+@@ -212,6 +218,12 @@ private:
+   friend class QuarterWidgetP;
+   class QuarterWidgetP * pimpl;
+   bool initialized;
++  // The drawing held (see holdRedraw): how many hold it, whether a drawing was asked for
++  // meanwhile, and the size of what the viewport shows (a viewport of a new size has
++  // nothing to show yet and is drawn all the same)
++  int redrawHolders = 0;
++  bool redrawAsked = false;
++  QSize drawnSize;
+ };
+ 
+ }}} // namespace
+diff --git a/src/Gui/Quarter/QuarterWidgetP.cpp b/src/Gui/Quarter/QuarterWidgetP.cpp
+index c428fd023..f2e29cca6 100644
+--- a/src/Gui/Quarter/QuarterWidgetP.cpp
++++ b/src/Gui/Quarter/QuarterWidgetP.cpp
+@@ -207,6 +207,11 @@ void
+ QuarterWidgetP::issueRedraw()
+ {
+   this->redrawdeferred = false;
++  if (this->master->redrawHolders > 0) {
++    // Held (QuarterWidget::holdRedraw): remembered, and asked for when the hold is over
++    this->master->redrawAsked = true;
++    return;
++  }
+   this->processdelayqueue = false;
+   this->master->viewport()->update();
+ }
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index b2ff6c1aa..315a7abf6 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -32,6 +32,13 @@ import PartGui
+ import Sketcher
+ from PySide import QtWidgets
+ 
++try:
++    # Known before any view is made: PySide finds the children of this type among the widgets
++    # it wraps after it knows the type
++    from PySide6 import QtOpenGLWidgets
++except ImportError:
++    QtOpenGLWidgets = None
++
+ 
+ def findDockWidget(name):
+     """Get a dock widget by name"""
+@@ -499,3 +506,86 @@ class ProgressBarOfShortWorkTestCases(unittest.TestCase):
+         self.fuse()
+         self.assertGreater(self.shows.count, 0)
+         self.assertFalse(self.bar.isVisible())
++
++class HeldViewKeepsItsPictureTestCases(unittest.TestCase):
++    """While a work runs the 3D view is held: it keeps the picture it has, however often the
++    window catches up, and the scene is drawn once when the work is over. Also when the drawing
++    was asked for before the work began (the object the work is about was just added)."""
++
++    def setUp(self):
++        if QtOpenGLWidgets is None:
++            self.skipTest("needs Qt 6")
++        self.doc = FreeCAD.newDocument("HeldView")
++        box = self.doc.addObject("Part::Feature", "Box")
++        box.Shape = Part.makeBox(10, 10, 10)
++        self.doc.recompute()
++        FreeCADGui.SendMsgToActiveView("ViewFit")
++        self.pump()
++        def viewOf(widget):
++            while (
++                widget is not None
++                and widget.metaObject().className() != "Gui::View3DInventor"
++            ):
++                widget = widget.parentWidget()
++            return widget
++
++        found = []
++        for _ in range(20):  # the view's GL widget is put in place after the view is shown
++            found = [
++                (w, viewOf(w))
++                for w in FreeCADGui.getMainWindow().findChildren(QtOpenGLWidgets.QOpenGLWidget)
++                if w.isVisible() and viewOf(w) is not None
++            ]
++            if found:
++                break
++            self.pump()
++        self.gl, self.view = max(found, key=lambda f: f[0].width() * f[0].height())
++
++    def tearDown(self):
++        if QtOpenGLWidgets is not None:
++            FreeCAD.closeDocument(self.doc.Name)
++
++    @staticmethod
++    def pump():
++        import time
++
++        for _ in range(10):
++            QtWidgets.QApplication.processEvents()
++            time.sleep(0.02)
++
++    def picture(self):
++        return bytes(self.gl.grabFramebuffer().constBits())
++
++    def testPictureKeptUntilTheWorkIsOver(self):
++        before = self.picture()
++        big = self.doc.addObject("Part::Feature", "Big")
++        big.Shape = Part.makeSphere(40)
++        big.ViewObject.ShapeColor = (1.0, 0.0, 0.0)
++        self.gl.update()  # asked for before the work begins
++        work = FreeCAD.Base.ProgressIndicator()
++        work.start("Work", 10)
++        try:
++            self.pump()
++            self.assertEqual(self.picture(), before)
++        finally:
++            work.stop()
++        self.pump()
++        self.assertNotEqual(self.picture(), before)
++
++    def testWorkInsideAnotherDoesNotEndTheHold(self):
++        # A boolean operation inside a recompute: when it ends, the recompute goes on
++        outer = FreeCAD.Base.ProgressIndicator()
++        outer.start("Outer", 10)
++        try:
++            self.assertFalse(self.view.updatesEnabled())
++            inner = FreeCAD.Base.ProgressIndicator()
++            inner.start("Inner", 5)
++            inner.next()
++            inner.stop()
++            del inner
++            self.assertFalse(self.view.updatesEnabled())
++            Part.makeBox(10, 10, 10).fuse(Part.makeCylinder(3, 20))
++            self.assertFalse(self.view.updatesEnabled())
++        finally:
++            outer.stop()
++        self.assertTrue(self.view.updatesEnabled())
+-- 
+2.43.0
+

@@ -1,0 +1,110 @@
+From 1e5496fe846964978238b83cdb154a8537b40116 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 21:53:58 +0900
+Subject: [PATCH 1014/1015] Gui: the scene is drawn once when its extent
+ changes
+
+A drawing begins by fitting the camera's clipping planes to the scene. When the scene's extent
+had changed (a part added outside of the others) the planes changed, and this change of the
+camera was told like any other: it asked for a drawing, and the picture just drawn was drawn
+a second time. The planes are set without telling during the drawing; they are part of it.
+
+Of 40 fasteners inserted one after the other into the heavy model (llvmpipe) 9 were drawn
+twice: 50 drawings -> 41, 7.5 s -> 6.3 s of drawing after the commands.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Quarter/QuarterWidget.cpp | 19 +++++++++++-
+ src/Mod/Part/TestPartGui.py       | 49 +++++++++++++++++++++++++++++++
+ 2 files changed, 67 insertions(+), 1 deletion(-)
+
+diff --git a/src/Gui/Quarter/QuarterWidget.cpp b/src/Gui/Quarter/QuarterWidget.cpp
+index 797d4db91..75686309a 100644
+--- a/src/Gui/Quarter/QuarterWidget.cpp
++++ b/src/Gui/Quarter/QuarterWidget.cpp
+@@ -912,7 +912,24 @@ void QuarterWidget::paintEvent(QPaintEvent* event)
+ 
+     w->makeCurrent();
+     PRIVATE(this)->timesincelastframe.restart();
+-    this->actualRedraw();
++    {
++        // The drawing fits the camera's clipping planes to the scene. That is part of this
++        // picture and nothing to draw again for: told as a change of the camera it asked for
++        // the same picture a second time whenever the scene's extent had changed (each part
++        // added outside of the others was drawn twice)
++        SoCamera* camera = PRIVATE(this)->sorendermanager->getCamera();
++        if (camera) {
++            camera->ref();
++        }
++        const SbBool nearTold = camera ? camera->nearDistance.enableNotify(false) : false;
++        const SbBool farTold = camera ? camera->farDistance.enableNotify(false) : false;
++        this->actualRedraw();
++        if (camera) {
++            camera->nearDistance.enableNotify(nearTold);
++            camera->farDistance.enableNotify(farTold);
++            camera->unref();
++        }
++    }
+     drawnSize = w->size();
+ 
+     QOpenGLFunctions* functions = w->context() ? w->context()->functions() : nullptr;
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 315a7abf6..af4f80c5a 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -589,3 +589,52 @@ class HeldViewKeepsItsPictureTestCases(unittest.TestCase):
+         finally:
+             outer.stop()
+         self.assertTrue(self.view.updatesEnabled())
++
++class DrawnOnceWhenTheSceneGrowsTestCases(unittest.TestCase):
++    """A part added outside of what the scene took up is drawn once. The drawing itself moves
++    the camera's clipping planes to the new extent, and this change of the camera asked for the
++    same picture a second time."""
++
++    def setUp(self):
++        self.doc = FreeCAD.newDocument("DrawnOnce")
++        box = self.doc.addObject("Part::Feature", "Box")
++        box.Shape = Part.makeBox(10, 10, 10)
++        self.doc.recompute()
++        FreeCADGui.SendMsgToActiveView("ViewFit")
++        self.view = FreeCADGui.ActiveDocument.ActiveView
++        self.pump(0.5)
++
++    def tearDown(self):
++        FreeCAD.closeDocument(self.doc.Name)
++
++    @staticmethod
++    def pump(seconds):
++        import time
++
++        end = time.time() + seconds
++        while time.time() < end:
++            QtWidgets.QApplication.processEvents()
++            time.sleep(0.01)
++
++    def testOneDrawing(self):
++        from pivy import coin
++
++        drawn = []
++
++        def count(data, action):
++            if action.isOfType(coin.SoGLRenderAction.getClassTypeId()):
++                drawn.append(1)
++
++        counter = coin.SoCallback()
++        counter.setCallback(count, None)
++        self.view.getSceneGraph().addChild(counter)
++        self.pump(0.5)
++        camera = self.view.getCameraNode()
++        planes = (camera.nearDistance.getValue(), camera.farDistance.getValue())
++        del drawn[:]
++        far = self.doc.addObject("Part::Feature", "Far")
++        far.Shape = Part.makeBox(10, 10, 10, FreeCAD.Vector(0, 0, -60))
++        self.pump(1.0)
++        self.assertNotEqual(planes, (camera.nearDistance.getValue(), camera.farDistance.getValue()))
++        self.assertEqual(len(drawn), 1)
++        self.view.getSceneGraph().removeChild(counter)
+-- 
+2.43.0
+
