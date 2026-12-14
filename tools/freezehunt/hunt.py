@@ -60,7 +60,8 @@ def tick():
     gap = now - state["last"]
     state["last"] = now
     if gap > 0.1:
-        state["gaps"].append(round(gap * 1000))
+        wall = time.time()
+        state["gaps"].append((wall - gap, wall, round(gap * 1000)))
     elif gap > 0.03:
         state["small"] += gap * 1000
     if PYSTACKS:
@@ -425,10 +426,17 @@ def run(i=0):
     state["gaps"] = []
     state["small"] = 0.0
 
+    def own(gaps):
+        """The stalls that are the application's own: what the watcher's gdb held is taken off,
+        and a stall that was nothing but gdb is dropped."""
+        left = [ms_ - gdb_paused(a, b) for a, b, ms_ in gaps]
+        return [g for g in left if g > 100]
+
     def finish():
         paused = gdb_paused(w0, w1)
-        rec = {"kind": KIND, "step": name, "ms": max(ms - paused, 0), "gdb_ms": paused, "inside": inside,
-               "after": list(state["gaps"]), "after_small": round(state["small"]), "after_ms": AFTER_MS,
+        rec = {"kind": KIND, "step": name, "ms": max(ms - paused, 0), "gdb_ms": paused,
+               "inside": own(inside),
+               "after": own(state["gaps"]), "after_small": round(state["small"]), "after_ms": AFTER_MS,
                "modals": list(state["modals"])}
         if err:
             rec["error"] = err
