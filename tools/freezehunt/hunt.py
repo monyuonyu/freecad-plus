@@ -420,8 +420,7 @@ def count_renders():
             continue
         for v in views:
             sg = v.getSceneGraph()
-            n = sg.getNumChildren()
-            if n and sg.getChild(n - 1).getName().getString() == "fh_drawn":
+            if any(sg.getChild(i).getName().getString() == "fh_drawn" for i in range(sg.getNumChildren())):
                 continue
             cb = coin.SoCallback()
             cb.setName("fh_drawn")

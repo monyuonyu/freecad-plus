@@ -1,0 +1,269 @@
+From e0a18098b2088ce7067fd1d51df6140f1a29bb67 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 00:23:47 +0900
+Subject: [PATCH 1021/1021] Gui: a move of the camera is not animated when the
+ scene is too heavy for it
+
+The standard views, entering a sketch and the fit of the view animate the
+camera for half a second. A scene that takes a few tenths of a second to
+draw makes two to four pictures of that, each keeping the window from the
+user: on the laptop this is for (software rendering, a model with a mesh
+of 300 000 triangles) a standard view held the window 0.7 to 1.15 s, of
+which one frame of 0.25 s is the picture asked for.
+
+The view knows what its last frame cost the window (from the start of the
+drawing until the event loop turned again; a renderer on the CPU finishes
+the picture only when the window is put together), and when that was a
+tenth of a second or more the camera is taken to its end at once. A scene
+that draws fast is animated as before, and one that became light again is
+animated again.
+
+Tests: TestPartGui.HeavySceneIsNotAnimatedTestCases (a drawing slowed to
+0.15 s: at most 2 drawings for a standard view, 4 on 0.10.22; a light
+scene still animates; animated again once the scene draws fast).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Navigation/NavigationStyle.cpp |  4 +-
+ src/Gui/Quarter/QuarterWidget.cpp      | 14 +++++
+ src/Gui/Quarter/QuarterWidget.h        |  6 ++
+ src/Gui/Quarter/QuarterWidgetP.h       |  5 ++
+ src/Gui/View3DInventorViewer.cpp       | 10 ++-
+ src/Gui/View3DInventorViewer.h         |  5 ++
+ src/Mod/Part/TestPartGui.py            | 85 ++++++++++++++++++++++++++
+ 7 files changed, 125 insertions(+), 4 deletions(-)
+
+diff --git a/src/Gui/Navigation/NavigationStyle.cpp b/src/Gui/Navigation/NavigationStyle.cpp
+index a1d43a858..21b3ac0ca 100644
+--- a/src/Gui/Navigation/NavigationStyle.cpp
++++ b/src/Gui/Navigation/NavigationStyle.cpp
+@@ -661,7 +661,7 @@ std::shared_ptr<NavigationAnimation> NavigationStyle::setCameraOrientation(
+     }
+ 
+     // Start an animation and return it
+-    if (isAnimationEnabled()) {
++    if (viewer->canAnimate()) {
+         return viewer->startAnimation(orientation, focalPoint, translation);
+     }
+ 
+@@ -694,7 +694,7 @@ std::shared_ptr<NavigationAnimation> NavigationStyle::translateCamera(const SbVe
+     animator->stop();
+ 
+     // Start an animation and return it
+-    if (isAnimationEnabled()) {
++    if (viewer->canAnimate()) {
+         return viewer->startAnimation(camera->orientation.getValue(), SbVec3f(0, 0, 0), translation);
+     }
+ 
+diff --git a/src/Gui/Quarter/QuarterWidget.cpp b/src/Gui/Quarter/QuarterWidget.cpp
+index 75686309a..8afbddf93 100644
+--- a/src/Gui/Quarter/QuarterWidget.cpp
++++ b/src/Gui/Quarter/QuarterWidget.cpp
+@@ -65,6 +65,7 @@
+ #include <QOpenGLWidget>
+ #include <QPaintEvent>
+ #include <QResizeEvent>
++#include <QTimer>
+ #include <QWindow>
+ 
+ #include <Inventor/C/basic.h>
+@@ -964,6 +965,19 @@ void QuarterWidget::paintEvent(QPaintEvent* event)
+     // still outstanding has been satisfied by the render we just did. The
+     // frame is timed from before actualRedraw(), not from here.
+     PRIVATE(this)->frameRendered();
++
++    if (!PRIVATE(this)->framecostpending) {
++        PRIVATE(this)->framecostpending = true;
++        QTimer::singleShot(0, this, [this] {
++            PRIVATE(this)->framecostpending = false;
++            PRIVATE(this)->lastframetook = PRIVATE(this)->timesincelastframe.elapsed();
++        });
++    }
++}
++
++int QuarterWidget::lastFrameTook() const
++{
++    return static_cast<int>(PRIVATE(this)->lastframetook);
+ }
+ 
+ bool QuarterWidget::viewportEvent(QEvent* event)
+diff --git a/src/Gui/Quarter/QuarterWidget.h b/src/Gui/Quarter/QuarterWidget.h
+index 2477fea0a..527952c92 100644
+--- a/src/Gui/Quarter/QuarterWidget.h
++++ b/src/Gui/Quarter/QuarterWidget.h
+@@ -200,6 +200,12 @@ public Q_SLOTS:
+   void holdRedraw(bool on);
+   bool redrawHeld() const { return redrawHolders > 0; }
+ 
++  /** What the frame drawn last cost the window, in milliseconds: from the start of its drawing
++   * until the event loop turned again, which is how long the window did not answer for it.
++   * (Not the drawing calls alone: a renderer on the CPU finishes the picture only when the
++   * window is put together.) Zero before the first frame. */
++  int lastFrameTook() const;
++
+ Q_SIGNALS:
+   void devicePixelRatioChanged(qreal dev_pixel_ratio);
+ 
+diff --git a/src/Gui/Quarter/QuarterWidgetP.h b/src/Gui/Quarter/QuarterWidgetP.h
+index 5abefb3b9..33b8e1f6c 100644
+--- a/src/Gui/Quarter/QuarterWidgetP.h
++++ b/src/Gui/Quarter/QuarterWidgetP.h
+@@ -108,6 +108,11 @@ public:
+   QElapsedTimer timesincelastframe;
+   bool redrawdeferred {false};
+ 
++  // What the last frame cost the window, in ms: from the start of its drawing until the event
++  // loop turned again (see QuarterWidget::lastFrameTook)
++  qint64 lastframetook {0};
++  bool framecostpending {false};
++
+   SoScXMLStateMachine * currentStateMachine;
+   qreal device_pixel_ratio;
+ 
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index a3353b293..6e3aaf9bc 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -4425,7 +4425,7 @@ void View3DInventorViewer::moveCameraTo(const SbRotation& orientation, const SbV
+         return;
+     }
+ 
+-    if (isAnimationEnabled()) {
++    if (canAnimate()) {
+         startAnimation(
+             orientation,
+             camera->position.getValue(),
+@@ -5037,7 +5037,7 @@ int View3DInventorViewer::fitAnimated = 0;
+ 
+ void View3DInventorViewer::viewBoundBox(const SbBox3f& box)
+ {
+-    if (isAnimationEnabled() && fitAnimated > 0) {
++    if (canAnimate() && fitAnimated > 0) {
+         animatedViewAll(box, 10, 20);
+     }
+ 
+@@ -5092,6 +5092,12 @@ bool View3DInventorViewer::isAnimationEnabled() const
+     return navigation->isAnimationEnabled();
+ }
+ 
++bool View3DInventorViewer::canAnimate() const
++{
++    constexpr int tooSlowToAnimate = 100;  // ms a frame
++    return isAnimationEnabled() && lastFrameTook() < tooSlowToAnimate;
++}
++
+ /**
+  * @return Whether or not it is possible to start a spinning animation e.g. after dragging
+  */
+diff --git a/src/Gui/View3DInventorViewer.h b/src/Gui/View3DInventorViewer.h
+index 113f2c1ea..880112df6 100644
+--- a/src/Gui/View3DInventorViewer.h
++++ b/src/Gui/View3DInventorViewer.h
+@@ -217,6 +217,11 @@ public:
+     void setAnimationEnabled(bool enable);
+     void setSpinningAnimationEnabled(bool enable);
+     bool isAnimationEnabled() const;
++    /** Whether a move of the camera is to be animated now: animations are enabled and the scene
++     * draws fast enough for one. A scene whose last frame took a tenth of a second and more is
++     * taken to its end at once: an animation of half a second would be two to four pictures of
++     * it, each of them keeping the window from the user. */
++    bool canAnimate() const;
+     bool isSpinningAnimationEnabled() const;
+     bool isAnimating() const;
+     bool isSpinning() const;
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 2faa08125..547257bf2 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -839,3 +839,88 @@ class DrawnOnlyForAChangeTestCases(unittest.TestCase):
+                 self.box.setEditorMode("Label2", 0)
+ 
+         self.assertEqual(self.drawings(hideAndShow), 0)
++
++
++class HeavySceneIsNotAnimatedTestCases(unittest.TestCase):
++    """A move of the camera goes straight to its end when the scene is too heavy to animate.
++
++    An animation of half a second is two to four pictures of a scene that takes a few tenths of
++    a second to draw, each of them keeping the window from the user; taken to its end at once
++    it is one picture. A scene that draws fast is animated as before."""
++
++    def setUp(self):
++        from pivy import coin
++
++        self.doc = FreeCAD.newDocument("HeavyScene")
++        box = self.doc.addObject("Part::Feature", "Box")
++        box.Shape = Part.makeBox(10, 20, 30)
++        self.doc.recompute()
++        self.view = FreeCADGui.ActiveDocument.ActiveView
++        self.animated = self.view.isAnimationEnabled()
++        self.view.setAnimationEnabled(True)
++        self.view.viewIsometric()
++        FreeCADGui.SendMsgToActiveView("ViewFit")
++        self.drawn = []
++        self.slow = 0.0
++
++        def count(data, action):
++            import time
++
++            if action.isOfType(coin.SoGLRenderAction.getClassTypeId()):
++                self.drawn.append(1)
++                if self.slow:
++                    time.sleep(self.slow)
++
++        self.counter = coin.SoCallback()
++        self.counter.setCallback(count, None)
++        self.view.getSceneGraph().addChild(self.counter)
++        self.pump(1.5)
++
++    def tearDown(self):
++        self.view.getSceneGraph().removeChild(self.counter)
++        self.view.setAnimationEnabled(self.animated)
++        FreeCAD.closeDocument(self.doc.Name)
++
++    @staticmethod
++    def pump(seconds):
++        import time
++
++        end = time.time() + seconds
++        while time.time() < end:
++            QtWidgets.QApplication.processEvents()
++            time.sleep(0.01)
++
++    def drawings(self, change):
++        self.pump(0.5)
++        del self.drawn[:]
++        change()
++        self.pump(1.5)
++        return len(self.drawn)
++
++    def oneFrame(self):
++        """A frame, for the view to know how long the scene takes to draw now."""
++        camera = self.view.getCameraNode()
++        camera.nearDistance.touch()
++        self.pump(0.6)
++
++    def testHeavySceneGoesStraightToItsEnd(self):
++        self.slow = 0.15
++        self.oneFrame()
++        self.assertLessEqual(self.drawings(lambda: FreeCADGui.runCommand("Std_ViewFront", 0)), 2)
++        direction = self.view.getViewDirection()
++        self.assertAlmostEqual(direction.y, 1.0, places=4)
++        self.assertLessEqual(self.drawings(lambda: FreeCADGui.runCommand("Std_ViewTop", 0)), 2)
++        self.assertAlmostEqual(self.view.getViewDirection().z, -1.0, places=4)
++
++    def testLightSceneIsAnimated(self):
++        self.oneFrame()
++        self.assertGreater(self.drawings(lambda: FreeCADGui.runCommand("Std_ViewFront", 0)), 3)
++        self.assertAlmostEqual(self.view.getViewDirection().y, 1.0, places=4)
++
++    def testAnimatedAgainOnceTheSceneDrawsFast(self):
++        self.slow = 0.15
++        self.oneFrame()
++        self.assertLessEqual(self.drawings(lambda: FreeCADGui.runCommand("Std_ViewFront", 0)), 2)
++        self.slow = 0.0
++        self.oneFrame()
++        self.assertGreater(self.drawings(lambda: FreeCADGui.runCommand("Std_ViewTop", 0)), 3)
+-- 
+2.43.0
+

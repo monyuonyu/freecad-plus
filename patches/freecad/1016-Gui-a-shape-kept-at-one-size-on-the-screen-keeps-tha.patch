@@ -1,0 +1,243 @@
+From c32e3527209877572b3d5f55b7c11aa97b631932 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 00:06:17 +0900
+Subject: [PATCH 1016/1021] Gui: a shape kept at one size on the screen keeps
+ that size out of the scene
+
+SoShapeScale (the axes and planes of an origin, and other markers) took
+its scale from the camera while it was drawn and wrote it into the scene,
+as the factor of its scale part. The size belongs to a view, though, and
+the same shape is shown in every view of its document: written into the
+scene it was a change of the scene whenever a view drew the shape at
+another size than the drawing before.
+
+- every zoom drew the scene twice while such a shape was shown (3 or 2
+  drawings for a change of the camera, 1 now);
+- two views of one document that showed such a shape went on drawing in
+  turn for as long as both were on the screen: 52 drawings each in 2 s of
+  doing nothing, 0 now. On a machine that draws with the CPU that is a
+  window that does not answer.
+
+The scale is put on the model matrix of the traversal now and remembered
+outside of the fields. A traversal that is no drawing (bounding box, pick,
+matrix) uses the size drawn last, as it did, and keeps what it puts
+together out of the caches, as no element of it tells which view that was.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Inventor/SoAxisCrossKit.cpp | 120 ++++++++++++++++++++--------
+ src/Gui/Inventor/SoAxisCrossKit.h   |  30 ++++++-
+ 2 files changed, 114 insertions(+), 36 deletions(-)
+
+diff --git a/src/Gui/Inventor/SoAxisCrossKit.cpp b/src/Gui/Inventor/SoAxisCrossKit.cpp
+index a097ac077..8d3a2f7f5 100644
+--- a/src/Gui/Inventor/SoAxisCrossKit.cpp
++++ b/src/Gui/Inventor/SoAxisCrossKit.cpp
+@@ -25,8 +25,13 @@
+ 
+ #include <sstream>
+ 
++#include <Inventor/actions/SoCallbackAction.h>
+ #include <Inventor/actions/SoGetBoundingBoxAction.h>
++#include <Inventor/actions/SoGetMatrixAction.h>
++#include <Inventor/actions/SoGetPrimitiveCountAction.h>
+ #include <Inventor/actions/SoGLRenderAction.h>
++#include <Inventor/actions/SoRayPickAction.h>
++#include <Inventor/elements/SoCacheElement.h>
+ #include <Inventor/elements/SoModelMatrixElement.h>
+ #include <Inventor/elements/SoViewportRegionElement.h>
+ #include <Inventor/elements/SoViewVolumeElement.h>
+@@ -80,58 +85,105 @@ void SoShapeScale::initClass()
+     SO_KIT_INIT_CLASS(SoShapeScale, SoBaseKit, "BaseKit");
+ }
+ 
++// The scale is put on the model matrix of the traversal, inside a pushed state as a separator
++// would do it; it is not written into the scene (see drawnLast in the header)
++template<class Action, class Traverse>
++void SoShapeScale::scaled(Action* action, const SbVec3f& scale, Traverse traverse)
++{
++    SoState* state = action->getState();
++    state->push();
++    SoModelMatrixElement::scaleBy(state, this, scale);
++    traverse();
++    state->pop();
++}
++
+ void SoShapeScale::GLRender(SoGLRenderAction* action)
+ {
+-    updateScale(action ? action->getState() : nullptr);
+-    inherited::GLRender(action);
++    scaled(action, scaleOfView(action->getState()), [&] { inherited::GLRender(action); });
+ }
+ 
+ void SoShapeScale::doAction(SoAction* action)
+ {
+-    updateScale(action ? action->getState() : nullptr);
+-    inherited::doAction(action);
++    scaled(action, scaleDrawnLast(action->getState()), [&] { inherited::doAction(action); });
++}
++
++void SoShapeScale::callback(SoCallbackAction* action)
++{
++    scaled(action, scaleDrawnLast(action->getState()), [&] { inherited::callback(action); });
++}
++
++void SoShapeScale::getBoundingBox(SoGetBoundingBoxAction* action)
++{
++    scaled(action, scaleDrawnLast(action->getState()), [&] { inherited::getBoundingBox(action); });
++}
++
++void SoShapeScale::rayPick(SoRayPickAction* action)
++{
++    scaled(action, scaleDrawnLast(action->getState()), [&] { inherited::rayPick(action); });
++}
++
++void SoShapeScale::getPrimitiveCount(SoGetPrimitiveCountAction* action)
++{
++    scaled(action, scaleDrawnLast(action->getState()), [&] {
++        inherited::getPrimitiveCount(action);
++    });
+ }
+ 
+-void SoShapeScale::updateScale(SoState* state)
++void SoShapeScale::getMatrix(SoGetMatrixAction* action)
+ {
+-    auto* scale = static_cast<SoScale*>(this->getAnyPart(SbName("scale"), true));
+-    if (!scale || !state) {
+-        return;
++    // as the scale node before the shape did: only on the way to something inside
++    if (action->getCurPathCode() == SoAction::IN_PATH) {
++        const SbVec3f scale = scaleDrawnLast(nullptr);
++        SbMatrix matrix;
++        matrix.setScale(scale);
++        action->getMatrix().multLeft(matrix);
++        matrix.setScale(SbVec3f(1.0F / scale[0], 1.0F / scale[1], 1.0F / scale[2]));
++        action->getInverse().multRight(matrix);
+     }
++    inherited::getMatrix(action);
++}
+ 
++SbVec3f SoShapeScale::scaleDrawnLast(SoState* state) const
++{
+     if (!this->active.getValue()) {
+-        SbVec3f v(1.0f, 1.0f, 1.0f);
+-        if (scale->scaleFactor.getValue() != v) {
+-            scale->scaleFactor = v;
+-        }
++        return {1.0F, 1.0F, 1.0F};
+     }
+-    else {
+-        if (!state->isElementEnabled(SoViewportRegionElement::getClassStackIndex())
+-            || !state->isElementEnabled(SoViewVolumeElement::getClassStackIndex())
+-            || !state->isElementEnabled(SoDevicePixelRatioElement::getClassStackIndex())) {
+-            return;
+-        }
++    // The size depends on the view drawn last, which no element of this traversal tells: what
++    // is being put together above (a bounding box) is not to be kept for the next time
++    if (state && state->isElementEnabled(SoCacheElement::getClassStackIndex())) {
++        SoCacheElement::invalidate(state);
++    }
++    return drawnLast;
++}
+ 
+-        const SbViewportRegion& vp = SoViewportRegionElement::get(state);
+-        const SbViewVolume& vv = SoViewVolumeElement::get(state);
++SbVec3f SoShapeScale::scaleOfView(SoState* state)
++{
++    if (!this->active.getValue()) {
++        return {1.0F, 1.0F, 1.0F};
++    }
++    if (!state->isElementEnabled(SoViewportRegionElement::getClassStackIndex())
++        || !state->isElementEnabled(SoViewVolumeElement::getClassStackIndex())
++        || !state->isElementEnabled(SoDevicePixelRatioElement::getClassStackIndex())) {
++        return drawnLast;
++    }
+ 
+-        const SbVec2s viewportSize = vp.getViewportSizePixels();
+-        if (viewportSize[0] <= 0) {
+-            return;
+-        }
++    const SbViewportRegion& vp = SoViewportRegionElement::get(state);
++    const SbViewVolume& vv = SoViewVolumeElement::get(state);
+ 
+-        SbVec3f center(0.0f, 0.0f, 0.0f);
+-        float nsize = this->scaleFactor.getValue() / float(viewportSize[0]);
+-        SoModelMatrixElement::get(state).multVecMatrix(center, center);  // world coords
+-        float sf = vv.getWorldToScreenScale(center, nsize);
++    const SbVec2s viewportSize = vp.getViewportSizePixels();
++    if (viewportSize[0] <= 0) {
++        return drawnLast;
++    }
+ 
+-        sf *= SoDevicePixelRatioElement::get(state);
++    SbVec3f center(0.0f, 0.0f, 0.0f);
++    float nsize = this->scaleFactor.getValue() / float(viewportSize[0]);
++    SoModelMatrixElement::get(state).multVecMatrix(center, center);  // world coords
++    float sf = vv.getWorldToScreenScale(center, nsize);
+ 
+-        SbVec3f v(sf, sf, sf);
+-        if (scale->scaleFactor.getValue() != v) {
+-            scale->scaleFactor = v;
+-        }
+-    }
++    sf *= SoDevicePixelRatioElement::get(state);
++
++    drawnLast.setValue(sf, sf, sf);
++    return drawnLast;
+ }
+ 
+ // --------------------------------------------------------------
+diff --git a/src/Gui/Inventor/SoAxisCrossKit.h b/src/Gui/Inventor/SoAxisCrossKit.h
+index 8e20b3785..f2391fa6c 100644
+--- a/src/Gui/Inventor/SoAxisCrossKit.h
++++ b/src/Gui/Inventor/SoAxisCrossKit.h
+@@ -35,6 +35,12 @@
+ 
+ class SbViewport;
+ class SoAction;
++class SoCallbackAction;
++class SoGetBoundingBoxAction;
++class SoGetMatrixAction;
++class SoGetPrimitiveCountAction;
++class SoGLRenderAction;
++class SoRayPickAction;
+ class SoState;
+ class SbColor;
+ class SbVec2s;
+@@ -65,11 +71,31 @@ public:
+     SoSFFloat active;
+     SoSFFloat scaleFactor;
+ 
+-protected:
+     void doAction(SoAction* action) override;
+-    void updateScale(SoState* state);
++    void callback(SoCallbackAction* action) override;
+     void GLRender(SoGLRenderAction* action) override;
++    void getBoundingBox(SoGetBoundingBoxAction* action) override;
++    void getMatrix(SoGetMatrixAction* action) override;
++    void rayPick(SoRayPickAction* action) override;
++    void getPrimitiveCount(SoGetPrimitiveCountAction* action) override;
++
++protected:
+     ~SoShapeScale() override;
++
++private:
++    /// The scale for the view being drawn; remembered for what is asked without a view
++    SbVec3f scaleOfView(SoState* state);
++    /// The scale of the view drawn last, for a traversal that is no drawing
++    SbVec3f scaleDrawnLast(SoState* state) const;
++    template<class Action, class Traverse>
++    void scaled(Action* action, const SbVec3f& scale, Traverse traverse);
++
++    // Not a field of the scene: the value belongs to a view, and the same shape is shown in
++    // every view of its document. Written into the scene (as the factor of the "scale" part,
++    // which stays at 1 now) it was a change of the scene whenever a view drew the shape at
++    // another size than the view before it: each zoom drew the scene twice, and two views of
++    // one document that showed such a shape went on drawing in turn for ever.
++    SbVec3f drawnLast {1.0F, 1.0F, 1.0F};
+ };
+ 
+ class GuiExport SoAxisCrossKit: public SoBaseKit
+-- 
+2.43.0
+

@@ -1,0 +1,137 @@
+From ea299893e9a21254fab996caa2104dd5240de0b7 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 00:06:17 +0900
+Subject: [PATCH 1020/1021] Mesh: a mesh that changed is drawn once
+
+The drawing takes down the mark that the arrays of the mesh are to be
+made again. The mark is a field, and taking it down was told as a change
+of the scene in the middle of the drawing: the same picture was drawn a
+second time whenever a mesh or its colour had changed (2 drawings, 1
+now). With 300 000 triangles drawn by the CPU that is a second frame of
+0.1 to 0.25 s for nothing.
+
+Tests: MeshTestsGui.DrawnOnceCases (both fail on 0.10.22).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Mesh/Gui/SoFCIndexedFaceSet.cpp | 14 ++++++-
+ src/Mod/Mesh/Gui/SoFCIndexedFaceSet.h   |  1 +
+ src/Mod/Mesh/MeshTestsGui.py            | 54 +++++++++++++++++++++++++
+ 3 files changed, 67 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Mesh/Gui/SoFCIndexedFaceSet.cpp b/src/Mod/Mesh/Gui/SoFCIndexedFaceSet.cpp
+index 610ad2f6f..3f2b2f360 100644
+--- a/src/Mod/Mesh/Gui/SoFCIndexedFaceSet.cpp
++++ b/src/Mod/Mesh/Gui/SoFCIndexedFaceSet.cpp
+@@ -516,7 +516,7 @@ void SoFCIndexedFaceSet::GLRender(SoGLRenderAction* action)
+     // use VBO for fast rendering if possible
+     if (useVBO) {
+         if (updateGLArray.getValue()) {
+-            updateGLArray.setValue(false);
++            arraysAreUpToDate();
+             render.update();
+             generateGLArrays(action);
+         }
+@@ -541,6 +541,16 @@ void SoFCIndexedFaceSet::GLRender(SoGLRenderAction* action)
+ #endif
+ }
+ 
++void SoFCIndexedFaceSet::arraysAreUpToDate()
++{
++    // The mark is taken down in the middle of the drawing that follows it. That is no change of
++    // the scene: told as one, it had the picture being drawn drawn a second time whenever the
++    // mesh or its colour had changed.
++    const SbBool told = updateGLArray.enableNotify(false);
++    updateGLArray.setValue(false);
++    updateGLArray.enableNotify(told);
++}
++
+ void SoFCIndexedFaceSet::drawFaces(SoGLRenderAction* action)
+ {
+     SoState* state = action->getState();
+@@ -556,7 +566,7 @@ void SoFCIndexedFaceSet::drawFaces(SoGLRenderAction* action)
+             SoMaterialBundle mb(action);
+             mb.sendFirst();
+             if (updateGLArray.getValue()) {
+-                updateGLArray.setValue(false);
++                arraysAreUpToDate();
+                 generateGLArrays(action);
+             }
+             render.renderFacesGLArray(action);
+diff --git a/src/Mod/Mesh/Gui/SoFCIndexedFaceSet.h b/src/Mod/Mesh/Gui/SoFCIndexedFaceSet.h
+index 7aec12ac4..d3048189d 100644
+--- a/src/Mod/Mesh/Gui/SoFCIndexedFaceSet.h
++++ b/src/Mod/Mesh/Gui/SoFCIndexedFaceSet.h
+@@ -142,6 +142,7 @@ private:
+     void renderVisibleFaces(const SbVec3f*);
+ 
+     void generateGLArrays(SoGLRenderAction* action);
++    void arraysAreUpToDate();
+ 
+ private:
+     MeshRenderer render;
+diff --git a/src/Mod/Mesh/MeshTestsGui.py b/src/Mod/Mesh/MeshTestsGui.py
+index 0822ae9b2..b26c55d90 100644
+--- a/src/Mod/Mesh/MeshTestsGui.py
++++ b/src/Mod/Mesh/MeshTestsGui.py
+@@ -148,3 +148,57 @@ class ExportAnswersCases(unittest.TestCase):
+         if took > 0.3:
+             # the timer could only fire if the event loop turned while the file was written
+             self.assertGreater(len(ticks), 0, "export took %.1f s without answering" % took)
++
++
++class DrawnOnceCases(unittest.TestCase):
++    """A mesh that changed is drawn once. The drawing takes down the mark that its arrays are
++    to be made again, and this was told as a change of the scene: the same picture was drawn a
++    second time whenever a mesh or its colour had changed."""
++
++    def setUp(self):
++        self.doc = FreeCAD.newDocument("MeshDrawnOnce")
++        self.mesh = self.doc.addObject("Mesh::Feature", "Mesh")
++        self.mesh.Mesh = Mesh.createSphere(8, 40)
++        self.doc.recompute()
++        FreeCADGui.SendMsgToActiveView("ViewFit")
++        self.view = FreeCADGui.ActiveDocument.ActiveView
++        self.drawn = []
++
++        def count(data, action):
++            if action.isOfType(coin.SoGLRenderAction.getClassTypeId()):
++                self.drawn.append(1)
++
++        self.counter = coin.SoCallback()
++        self.counter.setCallback(count, None)
++        self.view.getSceneGraph().addChild(self.counter)
++        self.pump(1.0)
++
++    def tearDown(self):
++        self.view.getSceneGraph().removeChild(self.counter)
++        FreeCAD.closeDocument(self.doc.Name)
++
++    @staticmethod
++    def pump(seconds):
++        import time
++        from PySide import QtWidgets
++
++        end = time.time() + seconds
++        while time.time() < end:
++            QtWidgets.QApplication.processEvents()
++            time.sleep(0.01)
++
++    def drawings(self, change):
++        self.pump(0.5)
++        del self.drawn[:]
++        change()
++        self.pump(0.8)
++        return len(self.drawn)
++
++    def testMeshReplaced(self):
++        for facets in (41, 42):
++            self.assertEqual(self.drawings(lambda: setattr(self.mesh, "Mesh", Mesh.createSphere(8, facets))), 1)
++
++    def testColourChanged(self):
++        view = self.mesh.ViewObject
++        for red in (0.2, 0.6):
++            self.assertEqual(self.drawings(lambda: setattr(view, "ShapeColor", (red, 0.5, 0.5))), 1)
+-- 
+2.43.0
+

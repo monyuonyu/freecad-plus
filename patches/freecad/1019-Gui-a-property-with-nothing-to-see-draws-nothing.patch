@@ -1,0 +1,290 @@
+From d0f336eb933a45c6e408c05d861d5693c0bf0a79 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 00:06:17 +0900
+Subject: [PATCH 1019/1021] Gui: a property with nothing to see draws nothing
+
+A shown object is hidden while it takes a changed property in and shown
+again after: the switch keeps what changes below it to itself meanwhile
+and tells of all of it at once. It told so after every property, also
+one that changes nothing to see (a label, a value no shape depends on),
+and the scene was drawn for it. The switch goes there and back unheard
+now and tells only when something below it, or what it shows, is no
+longer what it was.
+
+Tests (TestPartGui.DrawnOnlyForAChangeTestCases, also for the three
+changes before this one): a zoom with an origin shown draws once and the
+origin follows it, it is picked where it is drawn, two views of one
+document come to rest, a setting named like the cube's in another group
+draws nothing while the cube's own does, the editor of a property draws
+nothing, a label draws nothing while placement, shape, colour, display
+mode and visibility draw once. Seven of them fail on 0.10.22.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/ViewProvider.cpp    |  38 ++++++-
+ src/Mod/Part/TestPartGui.py | 201 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 235 insertions(+), 4 deletions(-)
+
+diff --git a/src/Gui/ViewProvider.cpp b/src/Gui/ViewProvider.cpp
+index 14750452d..85fdafdf1 100644
+--- a/src/Gui/ViewProvider.cpp
++++ b/src/Gui/ViewProvider.cpp
+@@ -348,12 +348,42 @@ void ViewProvider::update(const App::Property* prop)
+         return;
+     }
+     bool vis = ViewProvider::isShow();
+-    if (vis) {
+-        ViewProvider::hide();
++    if (!vis) {
++        updateData(prop);
++        return;
++    }
++
++    // While it is hidden the switch keeps what changes below it to itself, and showing it again
++    // tells of all of it at once. It told so after every property, though: one that changes
++    // nothing to see (a label, a value no shape depends on) had the scene drawn all the same.
++    // So the switch goes there and back unheard, and tells only if something below it, or what
++    // it shows, is no longer what it was.
++    const auto below = [this] {
++        std::vector<SbUniqueId> ids;
++        const int count = pcModeSwitch->getNumChildren();
++        ids.reserve(count + 1);
++        ids.push_back(static_cast<SbUniqueId>(pcModeSwitch->whichChild.getValue()));
++        for (int i = 0; i < count; ++i) {
++            ids.push_back(pcModeSwitch->getChild(i)->getNodeId());
++        }
++        return ids;
++    };
++    const auto before = below();
++    const SbBool told = pcModeSwitch->whichChild.enableNotify(false);
++    ViewProvider::hide();
++    try {
++        updateData(prop);
+     }
+-    updateData(prop);
+-    if (vis) {
++    catch (...) {
+         ViewProvider::show();
++        pcModeSwitch->whichChild.enableNotify(told);
++        pcModeSwitch->whichChild.touch();
++        throw;
++    }
++    ViewProvider::show();
++    pcModeSwitch->whichChild.enableNotify(told);
++    if (below() != before) {
++        pcModeSwitch->whichChild.touch();
+     }
+ }
+ 
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index af4f80c5a..2faa08125 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -638,3 +638,204 @@ class DrawnOnceWhenTheSceneGrowsTestCases(unittest.TestCase):
+         self.assertNotEqual(planes, (camera.nearDistance.getValue(), camera.farDistance.getValue()))
+         self.assertEqual(len(drawn), 1)
+         self.view.getSceneGraph().removeChild(counter)
++
++
++class DrawnOnlyForAChangeTestCases(unittest.TestCase):
++    """The scene is drawn once for a change, and not at all for what changes nothing in it.
++
++    A shape kept at one size on the screen (the axes and planes of an origin) takes its scale from
++    the camera while it is drawn; told as a change of the scene, that had every zoom draw the
++    scene twice. A setting of some other group that is named like one of the navigation cube's,
++    and a property whose editor changes, had the scene drawn although nothing in it changed."""
++
++    def setUp(self):
++        from pivy import coin
++
++        self.doc = FreeCAD.newDocument("DrawnForAChange")
++        self.box = self.doc.addObject("Part::Feature", "Box")
++        self.box.Shape = Part.makeBox(10, 10, 10)
++        self.part = self.doc.addObject("App::Part", "Part")
++        self.doc.recompute()
++        self.view = FreeCADGui.ActiveDocument.ActiveView
++        self.view.setCameraType("Orthographic")
++        FreeCADGui.SendMsgToActiveView("ViewFit")
++        self.part.Origin.ViewObject.Visibility = True
++        for feature in self.part.Origin.OriginFeatures:
++            feature.ViewObject.Visibility = True
++        self.drawn = []
++
++        def count(data, action):
++            if action.isOfType(coin.SoGLRenderAction.getClassTypeId()):
++                self.drawn.append(1)
++
++        self.counter = coin.SoCallback()
++        self.counter.setCallback(count, None)
++        self.view.getSceneGraph().addChild(self.counter)
++        self.pump(1.0)
++
++    def tearDown(self):
++        self.view.getSceneGraph().removeChild(self.counter)
++        FreeCAD.closeDocument(self.doc.Name)
++
++    @staticmethod
++    def pump(seconds):
++        import time
++
++        end = time.time() + seconds
++        while time.time() < end:
++            QtWidgets.QApplication.processEvents()
++            time.sleep(0.01)
++
++    def drawings(self, change):
++        self.pump(0.5)
++        del self.drawn[:]
++        change()
++        self.pump(0.8)
++        return len(self.drawn)
++
++    def sizeOfAnAxis(self):
++        from pivy import coin
++
++        axis = self.part.Origin.OriginFeatures[0].ViewObject.RootNode
++        action = coin.SoGetBoundingBoxAction(coin.SbViewportRegion(800, 600))
++        action.apply(axis)
++        return max(action.getBoundingBox().getSize())
++
++    def testZoomWithAShapeOfOneSizeOnScreen(self):
++        camera = self.view.getCameraNode()
++        before = self.sizeOfAnAxis()
++        self.assertGreater(before, 0.0)
++
++        def zoom():
++            camera.height.setValue(camera.height.getValue() * 2.0)
++
++        self.assertEqual(self.drawings(zoom), 1)
++        # the shape followed the zoom (twice as large in the model, the same on the screen), and
++        # what depends on its size knows: the change is still told, only not drawn again for
++        self.assertAlmostEqual(self.sizeOfAnAxis() / before, 2.0, delta=0.05)
++        self.assertEqual(self.drawings(zoom), 1)
++        self.assertAlmostEqual(self.sizeOfAnAxis() / before, 4.0, delta=0.1)
++
++    def pickedWhereItIsDrawn(self):
++        from pivy import coin
++
++        names = [feature.Name for feature in self.part.Origin.OriginFeatures]
++        axis = self.part.Origin.OriginFeatures[0].ViewObject.RootNode
++        action = coin.SoGetBoundingBoxAction(coin.SbViewportRegion(800, 600))
++        action.apply(axis)
++        middle = action.getBoundingBox().getCenter()
++        x, y = self.view.getPointOnViewport(FreeCAD.Vector(middle[0], middle[1], middle[2]))
++        info = self.view.getObjectInfo((int(x), int(y)))
++        return info is not None and info["Object"] in names
++
++    def testShapeOfOneSizeIsPickedWhereItIsDrawn(self):
++        """The size on the screen is not in the scene any more; what is picked, and what is
++        measured as the shape's extent, still is the shape as the view shows it."""
++        self.box.Placement.Base = FreeCAD.Vector(60, 60, 0)
++        self.view.viewIsometric()
++        FreeCADGui.SendMsgToActiveView("ViewFit")
++        self.pump(1.0)
++        camera = self.view.getCameraNode()
++        self.assertTrue(self.pickedWhereItIsDrawn())
++        for factor in (2.5, 0.2):
++            camera.height.setValue(camera.height.getValue() * factor)
++            self.pump(0.8)
++            self.assertTrue(self.pickedWhereItIsDrawn(), "after zooming by %s" % factor)
++
++    def testTwoViewsOfOneDocumentComeToRest(self):
++        """Two views that show the shape at different sizes: each draws it at its own, and
++        neither is drawn again because of the other. (They went on drawing in turn for as long
++        as both were on the screen.)"""
++        area = FreeCADGui.getMainWindow().findChild(QtWidgets.QMdiArea)
++        FreeCADGui.runCommand("Std_ViewCreate")
++        self.pump(1.0)
++        self.assertEqual(len(FreeCADGui.ActiveDocument.mdiViewsOfType("Gui::View3DInventor")), 2)
++        area.tileSubWindows()
++        self.pump(1.0)
++        try:
++            camera = FreeCADGui.ActiveDocument.ActiveView.getCameraNode()
++            self.assertNotEqual(camera.getNodeId(), self.view.getCameraNode().getNodeId())
++
++            def zoomTheOther():
++                camera.height.setValue(camera.height.getValue() * 3.0)
++
++            self.assertLessEqual(self.drawings(zoomTheOther), 1)
++            self.assertEqual(self.drawings(lambda: None), 0)
++        finally:
++            if area.activeSubWindow() is not None:
++                area.activeSubWindow().showMaximized()
++
++    def testSettingOfTheSameNameInAnotherGroup(self):
++        group = FreeCAD.ParamGet("User parameter:BaseApp/Tests/DrawnForAChange")
++
++        def store():
++            group.SetInt("OffsetX", group.GetInt("OffsetX", 0) + 1)
++            group.SetInt("OffsetY", group.GetInt("OffsetY", 0) + 1)
++
++        try:
++            self.assertEqual(self.drawings(store), 0)
++        finally:
++            FreeCAD.ParamGet("User parameter:BaseApp/Tests").RemGroup("DrawnForAChange")
++
++    def testCubeFollowsItsOwnSetting(self):
++        group = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/NaviCube")
++        had = group.GetInt("OffsetX", 0)
++
++        def store():
++            group.SetInt("OffsetX", had + 7)
++
++        try:
++            self.assertGreaterEqual(self.drawings(store), 1)
++        finally:
++            group.SetInt("OffsetX", had)
++
++    def testPropertyWithNothingToSee(self):
++        """A property that changes nothing in the scene draws nothing; one that does, draws
++        once. (Every property of a shown object had the scene drawn, as the object is hidden
++        while it takes the change in and shown again after.)"""
++
++        def label():
++            self.box.Label = "Renamed"
++            self.box.Label2 = "A note"
++
++        self.assertEqual(self.drawings(label), 0)
++
++        def moved():
++            self.box.Placement.Base = FreeCAD.Vector(3, 0, 0)
++
++        self.assertEqual(self.drawings(moved), 1)
++
++        def shape():
++            self.box.Shape = Part.makeBox(10, 10, 12)
++
++        self.assertEqual(self.drawings(shape), 1)
++
++        def colour():
++            self.box.ViewObject.ShapeColor = (0.2, 0.6, 0.3)
++
++        self.assertEqual(self.drawings(colour), 1)
++
++        def mode():
++            self.box.ViewObject.DisplayMode = "Wireframe"
++
++        self.assertEqual(self.drawings(mode), 1)
++
++        def hidden():
++            self.box.ViewObject.Visibility = False
++
++        self.assertEqual(self.drawings(hidden), 1)
++        # hidden: nothing of it is drawn, whatever changes
++        self.assertEqual(self.drawings(shape), 0)
++
++        def shown():
++            self.box.ViewObject.Visibility = True
++
++        self.assertEqual(self.drawings(shown), 1)
++
++    def testEditorOfAProperty(self):
++        def hideAndShow():
++            for _ in range(5):
++                self.box.setEditorMode("Label2", 2)
++                self.box.setEditorMode("Label2", 0)
++
++        self.assertEqual(self.drawings(hideAndShow), 0)
+-- 
+2.43.0
+
