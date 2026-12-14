@@ -78,6 +78,13 @@ for mx, tot, r in sorted(aft, key=lambda x: -x[0])[:30]:
     if mx < 200:
         break
     w("| %d | %d | %s | %s |" % (mx, tot, r["job"], r["step"]))
+w("\n## Held in small pieces after the step returned (30-100 ms each, none long enough to be a stall)\n")
+w("| ms held | of ms watched | job | step |\n|---:|---:|---|---|")
+for r in sorted(rows, key=lambda r: -r.get("after_small", 0))[:30]:
+    # a third of the time and more: the pointer stutters though nothing is listed above
+    if r.get("after_small", 0) * 3 < r.get("after_ms", 0) or not r.get("after_ms"):
+        break
+    w("| %d | %d | %s | %s |" % (r["after_small"], r["after_ms"], r["job"], r["step"]))
 w("\n## Errors, dialogs, unfinished\n")
 for r in rows:
     if r.get("error") or r.get("modals"):

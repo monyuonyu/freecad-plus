@@ -41,7 +41,9 @@ with open(os.path.join(OUT, "pid"), "w") as f:
 
 AFTER_MS = 1500
 rnd = random.Random(7)
-state = {"last": time.perf_counter(), "phase": "start", "gaps": [], "ticks": 0, "modals": []}
+# small: the ms held in pieces of 30-100 ms, each too short to be a gap (a sleep of 50 ms at each
+# look of a timer held the window 50 ms of every 80 for seconds and no gap was ever listed)
+state = {"last": time.perf_counter(), "phase": "start", "gaps": [], "small": 0.0, "ticks": 0, "modals": []}
 
 
 def set_phase(name):
@@ -59,6 +61,8 @@ def tick():
     state["last"] = now
     if gap > 0.1:
         state["gaps"].append(round(gap * 1000))
+    elif gap > 0.03:
+        state["small"] += gap * 1000
     if PYSTACKS:
         faulthandler.dump_traceback_later(0.5, repeat=True, file=STK)
     state["ticks"] += 1
@@ -419,11 +423,13 @@ def run(i=0):
     set_phase("after: " + name)
     inside = list(state["gaps"])
     state["gaps"] = []
+    state["small"] = 0.0
 
     def finish():
         paused = gdb_paused(w0, w1)
         rec = {"kind": KIND, "step": name, "ms": max(ms - paused, 0), "gdb_ms": paused, "inside": inside,
-               "after": list(state["gaps"]), "modals": list(state["modals"])}
+               "after": list(state["gaps"]), "after_small": round(state["small"]), "after_ms": AFTER_MS,
+               "modals": list(state["modals"])}
         if err:
             rec["error"] = err
         state["modals"] = []
