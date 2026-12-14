@@ -1,0 +1,194 @@
+From 128eca4a8021f0a39cc24615b3a026428874a326 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 09:57:19 +0900
+Subject: [PATCH 994/997] Base: parameters are looked up without the transcoder
+ for ASCII names
+
+Each lookup of a parameter transcoded its type and name to UTF-16 (ICU) and
+its value back, and walked its path a group at a time looking each group up in
+the DOM though it was known: drawing 400 holes in TechDraw spent a third of its
+time reading its preferences. ASCII names and numbers (all of FreeCAD's) are
+widened and narrowed directly, other text as before; a known group still in
+its parent's node is returned at once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Base/Parameter.cpp    | 77 ++++++++++++++++++++++++++++++++++++---
+ src/Mod/Test/BaseTests.py | 31 ++++++++++++++++
+ 2 files changed, 102 insertions(+), 6 deletions(-)
+
+diff --git a/src/Base/Parameter.cpp b/src/Base/Parameter.cpp
+index 34012f9c2..d65fbf602 100644
+--- a/src/Base/Parameter.cpp
++++ b/src/Base/Parameter.cpp
+@@ -65,6 +65,63 @@ using namespace Base;
+ 
+ #include "XMLTools.h"
+ 
++namespace
++{
++// Names and values as the DOM keeps them (UTF-16). The names of FreeCAD's parameters and their
++// numbers are ASCII: widened and narrowed here, only other text goes through the transcoder (a
++// lookup transcoded the type, the name and the value each time; drawing 400 holes in TechDraw
++// spent a third of its time reading its preferences)
++class XName
++{
++public:
++    explicit XName(const char* text)
++    {
++        std::size_t n = 0;
++        for (; text && text[n]; ++n) {
++            if (static_cast<unsigned char>(text[n]) >= 0x80 || n + 1 >= std::size(buffer)) {
++                slow = std::make_unique<XStr>(text);
++                return;
++            }
++            buffer[n] = static_cast<XMLCh>(text[n]);
++        }
++        buffer[n] = 0;
++    }
++    const XMLCh* unicodeForm() const
++    {
++        return slow ? slow->unicodeForm() : buffer;
++    }
++
++private:
++    XMLCh buffer[64] {};
++    std::unique_ptr<XStr> slow;
++};
++
++class NarrowX
++{
++public:
++    explicit NarrowX(const XMLCh* text)
++    {
++        std::size_t n = 0;
++        for (; text && text[n]; ++n) {
++            if (text[n] >= 0x80 || n + 1 >= std::size(buffer)) {
++                slow = std::make_unique<StrX>(text);
++                return;
++            }
++            buffer[n] = static_cast<char>(text[n]);
++        }
++        buffer[n] = 0;
++    }
++    const char* c_str() const
++    {
++        return slow ? slow->c_str() : buffer;
++    }
++
++private:
++    char buffer[64] {};
++    std::unique_ptr<StrX> slow;
++};
++}  // namespace
++
+ //**************************************************************************
+ //**************************************************************************
+ // private classes declaration:
+@@ -422,6 +479,14 @@ Base::Reference<ParameterGrp> ParameterGrp::_GetGroup(const char* Name)
+         return rParamGrp;
+     }
+ 
++    // made before and still in this group's node: nothing to look for (every lookup of a
++    // parameter walks its path, a group at a time)
++    auto known = _GroupMap.find(Name);
++    if (known != _GroupMap.end() && known->second.isValid() && known->second->_pGroupNode
++        && known->second->_pGroupNode->getParentNode() == _pGroupNode) {
++        return known->second;
++    }
++
+     DOMElement* pcTemp {};
+ 
+     // search if Group node already there
+@@ -734,7 +799,7 @@ bool ParameterGrp::GetBool(const char* Name, bool bPreset) const
+     }
+ 
+     // if yes check the value and return
+-    return (strcmp(StrX(pcElem->getAttribute(XStrLiteral("Value").unicodeForm())).c_str(), "1") == 0);
++    return (strcmp(NarrowX(pcElem->getAttribute(XStrLiteral("Value").unicodeForm())).c_str(), "1") == 0);
+ }
+ 
+ void ParameterGrp::SetBool(const char* Name, bool bValue)
+@@ -811,7 +876,7 @@ long ParameterGrp::GetInt(const char* Name, long lPreset) const
+         return lPreset;
+     }
+     // if yes check the value and return
+-    return atol(StrX(pcElem->getAttribute(XStrLiteral("Value").unicodeForm())).c_str());
++    return atol(NarrowX(pcElem->getAttribute(XStrLiteral("Value").unicodeForm())).c_str());
+ }
+ 
+ void ParameterGrp::SetInt(const char* Name, long lValue)
+@@ -884,7 +949,7 @@ unsigned long ParameterGrp::GetUnsigned(const char* Name, unsigned long lPreset)
+ 
+     // if yes check the value and return
+     const int base = 10;
+-    return strtoul(StrX(pcElem->getAttribute(XStrLiteral("Value").unicodeForm())).c_str(), nullptr, base);
++    return strtoul(NarrowX(pcElem->getAttribute(XStrLiteral("Value").unicodeForm())).c_str(), nullptr, base);
+ }
+ 
+ void ParameterGrp::SetUnsigned(const char* Name, unsigned long lValue)
+@@ -963,7 +1028,7 @@ double ParameterGrp::GetFloat(const char* Name, double dPreset) const
+         return dPreset;
+     }
+     // if yes check the value and return
+-    return atof(StrX(pcElem->getAttribute(XStrLiteral("Value").unicodeForm())).c_str());
++    return atof(NarrowX(pcElem->getAttribute(XStrLiteral("Value").unicodeForm())).c_str());
+ }
+ 
+ void ParameterGrp::SetFloat(const char* Name, double dValue)
+@@ -1457,8 +1522,8 @@ DOMElement* ParameterGrp::FindElement(DOMElement* Start, const char* Type, const
+         );
+         return nullptr;
+     }
+-    const XStr xType(Type);
+-    const XStr xName(Name);
++    const XName xType(Type);
++    const XName xName(Name);
+     for (DOMNode* clChild = Start->getFirstChild(); clChild != nullptr;
+          clChild = clChild->getNextSibling()) {
+         if (clChild->getNodeType() == DOMNode::ELEMENT_NODE) {
+diff --git a/src/Mod/Test/BaseTests.py b/src/Mod/Test/BaseTests.py
+index 0d80a6fb1..eef2b5e1f 100644
+--- a/src/Mod/Test/BaseTests.py
++++ b/src/Mod/Test/BaseTests.py
+@@ -111,6 +111,37 @@ class ParameterTestCase(unittest.TestCase):
+     def setUp(self):
+         self.TestPar = FreeCAD.ParamGet("System parameter:Test")
+ 
++    def testNamesOfAllKinds(self):
++        """ASCII names are compared without the transcoder: others, and long ones, still found"""
++        grp = self.TestPar.GetGroup("Names")
++        long_name = "x" * 80
++        for name in ("Plain", "日本語の名前", long_name):
++            grp.SetBool(name, True)
++            grp.SetInt(name, -42)
++            grp.SetUnsigned(name, 42)
++            grp.SetFloat(name, 1.5)
++            self.assertTrue(grp.GetBool(name, False), name)
++            self.assertEqual(grp.GetInt(name, 0), -42, name)
++            self.assertEqual(grp.GetUnsigned(name, 0), 42, name)
++            self.assertEqual(grp.GetFloat(name, 0.0), 1.5, name)
++            sub = grp.GetGroup(name)
++            sub.SetString("Here", name)
++            self.assertEqual(grp.GetGroup(name).GetString("Here"), name)
++        grp.SetBool("Plain", False)
++        self.assertFalse(grp.GetBool("Plain", True))
++        self.TestPar.RemGroup("Names")
++
++    def testGroupMadeAgain(self):
++        """a group removed and asked for again is a new one, in the tree"""
++        self.TestPar.GetGroup("Again").SetInt("A", 1)
++        self.TestPar.RemGroup("Again")
++        again = self.TestPar.GetGroup("Again")
++        self.assertEqual(again.GetInt("A", 0), 0)
++        again.SetInt("A", 2)
++        self.assertEqual(self.TestPar.GetGroup("Again").GetInt("A", 0), 2)
++        self.assertIn("Again", self.TestPar.GetGroups())
++        self.TestPar.RemGroup("Again")
++
+     def testGroup(self):
+         # FreeCAD.Console.PrintLog("Base::ParameterTestCase::testGroup\n")
+         # check on Group creation
+-- 
+2.43.0
+

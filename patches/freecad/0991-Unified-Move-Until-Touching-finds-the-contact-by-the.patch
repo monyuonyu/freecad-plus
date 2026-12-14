@@ -1,0 +1,205 @@
+From 74282dab9e0ae1e63b9321d78d9d1ab4df7c8ae9 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 09:43:37 +0900
+Subject: [PATCH 991/997] Unified: Move Until Touching finds the contact by the
+ gap, not by halving with volumes
+
+Out of an overlap, the bracket was halved to 0.0001 mm by clash volumes:
+fifteen booleans a direction, a second each on two plates with 400 holes. From
+the clear end of the bracket it now comes back by the distance between the
+shapes (a move by it cannot make them meet): a flat contact at once, a curved
+one in a few; still halved when that does not settle in twelve. Only for the
+shapes' own volume: the design check's moves, which let regions off, halve as
+before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py     | 38 ++++++++++++++---
+ src/Mod/Unified/MatePlace.py       | 14 ++++++-
+ src/Mod/Unified/TestDesignCheck.py | 66 ++++++++++++++++++++++++++++++
+ 3 files changed, 111 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index f820cce2a..2d823e7ec 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -2590,11 +2590,16 @@ def _extent(shape_or_box, d):
+     return min(ts), max(ts)
+ 
+ 
+-def separate_along(measure, mover, other, d, tol, best=None):
++def separate_along(measure, mover, other, d, tol, best=None, gap=None):
+     """The distance along the unit vector d that takes `mover` out of `other`: measure(delta) is
+     the clash volume with mover moved by delta (None: not measured). Bracketed from the overlap's
+     thickness, then halved to 0.0001 mm; a direction that is not clear at `best` is not searched
+-    (None returned). The distance found is on the clear side: they touch there"""
++    (None returned). The distance found is on the clear side: they touch there.
++    With gap(delta), the shortest distance between them (only when the clash is the shapes' own
++    volume, no region let off), the bracket is not halved: from its clear end it comes back by
++    the gap (a move by it cannot make them meet), a few distances to where they touch (a flat
++    contact at once) instead of fifteen clash volumes (of two plates with 400 holes, a second
++    each)"""
+     lo_m, _ = _extent(mover, d)
+     _, hi_o = _extent(other, d)
+     far = hi_o - lo_m + 1e-3  # all of the mover beyond all of the other: clear
+@@ -2620,6 +2625,14 @@ def separate_along(measure, mover, other, d, tol, best=None):
+             break
+         lo = t
+         t *= 4
++    if gap is not None:
++        # clear at hi, not at lo: back from hi it touches before lo
++        t, touching = _back_to_contact(gap, d, hi)
++        if touching:
++            import math
++
++            return math.ceil(max(t, lo) * 1e4 - 1e-9) / 1e4
++        hi = max(t, lo)  # still clear there: halved from it
+     while hi - lo > max(1e-4, 1e-6 * hi):
+         mid = (lo + hi) / 2
+         if clear(mid):
+@@ -2631,8 +2644,23 @@ def separate_along(measure, mover, other, d, tol, best=None):
+     return math.ceil(hi * 1e4 - 1e-9) / 1e4
+ 
+ 
+-def separation(measure, mover, other, common=None, tol=None):
+-    """The shortest translation found that takes `mover` out of `other` (measure as in
++def _back_to_contact(gap, d, t, steps=12):
++    """From t along d, where they are clear, back while they stay apart: by the gap each time (the
++    shortest distance, so they cannot meet on the way) until it is under 0.0001 mm.
++    -> (t, touching): touching False when the steps ran out (a slanted or curved contact comes
++    nearer slowly; still clear at t) or a distance could not be measured"""
++    for _ in range(steps):
++        g = gap(d * t)
++        if g is None:
++            return t, False
++        if g <= 1e-4 or t <= 0:
++            return t, True
++        t = max(0.0, t - g)
++    return t, False
++
++
++def separation(measure, mover, other, common=None, tol=None, gap=None):
++    """The shortest translation found that takes `mover` out of `other` (measure and gap as in
+     separate_along). Tried: the axes both ways, the normals of the overlap's faces on other's
+     boundary and its principal axes; the shortest kept. -> (vector, distance) or (None, None)"""
+     tol = DEFAULTS["interference_mm3"] if tol is None else tol
+@@ -2646,7 +2674,7 @@ def separation(measure, mover, other, common=None, tol=None):
+         dirs.sort(key=lambda d: (lambda r: r[1] - r[0])(_extent(common, d)))
+     best = None
+     for d in dirs:
+-        t = separate_along(measure, mover, other, d, tol, best[0] if best else None)
++        t = separate_along(measure, mover, other, d, tol, best[0] if best else None, gap)
+         if t is not None and (best is None or t < best[0]):
+             best = (t, d)
+     if best is None:
+diff --git a/src/Mod/Unified/MatePlace.py b/src/Mod/Unified/MatePlace.py
+index f32c4bff8..f43b4bb35 100644
+--- a/src/Mod/Unified/MatePlace.py
++++ b/src/Mod/Unified/MatePlace.py
+@@ -689,17 +689,27 @@ def _snap_move(a, b, d, tolerance, names, control=None):
+         except Exception as e:  # noqa: BLE001
+             raise MateError("距離を測れない: %s" % e) from None
+ 
++    def distance(delta):
++        # how far apart (the clash here is the shapes' own volume: from where they are clear, a
++        # move by it cannot make them meet)
++        try:
++            return gap(delta)[0]
++        except Stopped:
++            raise
++        except MateError:
++            return None  # measured by the clash volumes instead
++
+     v0 = overlap(V())
+     g0, pts, _ = gap(V())
+     if v0 is not None and v0 > tol_v:
+         # inside: out the shortest way (or along the direction) to where they just touch
+         if d is None:
+             stop()
+-            vector, dist = DesignCheck.separation(overlap, a, b, a.common(b), tol_v)
++            vector, dist = DesignCheck.separation(overlap, a, b, a.common(b), tol_v, distance)
+             if vector is None:
+                 raise MateError("%s を %s から出す短い動きが見つからない" % (mover_label, target_label))
+         else:
+-            t = DesignCheck.separate_along(overlap, a, b, d, tol_v)
++            t = DesignCheck.separate_along(overlap, a, b, d, tol_v, gap=distance)
+             if t is None:
+                 raise MateError("%s はこの向きでは %s から出ない" % (mover_label, target_label))
+             vector = d * t
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index bc7bcb210..e186f079c 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -2150,3 +2150,69 @@ class DesignCheckLargeShapeTest(unittest.TestCase):
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++class SeparateAlongGapTest(unittest.TestCase):
++    """Out of an overlap along a direction: with the distance between the shapes, the bracket is
++    not halved by fifteen clash volumes, it comes back by the gap to where they touch"""
++
++    @staticmethod
++    def measures(a, b):
++        counts = {"volume": 0, "gap": 0}
++
++        def volume(delta):
++            counts["volume"] += 1
++            moved = a.copy()
++            moved.translate(delta)
++            return moved.common(b).Volume
++
++        def gap(delta):
++            counts["gap"] += 1
++            moved = a.copy()
++            moved.translate(delta)
++            return moved.distToShape(b)[0]
++
++        return counts, volume, gap
++
++    def test_the_same_distance_with_fewer_volumes(self):
++        a = Part.makeBox(10, 10, 10)
++        b = Part.makeBox(10, 10, 10, App.Vector(0, 0, 7.3))
++        up = App.Vector(0, 0, -1)  # a goes down out of b: by 2.7
++        counts, volume, gap = self.measures(a, b)
++        halved = DesignCheck.separate_along(volume, a, b, up, 1e-6)
++        halved_volumes = counts["volume"]
++        counts, volume, gap = self.measures(a, b)
++        back = DesignCheck.separate_along(volume, a, b, up, 1e-6, gap=gap)
++        self.assertAlmostEqual(halved, 2.7, places=3)
++        self.assertAlmostEqual(back, 2.7, places=3)
++        self.assertLess(counts["volume"], halved_volumes / 2)
++        moved = a.copy()
++        moved.translate(up * back)
++        self.assertLessEqual(moved.common(b).Volume, 1e-6)  # on the clear side
++
++    def test_the_near_way_out_not_the_far_one(self):
++        """a pin biting a little into the wall of its hole goes back into the hole, not out of
++        the plate beyond its edge"""
++        plate = Part.makeBox(40, 40, 5).cut(Part.makeCylinder(3, 5, App.Vector(20, 20, 0)))
++        pin = Part.makeCylinder(2, 5, App.Vector(21.5, 20, 0))  # 0.5 into the wall on +x
++        left = App.Vector(-1, 0, 0)
++        counts, volume, gap = self.measures(pin, plate)
++        t = DesignCheck.separate_along(volume, pin, plate, left, 1e-6, gap=gap)
++        self.assertIsNotNone(t)
++        self.assertGreaterEqual(t, 0.5 - 1e-3)
++        self.assertLess(t, 1.0)  # out of the wall, still in the hole
++
++    def test_a_curved_contact_still_ends_clear(self):
++        """a ball out of a slanted face: the gap comes nearer slowly; it ends where they are clear"""
++        ball = Part.makeSphere(5, App.Vector(0, 0, 4))
++        wedge = Part.makeBox(30, 30, 10, App.Vector(-15, -15, -10))
++        wedge.rotate(App.Vector(0, 0, 0), App.Vector(1, 0, 0), 30)
++        d = App.Vector(0, 0.3, 1).normalize()
++        counts, volume, gap = self.measures(ball, wedge)
++        t = DesignCheck.separate_along(volume, ball, wedge, d, 1e-6, gap=gap)
++        self.assertIsNotNone(t)
++        moved = ball.copy()
++        moved.translate(d * t)
++        self.assertLessEqual(moved.common(wedge).Volume, 1e-6)
++        moved.translate(d * -0.01)
++        self.assertGreater(moved.common(wedge).Volume, 1e-6)  # and touching, not far off
+-- 
+2.43.0
+

@@ -1,0 +1,122 @@
+From 5607923aa82546238d2e1da9dc0713213232c932 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 11:20:40 +0900
+Subject: [PATCH 997/997] Part: a part only moved while the visuals were held
+ keeps its mesh
+
+A shape that came while the visuals were held (a recompute) marked its
+view provider VisualTouched, which defeated the check in updateVisual()
+that skips a shape only moved (the same TShape). A part moved by Snap
+Contact was meshed again on the main thread, 6 s for a plate with 400
+holes. Only a shape that is not the one drawn marks it now, and the
+work ahead skips a shape drawn already.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/Gui/ViewProviderExt.cpp | 17 +++++++--
+ src/Mod/Part/TestPartGui.py          | 54 ++++++++++++++++++++++++++++
+ 2 files changed, 69 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index b9677d84d..1cba50ca6 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -1174,8 +1174,17 @@ void ViewProviderPartExt::updateData(const App::Property* prop)
+ {
+     const char* propName = prop->getName();
+     if (visualsHeld > 0 && !drawingHeld && propName && strcmp(propName, "Shape") == 0 && getObject()) {
+-        // drawn when the HoldVisuals goes
+-        VisualTouched = true;
++        // drawn when the HoldVisuals goes; only moved (the same shape elsewhere), it is not
++        // meshed again then: the placement moves it (a part moved by Snap Contact was meshed
++        // again, 6 s on the main thread for a plate with 400 holes)
++        try {
++            if (!lastRenderedShape.IsPartner(getRenderedShape().getShape())) {
++                VisualTouched = true;
++            }
++        }
++        catch (...) {
++            VisualTouched = true;
++        }
+         heldObjects.emplace_back(getObject());
+         Gui::ViewProviderGeometryObject::updateData(prop);
+         return;
+@@ -1370,6 +1379,10 @@ std::function<void()> ViewProviderPartExt::workAhead(std::vector<const void*>& f
+     if (!hasFace || !wanted || obj->getPropertyByName("Proxy") || getPropertyByName("Proxy")) {
+         return {};
+     }
++    // drawn already, only moved since: updateVisual keeps its mesh
++    if (!VisualTouched && lastRenderedShape.IsPartner(shape)) {
++        return {};
++    }
+     double deviation = Deviation.getValue();
+     double angularDeflection = AngularDeflection.getValue();
+     return [shape, deviation, angularDeflection]() {
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 12d0cbd33..9279f42b0 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -331,6 +331,60 @@ class RecomputeMeshesTogetherTestCases(unittest.TestCase):
+         self.assertGreater(triangles(obj), before)
+ 
+ 
++class MovedNotMeshedAgainTestCases(unittest.TestCase):
++    """A part only moved by a recompute keeps its mesh: the placement moves it (Snap Contact
++    meshed a plate with 400 holes again on the main thread, 6 s)"""
++
++    def setUp(self):
++        self.doc = FreeCAD.newDocument("MovedNotMeshedAgain")
++        self.objs = []
++        for i in range(3):
++            obj = self.doc.addObject("Part::Feature", "Plate%d" % i)
++            obj.Shape = Part.makeBox(10, 10, 2)
++            obj.Placement.Base = FreeCAD.Vector(20 * i, 0, 0)
++            self.objs.append(obj)
++        self.doc.recompute()
++        QtWidgets.QApplication.processEvents()
++
++    def tearDown(self):
++        FreeCAD.closeDocument(self.doc.Name)
++
++    @staticmethod
++    def coordinates(obj):
++        from pivy import coin
++
++        search = coin.SoSearchAction()
++        search.setType(coin.SoCoordinate3.getClassTypeId())
++        search.setInterest(coin.SoSearchAction.FIRST)
++        search.apply(obj.ViewObject.RootNode)
++        return search.getPath().getTail()
++
++    def testMovedOnly(self):
++        marks = []
++        for obj in self.objs:
++            obj.Placement.Base = obj.Placement.Base + FreeCAD.Vector(0, 5, 0)
++            obj.touch()
++            coords = self.coordinates(obj)
++            # a mark the mesh made again would overwrite
++            coords.point.setNum(1)
++            coords.point.set1Value(0, 1234.5, 0, 0)
++            marks.append(coords)
++        self.doc.recompute()
++        QtWidgets.QApplication.processEvents()
++        for obj, coords in zip(self.objs, marks):
++            self.assertEqual(coords.point.getNum(), 1, obj.Name)
++            self.assertAlmostEqual(coords.point[0][0], 1234.5, msg=obj.Name)
++
++    def testChangedShapeMeshedAgain(self):
++        obj = self.objs[0]
++        coords = self.coordinates(obj)
++        coords.point.setNum(1)
++        obj.Shape = Part.makeBox(10, 10, 4)
++        self.doc.recompute()
++        QtWidgets.QApplication.processEvents()
++        self.assertGreater(self.coordinates(obj).point.getNum(), 1)
++
++
+ class ToggleAllObjectsTestCases(unittest.TestCase):
+     """Std_ToggleObjects shows what was hidden (meshed on all the cores first) and hides the rest"""
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,68 @@
+From d9ee0da6a1393e765bae2fd2ea88c24b91fc1a87 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 09:51:48 +0900
+Subject: [PATCH 993/997] Part: findInterferences measures an empty overlap
+ once more, fuzzy
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+As the design check's measure in Python: a common that came back with no
+solid, the boxes meeting, is built again with a fuzzy value of 0.01 mm (two
+plates with holes 0.0012 mm apart came back empty, thousands of mm³
+overlapping, and the check would say clear).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/ViewTools.cpp     | 15 ++++++++++++++-
+ src/Mod/Unified/TestDesignCheck.py | 10 ++++++++++
+ 2 files changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index 6f9f01e13..2fd2ef613 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -2317,8 +2317,21 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+                     volume[k] = -1;
+                     continue;
+                 }
++                TopoDS_Shape common = op.Shape();
++                if (tol < 0.01 && !TopExp_Explorer(common, TopAbs_SOLID).More()) {
++                    // empty though the boxes meet: once more with a fuzzy value (two plates with
++                    // holes, the walls of their holes 0.0012 mm apart, came back empty with
++                    // thousands of mm³ overlapping)
++                    BRepAlgoAPI_Common again(get(candidates[k].first), get(candidates[k].second));
++                    again.SetFuzzyValue(0.01);
++                    again.SetRunParallel(Standard_False);
++                    again.Build();
++                    if (again.IsDone() && TopExp_Explorer(again.Shape(), TopAbs_SOLID).More()) {
++                        common = again.Shape();
++                    }
++                }
+                 GProp_GProps props;
+-                BRepGProp::VolumeProperties(op.Shape(), props);
++                BRepGProp::VolumeProperties(common, props);
+                 volume[k] = std::fabs(props.Mass());
+                 if (volume[k] > 0) {
+                     centre[k] = props.CentreOfMass();
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 596859819..42c1c6a5e 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -2238,3 +2238,13 @@ class CommonVolumeEmptyTest(unittest.TestCase):
+         ring.translate(App.Vector(5, 5, 0))
+         v, _ = DesignCheck._common_volume(a, ring)
+         self.assertEqual(v, 0)
++
++    def test_find_interferences_too(self):
++        cyl = [Part.makeCylinder(1.8, 14, App.Vector(4 + (k % 4) * 6, 4 + (k // 4) * 6, -2)) for k in range(16)]
++        a = Part.makeBox(30, 30, 10).cut(Part.makeCompound(cyl))
++        b = a.copy()
++        b.translate(App.Vector(12, 12, 4))
++        a.translate(App.Vector(0, -5.9988, 0))
++        found = Part.findInterferences([a, b], minVolume=1e-6)
++        self.assertEqual(len(found), 1)
++        self.assertGreater(found[0][2], 100)
+-- 
+2.43.0
+

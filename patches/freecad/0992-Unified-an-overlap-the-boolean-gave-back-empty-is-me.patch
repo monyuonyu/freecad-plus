@@ -1,0 +1,99 @@
+From 821bbe6d44e3556b84be0feeb09e3f795a61ad37 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 09:49:33 +0900
+Subject: [PATCH 992/997] Unified: an overlap the boolean gave back empty is
+ measured once more, fuzzy
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Two plates with holes, one moved so that the walls of their holes are 0.0012
+or 0.0001 mm apart: common() gave an empty compound, though they overlap by
+thousands of mm³. Move Until Touching took them as touching (and moved a plate
+6 mm sideways, still deep in the other); the design check would have missed
+the overlap. When the result has no solid and the boxes meet, it is measured
+again with a fuzzy value of 0.01 mm.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py     | 19 +++++++++++++++++--
+ src/Mod/Unified/TestDesignCheck.py | 22 ++++++++++++++++++++++
+ 2 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 2d823e7ec..b8143b965 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -999,6 +999,21 @@ def _engagement(screw, nut, faces, d=None, axis=None, known=None):
+     return best
+ 
+ 
++def _common(x, y):
++    """x.common(y), once more with a fuzzy value when it came back empty though their boxes
++    meet: two plates with 400 holes, one moved 5.9988 mm (the walls of their holes 0.0012 mm
++    apart), gave an empty compound, 17000 mm³ overlapping (Move Until Touching took them as
++    touching)"""
++    c = x.common(y)
++    if not c.Solids:
++        box = x.BoundBox.intersected(y.BoundBox)
++        if box.isValid() and box.XLength * box.YLength * box.ZLength > 1e-9:
++            again = x.common(y, 0.01)
++            if again.Solids:
++                return again
++    return c
++
++
+ def _common_volume(a, b):
+     """(重なりの体積, 重なりの中心)。立体が何個もまとまった形（ブラケット 68 個の部品）どうしの common は
+     失敗したり 0 を返したりする: 立体の組ごとに外形の箱で絞って測り、足す。測れなければ (None, None)
+@@ -1007,7 +1022,7 @@ def _common_volume(a, b):
+     sb = b.Solids or [b]
+     if len(sa) == 1 and len(sb) == 1:
+         try:
+-            c = a.common(b)
++            c = _common(a, b)
+             v = c.Volume
+             return v, (_solids_center(c) if v > 0 else None)
+         except Exception:
+@@ -1019,7 +1034,7 @@ def _common_volume(a, b):
+             if not common_box.isValid() or common_box.XLength * common_box.YLength * common_box.ZLength <= 1e-9:
+                 continue
+             try:
+-                c = x.common(y)
++                c = _common(x, y)
+                 v = c.Volume
+             except Exception:
+                 failed = True
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index e186f079c..596859819 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -2216,3 +2216,25 @@ class SeparateAlongGapTest(unittest.TestCase):
+         self.assertLessEqual(moved.common(wedge).Volume, 1e-6)
+         moved.translate(d * -0.01)
+         self.assertGreater(moved.common(wedge).Volume, 1e-6)  # and touching, not far off
++
++
++class CommonVolumeEmptyTest(unittest.TestCase):
++    """An overlap the boolean gave back empty is measured once more with a fuzzy value"""
++
++    def test_holes_walls_nearly_together(self):
++        cyl = [Part.makeCylinder(1.8, 14, App.Vector(4 + (k % 4) * 6, 4 + (k // 4) * 6, -2)) for k in range(16)]
++        a = Part.makeBox(30, 30, 10).cut(Part.makeCompound(cyl))
++        b = a.copy()
++        b.translate(App.Vector(12, 12, 4))
++        for t in (5.9988, 5.9999, 3.0):
++            m = a.copy()
++            m.translate(App.Vector(0, -t, 0))
++            v, _ = DesignCheck._common_volume(m, b)
++            self.assertGreater(v, 100, "moved %s" % t)
++
++    def test_apart_stays_nothing(self):
++        a = Part.makeBox(10, 10, 10)
++        ring = Part.makeCylinder(20, 10).cut(Part.makeCylinder(15, 10))  # around a: boxes meet
++        ring.translate(App.Vector(5, 5, 0))
++        v, _ = DesignCheck._common_volume(a, ring)
++        self.assertEqual(v, 0)
+-- 
+2.43.0
+
