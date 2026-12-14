@@ -1,0 +1,190 @@
+From 6200fc25e6f09d3a19d08a1411ccb58188b2bb7d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 07:00:46 +0900
+Subject: [PATCH 984/990] Part: the shapes of a recompute are meshed on all the
+ cores at its end
+
+Each feature recomputed was meshed on the main thread as its shape came:
+200 parametric parts recomputed jerked the window for twenty seconds. The
+shapes of a document recomputing (on the main thread) are held until it is
+stable again, still within its recompute(), then meshed on all the cores and
+drawn as they come. One shape alone (a feature edited in its panel) is meshed
+at once as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/Gui/AppPartGui.cpp      |  4 ++
+ src/Mod/Part/Gui/HoldVisuals.h       |  6 ++
+ src/Mod/Part/Gui/ViewProviderExt.cpp | 97 ++++++++++++++++++++++++++--
+ 3 files changed, 102 insertions(+), 5 deletions(-)
+
+diff --git a/src/Mod/Part/Gui/AppPartGui.cpp b/src/Mod/Part/Gui/AppPartGui.cpp
+index f4465b8ac..49571517c 100644
+--- a/src/Mod/Part/Gui/AppPartGui.cpp
++++ b/src/Mod/Part/Gui/AppPartGui.cpp
+@@ -59,6 +59,7 @@
+ #include "ViewProviderCurveNet.h"
+ #include "ViewProviderCylinderParametric.h"
+ #include "ViewProviderEllipseParametric.h"
++#include "HoldVisuals.h"
+ #include "ViewProviderExt.h"
+ #include "ViewProviderExtrusion.h"
+ #include "ViewProviderScale.h"
+@@ -139,6 +140,9 @@ PyMOD_INIT_FUNC(PartGui)
+ 
+     Base::Console().log("Loading GUI of Part module… done\n");
+ 
++    // the shapes of a recompute meshed on all the cores at its end, not one after the other
++    PartGui::holdVisualsWhileRecomputing();
++
+     Gui::BitmapFactory().addPath(QStringLiteral(":/icons/booleans"));
+     Gui::BitmapFactory().addPath(QStringLiteral(":/icons/create"));
+     Gui::BitmapFactory().addPath(QStringLiteral(":/icons/parametric"));
+diff --git a/src/Mod/Part/Gui/HoldVisuals.h b/src/Mod/Part/Gui/HoldVisuals.h
+index 4866a6a35..f3424c4d7 100644
+--- a/src/Mod/Part/Gui/HoldVisuals.h
++++ b/src/Mod/Part/Gui/HoldVisuals.h
+@@ -26,4 +26,10 @@ private:
+     bool holding;
+ };
+ 
++/** From now on the shapes of a document recomputing are held (HoldVisuals) until it is stable
++ * again, then meshed on all the cores: 200 features recomputed were meshed one after the other on
++ * the main thread, the window jerking for half a minute. Recomputes on other threads are left
++ * alone. Called once by the module. */
++PartGuiExport void holdVisualsWhileRecomputing();
++
+ }  // namespace PartGui
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index abac4ee1e..b9677d84d 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include <algorithm>
+ #include <map>
++#include <memory>
+ #include <set>
+ #include <vector>
+ 
+@@ -54,7 +55,10 @@
+ #include <TopTools_IndexedMapOfShape.hxx>
+ 
+ #include <QAction>
++#include <QCoreApplication>
+ #include <QMenu>
++#include <QThread>
++#include <QTimer>
+ #include <sstream>
+ #include <functional>
+ #include <map>
+@@ -1049,11 +1053,15 @@ HoldVisuals::~HoldVisuals()
+         drawingHeld = false;
+     };
+     std::vector<Gui::ViewProviderDocumentObject*> taken;
+-    try {
+-        taken = Gui::runWorkAhead(work, draw, /*drawAsTheyCome=*/true);
+-    }
+-    catch (...) {
+-        // a view provider left undrawn draws when it is shown or its shape changes
++    // one shape (a feature edited in its panel, recomputed at each change) is meshed here as
++    // before: no threads, no events run while waiting
++    if (work.size() > 1) {
++        try {
++            taken = Gui::runWorkAhead(work, draw, /*drawAsTheyCome=*/true);
++        }
++        catch (...) {
++            // a view provider left undrawn draws when it is shown or its shape changes
++        }
+     }
+     --visualsHeld;
+     for (auto vp : vps) {
+@@ -1083,6 +1091,85 @@ HoldVisuals::~HoldVisuals()
+     }
+ }
+ 
++namespace
++{
++// The holds of the documents recomputing now, by name (a document may go while held)
++std::map<std::string, std::unique_ptr<HoldVisuals>>& recomputeHolds()
++{
++    static std::map<std::string, std::unique_ptr<HoldVisuals>> holds;
++    return holds;
++}
++
++void letGoRecomputeHold(const std::string& name)
++{
++    auto& holds = recomputeHolds();
++    auto it = holds.find(name);
++    if (it == holds.end()) {
++        return;
++    }
++    auto hold = std::move(it->second);
++    holds.erase(it);
++    hold.reset();  // the held shapes meshed on all the cores and drawn, here
++}
++
++// A recompute that did not end by saying so (an exception out of it): let go once it is over
++void letGoWhenOver(const std::string& name)
++{
++    if (!recomputeHolds().count(name)) {
++        return;
++    }
++    auto doc = App::GetApplication().getDocument(name.c_str());
++    if (doc && doc->testStatus(App::Document::Recomputing)) {
++        QTimer::singleShot(50, [name]() { letGoWhenOver(name); });
++        return;
++    }
++    letGoRecomputeHold(name);
++}
++}  // namespace
++
++void PartGui::holdVisualsWhileRecomputing()
++{
++    static bool installed = false;
++    if (installed) {
++        return;
++    }
++    installed = true;
++    auto& app = App::GetApplication();
++    app.signalBeforeRecomputeDocument.connect([](const App::Document& doc) {
++        auto qapp = QCoreApplication::instance();
++        if (!qapp || QThread::currentThread() != qapp->thread() || !doc.getName()) {
++            return;
++        }
++        std::string name = doc.getName();
++        auto& holds = recomputeHolds();
++        if (holds.count(name)) {
++            return;
++        }
++        holds[name] = std::make_unique<HoldVisuals>();
++        QTimer::singleShot(0, [name]() { letGoWhenOver(name); });
++    });
++    // let go as soon as the document is stable again, still within its recompute(): a script
++    // reading the 3D view after it sees the new shapes
++    auto whenStable = [](App::Document& doc) {
++        doc.signalBecameStable.connect([](const App::Document& stable) {
++            if (stable.getName()) {
++                letGoRecomputeHold(stable.getName());
++            }
++        });
++    };
++    for (auto doc : app.getDocuments()) {  // open before the module came
++        whenStable(*doc);
++    }
++    app.signalNewDocument.connect([whenStable](const App::Document& doc, bool) {
++        whenStable(const_cast<App::Document&>(doc));
++    });
++    app.signalDeleteDocument.connect([](const App::Document& doc) {
++        if (doc.getName()) {
++            letGoRecomputeHold(doc.getName());
++        }
++    });
++}
++
+ void ViewProviderPartExt::updateData(const App::Property* prop)
+ {
+     const char* propName = prop->getName();
+-- 
+2.43.0
+

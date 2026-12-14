@@ -1,0 +1,215 @@
+From 4b5c176cdd44f51eb42700acfabd2d84056f77be Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 08:44:37 +0900
+Subject: [PATCH 989/990] Gui, Unified: the workbench's filter of all events is
+ asked only for the kinds it reads
+
+Every event of the application went through Python, painting, timers and the
+mouse moving too: while a work aside held Python, each waited for it (the
+window stuttered, 88 gaps of a third of a second while contacts were
+snapped), and each cost a crossing on a slow processor. FreeCADGui.
+filterAppEvents(filter, kinds) installs a filter in C++ that asks the Python
+one only for the kinds named; the workbench's filter names its five.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/ApplicationPy.cpp             | 76 +++++++++++++++++++++++++++
+ src/Gui/ApplicationPy.h               |  1 +
+ src/Gui/FreeCADGui.module.pyi         |  7 +++
+ src/Mod/Unified/TestDesignCheckGui.py | 29 ++++++++++
+ src/Mod/Unified/UnifiedChrome.py      |  9 +++-
+ 5 files changed, 121 insertions(+), 1 deletion(-)
+
+diff --git a/src/Gui/ApplicationPy.cpp b/src/Gui/ApplicationPy.cpp
+index 80f24e237..172f8e253 100644
+--- a/src/Gui/ApplicationPy.cpp
++++ b/src/Gui/ApplicationPy.cpp
+@@ -21,12 +21,16 @@
+  *                                                                            *
+  ******************************************************************************/
+ 
++#include <set>
++#include <vector>
++
+ #include <QApplication>
+ #include <QDir>
+ #include <QPrinter>
+ #include <QFileInfo>
+ #include <map>
+ #include <QIcon>
++#include <QPointer>
+ #if defined(Q_OS_WIN)
+ # include <windows.h>
+ #elif defined(Q_WS_X11)
+@@ -2157,6 +2161,78 @@ PyObject* ApplicationPy::sRunAside(PyObject* /*self*/, PyObject* args)
+     PY_CATCH
+ }
+ 
++namespace
++{
++// Passes to a Python filter of the application's events only the kinds it looks at. Every event
++// of the application (painting, timers, the mouse moving) went through Python: each waited for
++// Python while a work aside held it, and each cost a crossing on a slow processor
++class EventKindsFilter: public QObject
++{
++public:
++    EventKindsFilter(QObject* target, std::set<int> kinds)
++        : QObject(target)
++        , target(target)
++        , kinds(std::move(kinds))
++    {}
++
++    bool eventFilter(QObject* watched, QEvent* event) override
++    {
++        if (!target || kinds.count(int(event->type())) == 0) {
++            return false;
++        }
++        return target->eventFilter(watched, event);
++    }
++
++private:
++    QPointer<QObject> target;
++    std::set<int> kinds;
++};
++}  // namespace
++
++PyObject* ApplicationPy::sFilterAppEvents(PyObject* /*self*/, PyObject* args)
++{
++    PyObject* filter = nullptr;
++    PyObject* kindsPy = nullptr;
++    if (!PyArg_ParseTuple(args, "OO", &filter, &kindsPy)) {
++        return nullptr;
++    }
++
++    PY_TRY
++    {
++        PythonWrapper wrap;
++        wrap.loadCoreModule();
++        QObject* target = wrap.toQObject(Py::Object(filter));
++        if (!target) {
++            throw Py::TypeError("filterAppEvents: the filter must be a QObject");
++        }
++        std::set<int> kinds;
++        Py::Sequence seq(kindsPy);
++        for (const auto& item : seq) {
++            Py::Object kind(item);
++            // a QEvent.Type, or its number
++            if (PyObject_HasAttrString(kind.ptr(), "value")) {
++                kind = kind.getAttr("value");
++            }
++            kinds.insert(int(Py::Long(kind)));
++        }
++        // one filter of the kinds for each Python filter: the kinds change, it is made again
++        std::vector<QObject*> old;
++        for (auto child : target->children()) {
++            if (dynamic_cast<EventKindsFilter*>(child)) {
++                old.push_back(child);
++            }
++        }
++        for (auto child : old) {
++            delete child;  // a deleted filter is no longer asked
++        }
++        if (!kinds.empty() && qApp) {
++            qApp->installEventFilter(new EventKindsFilter(target, std::move(kinds)));
++        }
++        Py_RETURN_NONE;
++    }
++    PY_CATCH
++}
++
+ PyObject* ApplicationPy::sSuspendWaitCursor(PyObject* /*self*/, PyObject* args)
+ {
+     if (!PyArg_ParseTuple(args, "")) {
+diff --git a/src/Gui/ApplicationPy.h b/src/Gui/ApplicationPy.h
+index 019ef6a2d..f363a0625 100644
+--- a/src/Gui/ApplicationPy.h
++++ b/src/Gui/ApplicationPy.h
+@@ -114,6 +114,7 @@ public:
+     static PyObject* sSetUserEditMode          (PyObject *self,PyObject *args);
+ 
+     static PyObject* sRunAside                 (PyObject *self, PyObject *args);
++    static PyObject* sFilterAppEvents          (PyObject *self, PyObject *args);
+     static PyObject* sSuspendWaitCursor        (PyObject *self, PyObject *args);
+     static PyObject* sResumeWaitCursor         (PyObject *self, PyObject *args);
+     static PyObject* sSubgraphFromObject       (PyObject *self, PyObject *args);
+diff --git a/src/Gui/FreeCADGui.module.pyi b/src/Gui/FreeCADGui.module.pyi
+index 62fc1e951..a49240e50 100644
+--- a/src/Gui/FreeCADGui.module.pyi
++++ b/src/Gui/FreeCADGui.module.pyi
+@@ -652,6 +652,13 @@ def runAside(title: str, work: object, /) -> object:
+     within another, it runs straight away."""
+     ...
+ 
++def filterAppEvents(filter: object, kinds: list, /) -> None:
++    """Make filter (a QObject) a filter of the application's events of these kinds only
++    (QEvent.Type values): its eventFilter(watched, event) is asked for them, the others do not go
++    through Python. An empty list stops it. Each event going through Python waits while Python is
++    held (by a work run aside) and costs a little: a filter of all the events slows the window."""
++    ...
++
+ def suspendWaitCursor() -> None:
+     """Temporarily suspend the application's wait cursor and event filter."""
+     ...
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 57cfe9ade..cacd2798e 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -378,6 +378,35 @@ class RunAsideTest(unittest.TestCase):
+             presser.stop()
+ 
+ 
++class FilterAppEventsTest(unittest.TestCase):
++    """A Python filter of the application's events is asked only for the kinds it names"""
++
++    class Seen(QtCore.QObject):
++        def __init__(self):
++            super().__init__()
++            self.kinds = []
++
++        def eventFilter(self, watched, event):
++            if watched is self.target:
++                self.kinds.append(event.type())
++            return False
++
++    def test_only_the_kinds_named(self):
++        seen = self.Seen()
++        seen.target = QtCore.QObject()
++        E = QtCore.QEvent
++        Gui.filterAppEvents(seen, [E.KeyPress])
++        try:
++            QtWidgets.QApplication.sendEvent(seen.target, QtCore.QEvent(E.User))
++            key = QtGui.QKeyEvent(E.KeyPress, QtCore.Qt.Key_A, QtCore.Qt.NoModifier, "a")
++            QtWidgets.QApplication.sendEvent(seen.target, key)
++            self.assertEqual(seen.kinds, [E.KeyPress])
++        finally:
++            Gui.filterAppEvents(seen, [])
++        QtWidgets.QApplication.sendEvent(seen.target, key)
++        self.assertEqual(seen.kinds, [E.KeyPress])
++
++
+ class SnapContactAsideTest(unittest.TestCase):
+     """密着させる on two large parts: measured aside, the window answering (held 280 s, 2026-12-14)"""
+ 
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 2b5b2cfc5..2870ebba2 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -719,7 +719,14 @@ def app_filter():
+     global _key_filter
+     if _key_filter is None:
+         _key_filter = KeyFilter()
+-        QtWidgets.QApplication.instance().installEventFilter(_key_filter)
++        # only the kinds it looks at go through Python: all of them (painting, timers, the mouse
++        # moving) waited for Python while a work aside held it, the window stuttering
++        E = QtCore.QEvent
++        kinds = [E.FocusIn, E.KeyPress, E.ShortcutOverride, E.MouseButtonRelease, E.MouseButtonDblClick]
++        if hasattr(Gui, "filterAppEvents"):
++            Gui.filterAppEvents(_key_filter, kinds)
++        else:
++            QtWidgets.QApplication.instance().installEventFilter(_key_filter)
+     return _key_filter
+ 
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,434 @@
+From 3311794dd6fc4c33fbd263488f8ace8704d0fd99 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 09:00:43 +0900
+Subject: [PATCH 990/990] Part: volumes and areas let go of Python when asked
+ for off the main thread
+
+Like the booleans: a volume of a plate with 400 holes kept Python a third of a
+second, the window waiting for it (contacts snapped aside and the design check
+asked for many: 78 gaps of a third of a second). Part::letGoOffMain() runs OCC
+without Python when called from another thread; on the main thread nothing
+changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/CMakeLists.txt          |  1 +
+ src/Mod/Part/App/OffMainThread.h         | 30 +++++++++++++++++++
+ src/Mod/Part/App/TopoShapeFacePyImp.cpp  | 26 ++++++++++++----
+ src/Mod/Part/App/TopoShapePyImp.cpp      | 15 +++++-----
+ src/Mod/Part/App/TopoShapeShellPyImp.cpp | 26 ++++++++++++----
+ src/Mod/Part/App/TopoShapeSolidPyImp.cpp | 36 +++++++++++++++++-----
+ src/Mod/Part/TestPartApp.py              |  1 +
+ src/Mod/Part/parttests/TopoShapeTest.py  | 38 ++++++++++++++++++++++++
+ 8 files changed, 149 insertions(+), 24 deletions(-)
+ create mode 100644 src/Mod/Part/App/OffMainThread.h
+
+diff --git a/src/Mod/Part/App/CMakeLists.txt b/src/Mod/Part/App/CMakeLists.txt
+index 14c105a72..1889ac2c0 100644
+--- a/src/Mod/Part/App/CMakeLists.txt
++++ b/src/Mod/Part/App/CMakeLists.txt
+@@ -633,6 +633,7 @@ SET(Part_SRCS
+     SpatialQueries.h
+     encodeFilename.h
+     OCCError.h
++    OffMainThread.h
+     FT2FC.cpp
+     FT2FC.h
+     FaceMaker.cpp
+diff --git a/src/Mod/Part/App/OffMainThread.h b/src/Mod/Part/App/OffMainThread.h
+new file mode 100644
+index 000000000..53c3a5dce
+--- /dev/null
++++ b/src/Mod/Part/App/OffMainThread.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <Base/Interpreter.h>
++#include <Mod/Part/PartGlobal.h>
++
++namespace Part
++{
++
++/// Whether Python calls in from a thread other than the main one (a work left running aside)
++PartExport bool offMainThread();
++
++/** Runs work, letting go of Python meanwhile when called off the main thread: the main thread
++ * and its window go on while OCC computes (a volume of a plate with 400 holes held them a third of
++ * a second, a check running aside asked for many). On the main thread nothing changes. The work
++ * must not touch Python, and should work on copies of the shapes (another thread may change the
++ * Python object meanwhile). */
++template<typename Work>
++void letGoOffMain(Work&& work)
++{
++    if (!offMainThread()) {
++        work();
++        return;
++    }
++    Base::PyGILStateRelease release;
++    work();
++}
++
++}  // namespace Part
+diff --git a/src/Mod/Part/App/TopoShapeFacePyImp.cpp b/src/Mod/Part/App/TopoShapeFacePyImp.cpp
+index 5441a0e52..bec755b80 100644
+--- a/src/Mod/Part/App/TopoShapeFacePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapeFacePyImp.cpp
+@@ -89,6 +89,7 @@
+ #include "FaceMaker.h"
+ #include "Geometry2d.h"
+ #include "OCCError.h"
++#include "OffMainThread.h"
+ #include "PartPyCXX.h"
+ #include "Tools.h"
+ 
+@@ -1053,7 +1054,10 @@ Py::Object TopoShapeFacePy::getOuterWire() const
+ Py::Object TopoShapeFacePy::getMass() const
+ {
+     GProp_GProps props;
+-    BRepGProp::SurfaceProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++    }
+     double c = props.Mass();
+     return Py::Float(c);
+ }
+@@ -1061,7 +1065,10 @@ Py::Object TopoShapeFacePy::getMass() const
+ Py::Object TopoShapeFacePy::getCenterOfMass() const
+ {
+     GProp_GProps props;
+-    BRepGProp::SurfaceProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++    }
+     gp_Pnt c = props.CentreOfMass();
+     return Py::Vector(Base::Vector3d(c.X(), c.Y(), c.Z()));
+ }
+@@ -1069,7 +1076,10 @@ Py::Object TopoShapeFacePy::getCenterOfMass() const
+ Py::Object TopoShapeFacePy::getMatrixOfInertia() const
+ {
+     GProp_GProps props;
+-    BRepGProp::SurfaceProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++    }
+     gp_Mat m = props.MatrixOfInertia();
+     Base::Matrix4D mat;
+     for (int i = 0; i < 3; i++) {
+@@ -1083,7 +1093,10 @@ Py::Object TopoShapeFacePy::getMatrixOfInertia() const
+ Py::Object TopoShapeFacePy::getStaticMoments() const
+ {
+     GProp_GProps props;
+-    BRepGProp::SurfaceProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++    }
+     Standard_Real lx, ly, lz;
+     props.StaticMoments(lx, ly, lz);
+     Py::Tuple tuple(3);
+@@ -1096,7 +1109,10 @@ Py::Object TopoShapeFacePy::getStaticMoments() const
+ Py::Dict TopoShapeFacePy::getPrincipalProperties() const
+ {
+     GProp_GProps props;
+-    BRepGProp::SurfaceProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++    }
+     GProp_PrincipalProps pprops = props.PrincipalProperties();
+ 
+     Py::Dict dict;
+diff --git a/src/Mod/Part/App/TopoShapePyImp.cpp b/src/Mod/Part/App/TopoShapePyImp.cpp
+index bce19008d..4539b88a7 100644
+--- a/src/Mod/Part/App/TopoShapePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapePyImp.cpp
+@@ -103,6 +103,7 @@
+ #include <Mod/Part/App/TopoShapeWirePy.h>
+ 
+ #include "OCCError.h"
++#include "OffMainThread.h"
+ #include "PartPyCXX.h"
+ #include "ShapeMapHasher.h"
+ #include "TopoShapeMapper.h"
+@@ -805,9 +806,7 @@ static PyObject* makeShape(const char* op, const TopoShape& shape, PyObject* arg
+ // A boolean called from a thread other than the main one (a check left running in the
+ // background) lets go of the GIL while OCC computes, so the main thread and its window go on
+ // meanwhile. On the main thread nothing changes.
+-namespace
+-{
+-bool offMainThread()
++bool Part::offMainThread()
+ {
+     static unsigned long mainIdent = 0;
+     if (mainIdent == 0) {
+@@ -833,6 +832,8 @@ bool offMainThread()
+     return PyThread_get_thread_ident() != mainIdent;
+ }
+ 
++namespace
++{
+ TopoShape booleanOffMain(const char* op, const std::vector<TopoShape>& shapes, double tol,
+                          ElementMapPolicy policy = ElementMapPolicy::Propagate)
+ {
+@@ -3065,23 +3066,23 @@ Py::Float TopoShapePy::getLength() const
+ 
+ Py::Float TopoShapePy::getArea() const
+ {
+-    const TopoDS_Shape& shape = getTopoShapePtr()->getShape();
++    const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+     if (shape.IsNull()) {
+         throw Py::RuntimeError("shape is invalid");
+     }
+     GProp_GProps props;
+-    BRepGProp::SurfaceProperties(shape, props);
++    letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
+     return Py::Float(props.Mass());
+ }
+ 
+ Py::Float TopoShapePy::getVolume() const
+ {
+-    const TopoDS_Shape& shape = getTopoShapePtr()->getShape();
++    const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+     if (shape.IsNull()) {
+         throw Py::RuntimeError("shape is invalid");
+     }
+     GProp_GProps props;
+-    BRepGProp::VolumeProperties(shape, props);
++    letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
+     return Py::Float(props.Mass());
+ }
+ 
+diff --git a/src/Mod/Part/App/TopoShapeShellPyImp.cpp b/src/Mod/Part/App/TopoShapeShellPyImp.cpp
+index a8e498ffd..9cdc6704d 100644
+--- a/src/Mod/Part/App/TopoShapeShellPyImp.cpp
++++ b/src/Mod/Part/App/TopoShapeShellPyImp.cpp
+@@ -38,6 +38,7 @@
+ #include <Base/VectorPy.h>
+ 
+ #include "OCCError.h"
++#include "OffMainThread.h"
+ #include "PartPyCXX.h"
+ #include "Tools.h"
+ #include "TopoShapeCompoundPy.h"
+@@ -189,7 +190,10 @@ PyObject* TopoShapeShellPy::makeHalfSpace(PyObject* args) const
+ Py::Object TopoShapeShellPy::getMass() const
+ {
+     GProp_GProps props;
+-    BRepGProp::SurfaceProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++    }
+     double c = props.Mass();
+     return Py::Float(c);
+ }
+@@ -197,7 +201,10 @@ Py::Object TopoShapeShellPy::getMass() const
+ Py::Object TopoShapeShellPy::getCenterOfMass() const
+ {
+     GProp_GProps props;
+-    BRepGProp::SurfaceProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++    }
+     gp_Pnt c = props.CentreOfMass();
+     return Py::Vector(Base::Vector3d(c.X(), c.Y(), c.Z()));
+ }
+@@ -205,7 +212,10 @@ Py::Object TopoShapeShellPy::getCenterOfMass() const
+ Py::Object TopoShapeShellPy::getMatrixOfInertia() const
+ {
+     GProp_GProps props;
+-    BRepGProp::SurfaceProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++    }
+     gp_Mat m = props.MatrixOfInertia();
+     Base::Matrix4D mat;
+     for (int i = 0; i < 3; i++) {
+@@ -219,7 +229,10 @@ Py::Object TopoShapeShellPy::getMatrixOfInertia() const
+ Py::Object TopoShapeShellPy::getStaticMoments() const
+ {
+     GProp_GProps props;
+-    BRepGProp::SurfaceProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++    }
+     Standard_Real lx, ly, lz;
+     props.StaticMoments(lx, ly, lz);
+     Py::Tuple tuple(3);
+@@ -232,7 +245,10 @@ Py::Object TopoShapeShellPy::getStaticMoments() const
+ Py::Dict TopoShapeShellPy::getPrincipalProperties() const
+ {
+     GProp_GProps props;
+-    BRepGProp::SurfaceProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++    }
+     GProp_PrincipalProps pprops = props.PrincipalProperties();
+ 
+     Py::Dict dict;
+diff --git a/src/Mod/Part/App/TopoShapeSolidPyImp.cpp b/src/Mod/Part/App/TopoShapeSolidPyImp.cpp
+index 2b75f0ecc..2cf54d6c6 100644
+--- a/src/Mod/Part/App/TopoShapeSolidPyImp.cpp
++++ b/src/Mod/Part/App/TopoShapeSolidPyImp.cpp
+@@ -47,6 +47,7 @@
+ #include <Base/VectorPy.h>
+ 
+ #include "OCCError.h"
++#include "OffMainThread.h"
+ #include "PartPyCXX.h"
+ #include "Tools.h"
+ 
+@@ -104,7 +105,10 @@ int TopoShapeSolidPy::PyInit(PyObject* args, PyObject* /*kwd*/)
+ Py::Float TopoShapeSolidPy::getMass() const
+ {
+     GProp_GProps props;
+-    BRepGProp::VolumeProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++    }
+     double c = props.Mass();
+     return Py::Float(c);
+ }
+@@ -112,7 +116,10 @@ Py::Float TopoShapeSolidPy::getMass() const
+ Py::Object TopoShapeSolidPy::getCenterOfMass() const
+ {
+     GProp_GProps props;
+-    BRepGProp::VolumeProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++    }
+     gp_Pnt c = props.CentreOfMass();
+     return Py::Vector(Base::Vector3d(c.X(), c.Y(), c.Z()));
+ }
+@@ -120,7 +127,10 @@ Py::Object TopoShapeSolidPy::getCenterOfMass() const
+ Py::Object TopoShapeSolidPy::getMatrixOfInertia() const
+ {
+     GProp_GProps props;
+-    BRepGProp::VolumeProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++    }
+     gp_Mat m = props.MatrixOfInertia();
+     Base::Matrix4D mat;
+     for (int i = 0; i < 3; i++) {
+@@ -134,7 +144,10 @@ Py::Object TopoShapeSolidPy::getMatrixOfInertia() const
+ Py::Object TopoShapeSolidPy::getStaticMoments() const
+ {
+     GProp_GProps props;
+-    BRepGProp::VolumeProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++    }
+     Standard_Real lx, ly, lz;
+     props.StaticMoments(lx, ly, lz);
+     Py::Tuple tuple(3);
+@@ -147,7 +160,10 @@ Py::Object TopoShapeSolidPy::getStaticMoments() const
+ Py::Dict TopoShapeSolidPy::getPrincipalProperties() const
+ {
+     GProp_GProps props;
+-    BRepGProp::VolumeProperties(getTopoShapePtr()->getShape(), props);
++    {
++        const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++        letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++    }
+     GProp_PrincipalProps pprops = props.PrincipalProperties();
+ 
+     Py::Dict dict;
+@@ -207,7 +223,10 @@ PyObject* TopoShapeSolidPy::getMomentOfInertia(PyObject* args) const
+ 
+     try {
+         GProp_GProps props;
+-        BRepGProp::VolumeProperties(getTopoShapePtr()->getShape(), props);
++        {
++            const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++            letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++        }
+         double r = props.MomentOfInertia(
+             gp_Ax1(Base::convertTo<gp_Pnt>(pnt), Base::convertTo<gp_Dir>(dir))
+         );
+@@ -231,7 +250,10 @@ PyObject* TopoShapeSolidPy::getRadiusOfGyration(PyObject* args) const
+ 
+     try {
+         GProp_GProps props;
+-        BRepGProp::VolumeProperties(getTopoShapePtr()->getShape(), props);
++        {
++            const TopoDS_Shape shape = getTopoShapePtr()->getShape();
++            letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++        }
+         double r = props.RadiusOfGyration(
+             gp_Ax1(Base::convertTo<gp_Pnt>(pnt), Base::convertTo<gp_Dir>(dir))
+         );
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index 66de2f423..b4f9ee154 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -37,6 +37,7 @@ from parttests.regression_tests import RegressionTests
+ from parttests.TopoShapeListTest import TopoShapeListTest
+ from parttests.TopoShapeTest import TopoShapeTest
+ from parttests.TopoShapeTest import DistToShapeSupportTest
++from parttests.TopoShapeTest import MassOffMainTest
+ from parttests.TestLinkArrayCircular import TestLinkArrayCircular
+ from parttests.TestLinkArrayLinear import TestLinkArrayLinear
+ from parttests.TestLinkArrayPath import TestLinkArrayPath
+diff --git a/src/Mod/Part/parttests/TopoShapeTest.py b/src/Mod/Part/parttests/TopoShapeTest.py
+index 8401c1f46..ec9bf112c 100644
+--- a/src/Mod/Part/parttests/TopoShapeTest.py
++++ b/src/Mod/Part/parttests/TopoShapeTest.py
+@@ -1172,3 +1172,41 @@ class DistToShapeSupportTest(unittest.TestCase):
+             self.assertGreaterEqual(i1, 0)
+             self.assertGreaterEqual(i2, 0)
+         self.assertLess(time.perf_counter() - start, 30)
++
++
++class MassOffMainTest(unittest.TestCase):
++    """A volume asked for from another thread lets the main thread go on meanwhile"""
++
++    def test_the_main_thread_goes_on(self):
++        import threading
++        import time
++
++        # 900 holes: a tenth of a second a volume on a fast processor
++        cyl = [Part.makeCylinder(1.8, 14, App.Vector(4 + (k % 30) * 6, 4 + (k // 30) * 6, -2)) for k in range(900)]
++        plate = Part.makeBox(186, 186, 10).cut(Part.makeCompound(cyl))
++        start = time.perf_counter()
++        volume = plate.Volume
++        once = time.perf_counter() - start
++        if once < 0.05:
++            self.skipTest("the volume is too quick here to see a wait")
++        found = {}
++
++        def work():
++            found["v"] = [plate.Volume for _ in range(4)]
++            found["c"] = plate.Solids[0].CenterOfMass
++
++        worker = threading.Thread(target=work)
++        worker.start()
++        longest = 0.0
++        last = time.perf_counter()
++        while worker.is_alive():
++            time.sleep(0.002)
++            now = time.perf_counter()
++            longest = max(longest, now - last)
++            last = now
++        worker.join()
++        self.assertEqual(len(found["v"]), 4)
++        for v in found["v"]:
++            self.assertAlmostEqual(v, volume)
++        # the main thread waited for Python at most a few switches, not a whole volume
++        self.assertLess(longest, max(0.03, once / 3))
+-- 
+2.43.0
+

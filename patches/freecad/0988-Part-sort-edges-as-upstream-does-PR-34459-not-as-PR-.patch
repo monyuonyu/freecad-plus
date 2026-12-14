@@ -1,0 +1,880 @@
+From d438938e8e2bab9461c577d16c6c817e54812cf8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 14 Dec 2026 07:40:21 +0900
+Subject: [PATCH 988/990] Part: sort edges as upstream does (PR #34459), not as
+ PR #33030 proposed
+
+PR #33030 was taken in early; upstream merged #34459 instead. With #33030 an
+edge turned to join the chain kept its stored vertices, its first vertex the
+end it was drawn to: CAM Flute's ramp ran the wrong way
+(TestPathFlute.test02). #34459 rebuilds such an edge forward, sharing the
+vertex between neighbours.
+
+Upstream: https://github.com/FreeCAD/FreeCAD/pull/34459
+Adapted for freecad-plus: AppPartPy.cpp is LF in our tree; our regression
+test for issue 27113 stays beside the new sortEdges tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/AppPartPy.cpp             | 226 ++++++++++++++++++++-
+ src/Mod/Part/App/CMakeLists.txt            |   2 -
+ src/Mod/Part/App/EdgeSort.cpp              | 146 -------------
+ src/Mod/Part/App/EdgeSort.h                |  51 -----
+ src/Mod/Part/CMakeLists.txt                |   1 -
+ src/Mod/Part/TestPartApp.py                |   1 -
+ src/Mod/Part/parttests/EdgeSort_tests.py   |  89 --------
+ src/Mod/Part/parttests/regression_tests.py | 216 ++++++++++++++++++++
+ 8 files changed, 437 insertions(+), 295 deletions(-)
+ delete mode 100644 src/Mod/Part/App/EdgeSort.cpp
+ delete mode 100644 src/Mod/Part/App/EdgeSort.h
+ delete mode 100644 src/Mod/Part/parttests/EdgeSort_tests.py
+
+diff --git a/src/Mod/Part/App/AppPartPy.cpp b/src/Mod/Part/App/AppPartPy.cpp
+index 52327d9af..f18ba1346 100644
+--- a/src/Mod/Part/App/AppPartPy.cpp
++++ b/src/Mod/Part/App/AppPartPy.cpp
+@@ -22,6 +22,8 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <optional>
++
+ #include <BRep_Builder.hxx>
+ #include <BRep_Tool.hxx>
+ #include <BRepAdaptor_Curve.hxx>
+@@ -29,6 +31,7 @@
+ #include <BRepBuilderAPI_MakeFace.hxx>
+ #include <BRepBuilderAPI_MakePolygon.hxx>
+ #include <BRepBuilderAPI_MakeSolid.hxx>
++#include <BRepBuilderAPI_MakeVertex.hxx>
+ #include <BRepCheck_Analyzer.hxx>
+ #include <BRepFeat_SplitShape.hxx>
+ #include <BRepOffsetAPI_Sewing.hxx>
+@@ -61,10 +64,12 @@
+ #include <ShapeUpgrade_ShellSewing.hxx>
+ #include <Standard_DomainError.hxx>
+ #include <Standard_Version.hxx>
++#include <TopExp.hxx>
+ #include <TopExp_Explorer.hxx>
+ #include <TopoDS_Compound.hxx>
+ #include <TopoDS_Edge.hxx>
+ #include <TopoDS_Face.hxx>
++#include <TopoDS_Iterator.hxx>
+ #include <TopoDS_Shell.hxx>
+ #include <TopoDS_Solid.hxx>
+ #include <TopTools_ListOfShape.hxx>
+@@ -86,7 +91,6 @@
+ 
+ #include "BSplineSurfacePy.h"
+ #include "edgecluster.h"
+-#include "EdgeSort.h"
+ #include "FaceMaker.h"
+ #include "GeometryCurvePy.h"
+ #include "GeometryPy.h"
+@@ -175,12 +179,224 @@ PartExport std::vector<TopoShape> getPyShapes(PyObject* obj)
+     return ret;
+ }
+ 
++namespace
++{
++
++// Fast/cached access to each edge's vertex locations; also stores orientation
++struct EdgePoints
++{
++    gp_Pnt vStart, vEnd;
++    std::list<TopoDS_Edge>::iterator it;
++    bool reversed;
++};
++
++// Geometry data used in accepting or recomputing edge vertexes
++struct EdgeGeometry
++{
++    TopoDS_Vertex vStart, vEnd;  // the input edge's vertices
++    gp_Pnt cStart, cEnd;         // the curve's start and end points
++    bool hasCurve;
++    bool endStoredBeforeStart;
++};
++
++EdgeGeometry computeEdgeGeometry(const EdgePoints& ep)
++{
++    TopoDS_Vertex vStart, vEnd;
++    TopExp::Vertices(*ep.it, vStart, vEnd);
++    gp_Pnt cStart = BRep_Tool::Pnt(vStart);
++    gp_Pnt cEnd = BRep_Tool::Pnt(vEnd);
++    Standard_Real uStart, uEnd;
++    Handle(Geom_Curve) curve = BRep_Tool::Curve(*ep.it, uStart, uEnd);
++    if (curve.IsNull()) {
++        BRepLib::BuildCurves3d(*ep.it);
++        curve = BRep_Tool::Curve(*ep.it, uStart, uEnd);
++    }
++    const bool hasCurve = !curve.IsNull();
++
++    if (hasCurve) {
++        cStart = curve->Value(uStart);
++        cEnd = curve->Value(uEnd);
++    }
++
++    const TopoDS_Iterator vit(*ep.it, /*cumOri=*/false);
++    const bool endStoredBeforeStart = vit.More() && vit.Value().Orientation() == TopAbs_REVERSED;
++
++    if (ep.reversed) {
++        std::swap(vStart, vEnd);
++        std::swap(cStart, cEnd);
++    }
++
++    return {vStart, vEnd, cStart, cEnd, hasCurve, endStoredBeforeStart};
++}
++
++// Compute the shared vertex between two edges, reusing an existing edge vertex if possible
++TopoDS_Vertex sharedVertex(
++    const std::optional<EdgeGeometry>& prev,
++    const std::optional<EdgeGeometry>& next
++)
++{
++    // An edge without a curve can't be rebuilt, so it keeps its vertex
++    if (prev && !prev->hasCurve) {
++        return prev->vEnd;
++    }
++    if (next && !next->hasCurve) {
++        return next->vStart;
++    }
++
++    // If an existing vertex is in spec for both edges, keep it
++    const auto inSpec = [](const TopoDS_Vertex& vertex, const gp_Pnt& curvePoint) {
++        return BRep_Tool::Pnt(vertex).Distance(curvePoint) <= BRep_Tool::Tolerance(vertex);
++    };
++    if (prev && inSpec(prev->vEnd, prev->cEnd) && (!next || inSpec(prev->vEnd, next->cStart))) {
++        return prev->vEnd;
++    }
++    if (next && inSpec(next->vStart, next->cStart) && (!prev || inSpec(next->vStart, prev->cEnd))) {
++        return next->vStart;
++    }
++
++    // If needed, compute a new vertex at the midpoint of the curve ends
++    const gp_Pnt mid = !prev ? next->cStart
++        : !next              ? prev->cEnd
++                             : gp_Pnt((prev->cEnd.XYZ() + next->cStart.XYZ()) / 2);
++    TopoDS_Vertex vertex = BRepBuilderAPI_MakeVertex(mid);
++    const gp_Pnt& curvePoint = prev ? prev->cEnd : next->cStart;
++    BRep_Builder().UpdateVertex(vertex, mid.Distance(curvePoint) + Precision::Confusion());
++    return vertex;
++}
++
++// Rebuilds edges as needed to orient them forward, with vertexes in order
++TopoDS_Edge rebuildEdge(
++    const EdgePoints& ep,
++    const EdgeGeometry& g,
++    const TopoDS_Vertex& start,
++    const TopoDS_Vertex& end
++)
++{
++    // If no change is required (or no change is possible, without a curve), return the existing
++    // edge, oriented in the traversal direction
++    if (!g.hasCurve
++        || (!ep.reversed && !g.endStoredBeforeStart && start.IsSame(g.vStart) && end.IsSame(g.vEnd))) {
++        return TopoDS::Edge(ep.it->Oriented(ep.reversed ? TopAbs_REVERSED : TopAbs_FORWARD));
++    }
++
++    // Handle curve reversal
++    Standard_Real uStart, uEnd;
++    Handle(Geom_Curve) curve = BRep_Tool::Curve(*ep.it, uStart, uEnd);
++    if (ep.reversed) {
++        Standard_Real reversedStart = curve->ReversedParameter(uEnd);
++        uEnd = curve->ReversedParameter(uStart);
++        uStart = reversedStart;
++        curve = curve->Reversed();
++    }
++
++    // Build the new edge from provided vertices
++    BRepBuilderAPI_MakeEdge mkEdge(curve, start, end, uStart, uEnd);
++    if (mkEdge.IsDone()) {
++        return mkEdge.Edge();
++    }
++
++    // Fallback: rebuild vertices
++    return BRepBuilderAPI_MakeEdge(curve, uStart, uEnd);
++}
++
++}  // namespace
++
+ PartExport std::list<TopoDS_Edge> sort_Edges(double tol3d, std::list<TopoDS_Edge>& edges)
+ {
+-    Part::EdgeSort sort(tol3d, edges);
+-    std::list<TopoDS_Edge> wire = sort.performOne();
+-    edges = sort.getRemainingEdges();
+-    return wire;
++    tol3d = tol3d * tol3d;
++    std::list<EdgePoints> edge_points;
++    for (std::list<TopoDS_Edge>::iterator it = edges.begin(); it != edges.end(); ++it) {
++        EdgePoints ep;
++        ep.it = it;
++        TopoDS_Vertex V1, V2;
++        TopExp::Vertices(*it, V1, V2);
++        ep.vStart = BRep_Tool::Pnt(V1);
++        ep.vEnd = BRep_Tool::Pnt(V2);
++        // honor the input orientation
++        ep.reversed = it->Orientation() == TopAbs_REVERSED;
++        if (ep.reversed) {
++            std::swap(ep.vStart, ep.vEnd);
++        }
++        edge_points.push_back(ep);
++    }
++
++    if (edge_points.empty()) {
++        return {};
++    }
++
++    // sort: grow a chain from both ends, reversing edges as needed
++    std::list<EdgePoints> sorted;
++    sorted.push_back(edge_points.front());
++    edge_points.erase(edge_points.begin());
++    gp_Pnt chainStart = sorted.front().vStart;
++    gp_Pnt chainEnd = sorted.back().vEnd;
++
++    while (!edge_points.empty()) {
++        // search for adjacent edge
++        std::list<EdgePoints>::iterator pEI;
++        for (pEI = edge_points.begin(); pEI != edge_points.end(); ++pEI) {
++            if (pEI->vStart.SquareDistance(chainEnd) <= tol3d) {
++                chainEnd = pEI->vEnd;
++                sorted.push_back(*pEI);
++                break;
++            }
++            if (pEI->vEnd.SquareDistance(chainStart) <= tol3d) {
++                chainStart = pEI->vStart;
++                sorted.push_front(*pEI);
++                break;
++            }
++            if (pEI->vEnd.SquareDistance(chainEnd) <= tol3d) {
++                chainEnd = pEI->vStart;
++                pEI->reversed = !pEI->reversed;
++                sorted.push_back(*pEI);
++                break;
++            }
++            if (pEI->vStart.SquareDistance(chainStart) <= tol3d) {
++                chainStart = pEI->vEnd;
++                pEI->reversed = !pEI->reversed;
++                sorted.push_front(*pEI);
++                break;
++            }
++        }
++        if (pEI == edge_points.end()) {
++            // no adjacent edge found
++            break;
++        }
++        edge_points.erase(pEI);
++        if (chainEnd.SquareDistance(chainStart) <= tol3d) {
++            // Exit early if the polyline is closed.
++            // Note that this only applies for loops of > 1 edge. Also note it may not apply if the
++            // loop has a lead-in/out, depending on search order. Perhaps this behavior should be
++            // improved in a future PR
++            break;
++        }
++    }
++    const bool closed = chainEnd.SquareDistance(chainStart) <= tol3d;
++
++    // Build the output list, rebuilding misoriented edges and merging shared edge vertexes
++    const EdgeGeometry startGeom = computeEdgeGeometry(sorted.front());
++    const EdgeGeometry endGeom = sorted.size() > 1 ? computeEdgeGeometry(sorted.back()) : startGeom;
++    const TopoDS_Vertex vStart
++        = sharedVertex(closed ? std::optional(endGeom) : std::nullopt, startGeom);
++
++    std::list<TopoDS_Edge> result;
++    TopoDS_Vertex curVStart = vStart;
++    EdgeGeometry curGeom = startGeom;
++    for (auto it = sorted.begin(); it != sorted.end(); ++it) {
++        const auto nextIt = std::next(it);
++        std::optional<EdgeGeometry> nextGeom;
++        if (nextIt != sorted.end()) {
++            nextGeom = std::next(nextIt) == sorted.end() ? endGeom : computeEdgeGeometry(*nextIt);
++        }
++        const TopoDS_Vertex curVEnd = nextGeom || !closed ? sharedVertex(curGeom, nextGeom) : vStart;
++        result.push_back(rebuildEdge(*it, curGeom, curVStart, curVEnd));
++        edges.erase(it->it);
++        if (nextGeom) {
++            curVStart = curVEnd;
++            curGeom = *nextGeom;
++        }
++    }
++    return result;
+ }
+ }  // namespace Part
+ 
+diff --git a/src/Mod/Part/App/CMakeLists.txt b/src/Mod/Part/App/CMakeLists.txt
+index 6701c8693..14c105a72 100644
+--- a/src/Mod/Part/App/CMakeLists.txt
++++ b/src/Mod/Part/App/CMakeLists.txt
+@@ -578,8 +578,6 @@ SET(Part_SRCS
+     BSplineCurveBiArcs.h
+     CrossSection.cpp
+     CrossSection.h
+-    EdgeSort.cpp
+-    EdgeSort.h
+     ExtrusionHelper.cpp
+     ExtrusionHelper.h
+     FuzzyHelper.cpp
+diff --git a/src/Mod/Part/App/EdgeSort.cpp b/src/Mod/Part/App/EdgeSort.cpp
+deleted file mode 100644
+index f468609f8..000000000
+--- a/src/Mod/Part/App/EdgeSort.cpp
++++ /dev/null
+@@ -1,146 +0,0 @@
+-// SPDX-License-Identifier: LGPL-2.1-or-later
+-// SPDX-FileCopyrightText: 2026 Werner Mayer <wmayer[at]users.sourceforge.net>
+-// SPDX-FileNotice: Part of the xwzCAD project.
+-
+-/***************************************************************************
+- *                                                                         *
+- *   xwzCAD is free software: you can redistribute it and/or modify        *
+- *   it under the terms of the GNU Lesser General Public License as        *
+- *   published by the Free Software Foundation, either version 2.1         *
+- *   of the License, or (at your option) any later version.                *
+- *                                                                         *
+- *   xwzCAD is distributed in the hope that it will be useful,             *
+- *   but WITHOUT ANY WARRANTY; without even the implied warranty           *
+- *   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.               *
+- *   See the GNU Lesser General Public License for more details.           *
+- *                                                                         *
+- *   You should have received a copy of the GNU Lesser General Public      *
+- *   License along with xwzCAD. If not, see https://www.gnu.org/licenses   *
+- *                                                                         *
+- ***************************************************************************/
+-
+-
+-#include <BRep_Tool.hxx>
+-#include <gp_Pnt.hxx>
+-#include <TopExp_Explorer.hxx>
+-#include <TopoDS.hxx>
+-#include <TopoDS_Vertex.hxx>
+-
+-#include "EdgeSort.h"
+-
+-using namespace Part;
+-
+-EdgeSort::EdgeSort(double tol3d, const std::list<TopoDS_Edge>& edges)
+-    : tolerance(tol3d)
+-    , edges(edges)
+-{}
+-
+-EdgeSort::Wire EdgeSort::performOne()
+-{
+-    return sortEdges(tolerance);
+-}
+-
+-std::list<EdgeSort::Wire> EdgeSort::performAll()
+-{
+-    std::list<EdgeSort::Wire> wires;
+-    while (!edges.empty()) {
+-        Wire wire = sortEdges(tolerance);
+-        wires.emplace_back(wire);
+-    }
+-
+-    return wires;
+-}
+-
+-std::list<TopoDS_Edge> EdgeSort::getRemainingEdges() const
+-{
+-    return edges;
+-}
+-
+-namespace
+-{
+-
+-struct EdgePoints
+-{
+-    gp_Pnt v1, v2;
+-    std::list<TopoDS_Edge>::iterator it;
+-    TopoDS_Edge edge;
+-};
+-
+-}  // namespace
+-
+-EdgeSort::Wire EdgeSort::sortEdges(double tol3d)
+-{
+-    tol3d = tol3d * tol3d;
+-    std::list<EdgePoints> edge_points;
+-    TopExp_Explorer xp;
+-    for (auto it = edges.begin(); it != edges.end(); ++it) {
+-        EdgePoints ep;
+-        xp.Init(*it, TopAbs_VERTEX);
+-        ep.v1 = BRep_Tool::Pnt(TopoDS::Vertex(xp.Current()));
+-        xp.Next();
+-        ep.v2 = BRep_Tool::Pnt(TopoDS::Vertex(xp.Current()));
+-        ep.it = it;
+-        ep.edge = *it;
+-        edge_points.push_back(ep);
+-    }
+-
+-    if (edge_points.empty()) {
+-        return {};
+-    }
+-
+-    EdgeSort::Wire sorted;
+-    gp_Pnt first;
+-    gp_Pnt last;
+-    first = edge_points.front().v1;
+-    last = edge_points.front().v2;
+-
+-    sorted.push_back(edge_points.front().edge);
+-    edges.erase(edge_points.front().it);
+-    edge_points.erase(edge_points.begin());
+-
+-    while (!edge_points.empty()) {
+-        // search for adjacent edge
+-        std::list<EdgePoints>::iterator pEI;
+-        for (pEI = edge_points.begin(); pEI != edge_points.end(); ++pEI) {
+-            if (pEI->v1.SquareDistance(last) <= tol3d) {
+-                last = pEI->v2;
+-                sorted.push_back(pEI->edge);
+-                edges.erase(pEI->it);
+-                edge_points.erase(pEI);
+-                pEI = edge_points.begin();
+-                break;
+-            }
+-            if (pEI->v2.SquareDistance(first) <= tol3d) {
+-                first = pEI->v1;
+-                sorted.push_front(pEI->edge);
+-                edges.erase(pEI->it);
+-                edge_points.erase(pEI);
+-                pEI = edge_points.begin();
+-                break;
+-            }
+-            if (pEI->v2.SquareDistance(last) <= tol3d) {
+-                last = pEI->v1;
+-                sorted.push_back(TopoDS::Edge(pEI->edge.Reversed()));
+-                edges.erase(pEI->it);
+-                edge_points.erase(pEI);
+-                pEI = edge_points.begin();
+-                break;
+-            }
+-            if (pEI->v1.SquareDistance(first) <= tol3d) {
+-                first = pEI->v2;
+-                sorted.push_front(TopoDS::Edge(pEI->edge.Reversed()));
+-                edges.erase(pEI->it);
+-                edge_points.erase(pEI);
+-                pEI = edge_points.begin();
+-                break;
+-            }
+-        }
+-
+-        if ((pEI == edge_points.end()) || (last.SquareDistance(first) <= tol3d)) {
+-            // no adjacent edge found or polyline is closed
+-            return sorted;
+-        }
+-    }
+-
+-    return sorted;
+-}
+diff --git a/src/Mod/Part/App/EdgeSort.h b/src/Mod/Part/App/EdgeSort.h
+deleted file mode 100644
+index e358aea02..000000000
+--- a/src/Mod/Part/App/EdgeSort.h
++++ /dev/null
+@@ -1,51 +0,0 @@
+-// SPDX-License-Identifier: LGPL-2.1-or-later
+-// SPDX-FileCopyrightText: 2026 Werner Mayer <wmayer[at]users.sourceforge.net>
+-// SPDX-FileNotice: Part of the xwzCAD project.
+-
+-/***************************************************************************
+- *                                                                         *
+- *   xwzCAD is free software: you can redistribute it and/or modify        *
+- *   it under the terms of the GNU Lesser General Public License as        *
+- *   published by the Free Software Foundation, either version 2.1         *
+- *   of the License, or (at your option) any later version.                *
+- *                                                                         *
+- *   xwzCAD is distributed in the hope that it will be useful,             *
+- *   but WITHOUT ANY WARRANTY; without even the implied warranty           *
+- *   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.               *
+- *   See the GNU Lesser General Public License for more details.           *
+- *                                                                         *
+- *   You should have received a copy of the GNU Lesser General Public      *
+- *   License along with xwzCAD. If not, see https://www.gnu.org/licenses   *
+- *                                                                         *
+- ***************************************************************************/
+-
+-#ifndef PART_EDGESORT_H
+-#define PART_EDGESORT_H
+-
+-#include <list>
+-#include <TopoDS_Edge.hxx>
+-#include <Mod/Part/PartGlobal.h>
+-
+-namespace Part
+-{
+-
+-class PartExport EdgeSort
+-{
+-public:
+-    using Wire = std::list<TopoDS_Edge>;
+-    EdgeSort(double tol3d, const std::list<TopoDS_Edge>& edges);
+-    Wire performOne();
+-    std::list<Wire> performAll();
+-    std::list<TopoDS_Edge> getRemainingEdges() const;
+-
+-private:
+-    Wire sortEdges(double tol3d);
+-
+-private:
+-    double tolerance;
+-    std::list<TopoDS_Edge> edges;
+-};
+-
+-}  // namespace Part
+-
+-#endif  // PART_EDGESORT_H
+diff --git a/src/Mod/Part/CMakeLists.txt b/src/Mod/Part/CMakeLists.txt
+index 795e6bade..f72796e37 100644
+--- a/src/Mod/Part/CMakeLists.txt
++++ b/src/Mod/Part/CMakeLists.txt
+@@ -79,7 +79,6 @@ set(CompoundTools_Scripts
+ set(Part_tests
+     parttests/__init__.py
+     parttests/BRep_tests.py
+-    parttests/EdgeSort_tests.py
+     parttests/Geom2d_tests.py
+     parttests/part_test_objects.py
+     parttests/regression_tests.py
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index 644d35480..66de2f423 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -37,7 +37,6 @@ from parttests.regression_tests import RegressionTests
+ from parttests.TopoShapeListTest import TopoShapeListTest
+ from parttests.TopoShapeTest import TopoShapeTest
+ from parttests.TopoShapeTest import DistToShapeSupportTest
+-from parttests.EdgeSort_tests import EdgeSortTests
+ from parttests.TestLinkArrayCircular import TestLinkArrayCircular
+ from parttests.TestLinkArrayLinear import TestLinkArrayLinear
+ from parttests.TestLinkArrayPath import TestLinkArrayPath
+diff --git a/src/Mod/Part/parttests/EdgeSort_tests.py b/src/Mod/Part/parttests/EdgeSort_tests.py
+deleted file mode 100644
+index 0f2e9edfc..000000000
+--- a/src/Mod/Part/parttests/EdgeSort_tests.py
++++ /dev/null
+@@ -1,89 +0,0 @@
+-# SPDX-License-Identifier: LGPL-2.1-or-later
+-# SPDX-FileCopyrightText: 2026 Werner Mayer <wmayer[at]users.sourceforge.net>
+-# SPDX-FileNotice: Part of the xwzCAD project.
+-
+-import FreeCAD as App
+-import Part
+-import math
+-
+-import unittest
+-
+-
+-class EdgeSortTests(unittest.TestCase):
+-
+-    def makeRoundedRectangle(self):
+-        radius = 20
+-        xmin = -130
+-        xmax = 130
+-        ymin = 100
+-        ymax = 900
+-        zmin = 1000
+-
+-        line1 = Part.makeLine(
+-            App.Vector(xmin, ymin + radius, zmin), App.Vector(xmin, ymax - radius, zmin)
+-        )
+-        line2 = Part.makeLine(
+-            App.Vector(xmin + radius, ymax, zmin), App.Vector(xmax - radius, ymax, zmin)
+-        )
+-        line3 = Part.makeLine(
+-            App.Vector(xmax, ymax - radius, zmin), App.Vector(xmax, ymin + radius, zmin)
+-        )
+-        line4 = Part.makeLine(
+-            App.Vector(xmax - radius, ymin, zmin), App.Vector(xmin + radius, ymin, zmin)
+-        )
+-
+-        circle1 = Part.Circle()
+-        circle1.Radius = radius
+-        circle1.Location = App.Vector(xmin + radius, ymax - radius, zmin)
+-        arc1 = circle1.toShape(math.pi / 2, math.pi)
+-
+-        circle3 = Part.Circle()
+-        circle3.Radius = radius
+-        circle3.Location = App.Vector(xmax - radius, ymin + radius, zmin)
+-        arc3 = circle3.toShape(1.5 * math.pi, 2 * math.pi)
+-
+-        circle2 = Part.Circle()
+-        circle2.Radius = radius
+-        circle2.Location = App.Vector(xmax - radius, ymax - radius, zmin)
+-        arc2 = circle2.toShape(0, math.pi / 2)
+-
+-        circle4 = Part.Circle()
+-        circle4.Radius = radius
+-        circle4.Location = App.Vector(xmin + radius, ymin + radius, zmin)
+-        arc4 = circle4.toShape(math.pi, 1.5 * math.pi)
+-
+-        poly = Part.Wire([line1, arc1, line2, arc2, line3, arc3, line4, arc4])
+-
+-        cyl = Part.Cylinder()
+-        cyl.Radius = radius
+-        shape = cyl.toShape(0, math.pi, 0, 1200)
+-
+-        plm = shape.Placement
+-        plm.Rotation.Axis = App.Vector(1, 0, 0)
+-        plm.Rotation.Angle = math.pi / 2
+-        plm.Base = App.Vector(0, 1080, -164)
+-        shape.Placement = plm
+-
+-        proj = shape.project([poly])
+-        wire = Part.Wire(proj.Edges)
+-        return wire
+-
+-    def isVertical(self, edge):
+-        vec = edge.Vertex1.Point - edge.Vertex2.Point
+-        return abs(vec.dot(App.Vector(0, 0, 1))) > 0.95
+-
+-    def testEdgeSort(self):
+-        wire = self.makeRoundedRectangle()
+-        ps = wire.discretize(Deflection=0.01)
+-        line_edges = [Part.makeLine(ps[i], ps[i + 1]) for i in range(len(ps) - 1)]
+-        wire_discritized = Part.Wire(line_edges)
+-        wall = wire_discritized.extrude(App.Vector(0, 0, 10))
+-        wall_offset = wall.makeOffsetShape(2.5, tolerance=0.01, join=2)
+-        edges_offset = [e for e in wall_offset.Edges if not self.isVertical(e)]
+-        edges_sorted = Part.sortEdges(edges_offset)
+-        wire_offset_1 = Part.Wire(edges_sorted[0])
+-        wire_offset_2 = Part.Wire(edges_sorted[1])
+-
+-        self.assertEqual(len(edges_offset), len(edges_sorted[0]) + len(edges_sorted[1]))
+-        self.assertEqual(len(wire_offset_1.Edges), len(edges_sorted[0]))
+-        self.assertEqual(len(wire_offset_2.Edges), len(edges_sorted[1]))
+diff --git a/src/Mod/Part/parttests/regression_tests.py b/src/Mod/Part/parttests/regression_tests.py
+index e3a20fa09..13d706bdd 100644
+--- a/src/Mod/Part/parttests/regression_tests.py
++++ b/src/Mod/Part/parttests/regression_tests.py
+@@ -12,6 +12,66 @@ if "BUILD_SKETCHER" in FreeCAD.__cmake__:
+     import Sketcher
+ 
+ import unittest
++from collections import namedtuple
++
++
++def oriented_endpoints(edge):
++    "(start, end) of an edge in the direction it is traversed, honoring its Orientation"
++    start = edge.valueAt(edge.FirstParameter)
++    end = edge.valueAt(edge.LastParameter)
++    return (end, start) if edge.Orientation == "Reversed" else (start, end)
++
++
++def make_line_edge_with_gaps(
++    start, end, start_gap=0, end_gap=0, start_tolerance=1e-7, end_tolerance=1e-7
++):
++    """Line edge with vertices at start and end, whose curve overshoots each vertex by its gap.
++
++    A negative gap makes the curve stop short of the vertex instead. Unless a vertex tolerance covers
++    its gap, the edge is BRepCheck-invalid.
++    """
++    direction = (end - start).normalize()
++    return make_line_edge(
++        start - direction * start_gap,
++        end + direction * end_gap,
++        start,
++        end,
++        start_tolerance,
++        end_tolerance,
++    )
++
++
++def make_line_edge(
++    curve_start, curve_end, start, end, start_tolerance=1e-7, end_tolerance=1e-7, end_first=False
++):
++    """Line edge whose curve runs from curve_start to curve_end, with its vertices at start and end.
++
++    end_first stores the end vertex before the start vertex in the edge's vertex list.
++    """
++    direction = (curve_end - curve_start).normalize()
++    curve_length = curve_start.distanceToPoint(curve_end)
++    brep = "\n".join(
++        [
++            "CASCADE Topology V1, (c) Matra-Datavision",
++            "Locations 0",
++            "Curve2ds 0",
++            "Curves 1",
++            f"1 {curve_start.x} {curve_start.y} {curve_start.z} {direction.x} {direction.y} {direction.z}",
++            "Polygon3D 0",
++            "PolygonOnTriangulations 0",
++            "Surfaces 0",
++            "Triangulations 0",
++            "TShapes 3",
++            f"Ve {start_tolerance} {start.x} {start.y} {start.z} 0 0 0101101 *",
++            f"Ve {end_tolerance} {end.x} {end.y} {end.z} 0 0 0101101 *",
++            f"Ed 1e-07 1 1 0 1 1 0 0 {curve_length} 0 1101000",
++            "-2 0 +3 0 *" if end_first else "+3 0 -2 0 *",
++            "+1 0",
++        ]
++    )
++    shape = Part.Shape()
++    shape.importBrepFromString(brep)
++    return shape.Edges[0]
+ 
+ 
+ class RegressionTests(unittest.TestCase):
+@@ -517,6 +577,162 @@ class RegressionTests(unittest.TestCase):
+         self.assertGreater(offset.BoundBox.XLength, ring.BoundBox.XLength + 2)
+         self.assertGreater(offset.Area, ring.Area + 100)
+ 
++    def test_sortEdges(self):
++        "Part.__sortEdges__ outputs all edges in order, oriented, and marked Forward"
++        p = [
++            Vector(0, 0, 0),
++            Vector(10, 0, 0),
++            Vector(10, 10, 0),
++            Vector(20, 10, 0),
++            Vector(20, 20, 0),
++            Vector(30, 20, 0),
++        ]
++        edges = [
++            Part.makeLine(p[0], p[1]),  # forward, marked forward
++            Part.makeLine(p[1], p[2]),  # forward, marked forward
++            Part.makeLine(p[2], p[3]).reversed(),  # forward, marked reversed
++            Part.makeLine(p[4], p[3]),  # reversed, marked forward
++            Part.makeLine(p[5], p[4]).reversed(),  # reversed, marked reversed
++        ]
++        shuffled_edges = [edges[0], edges[3], edges[1], edges[4], edges[2]]
++
++        def check(sortedEdges):
++            self.assertEqual(len(sortedEdges), len(p) - 1)
++            for i, e in enumerate(sortedEdges):
++                # Check that the edge is marked as oriented forwards
++                self.assertEqual(e.Orientation, "Forward", f"edge {i}")
++
++                # Check that the first and last vertices are the correct points
++                self.assertAlmostEqual(e.firstVertex().Point, p[i], f"edge {i}")
++                self.assertAlmostEqual(e.lastVertex().Point, p[i + 1], f"edge {i}")
++
++                # Check that the curve start and end are the correct points
++                self.assertAlmostEqual(e.valueAt(e.FirstParameter), p[i], f"edge {i}")
++                self.assertAlmostEqual(e.valueAt(e.LastParameter), p[i + 1], f"edge {i}")
++
++                # Check that the vertices are reused from the input, since none needed replacing
++                for v in e.Vertexes:
++                    self.assertTrue(
++                        any(v.isSame(iv) for ie in edges for iv in ie.Vertexes), f"edge {i}"
++                    )
++
++        check(Part.__sortEdges__(edges))
++        check(Part.__sortEdges__(shuffled_edges))
++
++    def test_sortEdgesVertexStorageOrder(self):
++        "Part.__sortEdges__ outputs edges marked Forward with the start vertex stored first"
++
++        def line(a, b, reversed, endFirst):
++            e = make_line_edge(a, b, a, b, end_first=endFirst)
++            return e.reversed() if reversed else e
++
++        p = [Vector(0, 0, 0), Vector(10, 0, 0), Vector(10, 10, 0), Vector(0, 10, 0)]
++        edges = [
++            line(p[0], p[1], reversed=False, endFirst=True),
++            line(p[1], p[2], reversed=True, endFirst=True),
++            line(p[2], p[3], reversed=False, endFirst=False),
++            line(p[3], p[0], reversed=True, endFirst=False),
++        ]
++
++        def kind(e):
++            "(orientation, which curve end is stored first) of an edge"
++            startFirst = e.Vertexes[0].Point.isEqual(e.valueAt(e.FirstParameter), 1e-7)
++            return (e.Orientation, "start" if startFirst else "end")
++
++        self.assertEqual(
++            sorted(kind(e) for e in edges),
++            [("Forward", "end"), ("Forward", "start"), ("Reversed", "end"), ("Reversed", "start")],
++        )
++        self.assertEqual(
++            [kind(e) for e in Part.__sortEdges__(edges)], [("Forward", "start")] * len(edges)
++        )
++
++    def test_sortEdgesKeepsDirectionOfLoneReversedEdge(self):
++        "Part.__sortEdges__ keeps the traversal direction of a single Reversed edge"
++        edge = Part.makeLine(Vector(0, 0, 0), Vector(0, 0, 3)).reversed()
++        (sorted_edge,) = Part.__sortEdges__([edge])
++        self.assertEqual(oriented_endpoints(sorted_edge), oriented_endpoints(edge))
++
++    def test_sortEdgesReversesEdgeWithVertexOutsideTolerance(self):
++        "Part.__sortEdges__ returns every edge when one to be reversed has a vertex off its curve"
++        p = [Vector(0, 0, 0), Vector(10, 0, 0), Vector(10, 10, 0)]
++        loose_edge = make_line_edge_with_gaps(p[2], p[1], end_gap=1e-4)
++        self.assertFalse(loose_edge.isValid())
++        edges = [Part.makeLine(p[0], p[1]), loose_edge]
++        self.assertEqual(len(Part.__sortEdges__(edges)), len(edges))
++
++    def test_sortEdgesVertexTolerance(self):
++        "Part.sortEdges gives every joint one shared vertex, reusing an input vertex if one fits"
++        corners = [Vector(0, 0, 0), Vector(10, 0, 0), Vector(10, 10, 0), Vector(0, 10, 0)]
++        Joint = namedtuple(
++            "Joint",
++            "expected start_offset start_gap start_tolerance end_gap end_tolerance",
++            defaults=(Vector(), 0, 1e-7, 0, 1e-7),
++        )
++        joints = [
++            # both vertices are in tolerance of both curves: one of them is kept
++            Joint(
++                "either", start_gap=-1e-4, start_tolerance=5e-4, end_gap=-1e-4, end_tolerance=5e-4
++            ),
++            # the end vertex is out of tolerance, the start vertex fits both curves: it is kept
++            Joint("start", start_tolerance=5e-4, end_gap=-3e-4),
++            # the end vertex is out of tolerance, the start vertex only fits its own curve: new vertex
++            Joint("new", start_tolerance=1e-4, end_gap=-3e-4),
++            # the vertices disagree and both are out of tolerance: new vertex
++            Joint("new", start_offset=Vector(0, 0, 2e-4), start_gap=4e-4, end_gap=-3e-4),
++        ]
++
++        # Test each rotation, so all cases are tested as the closing joint
++        for rotation in range(len(joints)):
++            with self.subTest(rotation=rotation):
++                rotated = joints[rotation:] + joints[:rotation]
++                edges = []
++                for i, (a, b) in enumerate(zip(corners, corners[1:] + corners[:1])):
++                    start, end = rotated[i], rotated[(i + 1) % len(rotated)]
++                    edges.append(
++                        make_line_edge_with_gaps(
++                            a + start.start_offset,
++                            b,
++                            start_gap=start.start_gap,
++                            end_gap=end.end_gap,
++                            start_tolerance=start.start_tolerance,
++                            end_tolerance=end.end_tolerance,
++                        )
++                    )
++
++                (sorted_edges,) = Part.sortEdges(edges, 1e-3)
++                self.assertEqual(len(sorted_edges), len(edges))
++                for edge, next_edge in zip(sorted_edges, sorted_edges[1:] + sorted_edges[:1]):
++                    vertex = edge.Vertexes[-1]
++                    self.assertTrue(vertex.isSame(next_edge.Vertexes[0]))
++                    for point in [
++                        edge.valueAt(edge.LastParameter),
++                        next_edge.valueAt(next_edge.FirstParameter),
++                    ]:
++                        self.assertLessEqual(vertex.Point.distanceToPoint(point), vertex.Tolerance)
++
++                    i = min(
++                        range(len(corners)), key=lambda k: corners[k].distanceToPoint(vertex.Point)
++                    )
++                    end_vertex, start_vertex = edges[i - 1].Vertexes[-1], edges[i].Vertexes[0]
++                    expected = rotated[i].expected
++                    if expected == "either":
++                        self.assertTrue(
++                            vertex.isSame(end_vertex) or vertex.isSame(start_vertex), f"corner {i}"
++                        )
++                    elif expected == "start":
++                        self.assertTrue(vertex.isSame(start_vertex), f"corner {i}")
++                    elif expected == "new":
++                        self.assertFalse(
++                            vertex.isSame(end_vertex) or vertex.isSame(start_vertex), f"corner {i}"
++                        )
++                    else:
++                        self.fail(f"Bad value: {expected}")
++
++                wire = Part.Wire(sorted_edges)
++                self.assertTrue(wire.isClosed())
++                self.assertTrue(wire.isValid())
++
+     def tearDown(self):
+         """Clean up our test, optionally preserving the test document"""
+         # This flag allows doing something like this:
+-- 
+2.43.0
+
