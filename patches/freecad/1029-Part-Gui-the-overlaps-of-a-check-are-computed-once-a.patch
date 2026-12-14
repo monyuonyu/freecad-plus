@@ -1,0 +1,539 @@
+From 5855f73012eea69b75095fe86597efe327661da5 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 06:34:04 +0900
+Subject: [PATCH 1029/1029] Part, Gui: the overlaps of a check are computed
+ once, and wait while the user is at work
+
+findInterferences made each BRepAlgoAPI_Common with its two shapes, which
+computes at once, then set the fuzzy value and called Build(): every
+boolean of every design check was computed twice (of 27 samples of its
+threads, 14 were in the constructor and 13 in Build()).
+
+The check of a document runs behind the GUI on all cores. On a machine
+that draws with its CPU it took the cores from the drawing: a picture of
+a model being turned took 36 to 62 ms while the check of the document
+just opened ran (55 s), and 26 ms after it; again after each change.
+Lowering the priority of the threads did little on 2 cores with 4
+threads. Base::UserActivity keeps when the user was last at work (a
+picture of the 3D view drawn, a button, the wheel, a key); asked to work
+in the background, the threads wait at each step of a boolean while that
+is less than 0.3 s ago (20 s at most at a time). The same question lets
+a cancelled run stop inside a boolean instead of after it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Base/CMakeLists.txt               |   2 +
+ src/Base/UserActivity.cpp             |  47 ++++++++++++
+ src/Base/UserActivity.h               |  37 +++++++++
+ src/Gui/GuiApplication.cpp            |  18 +++++
+ src/Gui/View3DInventorViewer.cpp      |   4 +
+ src/Mod/Part/App/ViewTools.cpp        | 103 ++++++++++++++++++++++----
+ src/Mod/Part/App/ViewTools.h          |   6 +-
+ src/Mod/Part/App/ViewToolsPy.cpp      |  13 ++--
+ src/Mod/Unified/DesignCheck.py        |   6 +-
+ src/Mod/Unified/TestDesignCheckGui.py |  67 +++++++++++++++++
+ 10 files changed, 280 insertions(+), 23 deletions(-)
+ create mode 100644 src/Base/UserActivity.cpp
+ create mode 100644 src/Base/UserActivity.h
+
+diff --git a/src/Base/CMakeLists.txt b/src/Base/CMakeLists.txt
+index 9db6ded62..ae371de3d 100644
+--- a/src/Base/CMakeLists.txt
++++ b/src/Base/CMakeLists.txt
+@@ -292,6 +292,7 @@ SET(FreeCADBase_CPP_SRCS
+     Version.cpp
+     ViewProj.cpp
+     Writer.cpp
++    UserActivity.cpp
+     XMLTools.cpp
+     XMLParser.cpp
+     ZipHeader.cpp
+@@ -367,6 +368,7 @@ SET(FreeCADBase_HPP_SRCS
+     ViewProj.h
+     Writer.h
+     SaveInThread.h
++    UserActivity.h
+     XMLTools.h
+     XMLParser.h
+     ZipHeader.h
+diff --git a/src/Base/UserActivity.cpp b/src/Base/UserActivity.cpp
+new file mode 100644
+index 000000000..fb09fcf5c
+--- /dev/null
++++ b/src/Base/UserActivity.cpp
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <atomic>
++#include <thread>
++
++#include "UserActivity.h"
++
++using namespace Base;
++
++namespace
++{
++using Clock = std::chrono::steady_clock;
++// in milliseconds of the steady clock; 0: never
++std::atomic<long long> lastTouch {0};
++
++long long nowMs() noexcept
++{
++    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
++        .count();
++}
++}  // namespace
++
++void UserActivity::touch() noexcept
++{
++    lastTouch.store(nowMs(), std::memory_order_relaxed);
++}
++
++bool UserActivity::within(std::chrono::milliseconds quiet) noexcept
++{
++    const long long last = lastTouch.load(std::memory_order_relaxed);
++    return last != 0 && nowMs() - last < quiet.count();
++}
++
++void UserActivity::waitUntilQuiet(
++    std::chrono::milliseconds quiet,
++    std::chrono::milliseconds atMost,
++    const std::function<bool()>& stop
++)
++{
++    if (!within(quiet)) {
++        return;
++    }
++    const auto end = Clock::now() + atMost;
++    while (within(quiet) && Clock::now() < end && !(stop && stop())) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(15));
++    }
++}
+diff --git a/src/Base/UserActivity.h b/src/Base/UserActivity.h
+new file mode 100644
+index 000000000..739f63ba6
+--- /dev/null
++++ b/src/Base/UserActivity.h
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <chrono>
++#include <functional>
++
++#include <FCGlobal.h>
++
++namespace Base
++{
++
++/** When the user was last at work: an input event, or a picture of the 3D view drawn.
++ *
++ * Work left running in the background (the overlaps of a design check, measured on all cores)
++ * took the processor from the drawing: on a laptop that draws with its CPU each picture of a
++ * model being turned took 36 to 62 ms while such a check ran and 26 ms once it had ended, for
++ * a minute after a document was opened and again after each change. Such work asks here and
++ * waits while the user is at it. */
++class BaseExport UserActivity
++{
++public:
++    /// The user is at work now (called by the GUI: from any thread, costs one atomic store)
++    static void touch() noexcept;
++    /// True when touch() was called less than \a quiet ago
++    static bool within(std::chrono::milliseconds quiet) noexcept;
++    /** Returns once the user has been quiet for \a quiet, or \a stop says so, or \a atMost has
++     * gone by (the work is not left waiting for ever by a view that turns on its own).
++     * At once when nobody is at work: this is all it costs then. */
++    static void waitUntilQuiet(
++        std::chrono::milliseconds quiet = std::chrono::milliseconds(300),
++        std::chrono::milliseconds atMost = std::chrono::milliseconds(20000),
++        const std::function<bool()>& stop = {}
++    );
++};
++
++}  // namespace Base
+diff --git a/src/Gui/GuiApplication.cpp b/src/Gui/GuiApplication.cpp
+index 88c7a0349..0b1ab03e7 100644
+--- a/src/Gui/GuiApplication.cpp
++++ b/src/Gui/GuiApplication.cpp
+@@ -50,6 +50,7 @@
+ #include <App/Application.h>
+ #include <Base/Console.h>
+ #include <Base/Exception.h>
++#include <Base/UserActivity.h>
+ 
+ #include "GuiApplication.h"
+ #include "Application.h"
+@@ -83,6 +84,23 @@ bool GUIApplication::notify(QObject* receiver, QEvent* event)
+         return false;
+     }
+ 
++    // work left running in the background waits while the user is at it (Base::UserActivity).
++    // Not for the mouse only moving: over the 3D view that draws, which counts by itself
++    switch (event->type()) {
++        case QEvent::MouseButtonPress:
++        case QEvent::MouseButtonRelease:
++        case QEvent::Wheel:
++        case QEvent::KeyPress:
++        case QEvent::TouchBegin:
++        case QEvent::TouchUpdate:
++        case QEvent::NativeGesture:
++        case QEvent::TabletPress:
++            Base::UserActivity::touch();
++            break;
++        default:
++            break;
++    }
++
+     // https://github.com/FreeCAD/FreeCAD/issues/16905
+     std::string exceptionWarning =
+ #if FC_DEBUG
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index 6e3aaf9bc..1e32c76da 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -119,6 +119,7 @@
+ #include <Base/Profiler.h>
+ #include <Base/Tools.h>
+ #include <Base/UnitsApi.h>
++#include <Base/UserActivity.h>
+ #include <Base/Tools2D.h>
+ #include <Quarter/devices/InputDevice.h>
+ #include <Quarter/eventhandlers/EventFilter.h>
+@@ -3324,6 +3325,9 @@ bool View3DInventorViewer::renderToFramebuffer(
+ 
+ void View3DInventorViewer::actualRedraw()
+ {
++    // a picture is being drawn: work left running in the background waits (on a machine that
++    // draws with its CPU it took the cores from the drawing)
++    Base::UserActivity::touch();
+     switch (renderType) {
+         case Native:
+             renderScene();
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index 2fd2ef613..f69c17ac0 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -33,6 +33,7 @@
+ #include <Bnd_Box.hxx>
+ #include <GCPnts_TangentialDeflection.hxx>
+ #include <GProp_GProps.hxx>
++#include <Message_ProgressIndicator.hxx>
+ #include <Poly_Triangle.hxx>
+ #include <TopExp.hxx>
+ #include <TopExp_Explorer.hxx>
+@@ -47,6 +48,7 @@
+ #include <Base/Exception.h>
+ #include <Base/FileInfo.h>
+ #include <Base/Stream.h>
++#include <Base/UserActivity.h>
+ 
+ #include "Tools.h"
+ #include "ViewTools.h"
+@@ -2203,6 +2205,74 @@ namespace
+ // design check computed in the background; its threads ran on into the torn-down OCC: SEGV,
+ // exit code 1 after a normal close)
+ std::atomic<unsigned> interferenceGeneration {0};
++
++// What a boolean asks, at each of its steps, whether to go on. It is told to stop when the run
++// was cancelled (a pair of heavy solids took seconds more before it was looked at), and a run
++// left in the background waits here while the user is at work: its threads took the processor
++// from the drawing (each picture of a model being turned on a laptop that draws with its CPU:
++// 36 to 62 ms while a check ran, 26 ms after)
++class InterferenceProgress: public Message_ProgressIndicator
++{
++public:
++    InterferenceProgress(unsigned generation, bool background)
++        : generation(generation)
++        , background(background)
++    {}
++    bool cancelled() const
++    {
++        return interferenceGeneration.load() != generation;
++    }
++    void wait() const
++    {
++        if (background) {
++            Base::UserActivity::waitUntilQuiet(
++                std::chrono::milliseconds(300),
++                std::chrono::milliseconds(20000),
++                [this] { return cancelled(); }
++            );
++        }
++    }
++    Standard_Boolean UserBreak() override
++    {
++        wait();
++        return cancelled();
++    }
++
++protected:
++    void Show(const Message_ProgressScope&, const Standard_Boolean) override
++    {}
++
++private:
++    const unsigned generation;
++    const bool background;
++};
++
++// The common of two shapes. Given the two shapes, the constructor of BRepAlgoAPI_Common
++// computes at once: a fuzzy value set after it and Build() called again computed everything a
++// second time (half of the time of every design check)
++TopoDS_Shape commonOf(
++    const TopoDS_Shape& a,
++    const TopoDS_Shape& b,
++    double fuzzy,
++    const Handle(InterferenceProgress) & progress,
++    bool& done
++)
++{
++    TopTools_ListOfShape arguments;
++    TopTools_ListOfShape tools;
++    arguments.Append(a);
++    tools.Append(b);
++    BRepAlgoAPI_Common op;
++    op.SetArguments(arguments);
++    op.SetTools(tools);
++    if (fuzzy > 0) {
++        op.SetFuzzyValue(fuzzy);
++    }
++    op.SetRunParallel(Standard_False);
++    op.Build(progress->Start());
++    done = op.IsDone();
++    return done ? op.Shape() : TopoDS_Shape();
++}
+ }  // namespace
+ 
+ void Part::ViewTools::cancelInterferences()
+@@ -2216,7 +2286,8 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+     double minVolume,
+     int threads,
+     InterferenceStats* stats,
+-    const std::vector<bool>* moving
++    const std::vector<bool>* moving,
++    bool background
+ )
+ {
+     using clock = std::chrono::steady_clock;
+@@ -2302,32 +2373,34 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+             }
+             return it->second;
+         };
++        Handle(InterferenceProgress) progress = new InterferenceProgress(generation, background);
+         for (size_t k = next++; k < candidates.size(); k = next++) {
+-            if (interferenceGeneration.load() != generation) {
++            progress->wait();
++            if (progress->cancelled()) {
+                 break;  // cancelled: the pairs not done stay at 0
+             }
+             try {
+-                BRepAlgoAPI_Common op(get(candidates[k].first), get(candidates[k].second));
+-                if (tol > 0) {
+-                    op.SetFuzzyValue(tol);
++                bool done = false;
++                TopoDS_Shape common
++                    = commonOf(get(candidates[k].first), get(candidates[k].second), tol, progress, done);
++                if (progress->cancelled()) {
++                    break;  // stopped inside the boolean: not a boolean that failed
+                 }
+-                op.SetRunParallel(Standard_False);
+-                op.Build();
+-                if (!op.IsDone()) {
++                if (!done) {
+                     volume[k] = -1;
+                     continue;
+                 }
+-                TopoDS_Shape common = op.Shape();
+                 if (tol < 0.01 && !TopExp_Explorer(common, TopAbs_SOLID).More()) {
+                     // empty though the boxes meet: once more with a fuzzy value (two plates with
+                     // holes, the walls of their holes 0.0012 mm apart, came back empty with
+                     // thousands of mm³ overlapping)
+-                    BRepAlgoAPI_Common again(get(candidates[k].first), get(candidates[k].second));
+-                    again.SetFuzzyValue(0.01);
+-                    again.SetRunParallel(Standard_False);
+-                    again.Build();
+-                    if (again.IsDone() && TopExp_Explorer(again.Shape(), TopAbs_SOLID).More()) {
+-                        common = again.Shape();
++                    TopoDS_Shape again
++                        = commonOf(get(candidates[k].first), get(candidates[k].second), 0.01, progress, done);
++                    if (progress->cancelled()) {
++                        break;
++                    }
++                    if (done && TopExp_Explorer(again, TopAbs_SOLID).More()) {
++                        common = again;
+                     }
+                 }
+                 GProp_GProps props;
+diff --git a/src/Mod/Part/App/ViewTools.h b/src/Mod/Part/App/ViewTools.h
+index 6e26c818a..1b8e7ecb1 100644
+--- a/src/Mod/Part/App/ViewTools.h
++++ b/src/Mod/Part/App/ViewTools.h
+@@ -191,7 +191,8 @@ struct InterferenceStats
+ /// (sweep and prune) select the candidate pairs; only those get a boolean common,
+ /// spread over \a threads threads (0: all cores).  With \a moving (one flag per shape),
+ /// only pairs with at least one moving shape are tested (a mechanism in many poses: the
+-/// still parts do not change against each other).
++/// still parts do not change against each other).  With \a background the threads wait
++/// while the user is at work (Base::UserActivity): for a check left running behind the GUI.
+ /** Stop the findInterferences running now (their unchecked pairs are left out): the
+  * application quits, a document closes. Each call returns at its next pair. */
+ PartExport void cancelInterferences();
+@@ -202,7 +203,8 @@ PartExport std::vector<InterferencePair> findInterferences(
+     double minVolume,
+     int threads,
+     InterferenceStats* stats = nullptr,
+-    const std::vector<bool>* moving = nullptr
++    const std::vector<bool>* moving = nullptr,
++    bool background = false
+ );
+ 
+ /// Adds the Python functions of the headless views to the Part module
+diff --git a/src/Mod/Part/App/ViewToolsPy.cpp b/src/Mod/Part/App/ViewToolsPy.cpp
+index 9121d4472..f675826c9 100644
+--- a/src/Mod/Part/App/ViewToolsPy.cpp
++++ b/src/Mod/Part/App/ViewToolsPy.cpp
+@@ -702,14 +702,15 @@ PyObject* cancelInterferencesPy(PyObject* /*self*/, PyObject* /*args*/)
+ 
+ PyObject* findInterferencesPy(PyObject* /*self*/, PyObject* args, PyObject* kwds)
+ {
+-    static const char* kwlist[] = {"shapes", "tolerance", "minVolume", "threads", "stats", "moving", "centers", nullptr};
++    static const char* kwlist[] = {"shapes", "tolerance", "minVolume", "threads", "stats", "moving", "centers", "background", nullptr};
+     PyObject* objs {};
+     double tolerance = 0.0, minVolume = 1e-6;
+     int threads = 0;
+     PyObject* withStats = Py_False;
+     PyObject* movingObj = Py_None;
+     PyObject* withCenters = Py_False;
+-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|ddiO!OO!", const_cast<char**>(kwlist), &objs, &tolerance, &minVolume, &threads, &PyBool_Type, &withStats, &movingObj, &PyBool_Type, &withCenters)) {
++    PyObject* inBackground = Py_False;
++    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|ddiO!OO!O!", const_cast<char**>(kwlist), &objs, &tolerance, &minVolume, &threads, &PyBool_Type, &withStats, &movingObj, &PyBool_Type, &withCenters, &PyBool_Type, &inBackground)) {
+         return nullptr;
+     }
+     try {
+@@ -743,11 +744,12 @@ PyObject* findInterferencesPy(PyObject* /*self*/, PyObject* args, PyObject* kwds
+         }
+         InterferenceStats stats;
+         std::vector<InterferencePair> pairs;
++        const bool background = Base::asBoolean(inBackground);
+         {
+             Py_BEGIN_ALLOW_THREADS
+             try {
+                 pairs = findInterferences(shapes, tolerance, minVolume, threads, &stats,
+-                                          movingObj != Py_None ? &moving : nullptr);
++                                          movingObj != Py_None ? &moving : nullptr, background);
+             }
+             catch (...) {
+                 Py_BLOCK_THREADS
+@@ -951,14 +953,15 @@ PyMethodDef methods[] = {
+      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(findInterferencesPy)),
+      METH_VARARGS | METH_KEYWORDS,
+      "findInterferences(shapes, tolerance=0, minVolume=1e-6, threads=0, stats=False,\n"
+-     "                  moving=None, centers=False)\n"
++     "                  moving=None, centers=False, background=False)\n"
+      "Pairs (i, j, volume) of shapes that overlap by more than minVolume.  Bounding boxes\n"
+      "pick the candidate pairs; only those get a boolean common (in parallel threads).\n"
+      "A volume of -1 means the boolean failed for that pair.  centers=True: (i, j, volume,\n"
+      "(x, y, z)) with the centre of mass of the overlap (None if it failed).  With stats=True returns\n"
+      "(pairs, {'candidates', 'secondsBoxes', 'secondsBooleans', 'shapes'}).  moving: indices\n"
+      "of the shapes that move; pairs of two still shapes are then not tested (check a\n"
+-     "mechanism pose by pose against the still parts once)."},
++     "mechanism pose by pose against the still parts once).  background=True: the threads\n"
++     "wait while the user is at work in the GUI (a picture is drawn, a key or button pressed)."},
+     {nullptr, nullptr, 0, nullptr},
+ };
+ 
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index d3c564a62..fef756585 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -1290,7 +1290,11 @@ def _measure_overlaps(items, wanted, opt):
+     among = _parts_covering(wanted)
+     moving = [i for i, n in enumerate(owner) if n in among] if len(among) < len(names) else None
+     # with the centre of mass of each overlap, from the boolean that measured it
+-    found = Part.findInterferences(solids, minVolume=opt["interference_mm3"], centers=True, moving=moving)
++    # behind the GUI the threads wait while a picture is drawn or the user is at the mouse: they
++    # took the cores from the drawing (a picture of a model being turned: 36 to 62 ms while the
++    # check of the document just opened ran, 26 ms after it)
++    found = Part.findInterferences(solids, minVolume=opt["interference_mm3"], centers=True, moving=moving,
++                                   background=bool(App.GuiUp))
+     out = {pair: [0.0, None, False] for pair in wanted}
+     fits, faces = opt.setdefault("thread_fits", {}), {}
+     for i, j, volume, at in found:
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index cacd2798e..757cbdd49 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -458,3 +458,70 @@ class SnapContactAsideTest(unittest.TestCase):
+             presser.stop()
+         self.assertTrue(a.Placement.isSame(before, 1e-9))
+         self.assertFalse(self.doc.UndoNames and self.doc.UndoNames[0] == "Move Until Touching")
++
++
++class WaitsWhileDrawnTest(unittest.TestCase):
++    """The overlaps of a check behind the GUI are measured on all cores: they took the
++    processor from the drawing (a picture of a model being turned on a machine that draws with
++    its CPU: 36 to 62 ms while the check of the document just opened ran, 26 ms after it).
++    Asked to work in the background, the threads wait while pictures are drawn."""
++
++    def setUp(self):
++        self.doc = App.newDocument("WaitsWhileDrawn")
++        self.a = plate(self.doc, "A", 0, holes=9)
++        self.b = plate(self.doc, "B", 14, holes=9)  # 24 wide: they overlap by 10
++        self.doc.recompute()
++        wait_for(lambda: False, 300)
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def test_measure_waits_while_pictures_are_drawn(self):
++        import threading
++        import time
++
++        import Part
++
++        shapes = [self.a.Shape, self.b.Shape]
++        start = time.perf_counter()
++        alone = Part.findInterferences(shapes, threads=1)
++        took = time.perf_counter() - start
++        self.assertEqual(len(alone), 1)
++        view = Gui.ActiveDocument.ActiveView
++        done = {}
++        worker = threading.Thread(
++            target=lambda: done.update(found=Part.findInterferences(shapes, threads=1, background=True)),
++            daemon=True)
++        view.redraw()
++        QtWidgets.QApplication.processEvents()
++        worker.start()
++        end = time.perf_counter() + max(1.0, 4 * took)
++        while time.perf_counter() < end:
++            view.redraw()  # asks for a picture: drawn when the events are handled
++            QtWidgets.QApplication.processEvents()
++        self.assertTrue(worker.is_alive(), "it went on while pictures were drawn (alone: %.2f s)" % took)
++        worker.join(20 + 10 * took)  # nothing is drawn now
++        self.assertFalse(worker.is_alive())
++        self.assertEqual(done["found"], alone)
++
++    def test_not_asked_it_does_not_wait(self):
++        import threading
++        import time
++
++        import Part
++
++        shapes = [self.a.Shape, self.b.Shape]
++        start = time.perf_counter()
++        alone = Part.findInterferences(shapes, threads=1)
++        took = time.perf_counter() - start
++        view = Gui.ActiveDocument.ActiveView
++        done = {}
++        worker = threading.Thread(
++            target=lambda: done.update(found=Part.findInterferences(shapes, threads=1)), daemon=True)
++        worker.start()
++        end = time.perf_counter() + 20 + 10 * took
++        while worker.is_alive() and time.perf_counter() < end:
++            view.redraw()
++            QtWidgets.QApplication.processEvents()
++        self.assertFalse(worker.is_alive())
++        self.assertEqual(done["found"], alone)
+-- 
+2.43.0
+
