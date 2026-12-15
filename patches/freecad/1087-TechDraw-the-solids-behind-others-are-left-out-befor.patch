@@ -1,0 +1,522 @@
+From a0dd78548c3d4c4903ed50411e4080b5fed1a055 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 07:14:51 +0900
+Subject: [PATCH 1087/1087] TechDraw: the solids behind others are left out
+ before a coarse view finds its lines
+
+The lines of a view of a model of many parts were found with all of them, also
+the boards and connectors inside closed boxes, whose lines are all hidden: 145 s
+for the three views of a model of 330 parts. The triangles the model is shown
+with are first laid on a grid of 0.05 mm of the paper, and the lines are found
+of the solids that show on it: 30 s. Two views have the very same lines, the
+third differs by lines shorter than 0.04 mm. Nothing is left out when hidden
+lines are wanted, in perspective, or of a solid without triangles.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/AppTechDrawPy.cpp |  33 ++++
+ src/Mod/TechDraw/App/CMakeLists.txt    |   2 +
+ src/Mod/TechDraw/App/DrawViewPart.cpp  |  13 +-
+ src/Mod/TechDraw/App/SeenSolids.cpp    | 215 +++++++++++++++++++++++++
+ src/Mod/TechDraw/App/SeenSolids.h      |  58 +++++++
+ src/Mod/Unified/TestDrawingAuto.py     |  91 +++++++++++
+ 6 files changed, 411 insertions(+), 1 deletion(-)
+ create mode 100644 src/Mod/TechDraw/App/SeenSolids.cpp
+ create mode 100644 src/Mod/TechDraw/App/SeenSolids.h
+
+diff --git a/src/Mod/TechDraw/App/AppTechDrawPy.cpp b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+index d5e5c595f..9dbb8fd49 100644
+--- a/src/Mod/TechDraw/App/AppTechDrawPy.cpp
++++ b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+@@ -58,6 +58,7 @@
+ #include "DrawDimHelper.h"
+ #include "DrawGeomHatch.h"
+ #include "DrawPage.h"
++#include "SeenSolids.h"
+ #include "DrawPagePy.h"
+ #include "DrawProjectSplit.h"
+ #include "DrawProjGroup.h"
+@@ -146,6 +147,10 @@ public:
+         add_varargs_method("writeDXFPage", &Module::writeDXFPage,
+             "writeDXFPage(page, filename): Exports a DrawPage to a DXF file."
+         );
++        add_varargs_method("solidsSeenFrom", &Module::solidsSeenFrom,
++            "shape = solidsSeenFrom(shape, direction, xDirection, size): the shape without the solids that are\n"
++            "behind others for one who looks against the direction, told on a grid of squares of the size."
++        );
+         add_varargs_method("findCentroid", &Module::findCentroid,
+             "vector = findCentroid(shape, direction): finds geometric centroid of shape looking in direction."
+         );
+@@ -847,6 +852,34 @@ private:
+         return Py::None();
+     }
+ 
++    Py::Object solidsSeenFrom(const Py::Tuple& args)
++    {
++        PyObject* pcObjShape(nullptr);
++        PyObject* pcObjDir(nullptr);
++        PyObject* pcObjXDir(nullptr);
++        double size = 0.0;
++        if (!PyArg_ParseTuple(args.ptr(), "O!O!O!d", &(TopoShapePy::Type), &pcObjShape,
++                              &(Base::VectorPy::Type), &pcObjDir, &(Base::VectorPy::Type), &pcObjXDir,
++                              &size)) {
++            throw Py::Exception();
++        }
++        const TopoDS_Shape& shape
++            = static_cast<TopoShapePy*>(pcObjShape)->getTopoShapePtr()->getShape();
++        if (shape.IsNull()) {
++            throw Py::ValueError("the shape is null");
++        }
++        const Base::Vector3d dir = static_cast<Base::VectorPy*>(pcObjDir)->value();
++        const Base::Vector3d xDir = static_cast<Base::VectorPy*>(pcObjXDir)->value();
++        try {
++            const gp_Ax2 axes(gp_Pnt(0, 0, 0), gp_Dir(dir.x, dir.y, dir.z), gp_Dir(xDir.x, xDir.y, xDir.z));
++            const TopoDS_Shape seen = SeenSolids(shape).from(axes, size);
++            return Py::asObject(new TopoShapePy(new TopoShape(seen)));
++        }
++        catch (const Standard_Failure& e) {
++            throw Py::ValueError(e.GetMessageString());
++        }
++    }
++
+     Py::Object findCentroid(const Py::Tuple& args)
+     {
+         PyObject *pcObjShape(nullptr);
+diff --git a/src/Mod/TechDraw/App/CMakeLists.txt b/src/Mod/TechDraw/App/CMakeLists.txt
+index f7a2cb0f3..f62d5e2e9 100644
+--- a/src/Mod/TechDraw/App/CMakeLists.txt
++++ b/src/Mod/TechDraw/App/CMakeLists.txt
+@@ -169,6 +169,8 @@ SET(Geometry_SRCS
+     Geometry.h
+     GeometryObject.cpp
+     GeometryObject.h
++    SeenSolids.cpp
++    SeenSolids.h
+     ShapeUtils.cpp
+     ShapeUtils.h
+     CenterLine.cpp
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.cpp b/src/Mod/TechDraw/App/DrawViewPart.cpp
+index 79b5feae5..f46e2ea59 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPart.cpp
+@@ -94,6 +94,7 @@
+ #include "GeometryObject.h"
+ #include "ShapeExtractor.h"
+ #include "Preferences.h"
++#include "SeenSolids.h"
+ #include "ShapeUtils.h"
+ 
+ using namespace TechDraw;
+@@ -346,11 +347,21 @@ GeometryObjectPtr DrawViewPart::makeGeometryForShape(const TopoDS_Shape& shape)
+     // the centered shape is this view's own copy: it is scaled and turned where the lines are
+     // found (getShapeForGeometryBuild() does the same here, in this thread)
+     const gp_Ax2 viewAxis = getProjectionCS();
+-    auto makeShape = [centered = m_saveShape,
++    // The parts not seen from this side (inside a box, behind a wall) have no line to show: left
++    // out before the lines are found, unless the hidden lines are wanted.
++    std::shared_ptr<SeenSolids> solids;
++    if (apart && !Perspective.getValue() && !HardHidden.getValue() && !SmoothHidden.getValue()
++        && !SeamHidden.getValue() && !IsoHidden.getValue()) {
++        solids = std::make_shared<SeenSolids>(m_saveShape);
++    }
++    auto makeShape = [whole = m_saveShape,
++                      solids,
+                       scale = getScale(),
+                       rotation = Rotation.getValue(),
+                       viewAxis,
+                       apart] {
++        // a twentieth of a millimetre of the paper: the thinnest line is 0.13 mm
++        const TopoDS_Shape centered = solids ? solids->from(viewAxis, 0.05 / scale) : whole;
+         if (apart && DrawUtil::fpCompare(scale, 1.0)) {
+             // the mesh the lines are found from is written into a copy, not into the model
+             // (at another scale the scaled shape is that copy)
+diff --git a/src/Mod/TechDraw/App/SeenSolids.cpp b/src/Mod/TechDraw/App/SeenSolids.cpp
+new file mode 100644
+index 000000000..5ca311d53
+--- /dev/null
++++ b/src/Mod/TechDraw/App/SeenSolids.cpp
+@@ -0,0 +1,215 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <limits>
++
++#include <BRep_Builder.hxx>
++#include <BRep_Tool.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopLoc_Location.hxx>
++#include <TopoDS.hxx>
++#include <TopoDS_Compound.hxx>
++#include <TopoDS_Face.hxx>
++#include <gp_Ax2.hxx>
++
++#include "SeenSolids.h"
++
++using namespace TechDraw;
++
++namespace
++{
++// more than this many squares a side are not laid out: the grid is made coarser
++constexpr double maxSide = 4000.0;
++
++struct Seen
++{
++    double u, v, w;  // across, up, towards the eye
++};
++}  // namespace
++
++SeenSolids::SeenSolids(const TopoDS_Shape& shape)
++    : m_shape(shape)
++{
++    auto add = [this](const TopoDS_Shape& one, bool always) {
++        Part part;
++        part.shape = one;
++        part.always = always;
++        for (TopExp_Explorer xp(one, TopAbs_FACE); xp.More(); xp.Next()) {
++            TopLoc_Location loc;
++            Handle(Poly_Triangulation) mesh
++                = BRep_Tool::Triangulation(TopoDS::Face(xp.Current()), loc);
++            if (mesh.IsNull()) {
++                part.whole = false;
++                continue;
++            }
++            part.faces.push_back({mesh, loc.Transformation()});
++        }
++        m_parts.push_back(std::move(part));
++    };
++    for (TopExp_Explorer xp(shape, TopAbs_SOLID); xp.More(); xp.Next()) {
++        add(xp.Current(), false);
++    }
++    for (TopExp_Explorer xp(shape, TopAbs_SHELL, TopAbs_SOLID); xp.More(); xp.Next()) {
++        add(xp.Current(), true);
++    }
++    for (TopExp_Explorer xp(shape, TopAbs_FACE, TopAbs_SHELL); xp.More(); xp.Next()) {
++        add(xp.Current(), true);
++    }
++    for (TopExp_Explorer xp(shape, TopAbs_WIRE, TopAbs_FACE); xp.More(); xp.Next()) {
++        add(xp.Current(), true);
++    }
++    for (TopExp_Explorer xp(shape, TopAbs_EDGE, TopAbs_WIRE); xp.More(); xp.Next()) {
++        add(xp.Current(), true);
++    }
++}
++
++TopoDS_Shape SeenSolids::from(const gp_Ax2& axes, double pixel) const
++{
++    const gp_XYZ origin = axes.Location().XYZ();
++    const gp_XYZ across = axes.XDirection().XYZ();
++    const gp_XYZ up = axes.YDirection().XYZ();
++    const gp_XYZ eye = axes.Direction().XYZ();
++
++    std::vector<Seen> nodes;
++    auto look = [&](const Face& face) {
++        const int count = face.triangles->NbNodes();
++        nodes.resize(count);
++        for (int i = 0; i < count; ++i) {
++            gp_XYZ p = face.triangles->Node(i + 1).XYZ();
++            face.place.Transforms(p);
++            p -= origin;
++            nodes[i] = {p.Dot(across), p.Dot(up), p.Dot(eye)};
++        }
++    };
++
++    // how far the model reaches, and each of its parts
++    constexpr double far = std::numeric_limits<double>::max();
++    struct Reach
++    {
++        double u1 = far, u2 = -far, v1 = far, v2 = -far;
++    };
++    std::vector<Reach> reaches(m_parts.size());
++    Reach all;
++    for (std::size_t i = 0; i < m_parts.size(); ++i) {
++        Reach& r = reaches[i];
++        for (const auto& face : m_parts[i].faces) {
++            look(face);
++            for (const auto& n : nodes) {
++                r.u1 = std::min(r.u1, n.u);
++                r.u2 = std::max(r.u2, n.u);
++                r.v1 = std::min(r.v1, n.v);
++                r.v2 = std::max(r.v2, n.v);
++            }
++        }
++        all.u1 = std::min(all.u1, r.u1);
++        all.u2 = std::max(all.u2, r.u2);
++        all.v1 = std::min(all.v1, r.v1);
++        all.v2 = std::max(all.v2, r.v2);
++    }
++    if (all.u1 > all.u2 || all.v1 > all.v2 || !(pixel > 0.0)) {
++        return m_shape;
++    }
++    pixel = std::max({pixel, (all.u2 - all.u1) / maxSide, (all.v2 - all.v1) / maxSide});
++    const int wide = static_cast<int>((all.u2 - all.u1) / pixel) + 2;
++    const int high = static_cast<int>((all.v2 - all.v1) / pixel) + 2;
++
++    // The nearest to the eye at the middle of each square.  give(k, w) is called for every
++    // square whose middle a triangle covers; it returns whether to go on.
++    std::vector<float> nearest(
++        static_cast<std::size_t>(wide) * high,
++        -std::numeric_limits<float>::max()
++    );
++    auto cover = [&](const Face& face, auto&& give) {
++        const int count = face.triangles->NbTriangles();
++        for (int t = 1; t <= count; ++t) {
++            int a = 0;
++            int b = 0;
++            int c = 0;
++            face.triangles->Triangle(t).Get(a, b, c);
++            const Seen& p = nodes[a - 1];
++            const Seen& q = nodes[b - 1];
++            const Seen& r = nodes[c - 1];
++            // in squares, the middle of the first at 0
++            const double pu = (p.u - all.u1) / pixel - 0.5, pv = (p.v - all.v1) / pixel - 0.5;
++            const double qu = (q.u - all.u1) / pixel - 0.5, qv = (q.v - all.v1) / pixel - 0.5;
++            const double ru = (r.u - all.u1) / pixel - 0.5, rv = (r.v - all.v1) / pixel - 0.5;
++            const double area = (qu - pu) * (rv - pv) - (ru - pu) * (qv - pv);
++            if (std::abs(area) < 1e-12) {
++                continue;
++            }
++            const int x1 = std::max(0, int(std::ceil(std::min({pu, qu, ru}))));
++            const int x2 = std::min(wide - 1, int(std::floor(std::max({pu, qu, ru}))));
++            const int y1 = std::max(0, int(std::ceil(std::min({pv, qv, rv}))));
++            const int y2 = std::min(high - 1, int(std::floor(std::max({pv, qv, rv}))));
++            for (int y = y1; y <= y2; ++y) {
++                for (int x = x1; x <= x2; ++x) {
++                    const double f = ((qu - x) * (rv - y) - (ru - x) * (qv - y)) / area;
++                    const double g = ((ru - x) * (pv - y) - (pu - x) * (rv - y)) / area;
++                    const double h = 1.0 - f - g;
++                    if (f < 0.0 || g < 0.0 || h < 0.0) {
++                        continue;
++                    }
++                    if (!give(static_cast<std::size_t>(y) * wide + x, f * p.w + g * q.w + h * r.w)) {
++                        return false;
++                    }
++                }
++            }
++        }
++        return true;
++    };
++    for (const auto& part : m_parts) {
++        for (const auto& face : part.faces) {
++            look(face);
++            cover(face, [&](std::size_t k, double w) {
++                nearest[k] = std::max(nearest[k], static_cast<float>(w));
++                return true;
++            });
++        }
++    }
++
++    // what lies on the face of another is not behind it (and the triangles of a round face are
++    // a little inside it)
++    const double slack = 2.0 * pixel;
++    auto shows = [&](const Part& part, const Reach& r) {
++        if (part.always || !part.whole || part.faces.empty()) {
++            return true;
++        }
++        if (r.u1 < all.u1 + slack || r.u2 > all.u2 - slack || r.v1 < all.v1 + slack
++            || r.v2 > all.v2 - slack) {
++            return true;
++        }
++        for (const auto& face : part.faces) {
++            look(face);
++            // the corners too: a pin thinner than a square may cover no middle of one
++            for (const auto& n : nodes) {
++                const int x = std::clamp(int((n.u - all.u1) / pixel), 0, wide - 1);
++                const int y = std::clamp(int((n.v - all.v1) / pixel), 0, high - 1);
++                if (n.w >= nearest[static_cast<std::size_t>(y) * wide + x] - slack) {
++                    return true;
++                }
++            }
++            if (!cover(face, [&](std::size_t k, double w) { return w < nearest[k] - slack; })) {
++                return true;
++            }
++        }
++        return false;
++    };
++    BRep_Builder builder;
++    TopoDS_Compound seen;
++    builder.MakeCompound(seen);
++    bool less = false;
++    for (std::size_t i = 0; i < m_parts.size(); ++i) {
++        if (shows(m_parts[i], reaches[i])) {
++            builder.Add(seen, m_parts[i].shape);
++        }
++        else {
++            less = true;
++        }
++    }
++    if (!less) {
++        return m_shape;
++    }
++    return seen;
++}
+diff --git a/src/Mod/TechDraw/App/SeenSolids.h b/src/Mod/TechDraw/App/SeenSolids.h
+new file mode 100644
+index 000000000..a061fc7af
+--- /dev/null
++++ b/src/Mod/TechDraw/App/SeenSolids.h
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <vector>
++
++#include <Poly_Triangulation.hxx>
++#include <TopoDS_Shape.hxx>
++#include <gp_Trsf.hxx>
++
++#include <Mod/TechDraw/TechDrawGlobal.h>
++
++class gp_Ax2;
++
++namespace TechDraw
++{
++
++/** The solids of a shape that are seen from a side.
++ *
++ * The lines of a view of a model of many parts were found with every part in it, also those
++ * inside a closed box or behind a wall, whose lines are all hidden: most of the time of a view.
++ * Here the triangles the model is drawn with on the screen are laid on a grid as fine as a
++ * fraction of a line on the paper, and only the solids that show somewhere on it are given back.
++ *
++ * Left out is only what is surely behind: a solid without triangles, one that touches the
++ * outline of the model (the middle of the view is the middle of its box) and faces and edges of
++ * no solid are always given back.
++ */
++class TechDrawExport SeenSolids
++{
++public:
++    /// Takes the triangles as they are now (to be called where the model may be read); from()
++    /// may then run on another thread
++    explicit SeenSolids(const TopoDS_Shape& shape);
++
++    /** The shape without the solids not seen by one who looks against the main direction of the
++     * axes. pixel is the size of the grid (of the model, not of the paper). */
++    TopoDS_Shape from(const gp_Ax2& axes, double pixel) const;
++
++private:
++    struct Face
++    {
++        Handle(Poly_Triangulation) triangles;
++        gp_Trsf place;
++    };
++    struct Part
++    {
++        TopoDS_Shape shape;
++        std::vector<Face> faces;
++        bool whole = true;    // every face has triangles
++        bool always = false;  // not a solid
++    };
++
++    TopoDS_Shape m_shape;
++    std::vector<Part> m_parts;
++};
++
++}  // namespace TechDraw
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 8eba914ac..84d328dbf 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -643,6 +643,97 @@ class TestAutomaticDimensions(unittest.TestCase):
+         self.assertNotIn(("DistanceY", "Front", 39.0), values)
+ 
+ 
++class TestTheSolidsSeenFromASide(unittest.TestCase):
++    """The solids behind others are left out before the lines of a view of a model of many parts
++    are found (330 parts: 145 s before the lines were there, most of them for parts inside the
++    boxes). One that shows anywhere must not be."""
++
++    FRONT = (App.Vector(0, -1, 0), App.Vector(1, 0, 0))
++    BACK = (App.Vector(0, 1, 0), App.Vector(-1, 0, 0))
++
++    @staticmethod
++    def seen(solids, side, meshed=True):
++        """Which of the solids are given back (by their volumes, all different)"""
++        import Part
++        import TechDraw
++
++        whole = Part.makeCompound(solids)
++        if meshed:
++            whole.tessellate(0.1)
++        left = TechDraw.solidsSeenFrom(whole, side[0], side[1], 0.5)
++        volumes = [round(s.Volume, 3) for s in left.Solids]
++        return [round(s.Volume, 3) in volumes for s in solids]
++
++    @staticmethod
++    def case(hole=None):
++        """A closed box, hollow, with a round hole in its front if one is given"""
++        import Part
++
++        box = Part.makeBox(100, 100, 100).cut(Part.makeBox(90, 90, 90, App.Vector(5, 5, 5)))
++        if hole:
++            box = box.cut(Part.makeCylinder(hole, 10, App.Vector(50, -2, 50), App.Vector(0, 1, 0)))
++        return box
++
++    def ball(self, x=50, z=50, r=10):
++        import Part
++
++        return Part.makeSphere(r, App.Vector(x, 50, z))
++
++    def testInsideAClosedBox(self):
++        self.assertEqual(self.seen([self.case(), self.ball()], self.FRONT), [True, False])
++        self.assertEqual(self.seen([self.case(), self.ball()], self.BACK), [True, False])
++
++    def testThroughAHole(self):
++        self.assertEqual(self.seen([self.case(2), self.ball()], self.FRONT), [True, True])
++        self.assertEqual(self.seen([self.case(2), self.ball()], self.BACK), [True, False])
++        # beside the hole, not in it
++        self.assertEqual(self.seen([self.case(2), self.ball(x=20)], self.FRONT), [True, False])
++
++    def testBehindAWallFromOneSideOnly(self):
++        import Part
++
++        wall = Part.makeBox(100, 5, 100)
++        block = Part.makeBox(10, 10, 10, App.Vector(40, 50, 40))
++        self.assertEqual(self.seen([wall, block], self.FRONT), [True, False])
++        self.assertEqual(self.seen([wall, block], self.BACK), [True, True])
++
++    def testLongPinSticksOut(self):
++        """Part of it shows: it is there, whole"""
++        import Part
++
++        wall = Part.makeBox(100, 5, 100)
++        pin = Part.makeCylinder(0.1, 60, App.Vector(50, 50, 50))
++        self.assertEqual(self.seen([wall, pin], self.FRONT), [True, True])
++
++    def testNoTrianglesNothingLeftOut(self):
++        self.assertEqual(self.seen([self.case(), self.ball()], self.FRONT, meshed=False), [True, True])
++
++    def testFacesOfNoSolidStay(self):
++        import Part
++        import TechDraw
++
++        sheet = Part.makePlane(10, 10, App.Vector(40, 50, 40), App.Vector(0, 1, 0))
++        whole = Part.makeCompound([self.case(), self.ball(), sheet])
++        whole.tessellate(0.1)
++        left = TechDraw.solidsSeenFrom(whole, self.FRONT[0], self.FRONT[1], 0.5)
++        self.assertEqual(len(left.Solids), 1)
++        self.assertEqual(len(left.Faces), len(self.case().Faces) + 1)
++
++    def testTheBoxIsTheSame(self):
++        """The middle of the view is the middle of its box: what reaches its outline stays"""
++        import Part
++        import TechDraw
++
++        wall = Part.makeBox(100, 5, 100)
++        hidden = [Part.makeBox(9 + i, 9, 9, App.Vector(20 * i, 50, 20 * i)) for i in range(5)]
++        whole = Part.makeCompound([wall] + hidden)
++        whole.tessellate(0.1)
++        left = TechDraw.solidsSeenFrom(whole, self.FRONT[0], self.FRONT[1], 0.5)
++        self.assertLess(len(left.Solids), 6)
++        for side in ("XMin", "XMax", "ZMin", "ZMax"):
++            self.assertAlmostEqual(getattr(left.BoundBox, side), getattr(whole.BoundBox, side), 4)
++
++
+ class TestTheMiddleOfAModelOfManyFaces(unittest.TestCase):
+     """The middle of what a view draws is the middle of its exact box. Every face was measured
+     exactly for it, 32 s for a model of 90 000 faces and twice for each view added (2026-12-16).
+-- 
+2.43.0
+

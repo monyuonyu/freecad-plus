@@ -1,0 +1,1029 @@
+From 59f61354f0558fed29ac9ea6f0f038f00a9f2a4c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 06:06:16 +0900
+Subject: [PATCH 1086/1087] Part: the same part placed many times is meshed
+ once for the view
+
+A model read from a file has a shape of its own for every part, also where one
+part is placed many times: of 330 parts 93 were different, and twenty of one
+connector with 2000 faces were each meshed for the view, most of the time the
+model took to open. Of the shapes meshed ahead, those of the same geometry but
+for where they are placed are now meshed once; the others take the triangles
+of the first and share them. The geometry is compared by a digest of all its
+values; the mesh taken is never coarser than the one asked for.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/Gui/AppPartGui.cpp      |  15 +
+ src/Mod/Part/Gui/CMakeLists.txt      |   2 +
+ src/Mod/Part/Gui/MeshTwins.cpp       | 597 +++++++++++++++++++++++++++
+ src/Mod/Part/Gui/MeshTwins.h         |  45 ++
+ src/Mod/Part/Gui/ViewProviderExt.cpp |  22 +-
+ src/Mod/Part/Gui/ViewProviderExt.h   |   2 +
+ src/Mod/Part/TestPartGui.py          | 209 ++++++++++
+ 7 files changed, 889 insertions(+), 3 deletions(-)
+ create mode 100644 src/Mod/Part/Gui/MeshTwins.cpp
+ create mode 100644 src/Mod/Part/Gui/MeshTwins.h
+
+diff --git a/src/Mod/Part/Gui/AppPartGui.cpp b/src/Mod/Part/Gui/AppPartGui.cpp
+index 49571517c..c89943b8d 100644
+--- a/src/Mod/Part/Gui/AppPartGui.cpp
++++ b/src/Mod/Part/Gui/AppPartGui.cpp
+@@ -36,6 +36,7 @@
+ 
+ #include <Mod/Part/App/PreviewExtension.h>
+ 
++#include "MeshTwins.h"
+ #include "AttacherTexts.h"
+ #include "PropertyEnumAttacherItem.h"
+ #include "DlgSettings3DViewPartImp.h"
+@@ -106,10 +107,24 @@ public:
+     Module()
+         : Py::ExtensionModule<Module>("PartGui")
+     {
++        add_varargs_method(
++            "meshesTakenFromTwins",
++            &Module::meshesTakenFromTwins,
++            "meshesTakenFromTwins() -> int\n"
++            "How many shapes, meshed ahead for the view, took the mesh of a shape of the\n"
++            "same geometry (the same part placed again) since the program started."
++        );
+         initialize("This module is the PartGui module.");  // register with Python
+     }
+ 
+ private:
++    Py::Object meshesTakenFromTwins(const Py::Tuple& args)
++    {
++        if (!PyArg_ParseTuple(args.ptr(), "")) {
++            throw Py::Exception();
++        }
++        return Py::Long(MeshTwins::taken());
++    }
+ };
+ 
+ PyObject* initModule()
+diff --git a/src/Mod/Part/Gui/CMakeLists.txt b/src/Mod/Part/Gui/CMakeLists.txt
+index b303edb52..8def5dd32 100644
+--- a/src/Mod/Part/Gui/CMakeLists.txt
++++ b/src/Mod/Part/Gui/CMakeLists.txt
+@@ -189,6 +189,8 @@ SET(PartGui_SRCS
+     ViewProviderExt.cpp
+     ViewProviderExt.h
+     HoldVisuals.h
++    MeshTwins.cpp
++    MeshTwins.h
+     ViewProviderReference.cpp
+     ViewProviderReference.h
+     ViewProviderBox.cpp
+diff --git a/src/Mod/Part/Gui/MeshTwins.cpp b/src/Mod/Part/Gui/MeshTwins.cpp
+new file mode 100644
+index 000000000..c5c3c73a0
+--- /dev/null
++++ b/src/Mod/Part/Gui/MeshTwins.cpp
+@@ -0,0 +1,597 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <algorithm>
++#include <atomic>
++#include <array>
++#include <condition_variable>
++#include <cstdint>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++#include <BRep_Builder.hxx>
++#include <BRep_CurveRepresentation.hxx>
++#include <BRep_ListOfCurveRepresentation.hxx>
++#include <BRep_TEdge.hxx>
++#include <BRep_TVertex.hxx>
++#include <BRep_Tool.hxx>
++#include <BRepTools.hxx>
++#include <Geom_BSplineCurve.hxx>
++#include <Geom_BSplineSurface.hxx>
++#include <Geom_BezierCurve.hxx>
++#include <Geom_BezierSurface.hxx>
++#include <Geom_Circle.hxx>
++#include <Geom_ConicalSurface.hxx>
++#include <Geom_CylindricalSurface.hxx>
++#include <Geom_Ellipse.hxx>
++#include <Geom_Hyperbola.hxx>
++#include <Geom_Line.hxx>
++#include <Geom_OffsetCurve.hxx>
++#include <Geom_OffsetSurface.hxx>
++#include <Geom_Parabola.hxx>
++#include <Geom_Plane.hxx>
++#include <Geom_RectangularTrimmedSurface.hxx>
++#include <Geom_SphericalSurface.hxx>
++#include <Geom_SurfaceOfLinearExtrusion.hxx>
++#include <Geom_SurfaceOfRevolution.hxx>
++#include <Geom_ToroidalSurface.hxx>
++#include <Geom_TrimmedCurve.hxx>
++#include <Poly_Polygon3D.hxx>
++#include <Poly_PolygonOnTriangulation.hxx>
++#include <Poly_Triangulation.hxx>
++#include <Standard_Failure.hxx>
++#include <Standard_Version.hxx>
++#include <TopExp.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopLoc_Location.hxx>
++#include <TopTools_IndexedMapOfShape.hxx>
++#include <TopoDS.hxx>
++#include <TopoDS_Edge.hxx>
++#include <TopoDS_Face.hxx>
++#include <TopoDS_Shape.hxx>
++#include <TopoDS_Vertex.hxx>
++#include <gp_Ax1.hxx>
++#include <gp_Ax2.hxx>
++#include <gp_Ax3.hxx>
++#include <gp_Trsf.hxx>
++
++#include "MeshTwins.h"
++
++using namespace PartGui;
++
++namespace
++{
++
++// geometry of a kind not told apart here: the shape is meshed on its own
++struct NotKnown
++{};
++
++// Two hashes of 64 bits run side by side over the same words.  The numbers go in bit for bit:
++// shapes written from one part have the same bits, and a shape that differs in the last bit of
++// one number is another shape.
++class Digest
++{
++public:
++    void word(std::uint64_t v)
++    {
++        for (int i = 0; i < 8; ++i) {
++            a = (a ^ ((v >> (8 * i)) & 0xff)) * 1099511628211ULL;
++        }
++        b ^= v + 0x9e3779b97f4a7c15ULL + (b << 6) + (b >> 2);
++        b *= 0xff51afd7ed558ccdULL;
++        b ^= b >> 33;
++    }
++    void number(double d)
++    {
++        std::uint64_t v = 0;
++        std::memcpy(&v, &d, sizeof(v));
++        word(v);
++    }
++    void count(long long n)
++    {
++        word(static_cast<std::uint64_t>(n));
++    }
++    void xyz(const gp_XYZ& p)
++    {
++        number(p.X());
++        number(p.Y());
++        number(p.Z());
++    }
++    void place(const TopLoc_Location& loc)
++    {
++        if (loc.IsIdentity()) {
++            count(0);
++            return;
++        }
++        count(1);
++        const gp_Trsf t = loc.Transformation();
++        for (int r = 1; r <= 3; ++r) {
++            for (int c = 1; c <= 4; ++c) {
++                number(t.Value(r, c));
++            }
++        }
++    }
++    void axes(const gp_Ax3& ax)
++    {
++        xyz(ax.Location().XYZ());
++        xyz(ax.Direction().XYZ());
++        xyz(ax.XDirection().XYZ());
++        xyz(ax.YDirection().XYZ());
++    }
++    void axes(const gp_Ax2& ax)
++    {
++        xyz(ax.Location().XYZ());
++        xyz(ax.Direction().XYZ());
++        xyz(ax.XDirection().XYZ());
++        xyz(ax.YDirection().XYZ());
++    }
++    void curve(const Handle(Geom_Curve)& c);
++    void surface(const Handle(Geom_Surface)& s);
++
++    std::array<std::uint64_t, 2> value() const
++    {
++        return {a, b};
++    }
++
++private:
++    std::uint64_t a = 14695981039346656037ULL;
++    std::uint64_t b = 0x243f6a8885a308d3ULL;
++};
++
++void Digest::curve(const Handle(Geom_Curve)& c)
++{
++    if (c.IsNull()) {
++        count(0);
++    }
++    else if (auto line = Handle(Geom_Line)::DownCast(c)) {
++        count(1);
++        xyz(line->Position().Location().XYZ());
++        xyz(line->Position().Direction().XYZ());
++    }
++    else if (auto circle = Handle(Geom_Circle)::DownCast(c)) {
++        count(2);
++        axes(circle->Position());
++        number(circle->Radius());
++    }
++    else if (auto ellipse = Handle(Geom_Ellipse)::DownCast(c)) {
++        count(3);
++        axes(ellipse->Position());
++        number(ellipse->MajorRadius());
++        number(ellipse->MinorRadius());
++    }
++    else if (auto spline = Handle(Geom_BSplineCurve)::DownCast(c)) {
++        count(4);
++        count(spline->Degree());
++        count(spline->IsPeriodic() ? 1 : 0);
++        count(spline->NbPoles());
++        for (int i = 1; i <= spline->NbPoles(); ++i) {
++            xyz(spline->Pole(i).XYZ());
++            number(spline->Weight(i));
++        }
++        count(spline->NbKnots());
++        for (int i = 1; i <= spline->NbKnots(); ++i) {
++            number(spline->Knot(i));
++            count(spline->Multiplicity(i));
++        }
++    }
++    else if (auto bezier = Handle(Geom_BezierCurve)::DownCast(c)) {
++        count(5);
++        count(bezier->NbPoles());
++        for (int i = 1; i <= bezier->NbPoles(); ++i) {
++            xyz(bezier->Pole(i).XYZ());
++            number(bezier->Weight(i));
++        }
++    }
++    else if (auto trimmed = Handle(Geom_TrimmedCurve)::DownCast(c)) {
++        count(6);
++        number(trimmed->FirstParameter());
++        number(trimmed->LastParameter());
++        curve(trimmed->BasisCurve());
++    }
++    else if (auto offset = Handle(Geom_OffsetCurve)::DownCast(c)) {
++        count(7);
++        number(offset->Offset());
++        xyz(offset->Direction().XYZ());
++        curve(offset->BasisCurve());
++    }
++    else if (auto hyperbola = Handle(Geom_Hyperbola)::DownCast(c)) {
++        count(8);
++        axes(hyperbola->Position());
++        number(hyperbola->MajorRadius());
++        number(hyperbola->MinorRadius());
++    }
++    else if (auto parabola = Handle(Geom_Parabola)::DownCast(c)) {
++        count(9);
++        axes(parabola->Position());
++        number(parabola->Focal());
++    }
++    else {
++        throw NotKnown();
++    }
++}
++
++void Digest::surface(const Handle(Geom_Surface)& s)
++{
++    if (s.IsNull()) {
++        count(0);
++    }
++    else if (auto plane = Handle(Geom_Plane)::DownCast(s)) {
++        count(1);
++        axes(plane->Position());
++    }
++    else if (auto cylinder = Handle(Geom_CylindricalSurface)::DownCast(s)) {
++        count(2);
++        axes(cylinder->Position());
++        number(cylinder->Radius());
++    }
++    else if (auto cone = Handle(Geom_ConicalSurface)::DownCast(s)) {
++        count(3);
++        axes(cone->Position());
++        number(cone->RefRadius());
++        number(cone->SemiAngle());
++    }
++    else if (auto sphere = Handle(Geom_SphericalSurface)::DownCast(s)) {
++        count(4);
++        axes(sphere->Position());
++        number(sphere->Radius());
++    }
++    else if (auto torus = Handle(Geom_ToroidalSurface)::DownCast(s)) {
++        count(5);
++        axes(torus->Position());
++        number(torus->MajorRadius());
++        number(torus->MinorRadius());
++    }
++    else if (auto spline = Handle(Geom_BSplineSurface)::DownCast(s)) {
++        count(6);
++        count(spline->UDegree());
++        count(spline->VDegree());
++        count((spline->IsUPeriodic() ? 1 : 0) + (spline->IsVPeriodic() ? 2 : 0));
++        count(spline->NbUPoles());
++        count(spline->NbVPoles());
++        for (int i = 1; i <= spline->NbUPoles(); ++i) {
++            for (int j = 1; j <= spline->NbVPoles(); ++j) {
++                xyz(spline->Pole(i, j).XYZ());
++                number(spline->Weight(i, j));
++            }
++        }
++        count(spline->NbUKnots());
++        for (int i = 1; i <= spline->NbUKnots(); ++i) {
++            number(spline->UKnot(i));
++            count(spline->UMultiplicity(i));
++        }
++        count(spline->NbVKnots());
++        for (int i = 1; i <= spline->NbVKnots(); ++i) {
++            number(spline->VKnot(i));
++            count(spline->VMultiplicity(i));
++        }
++    }
++    else if (auto bezier = Handle(Geom_BezierSurface)::DownCast(s)) {
++        count(7);
++        count(bezier->NbUPoles());
++        count(bezier->NbVPoles());
++        for (int i = 1; i <= bezier->NbUPoles(); ++i) {
++            for (int j = 1; j <= bezier->NbVPoles(); ++j) {
++                xyz(bezier->Pole(i, j).XYZ());
++                number(bezier->Weight(i, j));
++            }
++        }
++    }
++    else if (auto trimmed = Handle(Geom_RectangularTrimmedSurface)::DownCast(s)) {
++        count(8);
++        double u1 = 0, u2 = 0, v1 = 0, v2 = 0;
++        trimmed->Bounds(u1, u2, v1, v2);
++        number(u1);
++        number(u2);
++        number(v1);
++        number(v2);
++        surface(trimmed->BasisSurface());
++    }
++    else if (auto offset = Handle(Geom_OffsetSurface)::DownCast(s)) {
++        count(9);
++        number(offset->Offset());
++        surface(offset->BasisSurface());
++    }
++    else if (auto revolution = Handle(Geom_SurfaceOfRevolution)::DownCast(s)) {
++        count(10);
++        xyz(revolution->Axis().Location().XYZ());
++        xyz(revolution->Axis().Direction().XYZ());
++        curve(revolution->BasisCurve());
++    }
++    else if (auto extrusion = Handle(Geom_SurfaceOfLinearExtrusion)::DownCast(s)) {
++        count(11);
++        xyz(extrusion->Direction().XYZ());
++        curve(extrusion->BasisCurve());
++    }
++    else {
++        throw NotKnown();
++    }
++}
++
++struct Maps
++{
++    TopTools_IndexedMapOfShape vertices, edges, faces;
++    explicit Maps(const TopoDS_Shape& shape)
++    {
++        TopExp::MapShapes(shape, TopAbs_VERTEX, vertices);
++        TopExp::MapShapes(shape, TopAbs_EDGE, edges);
++        TopExp::MapShapes(shape, TopAbs_FACE, faces);
++    }
++};
++
++// The shape as it is but for where it is placed.  The faces and edges are numbered as
++// TopExp::MapShapes numbers them: of two shapes of one digest, face i of the one is face i of
++// the other (the same surface at the same place in the shape, between the same edges).
++std::array<std::uint64_t, 2> digestOf(const TopoDS_Shape& placed)
++{
++    const TopoDS_Shape shape = placed.Located(TopLoc_Location());
++    Maps maps(shape);
++    Digest digest;
++    digest.count(maps.vertices.Extent());
++    digest.count(maps.edges.Extent());
++    digest.count(maps.faces.Extent());
++    for (int i = 1; i <= maps.vertices.Extent(); ++i) {
++        const TopoDS_Vertex& vertex = TopoDS::Vertex(maps.vertices(i));
++        digest.place(vertex.Location());
++        auto tvertex = Handle(BRep_TVertex)::DownCast(vertex.TShape());
++        if (tvertex.IsNull()) {
++            throw NotKnown();
++        }
++        digest.xyz(tvertex->Pnt().XYZ());
++    }
++    for (int i = 1; i <= maps.edges.Extent(); ++i) {
++        const TopoDS_Edge& edge = TopoDS::Edge(maps.edges(i));
++        digest.place(edge.Location());
++        TopLoc_Location loc;
++        double first = 0;
++        double last = 0;
++        Handle(Geom_Curve) curve = BRep_Tool::Curve(edge, loc, first, last);
++        digest.place(loc);
++        digest.number(first);
++        digest.number(last);
++        digest.curve(curve);
++        digest.count(BRep_Tool::Degenerated(edge) ? 1 : 0);
++        TopoDS_Vertex v1, v2;
++        TopExp::Vertices(edge, v1, v2);
++        digest.count(v1.IsNull() ? 0 : maps.vertices.FindIndex(v1));
++        digest.count(v2.IsNull() ? 0 : maps.vertices.FindIndex(v2));
++    }
++    for (int i = 1; i <= maps.faces.Extent(); ++i) {
++        const TopoDS_Face& face = TopoDS::Face(maps.faces(i));
++        digest.place(face.Location());
++        digest.count(static_cast<int>(face.Orientation()));
++        TopLoc_Location loc;
++        Handle(Geom_Surface) surface = BRep_Tool::Surface(face, loc);
++        digest.place(loc);
++        digest.surface(surface);
++        digest.count(BRep_Tool::NaturalRestriction(face) ? 1 : 0);
++        int edges = 0;
++        for (TopExp_Explorer xp(face, TopAbs_EDGE); xp.More(); xp.Next()) {
++            digest.count(maps.edges.FindIndex(xp.Current()));
++            digest.count(static_cast<int>(xp.Current().Orientation()));
++            ++edges;
++        }
++        digest.count(edges);
++    }
++    return digest.value();
++}
++
++// The triangles of the faces of `from` are given to the faces of `to` (the same objects, not
++// copies: they are not changed once made), and what its edges are on them.  False, and `to`
++// as it was, when `from` is not meshed all over.
++bool giveMesh(const TopoDS_Shape& fromPlaced, const TopoDS_Shape& toPlaced)
++{
++    const TopoDS_Shape from = fromPlaced.Located(TopLoc_Location());
++    const TopoDS_Shape to = toPlaced.Located(TopLoc_Location());
++    TopTools_IndexedMapOfShape fromFaces, toFaces, fromEdges, toEdges;
++    TopExp::MapShapes(from, TopAbs_FACE, fromFaces);
++    TopExp::MapShapes(to, TopAbs_FACE, toFaces);
++    TopExp::MapShapes(from, TopAbs_EDGE, fromEdges);
++    TopExp::MapShapes(to, TopAbs_EDGE, toEdges);
++    if (fromFaces.Extent() != toFaces.Extent() || fromEdges.Extent() != toEdges.Extent()) {
++        return false;
++    }
++    std::vector<Handle(Poly_Triangulation)> triangles;
++    triangles.reserve(fromFaces.Extent());
++    std::multimap<const Poly_Triangulation*, int> facesOf;
++    for (int i = 1; i <= fromFaces.Extent(); ++i) {
++        TopLoc_Location loc;
++        triangles.push_back(BRep_Tool::Triangulation(TopoDS::Face(fromFaces(i)), loc));
++        if (triangles.back().IsNull()) {
++            return false;
++        }
++        facesOf.emplace(triangles.back().get(), i);
++    }
++    // what the edges are on the triangles, read before anything is written
++    struct OnMesh
++    {
++        int edge;
++        Handle(Poly_PolygonOnTriangulation) polygon, polygon2;
++        Handle(Poly_Polygon3D) polygon3D;
++        int face;             // the face whose triangles the polygon is on
++        TopLoc_Location loc;  // of a polygon3D
++    };
++    std::vector<OnMesh> onMesh;
++    for (int i = 1; i <= fromEdges.Extent(); ++i) {
++        auto tedge = Handle(BRep_TEdge)::DownCast(fromEdges(i).TShape());
++        if (tedge.IsNull()) {
++            return false;
++        }
++        for (BRep_ListOfCurveRepresentation::Iterator it(tedge->Curves()); it.More(); it.Next()) {
++            const Handle(BRep_CurveRepresentation)& rep = it.Value();
++            if (rep->IsPolygonOnTriangulation()) {
++                // Places are told apart by the objects they are made of, not by their values:
++                // found again only by the place of the face of the shape it is given to. One
++                // face may be in the shape more than once, at different places.
++                int face = 0;
++                auto range = facesOf.equal_range(rep->Triangulation().get());
++                for (auto f = range.first; f != range.second && face == 0; ++f) {
++                    if (fromFaces(f->second).Location().Predivided(fromEdges(i).Location())
++                        == rep->Location()) {
++                        face = f->second;
++                    }
++                }
++                if (face == 0) {
++                    // of a face not here (one that left the shape) or seen from another place of
++                    // the edge, which is there under its own number
++                    continue;
++                }
++                OnMesh one {i, rep->PolygonOnTriangulation(), {}, {}, face, {}};
++                if (rep->IsPolygonOnClosedTriangulation()) {
++                    one.polygon2 = rep->PolygonOnTriangulation2();
++                }
++                onMesh.push_back(one);
++            }
++            else if (rep->IsPolygon3D()) {
++                onMesh.push_back({i, {}, {}, rep->Polygon3D(), 0, rep->Location()});
++            }
++        }
++    }
++
++    TopoDS_Shape cleaned = to;
++#if OCC_VERSION_HEX < 0x070600
++    BRepTools::Clean(cleaned);
++#else
++    BRepTools::Clean(cleaned, Standard_True);
++#endif
++    BRep_Builder builder;
++    for (int i = 1; i <= toFaces.Extent(); ++i) {
++        builder.UpdateFace(TopoDS::Face(toFaces(i)), triangles[i - 1]);
++    }
++    for (const auto& one : onMesh) {
++        const TopoDS_Edge& edge = TopoDS::Edge(toEdges(one.edge));
++        if (!one.polygon3D.IsNull()) {
++            builder.UpdateEdge(edge, one.polygon3D, edge.Location() * one.loc);
++            continue;
++        }
++        const TopLoc_Location& loc = toFaces(one.face).Location();
++        const Handle(Poly_Triangulation)& on = triangles[one.face - 1];
++        if (!one.polygon2.IsNull()) {
++            builder.UpdateEdge(edge, one.polygon, one.polygon2, on, loc);
++        }
++        else {
++            builder.UpdateEdge(edge, one.polygon, on, loc);
++        }
++    }
++    return true;
++}
++
++struct Meshed
++{
++    TopoDS_Shape shape;
++    double deflection = 0;
++    bool done = false;
++};
++struct Key
++{
++    std::array<std::uint64_t, 2> digest;
++    double angle;
++    bool operator<(const Key& other) const
++    {
++        return digest != other.digest ? digest < other.digest : angle < other.angle;
++    }
++};
++std::mutex mutex;
++std::condition_variable came;
++std::map<Key, std::vector<std::shared_ptr<Meshed>>> meshes;
++std::atomic<long> takenCount {0};
++
++}  // namespace
++
++void MeshTwins::mesh(
++    TopoDS_Shape& shape,
++    double deflection,
++    double angularDeflection,
++    const std::function<void(TopoDS_Shape&)>& meshOne
++)
++{
++    Key key {};
++    try {
++        key = {digestOf(shape), angularDeflection};
++    }
++    catch (const NotKnown&) {
++        meshOne(shape);
++        return;
++    }
++    catch (const Standard_Failure&) {
++        meshOne(shape);
++        return;
++    }
++
++    std::shared_ptr<Meshed> mine;
++    {
++        std::unique_lock<std::mutex> lock(mutex);
++        for (;;) {
++            // one not coarser than asked for, made or being made (then waited for: the thread
++            // making it runs)
++            std::shared_ptr<Meshed> other;
++            for (const auto& m : meshes[key]) {
++                if (m->deflection <= deflection * (1.0 + 1e-9)) {
++                    other = m;
++                    break;
++                }
++            }
++            if (!other) {
++                break;
++            }
++            if (!other->done) {
++                came.wait(lock);
++                continue;
++            }
++            bool given = false;
++            try {
++                given = giveMesh(other->shape, shape);
++            }
++            catch (const Standard_Failure&) {
++                given = false;
++            }
++            if (given) {
++                ++takenCount;
++                return;
++            }
++            // not whole any more (cleaned since): not offered again
++            auto& list = meshes[key];
++            list.erase(std::remove(list.begin(), list.end(), other), list.end());
++        }
++        mine = std::make_shared<Meshed>();
++        mine->shape = shape;
++        mine->deflection = deflection;
++        meshes[key].push_back(mine);
++    }
++    try {
++        meshOne(shape);
++    }
++    catch (...) {
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            auto& list = meshes[key];
++            list.erase(std::remove(list.begin(), list.end(), mine), list.end());
++        }
++        came.notify_all();
++        throw;
++    }
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        mine->done = true;
++    }
++    came.notify_all();
++}
++
++void MeshTwins::forget()
++{
++    std::lock_guard<std::mutex> lock(mutex);
++    for (auto it = meshes.begin(); it != meshes.end();) {
++        auto& list = it->second;
++        list.erase(
++            std::remove_if(list.begin(), list.end(), [](const auto& m) { return m->done; }),
++            list.end()
++        );
++        it = list.empty() ? meshes.erase(it) : std::next(it);
++    }
++}
++
++long MeshTwins::taken()
++{
++    return takenCount;
++}
+diff --git a/src/Mod/Part/Gui/MeshTwins.h b/src/Mod/Part/Gui/MeshTwins.h
+new file mode 100644
+index 000000000..873710eb2
+--- /dev/null
++++ b/src/Mod/Part/Gui/MeshTwins.h
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <functional>
++
++#include <Mod/Part/PartGlobal.h>
++
++class TopoDS_Shape;
++
++namespace PartGui
++{
++
++/** One part placed many times in a model is read as so many shapes of their own (an assembly
++ * with twenty of the same connector, each of 2000 faces, meshed twenty times: most of the time
++ * of opening it).  Shapes meshed ahead for the view (ViewProviderPartExt::workAhead) of the same
++ * geometry, but for where they are placed, are meshed once: the others take the triangles of
++ * the first, which their faces then share with it.
++ *
++ * The same geometry is told by a digest of all of it (128 bits: every vertex, every curve and
++ * surface with its values, the order of the edges of every face, where each is in its shape),
++ * and a shape whose geometry is of a kind not known here is meshed on its own.  The mesh taken
++ * is never coarser than the one asked for.
++ */
++class PartGuiExport MeshTwins
++{
++public:
++    /** Meshes the shape as meshOne does, or gives it the mesh of a shape of the same geometry
++     * meshed before with the same angle and a deflection not greater.  Called on any thread;
++     * meshOne is called here (on this thread) when the shape has no twin meshed yet. */
++    static void mesh(
++        TopoDS_Shape& shape,
++        double deflection,
++        double angularDeflection,
++        const std::function<void(TopoDS_Shape&)>& meshOne
++    );
++
++    /// The shapes meshed are not remembered further (they are when all the work ahead is done)
++    static void forget();
++
++    /// How many shapes took the mesh of another since the program started
++    static long taken();
++};
++
++}  // namespace PartGui
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 1cba50ca6..f3f16d20c 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -102,6 +102,7 @@
+ #include <Mod/Part/App/Tools.h>
+ 
+ #include "HoldVisuals.h"
++#include "MeshTwins.h"
+ #include "ViewProviderExt.h"
+ #include "ViewProviderPartExtPy.h"
+ #include "SoBrepEdgeSet.h"
+@@ -1287,9 +1288,8 @@ std::mutex meshedAheadMutex;
+ std::map<const TopoDS_TShape*, MeshedAhead> meshedAhead;
+ }  // namespace
+ 
+-void ViewProviderPartExt::meshForView(TopoDS_Shape& shape, double deviation, double angularDeflection)
++double ViewProviderPartExt::deflectionForView(const TopoDS_Shape& shape, double deviation)
+ {
+-    // calculating the deflection value
+     Standard_Real deflection = Part::Tools::getDeflection(shape, deviation);
+ 
+     // Since OCCT 7.6 a value of equal 0 is not allowed any more, this can happen if a single
+@@ -1297,6 +1297,13 @@ void ViewProviderPartExt::meshForView(TopoDS_Shape& shape, double deviation, dou
+     if (deflection < gp::Resolution()) {
+         deflection = Precision::Confusion();
+     }
++    return deflection;
++}
++
++void ViewProviderPartExt::meshForView(TopoDS_Shape& shape, double deviation, double angularDeflection)
++{
++    // calculating the deflection value
++    Standard_Real deflection = deflectionForView(shape, deviation);
+ 
+     // For very big objects the computed deflection can become very high and thus leads to a
+     // useless tessellation. To avoid this the upper limit is set to 20.0 See also forum:
+@@ -1387,7 +1394,15 @@ std::function<void()> ViewProviderPartExt::workAhead(std::vector<const void*>& f
+     double angularDeflection = AngularDeflection.getValue();
+     return [shape, deviation, angularDeflection]() {
+         TopoDS_Shape s = shape;
+-        meshForView(s, deviation, angularDeflection);
++        // the same part placed many times is meshed once (MeshTwins)
++        MeshTwins::mesh(
++            s,
++            deflectionForView(s, deviation),
++            Base::toRadians(angularDeflection),
++            [deviation, angularDeflection](TopoDS_Shape& one) {
++                meshForView(one, deviation, angularDeflection);
++            }
++        );
+         std::lock_guard<std::mutex> lock(meshedAheadMutex);
+         meshedAhead[shape.TShape().get()] = {shape.TShape(), deviation, angularDeflection};
+     };
+@@ -1406,6 +1421,7 @@ void ViewProviderPartExt::workAheadDone()
+         std::lock_guard<std::mutex> lock(meshedAheadMutex);
+         meshedAhead.erase(shape.TShape().get());
+     }
++    MeshTwins::forget();
+ }
+ 
+ void ViewProviderPartExt::setupCoinGeometry(
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.h b/src/Mod/Part/Gui/ViewProviderExt.h
+index a9924ca74..90d926c39 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.h
++++ b/src/Mod/Part/Gui/ViewProviderExt.h
+@@ -110,6 +110,8 @@ public:
+     /// The mesh of the shown shape, made on another thread when the document was read
+     std::function<void()> workAhead(std::vector<const void*>& faces) override;
+     void workAheadDone() override;
++    /// The linear deflection the shape is meshed with for the view
++    static double deflectionForView(const TopoDS_Shape& shape, double deviation);
+     /// The mesh of a shape for the view (deviation and angular deflection as the properties)
+     static void meshForView(TopoDS_Shape& shape, double deviation, double angularDeflection);
+     /// Whether the shape was meshed so by workAhead (and still is): then not meshed again
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 3b035b41f..8d62b4baa 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -433,6 +433,215 @@ class ToggleAllObjectsTestCases(unittest.TestCase):
+         self.assertFalse(any(o.ViewObject.Visibility for o in self.hidden))
+         self.assertTrue(self.shown.ViewObject.Visibility)
+ 
++class SamePartMeshedOnceTestCases(unittest.TestCase):
++    """The same part placed many times, each a shape of its own in the file, is meshed once for
++    the view when the model is opened: the others take its triangles (twenty of one connector of
++    2000 faces were meshed twenty times, most of the 23 s a model of 330 parts took to open)"""
++
++    @staticmethod
++    def part(radius=3.0, nudge=0.0):
++        """Round faces of several kinds, a hole, a spline swept and turned"""
++        plate = Part.makeBox(40, 20, 4).cut(Part.makeCylinder(radius, 4, FreeCAD.Vector(10, 10, 0)))
++        knob = Part.makeSphere(4, FreeCAD.Vector(30, 10, 4))
++        ring = Part.makeTorus(5, 1, FreeCAD.Vector(20, 10, 4))
++        cone = Part.makeCone(3, 1, 5, FreeCAD.Vector(5, 5, 4))
++        body = plate.fuse([knob, ring, cone])
++        curve = Part.BSplineCurve()
++        curve.interpolate(
++            [
++                FreeCAD.Vector(50, 0, 0),
++                FreeCAD.Vector(52, 3, 1 + nudge),
++                FreeCAD.Vector(51, 6, 3),
++                FreeCAD.Vector(54, 9, 4),
++            ]
++        )
++        edge = curve.toShape()
++        swept = edge.extrude(FreeCAD.Vector(0, 0, 6))
++        turned = edge.revolve(FreeCAD.Vector(60, 0, 0), FreeCAD.Vector(0, 1, 0), 120)
++        # one pin twice: its faces are in the shape at two places
++        pin = Part.makeCylinder(1.5, 6)
++        pins = []
++        for x in (3, 37):
++            placed = pin.copy() if not pins else pins[0].copy(False)
++            placed.Placement = FreeCAD.Placement(
++                FreeCAD.Vector(x, 25, 0), FreeCAD.Rotation(FreeCAD.Vector(1, 0, 0), x)
++            )
++            pins.append(placed)
++        return Part.makeCompound([body, swept, turned, Part.makeCompound(pins)])
++
++    @staticmethod
++    def drawn(obj):
++        """The points, the triangles and the lines the view draws of the object (in its own
++        coordinates: where it is placed is not in them)"""
++        from pivy import coin
++
++        def largest(kind, field):
++            # others of the kind are there too, empty ones
++            search = coin.SoSearchAction()
++            search.setType(kind.getClassTypeId(), True)
++            search.setInterest(coin.SoSearchAction.ALL)
++            search.setSearchingAll(True)
++            search.apply(obj.ViewObject.RootNode)
++            paths = search.getPaths()
++            found = [getattr(paths[i].getTail(), field) for i in range(paths.getLength())]
++            return max(found, key=lambda f: f.getNum())
++
++        points = largest(coin.SoCoordinate3, "point")
++        faces = largest(coin.SoIndexedFaceSet, "coordIndex")
++        lines = largest(coin.SoIndexedLineSet, "coordIndex")
++        return (
++            [tuple(points[i].getValue()) for i in range(points.getNum())],
++            [faces[i] for i in range(faces.getNum())],
++            [lines[i] for i in range(lines.getNum())],
++        )
++
++    @staticmethod
++    def lines(drawn):
++        """The lines of what is drawn, one for each edge"""
++        lines = [[]]
++        for i in drawn[2]:
++            if i == -1:
++                lines.append([])
++            else:
++                lines[-1].append(i)
++        return [line for line in lines if line]
++
++    def onItsShape(self, obj):
++        """The points drawn of the object lie on its shape"""
++        points, faces, lines = self.drawn(obj)
++        self.assertGreater(len(points), 100, obj.Name)
++        self.assertGreater(len(faces), 400, obj.Name)
++        self.assertGreater(len(lines), 50, obj.Name)
++        self.assertTrue(all(len(set(x)) > 1 for x in self.lines((points, faces, lines))), obj.Name)
++        local = obj.Shape.copy()
++        local.Placement = FreeCAD.Placement()
++        for p in points[:: max(1, len(points) // 60)]:
++            distance = local.distToShape(Part.Vertex(FreeCAD.Vector(*p)))[0]
++            self.assertLess(distance, 0.05, obj.Name)
++
++    def setUp(self):
++        import tempfile
++
++        self.view = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/View")
++        self.ahead = self.view.GetBool("MeshAheadOnOpen", True)
++        self.view.SetBool("MeshAheadOnOpen", True)
++        self.dir = tempfile.mkdtemp(prefix="同じ部品が並ぶ（試験）")
++        self.doc = None
++
++    def tearDown(self):
++        import shutil
++
++        self.view.SetBool("MeshAheadOnOpen", self.ahead)
++        if self.doc is not None:
++            FreeCAD.closeDocument(self.doc.Name)
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def saved(self, shapes):
++        """A file of these shapes, each (name, shape, placement) an object: closed, to be
++        opened"""
++        doc = FreeCAD.newDocument("SamePart")
++        for name, shape, placement in shapes:
++            obj = doc.addObject("Part::Feature", name)
++            obj.Shape = shape
++            obj.Placement = placement
++        doc.recompute()
++        path = os.path.join(self.dir, "部品が並ぶ.FCStd")
++        doc.saveAs(path)
++        FreeCAD.closeDocument(doc.Name)
++        return path
++
++    def opened(self, path):
++        before = PartGui.meshesTakenFromTwins()
++        self.doc = FreeCAD.openDocument(path)
++        for _ in range(3):
++            QtWidgets.QApplication.processEvents()
++        return PartGui.meshesTakenFromTwins() - before
++
++    def testTheSamePartThreeTimes(self):
++        turned = FreeCAD.Placement(FreeCAD.Vector(300, 80, 0), FreeCAD.Rotation(FreeCAD.Vector(0, 0, 1), 180))
++        path = self.saved(
++            [
++                ("Same0", self.part(), FreeCAD.Placement()),
++                ("Same1", self.part(), FreeCAD.Placement(FreeCAD.Vector(100, 0, 0), FreeCAD.Rotation())),
++                ("Same2", self.part(), turned),
++                # not the same: a wider hole, and one pole of the spline moved by a hair
++                ("Wider", self.part(radius=3.5), FreeCAD.Placement(FreeCAD.Vector(0, 50, 0), FreeCAD.Rotation())),
++                ("Hair", self.part(nudge=1e-7), FreeCAD.Placement(FreeCAD.Vector(100, 50, 0), FreeCAD.Rotation())),
++            ]
++        )
++        # as each meshes its own
++        self.view.SetBool("MeshAheadOnOpen", False)
++        self.assertEqual(self.opened(path), 0)
++        alone = {o.Name: self.drawn(o) for o in self.doc.Objects}
++        FreeCAD.closeDocument(self.doc.Name)
++        self.doc = None
++
++        self.view.SetBool("MeshAheadOnOpen", True)
++        taken = self.opened(path)
++        # two of the three took the mesh of the third; the two that differ made their own
++        self.assertEqual(taken, 2)
++        together = {o.Name: self.drawn(o) for o in self.doc.Objects}
++        for name in ("Same0", "Same1", "Same2"):
++            self.assertEqual(together[name], together["Same0"], name)
++        # and what is drawn is what was drawn when each meshed its own
++        # (a mesh has some points more or less by where the part is placed: 2142 or 2146)
++        for name in alone:
++            points, own = len(together[name][0]), len(alone[name][0])
++            self.assertLess(abs(points - own), 0.01 * own, name)
++            lines, ownLines = self.lines(together[name]), self.lines(alone[name])
++            self.assertEqual(len(lines), len(ownLines), name)
++            # an edge not found on its triangles is drawn as a line of no length
++            self.assertTrue(all(len(set(line)) > 1 for line in lines), name)
++        self.assertNotEqual(together["Wider"][0], together["Same0"][0])
++        for obj in self.doc.Objects:
++            self.onItsShape(obj)
++
++    def testPlacedAskew(self):
++        """Askew, the box around the part is larger and a coarser mesh is asked for: the finer
++        one is taken when it is there, a coarser one never"""
++        askew = FreeCAD.Placement(FreeCAD.Vector(0, 100, 0), FreeCAD.Rotation(FreeCAD.Vector(1, 1, 0), 33))
++        path = self.saved(
++            [
++                ("Straight", self.part(), FreeCAD.Placement()),
++                ("Askew", self.part(), askew),
++            ]
++        )
++        self.view.SetBool("MeshAheadOnOpen", False)
++        self.opened(path)
++        alone = {o.Name: len(self.drawn(o)[1]) for o in self.doc.Objects}
++        FreeCAD.closeDocument(self.doc.Name)
++        self.doc = None
++
++        self.view.SetBool("MeshAheadOnOpen", True)
++        taken = self.opened(path)
++        self.assertIn(taken, (0, 1))
++        for obj in self.doc.Objects:
++            self.onItsShape(obj)
++            # not fewer triangles than its own mesh has
++            self.assertGreaterEqual(len(self.drawn(obj)[1]), alone[obj.Name], obj.Name)
++
++    def testRecomputed(self):
++        """The same for shapes made by a recompute: twelve prisms of the same values"""
++        self.doc = FreeCAD.newDocument("SamePartRecomputed")
++        prisms = []
++        for i in range(12):
++            obj = self.doc.addObject("Part::Prism", "Prism%d" % i)
++            obj.Polygon = 5
++            obj.Placement.Base = FreeCAD.Vector(10 * i, 0, 0)
++            prisms.append(obj)
++        self.doc.recompute()
++        QtWidgets.QApplication.processEvents()
++        before = PartGui.meshesTakenFromTwins()
++        for obj in prisms:
++            obj.Polygon = 9
++        self.doc.recompute()
++        self.assertEqual(PartGui.meshesTakenFromTwins() - before, 11)
++        first = self.drawn(prisms[0])
++        self.assertGreater(len(first[1]), 30)
++        for obj in prisms:
++            self.assertEqual(self.drawn(obj), first, obj.Name)
++
++
+ class ProgressBarOfShortWorkTestCases(unittest.TestCase):
+     """A boolean operation reports its progress. One that is over in a moment leaves the window
+     as it is: the bar does not come up and go again and the status bar keeps its text. Every
+-- 
+2.43.0
+
