@@ -1,0 +1,167 @@
+From 9dcd5025eb43adf1a1fd602a0e7d3e0c60b36552 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 08:43:18 +0900
+Subject: [PATCH 1030/1032] Gui: the background is not dithered where OpenGL is
+ drawn by the CPU
+
+The gradient of the background is dithered by a fragment shader that computes
+noise for every pixel. With llvmpipe that was paid in every picture: a box alone
+in a view of 1334 x 843 took 17.7 ms a picture, 15.7 ms without the shader. Where
+the renderer is a software one the colours are only interpolated; the preference
+View/DitherBackgroundOnSoftwareRenderer brings the dithering back.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Inventor/SoFCBackgroundGradient.cpp | 30 +++++++++++++++++
+ src/Gui/Inventor/SoFCBackgroundGradient.h   |  6 ++++
+ src/Gui/View3DInventorViewer.cpp            | 10 ++++++
+ src/Mod/Part/TestPartGui.py                 | 36 +++++++++++++++++++++
+ 4 files changed, 82 insertions(+)
+
+diff --git a/src/Gui/Inventor/SoFCBackgroundGradient.cpp b/src/Gui/Inventor/SoFCBackgroundGradient.cpp
+index ee6760072..793ea7bd6 100644
+--- a/src/Gui/Inventor/SoFCBackgroundGradient.cpp
++++ b/src/Gui/Inventor/SoFCBackgroundGradient.cpp
+@@ -115,6 +115,8 @@ SoFCBackgroundGradient::SoFCBackgroundGradient()
+     auto shaderProg = new SoShaderProgram;
+     shaderProg->shaderObject.set1Value(0, vertexShader);
+     shaderProg->shaderObject.set1Value(1, fragmentShader);
++    ditherShader = shaderProg;
++    ditherShader->ref();
+     linearSeparator->addChild(shaderProg);
+     linearSeparator->addChild(linearFaces);
+ 
+@@ -144,6 +146,10 @@ SoFCBackgroundGradient::SoFCBackgroundGradient()
+ 
+ SoFCBackgroundGradient::~SoFCBackgroundGradient()
+ {
++    if (ditherShader) {
++        ditherShader->unref();
++        ditherShader = nullptr;
++    }
+     gradientSwitch = nullptr;
+     linearSeparator = nullptr;
+     linearFaces = nullptr;
+@@ -165,6 +171,30 @@ void SoFCBackgroundGradient::prepareScreenSpaceGeometry(SoAction*)
+     ensureGeometry();
+ }
+ 
++void SoFCBackgroundGradient::setDithered(bool on)
++{
++    if (!ditherShader || on == isDithered()) {
++        return;
++    }
++    // the shader goes before the faces it colours: after the hints of each separator
++    for (SoSeparator* separator : {linearSeparator, radialSeparator}) {
++        if (!separator) {
++            continue;
++        }
++        if (on) {
++            separator->insertChild(ditherShader, 1);
++        }
++        else {
++            separator->removeChild(ditherShader);
++        }
++    }
++}
++
++bool SoFCBackgroundGradient::isDithered() const
++{
++    return ditherShader && linearSeparator && linearSeparator->findChild(ditherShader) != -1;
++}
++
+ void SoFCBackgroundGradient::setGradient(SoFCBackgroundGradient::Gradient grad)
+ {
+     gradientMode.setValue(static_cast<int>(grad));
+diff --git a/src/Gui/Inventor/SoFCBackgroundGradient.h b/src/Gui/Inventor/SoFCBackgroundGradient.h
+index ec8362201..86ba9ce86 100644
+--- a/src/Gui/Inventor/SoFCBackgroundGradient.h
++++ b/src/Gui/Inventor/SoFCBackgroundGradient.h
+@@ -69,6 +69,11 @@ public:
+     SoSFBool useMidColor;
+ 
+     void setGradient(Gradient grad);
++    /// The gradient is drawn through a shader that adds noise to each pixel, against bands.
++    /// Without it the colours are only interpolated (what a machine that draws with its CPU
++    /// can afford: the noise is computed pixel by pixel).
++    void setDithered(bool on);
++    bool isDithered() const;
+     Gradient getGradient() const;
+     void setColorGradient(const SbColor& fromColor, const SbColor& toColor);
+     void setColorGradient(const SbColor& fromColor, const SbColor& toColor, const SbColor& midColor);
+@@ -95,6 +100,7 @@ private:
+ 
+     SoSwitch* gradientSwitch {nullptr};
+     SoSeparator* linearSeparator {nullptr};
++    SoNode* ditherShader {nullptr};
+     SoFaceSet* linearFaces {nullptr};
+     SoVertexProperty* linearVertexProperty {nullptr};
+ 
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index 1e32c76da..df86aff38 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -1170,6 +1170,16 @@ void View3DInventorViewer::init()
+     // Background stuff
+     pcBackGround = new SoFCBackgroundGradient;
+     pcBackGround->ref();
++    // The gradient is dithered by a shader that computes noise for each pixel. Drawn by the
++    // CPU that is paid in every picture: a box alone in a view of 1334 x 843 took 18 ms a
++    // picture with the gradient and 14.5 with a plain colour, of which interpolating the
++    // colours is 1.2 (View/DitherBackgroundOnSoftwareRenderer to keep the noise).
++    if (Multisample::isSoftwareRenderer()
++        && !App::GetApplication()
++                .GetParameterGroupByPath("User parameter:BaseApp/Preferences/View")
++                ->GetBool("DitherBackgroundOnSoftwareRenderer", false)) {
++        pcBackGround->setDithered(false);
++    }
+ 
+     // Set up foreground, overlaid scenegraph.
+     this->foregroundroot = new SoSeparator;
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index f87ba6a97..17122369f 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -947,3 +947,39 @@ class HeavySceneIsNotAnimatedTestCases(unittest.TestCase):
+         self.slow = 0.0
+         self.oneFrame()
+         self.assertGreater(self.drawings(lambda: FreeCADGui.runCommand("Std_ViewTop", 0)), 3)
++
++
++class BackgroundDrawnByTheCpuTestCases(unittest.TestCase):
++    """The gradient of the background is dithered by a shader that computes noise for each
++    pixel. On a machine that draws with its CPU that was paid in every picture (a box alone in
++    a view of 1334 x 843: 17.7 ms a picture, 15.7 without the noise): the colours are only
++    interpolated there."""
++
++    def setUp(self):
++        self.doc = FreeCAD.newDocument("BackgroundDrawnByTheCpu")
++
++    def tearDown(self):
++        FreeCAD.closeDocument(self.doc.Name)
++
++    def testNoNoiseShaderWhenOpenGLIsDrawnByTheCpu(self):
++        from pivy import coin
++        from PySide import QtGui
++
++        context = QtGui.QOpenGLContext()
++        self.assertTrue(context.create())
++        surface = QtGui.QOffscreenSurface()
++        surface.setFormat(context.format())
++        surface.create()
++        self.assertTrue(context.makeCurrent(surface))
++        renderer = str(context.functions().glGetString(0x1F01)).lower()  # GL_RENDERER
++        context.doneCurrent()
++        if not any(name in renderer for name in ("llvmpipe", "softpipe", "swiftshader")):
++            self.skipTest("OpenGL is not drawn by the CPU here: " + renderer)
++        background = coin.SoNode.getByName("backgroundroot")
++        self.assertIsNotNone(background)
++        search = coin.SoSearchAction()
++        search.setType(coin.SoShaderProgram.getClassTypeId())
++        search.setInterest(coin.SoSearchAction.ALL)
++        search.setSearchingAll(True)
++        search.apply(background)
++        self.assertEqual(search.getPaths().getLength(), 0)
+-- 
+2.43.0
+

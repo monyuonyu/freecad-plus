@@ -83,6 +83,34 @@ timer.timeout.connect(tick)
 timer.start()
 
 
+# What is run later is run by one timer that stays. QTimer.singleShot(ms, function) of PySide makes
+# a QTimer of Python for each call and has it delete itself: two runs of this sweep crashed in the
+# deferred delete of such a timer (SIGSEGV in Shiboken::BindingManager::releaseWrapper), and the
+# sweep itself asked for one after every step
+_due = []
+_after = QtCore.QTimer()
+_after.setSingleShot(True)
+
+
+def _run_due():
+    now = time.monotonic()
+    ready = [d for d in _due if d[0] <= now]
+    for d in ready:
+        _due.remove(d)
+    for _when, function in ready:
+        function()
+    if _due:
+        _after.start(max(0, int((min(d[0] for d in _due) - time.monotonic()) * 1000) + 1))
+
+
+_after.timeout.connect(_run_due)
+
+
+def later(ms, function):
+    _due.append((time.monotonic() + ms / 1000.0, function))
+    _after.start(max(0, int((min(d[0] for d in _due) - time.monotonic()) * 1000) + 1))
+
+
 def doc():
     return App.ActiveDocument
 
@@ -503,7 +531,7 @@ def run(i=0):
                 traceback.print_exc()
         run(i + 1)
 
-    QtCore.QTimer.singleShot(AFTER_MS, finish)
+    later(AFTER_MS, finish)
 
 
 def begin():
@@ -517,4 +545,4 @@ def begin():
     run()
 
 
-QtCore.QTimer.singleShot(4000, begin)
+later(4000, begin)

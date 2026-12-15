@@ -1,0 +1,474 @@
+From 79ab302cd7d343ea5a2707b1d9857f5b43ae0768 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 09:05:07 +0900
+Subject: [PATCH 1031/1032] Unified: what is run later is run by one timer that
+ stays
+
+QTimer.singleShot(ms, function) of PySide makes, for any ms but 0, a QTimer of
+Python, hands it to C++ and has it delete itself after it fired. A sweep of the
+commands of 0.10.23 crashed twice in the pause after a command, in the deferred
+delete of such a timer: the destructor of its wrapper asked the binding manager
+for its Python object and got one already freed (SIGSEGV in
+Shiboken::BindingManager::releaseWrapper). What leaves the dead entry behind was
+not found (200,000 such timers in a row did not crash). The 19 delays of the
+working environment no longer walk that way: Later.later keeps one timer and a
+list of what is due.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AIChatGui.py         |  5 +-
+ src/Mod/Unified/AssemblyCopiesGui.py |  5 +-
+ src/Mod/Unified/CMakeLists.txt       |  1 +
+ src/Mod/Unified/FollowGui.py         |  9 ++--
+ src/Mod/Unified/Later.py             | 70 ++++++++++++++++++++++++++++
+ src/Mod/Unified/MotionVideoGui.py    |  3 +-
+ src/Mod/Unified/PushPullGui.py       |  3 +-
+ src/Mod/Unified/SelectionWordsGui.py |  3 +-
+ src/Mod/Unified/TestTaskPanelsGui.py | 66 ++++++++++++++++++++++++++
+ src/Mod/Unified/UnifiedChrome.py     |  5 +-
+ src/Mod/Unified/UnifiedCommands.py   |  9 ++--
+ src/Mod/Unified/ViewOnOpen.py        |  5 +-
+ 12 files changed, 165 insertions(+), 19 deletions(-)
+ create mode 100644 src/Mod/Unified/Later.py
+
+diff --git a/src/Mod/Unified/AIChatGui.py b/src/Mod/Unified/AIChatGui.py
+index 5cbd0c551..23eaee51a 100644
+--- a/src/Mod/Unified/AIChatGui.py
++++ b/src/Mod/Unified/AIChatGui.py
+@@ -6,6 +6,7 @@ FreeCAD を見る・動かす道具（AITools）を呼ぶたびに、ここへ
+ AI が形を変えるたびに「元に戻す」の 1 段になる。
+ """
+ 
++import Later
+ import html
+ import json
+ import os
+@@ -183,7 +184,7 @@ def has_key_async(callback, parent=None, timeout=60000):
+         parent.destroyed.connect(parent_gone)
+     p.start(py, [os.path.join(HERE, "AIAgentBridge.py"), "--has-key", "--datadir", _datadir()])
+     p.closeWriteChannel()
+-    QtCore.QTimer.singleShot(timeout, p, lambda: p.kill() if p.state() != QtCore.QProcess.NotRunning else None)
++    Later.later(timeout, lambda: p.kill() if p.state() != QtCore.QProcess.NotRunning else None, context=p)
+     return p
+ 
+ 
+@@ -761,7 +762,7 @@ class ChatPanel(QtWidgets.QWidget):
+                     old.kill()
+                 else:
+                     old.deleteLater()
+-            QtCore.QTimer.singleShot(3000, reap)
++            Later.later(3000, reap)
+         if self.queue:
+             self.ensure_started()
+ 
+diff --git a/src/Mod/Unified/AssemblyCopiesGui.py b/src/Mod/Unified/AssemblyCopiesGui.py
+index d330c8b0b..41c119cb8 100644
+--- a/src/Mod/Unified/AssemblyCopiesGui.py
++++ b/src/Mod/Unified/AssemblyCopiesGui.py
+@@ -6,6 +6,7 @@
+ - a double-click on a part of an assembly in the tree picks it instead of opening its own file
+ """
+ 
++import Later
+ import FreeCAD as App
+ import FreeCADGui as Gui
+ from PySide import QtCore, QtWidgets
+@@ -231,7 +232,7 @@ class _OpenObserver:
+         # the name now: a document made and closed at once (a picture drawn by a script) is gone
+         # when the timer comes (ReferenceError, 0.7.9)
+         name = doc.Name
+-        QtCore.QTimer.singleShot(100, lambda: _fix_after_open(name, 100))
++        Later.later(100, lambda: _fix_after_open(name, 100))
+ 
+ 
+ def _fix_after_open(name, tries):
+@@ -243,7 +244,7 @@ def _fix_after_open(name, tries):
+     except Exception:
+         return
+     if (App.isRestoring() or gui_doc is None) and tries > 0:
+-        QtCore.QTimer.singleShot(100, lambda: _fix_after_open(name, tries - 1))
++        Later.later(100, lambda: _fix_after_open(name, tries - 1))
+         return
+     doc = App.listDocuments().get(name)
+     if doc is not None:
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 9b1475e24..32ee8c29c 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -37,6 +37,7 @@ set(Unified_Scripts
+     TestMotionVideo.py
+     TestDrawingPdf.py
+     UnifiedFiles.py
++    Later.py
+     KeepGuiData.py
+     TestKeepGuiData.py
+     DwgPlan.py
+diff --git a/src/Mod/Unified/FollowGui.py b/src/Mod/Unified/FollowGui.py
+index 9eefa668b..5e0ad736f 100644
+--- a/src/Mod/Unified/FollowGui.py
++++ b/src/Mod/Unified/FollowGui.py
+@@ -10,6 +10,7 @@
+ - a file opened shows its 3D view first, not the drawing
+ """
+ 
++import Later
+ import FreeCAD as App
+ import FreeCADGui as Gui
+ from PySide import QtCore, QtWidgets
+@@ -57,7 +58,7 @@ class _Follow:
+             asked = self.lines_asked.get(name, 0) + 1
+             self.lines_asked[name] = asked
+             for ms in (400, 1200, 3000):
+-                QtCore.QTimer.singleShot(ms, lambda: self.center_lines(name, asked))
++                Later.later(ms, lambda: self.center_lines(name, asked))
+ 
+     def center_lines(self, name, asked=None):
+         if asked is not None and asked != self.lines_asked.get(name):
+@@ -94,7 +95,7 @@ class _Follow:
+         # The drawing's page opens its view a little later: its 3D view in front once it has
+         # (this file's: another of the same name may have taken its place by then)
+         for ms in (300, 1200, 2500, 4000, 6000):
+-            QtCore.QTimer.singleShot(ms, lambda: show_3d_first(name, only_over_page=True, uid=uid))
++            Later.later(ms, lambda: show_3d_first(name, only_over_page=True, uid=uid))
+ 
+     def slotDeletedDocument(self, doc):
+         # closed by the program (App.closeDocument), its views closing with it: not the user
+@@ -188,7 +189,7 @@ class _CloseWatcher(QtCore.QObject):
+                 # (Cancel keeps the view, and the file). This file: by its Uid, not the next
+                 # one of the same name (it was looked up by name 300 ms later, and a file made
+                 # in between under that name was the one closed)
+-                QtCore.QTimer.singleShot(300, lambda: _close_if_viewless(doc, uid))
++                Later.later(300, lambda: _close_if_viewless(doc, uid))
+         return False
+ 
+     def watch(self, sub):
+@@ -213,7 +214,7 @@ def _close_if_viewless(doc_name, uid=None, tries=20):
+     has_views = (mdi is not None and any(_belongs(s, doc_name) for s in mdi.subWindowList())) or _3d_subwindows(doc_name)
+     if busy or has_views:
+         if tries > 0:
+-            QtCore.QTimer.singleShot(300, lambda: _close_if_viewless(doc_name, uid, tries - 1 if not busy else tries))
++            Later.later(300, lambda: _close_if_viewless(doc_name, uid, tries - 1 if not busy else tries))
+         return
+     App.closeDocument(doc_name)
+ 
+diff --git a/src/Mod/Unified/Later.py b/src/Mod/Unified/Later.py
+new file mode 100644
+index 000000000..70f489c03
+--- /dev/null
++++ b/src/Mod/Unified/Later.py
+@@ -0,0 +1,70 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++"""A function run after some milliseconds, without a timer made and thrown away for it.
++
++QTimer.singleShot(ms, function) of PySide makes, for any ms but 0, a QTimer of Python, hands it to
++C++ and has it delete itself after it fired. A sweep of the commands of 0.10.23 crashed there
++twice, in the pause after a command: QObject::event took the deferred delete of such a timer, the
++destructor of its wrapper asked the binding manager for its Python object, and what came back was
++an object already freed (SIGSEGV in Shiboken::BindingManager::releaseWrapper). 200,000 such timers
++in a row did not crash, so what leaves the dead entry behind is not known; what is known is the
++way that is walked. Here one timer lives as long as the application and a list says what is due
++when: nothing is made and nothing is deleted for a call."""
++
++import heapq
++import itertools
++import time
++import traceback
++
++_due = []  # (when, order, function, context)
++_order = itertools.count()
++_timer = None
++
++
++def _alive(obj):
++    try:
++        import shiboken6
++
++        return shiboken6.isValid(obj)
++    except Exception:  # noqa: BLE001
++        return True
++
++
++def _arm():
++    if _due:
++        _timer.start(max(0, int((_due[0][0] - time.monotonic()) * 1000) + 1))
++
++
++def _fire():
++    now = time.monotonic()
++    ready = []
++    while _due and _due[0][0] <= now:
++        ready.append(heapq.heappop(_due))
++    for _when, _n, function, context in ready:
++        # as a connection of Qt: what was to receive it is gone, so nothing is called
++        owner = getattr(function, "__self__", None)
++        if (context is not None and not _alive(context)) or (owner is not None and not _alive(owner)):
++            continue
++        try:
++            function()
++        except Exception:  # noqa: BLE001 - one that fails does not keep the others from running
++            traceback.print_exc()
++    _arm()
++
++
++def later(ms, function, context=None):
++    """Run function after ms milliseconds. It is not run when context (a QObject), or the QObject
++    the function is a method of, has been deleted by then."""
++    global _timer
++    if _timer is None:
++        from PySide import QtCore, QtWidgets
++
++        _timer = QtCore.QTimer(QtWidgets.QApplication.instance())
++        _timer.setSingleShot(True)
++        _timer.timeout.connect(_fire)
++    heapq.heappush(_due, (time.monotonic() + max(0, ms) / 1000.0, next(_order), function, context))
++    _arm()
++
++
++def pending():
++    return len(_due)
+diff --git a/src/Mod/Unified/MotionVideoGui.py b/src/Mod/Unified/MotionVideoGui.py
+index 88fe380d9..b7a782283 100644
+--- a/src/Mod/Unified/MotionVideoGui.py
++++ b/src/Mod/Unified/MotionVideoGui.py
+@@ -3,6 +3,7 @@
+ step is taken from the 3D view as it is seen (direction, section, colours), then made an MP4
+ (or a GIF without ffmpeg). The logic is in MotionVideo.py."""
+ 
++import Later
+ import os
+ 
+ import FreeCAD as App
+@@ -97,7 +98,7 @@ class MotionPanel:
+                     int(self.fps.value()), self.section.currentData())  # fmt: skip
+         self.show_section("")  # the video cuts it again, and takes it away at the end
+         Gui.Control.closeDialog()
+-        QtCore.QTimer.singleShot(200, lambda: record(*settings))
++        Later.later(200, lambda: record(*settings))
+         return True
+ 
+     def reject(self):
+diff --git a/src/Mod/Unified/PushPullGui.py b/src/Mod/Unified/PushPullGui.py
+index 5f1e7dfb1..390a40f9c 100644
+--- a/src/Mod/Unified/PushPullGui.py
++++ b/src/Mod/Unified/PushPullGui.py
+@@ -12,6 +12,7 @@
+ What changes (a Pad's length, a sketch dimension, a new feature...) is decided in PushPull.py.
+ """
+ 
++import Later
+ import os
+ 
+ import FreeCAD as App
+@@ -791,7 +792,7 @@ class Manager(QtCore.QObject):
+             self.drag = Drag(self, self.view, self.viewport, self.plan, xy)
+         except CannotMove:
+             self.readout.say(_qt_pos(self.viewport, xy), tr("This face cannot be moved"), warn=True)
+-            QtCore.QTimer.singleShot(1500, self.readout.hide)
++            Later.later(1500, self.readout.hide)
+             return
+         _hide_context_bar()
+         QtWidgets.QApplication.instance().installEventFilter(self)
+diff --git a/src/Mod/Unified/SelectionWordsGui.py b/src/Mod/Unified/SelectionWordsGui.py
+index d2282565b..f7d04b0fa 100644
+--- a/src/Mod/Unified/SelectionWordsGui.py
++++ b/src/Mod/Unified/SelectionWordsGui.py
+@@ -3,6 +3,7 @@
+ of the bar of tools next to the picks (MeasureBarGui.decorate). The words: SelectionWords.py.
+ The element under the cursor is said in words by Gui/Selection/Selection.cpp."""
+ 
++import Later
+ import FreeCAD as App
+ import FreeCADGui as Gui
+ from PySide import QtCore, QtWidgets
+@@ -59,7 +60,7 @@ class Observer:
+             show_in_status(message)
+             # A button of the bar that just went away clears the status bar after this (its
+             # status tip): say it again then, unless something else is said by then
+-            QtCore.QTimer.singleShot(400, lambda: _again(message))
++            Later.later(400, lambda: _again(message))
+ 
+ 
+ def _again(message):
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index fc8df91ba..c4dab18c1 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -274,3 +274,69 @@ class ClosedIsEndedTest(unittest.TestCase):
+             self.edit_and_leave("Assembly")
+         self.assertEqual(widgets(messages), once)
+         self.assertLessEqual(once, 1)
++
++
++class LaterTest(unittest.TestCase):
++    """What is run after some milliseconds is run by one timer that stays (Later.py): the timer
++    that QTimer.singleShot of PySide makes and deletes for each call is where a sweep crashed."""
++
++    def wait(self, ms):
++        loop = QtCore.QEventLoop()
++        QtCore.QTimer.singleShot(0, lambda: None)
++        end = QtCore.QElapsedTimer()
++        end.start()
++        while end.elapsed() < ms:
++            loop.processEvents(QtCore.QEventLoop.AllEvents, 20)
++
++    def timers(self):
++        gc.collect()
++        return sum(1 for o in gc.get_objects() if type(o) is QtCore.QTimer)
++
++    def test_run_in_the_order_of_their_time_with_no_timer_made(self):
++        import Later
++
++        Later.later(1, lambda: None)
++        self.wait(30)
++        before = self.timers()
++        seen = []
++        Later.later(60, lambda: seen.append("c"))
++        Later.later(20, lambda: seen.append("a"))
++        Later.later(20, lambda: seen.append("b"))
++        self.assertEqual(self.timers(), before)
++        self.wait(150)
++        self.assertEqual(seen, ["a", "b", "c"])
++        self.assertEqual(Later.pending(), 0)
++
++    def test_not_run_for_what_was_deleted_and_one_that_fails_stops_nothing(self):
++        import Later
++
++        label = QtWidgets.QLabel("x")
++        other = QtCore.QObject()
++        seen = []
++        Later.later(10, label.hide)
++        Later.later(10, lambda: seen.append("for other"), context=other)
++        Later.later(10, lambda: 1 / 0)
++        Later.later(10, lambda: seen.append("after the failure"))
++        Later.later(15, lambda: Later.later(5, lambda: seen.append("asked from inside")))
++        label.deleteLater()
++        other.deleteLater()
++        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
++        self.wait(120)
++        self.assertEqual(seen, ["after the failure", "asked from inside"])
++
++    def test_no_timer_of_python_is_made_for_a_delay_in_the_working_environment(self):
++        import glob
++        import os
++        import re
++
++        here = os.path.dirname(os.path.abspath(__file__))
++        found = []
++        for path in sorted(glob.glob(os.path.join(here, "*.py"))):
++            if os.path.basename(path).startswith("Test") or os.path.basename(path) == "Later.py":
++                continue
++            with open(path, encoding="utf-8") as f:
++                for n, line in enumerate(f, 1):
++                    m = re.search(r"QTimer\.singleShot\(([^,]+),", line)
++                    if m and m.group(1).strip() != "0" and not line.lstrip().startswith("#"):
++                        found.append("%s:%d" % (os.path.basename(path), n))
++        self.assertEqual(found, [])
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index a41c5ef12..e948f4b3a 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -11,6 +11,7 @@
+ - Commands: new part / assembly / drawing, put a part into an assembly, edit the sketch of a step
+ """
+ 
++import Later
+ import os
+ 
+ import FreeCAD as App
+@@ -1181,7 +1182,7 @@ class StepBand(QtWidgets.QToolBar):
+             more.setMenu(menu)
+             self.addWidget(more)
+             # The sketch beside the panel, once the view has turned to the sketch
+-            QtCore.QTimer.singleShot(900, clear_of_panel)
++            Later.later(900, clear_of_panel)
+         else:
+             self.undo_start = None
+             text = key[1]
+@@ -1288,7 +1289,7 @@ class StripDuringStep(QtCore.QObject):
+         if action is None:
+             return False
+         _band.finish()
+-        QtCore.QTimer.singleShot(300, action.trigger)
++        Later.later(300, action.trigger)
+         return True
+ 
+ 
+diff --git a/src/Mod/Unified/UnifiedCommands.py b/src/Mod/Unified/UnifiedCommands.py
+index d7f9f4014..df0d94302 100644
+--- a/src/Mod/Unified/UnifiedCommands.py
++++ b/src/Mod/Unified/UnifiedCommands.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+ # Commands of the integrated working environment that are written in Python.
+ 
++import Later
+ import FreeCAD
+ import FreeCADGui
+ from PySide import QtCore
+@@ -201,7 +202,7 @@ class HoleCommand:
+         # If the hole is cancelled, do not leave the sketch behind
+         def remove_if_unused():
+             if FreeCADGui.Control.activeDialog():
+-                QtCore.QTimer.singleShot(300, remove_if_unused)
++                Later.later(300, remove_if_unused)
+                 return
+             try:
+                 unused = all(o.Name == body.Name for o in sketch.InList)
+@@ -216,7 +217,7 @@ class HoleCommand:
+                     doc.removeObject(sketch.Name)
+                     doc.recompute()
+ 
+-        QtCore.QTimer.singleShot(300, remove_if_unused)
++        Later.later(300, remove_if_unused)
+ 
+     def on_round_face(self, obj, face_name, point, normal):
+         doc = obj.Document
+@@ -234,7 +235,7 @@ class HoleCommand:
+         # the hole cancelled: the sketch and its point do not stay behind
+         def remove_if_unused():
+             if FreeCADGui.Control.activeDialog():
+-                QtCore.QTimer.singleShot(300, remove_if_unused)
++                Later.later(300, remove_if_unused)
+                 return
+             try:
+                 if sketch.InList:
+@@ -248,7 +249,7 @@ class HoleCommand:
+             except Exception:
+                 pass
+ 
+-        QtCore.QTimer.singleShot(300, remove_if_unused)
++        Later.later(300, remove_if_unused)
+ 
+ 
+ FreeCADGui.addCommand("Unified_Hole", HoleCommand())
+diff --git a/src/Mod/Unified/ViewOnOpen.py b/src/Mod/Unified/ViewOnOpen.py
+index c270832e3..6340307b6 100644
+--- a/src/Mod/Unified/ViewOnOpen.py
++++ b/src/Mod/Unified/ViewOnOpen.py
+@@ -12,6 +12,7 @@ shows the model is kept.
+ Preference BaseApp/Preferences/Mod/Unified/HomeViewWhenModelNotInSight (default true).
+ """
+ 
++import Later
+ import FreeCAD as App
+ 
+ PARAM = "User parameter:BaseApp/Preferences/Mod/Unified"
+@@ -169,7 +170,7 @@ class _Observer:
+ 
+         name = doc.Document.Name if hasattr(doc, "Document") else doc.Name
+         if name in _pending:
+-            QtCore.QTimer.singleShot(300, lambda: _settle_quietly(name))
++            Later.later(300, lambda: _settle_quietly(name))
+ 
+ 
+ _observer = None
+@@ -187,4 +188,4 @@ def install():
+         # A file given on the command line may be opened before the workbench (and this) is set up
+         for name in list(App.listDocuments()):
+             _pending.add(name)
+-            QtCore.QTimer.singleShot(300, lambda n=name: _settle_quietly(n))
++            Later.later(300, lambda n=name: _settle_quietly(n))
+-- 
+2.43.0
+
