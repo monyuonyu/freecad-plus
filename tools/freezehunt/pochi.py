@@ -7,8 +7,10 @@ what came up (a dialog, an error in the report view), and a picture when somethi
 
   FreeCAD pochi.py        POCHI_OUT=<folder>  POCHI_SCENARIO=<name>[,<name>…]  POCHI_N=<size>
 """
+import glob
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -28,7 +30,7 @@ LOG = open(os.path.join(OUT, "pochi.jsonl"), "w", encoding="utf-8")
 SLOW = float(os.environ.get("POCHI_SLOW", "1.0"))  # a stop longer than this is a finding
 SHOTS = os.environ.get("POCHI_SHOTS", "findings")  # all | findings | none
 Qt = QtCore.Qt
-state = {"n": 0, "findings": 0, "report_len": 0, "answers": [], "answered": []}
+state = {"n": 0, "findings": 0, "report_len": 0, "answers": [], "answered": [], "english_seen": set(), "cut_seen": set()}
 
 
 def mw():
@@ -100,6 +102,146 @@ def dialogs():
     return said
 
 
+KANA = re.compile("[\u3040-\u30ff\u4e00-\u9fff]")
+WORD = re.compile("[A-Za-z]{3,}")
+TAG = re.compile("<[^>]+>")
+# words that are the same in Japanese (keys, formats, names)
+SAME = {"shift", "ctrl", "alt", "esc", "enter", "tab", "freecad", "step", "stp", "dxf", "dwg", "pdf", "svg", "stl",
+        "jis", "iso", "fcstd", "python", "claude", "github", "max", "min", "auto"}
+
+
+def english():
+    """What is in sight in English only, new since the last look (the window is Japanese:
+    a line of English is one whose translation is missing). The names of the user's things
+    (the tree, lists) are not looked at."""
+    if os.environ.get("POCHI_ENGLISH") == "0":
+        return []
+    found = []
+
+    def look(text):
+        text = TAG.sub(" ", text or "").replace("&", "").strip()
+        if not text or KANA.search(text) or text in state["english_seen"]:
+            return
+        words = [x for x in WORD.findall(text) if x.lower() not in SAME]
+        if len(words) >= 2 or (len(words) == 1 and len(words[0]) >= 5 and len(text) < 40):
+            state["english_seen"].add(text)
+            found.append(text[:160])
+
+    look(mw().statusBar().currentMessage())
+    popup = QtWidgets.QApplication.activePopupWidget()
+    if isinstance(popup, QtWidgets.QMenu):
+        for action in popup.actions():
+            look(action.text())
+            look(action.toolTip())
+    roots = [mw()] + [w for w in QtWidgets.QApplication.topLevelWidgets() if w.isVisible() and w is not mw()]
+    for root in roots:
+        for w in root.findChildren(QtWidgets.QWidget):
+            if not w.isVisible():
+                continue
+            if w.toolTip() and not isinstance(w, QtWidgets.QAbstractItemView):
+                look(w.toolTip())
+            if isinstance(w, (QtWidgets.QLabel, QtWidgets.QAbstractButton)):
+                look(w.text())
+            elif isinstance(w, QtWidgets.QGroupBox):
+                look(w.title())
+            elif isinstance(w, QtWidgets.QLineEdit):
+                look(w.placeholderText())
+            elif isinstance(w, QtWidgets.QComboBox):
+                if w.findText("English") >= 0 and w.findText("日本語") >= 0:
+                    continue  # the languages, each by its own name
+                for k in range(min(w.count(), 60)):
+                    if len(WORD.findall(w.itemText(k))) >= 3:
+                        look(w.itemText(k))
+            elif isinstance(w, QtWidgets.QTabBar) and not isinstance(w.parent(), QtWidgets.QMdiArea):
+                for k in range(w.count()):
+                    look(w.tabText(k))
+            elif isinstance(w, QtWidgets.QTreeWidget) and not w.isHeaderHidden():
+                for k in range(w.columnCount()):
+                    look(w.headerItem().text(k))
+    return found
+
+
+def survey():
+    """Every entry of the menus and of the tool bars, shown or not: its name and what it says
+    when the mouse rests on it. One record, with those that are in English only."""
+    seen, untold, count = set(), [], 0
+
+    def look(text, where):
+        text = TAG.sub(" ", text or "").replace("&", "").strip()
+        if not text or KANA.search(text) or text in seen:
+            return
+        seen.add(text)
+        words = [x for x in WORD.findall(text) if x.lower() not in SAME]
+        if len(words) >= 2 or (len(words) == 1 and len(words[0]) >= 5 and len(text) < 40):
+            untold.append("%s | %s" % (where, text[:200]))
+
+    def walk(actions, where):
+        nonlocal count
+        for action in actions:
+            if action.isSeparator():
+                continue
+            count += 1
+            name = action.objectName() or where
+            if "/" in action.text() or "\\" in action.text():
+                continue  # a file opened lately, by its path
+            look(action.text(), name)
+            look(action.toolTip(), name)
+            look(action.statusTip(), name)
+            if action.menu() is not None:
+                walk(action.menu().actions(), name)
+
+    walk(mw().menuBar().actions(), "menu")
+    for bar in mw().findChildren(QtWidgets.QToolBar):
+        walk(bar.actions(), bar.objectName())
+    state["n"] += 1
+    rec = {"n": state["n"], "what": "survey of the menus and tool bars", "entries": count, "english": untold}
+    if untold:
+        rec["finding"] = True
+        state["findings"] += 1
+    LOG.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    LOG.flush()
+    return rec
+
+
+def cut_off():
+    """What is cut off at the right: something of the panel of a tool that reaches past the
+    card, a panel that scrolls sideways, a button or a line of words wider than its place"""
+    found = []
+
+    def say(text):
+        if text not in state["cut_seen"]:
+            state["cut_seen"].add(text)
+            found.append(text)
+
+    dock = mw().findChild(QtWidgets.QDockWidget, "Tasks")
+    kinds = (QtWidgets.QLabel, QtWidgets.QAbstractButton, QtWidgets.QComboBox, QtWidgets.QAbstractSpinBox,
+             QtWidgets.QLineEdit, QtWidgets.QAbstractItemView)
+    if dock is not None and dock.isVisible():
+        right = dock.mapToGlobal(QtCore.QPoint(dock.width(), 0)).x()
+        for w in dock.findChildren(QtWidgets.QWidget):
+            if isinstance(w, kinds) and w.isVisible() and w.width() > 0:
+                over = w.mapToGlobal(QtCore.QPoint(w.width(), 0)).x() - right
+                if over > 2:
+                    name = w.text() if hasattr(w, "text") and not isinstance(w, QtWidgets.QAbstractSpinBox) else ""
+                    say("past the card by %d: %s %s" % (over, type(w).__name__, TAG.sub("", name or "")[:24]))
+        for area in dock.findChildren(QtWidgets.QScrollArea):
+            bar = area.horizontalScrollBar()
+            if area.isVisible() and bar.maximum() > 0:
+                say("the panel scrolls sideways by %d" % bar.maximum())
+    for w in mw().findChildren(QtWidgets.QWidget):
+        if not w.isVisible() or w.width() < 4:
+            continue
+        if isinstance(w, QtWidgets.QLabel) and not w.wordWrap() and w.text() and "<" not in w.text() and w.pixmap() is None:
+            need = w.fontMetrics().horizontalAdvance(w.text().split("\n")[0])
+            if need > w.width() + 2:
+                say("words wider than their place by %d: %s" % (need - w.width(), w.text()[:30]))
+        elif isinstance(w, (QtWidgets.QPushButton, QtWidgets.QCheckBox, QtWidgets.QRadioButton)) and w.text():
+            need = w.fontMetrics().horizontalAdvance(w.text().replace("&", ""))
+            if need > w.width():
+                say("a button narrower than its words by %d: %s" % (need - w.width(), w.text()[:30]))
+    return found
+
+
 def facts():
     doc = App.ActiveDocument
     f = {"objects": len(doc.Objects) if doc else 0}
@@ -165,6 +307,12 @@ def step(what, action, settle=0.6, expect=None, answers=()):
         state["answers"] = []
     if bad:
         rec["report"] = bad[:8]
+    untold = english()
+    if untold:
+        rec["english"] = untold[:10]
+    cut = cut_off()
+    if cut:
+        rec["cut"] = cut[:10]
     if expect is not None:
         try:
             miss = expect(rec)
@@ -172,7 +320,7 @@ def step(what, action, settle=0.6, expect=None, answers=()):
             miss = "expect raised %r" % (e,)
         if miss:
             rec["missed"] = miss
-    finding = bool(seen or bad or rec.get("missed") or rec.get("driver_error")
+    finding = bool(seen or bad or untold or cut or rec.get("missed") or rec.get("driver_error")
                    or rec["press"] > SLOW or rec["stop"] > SLOW or rec.get("broken"))
     if finding:
         state["findings"] += 1
@@ -316,7 +464,12 @@ def menu(*path):
 def run(scenarios):
     names = [n for n in os.environ.get("POCHI_SCENARIO", "").split(",") if n] or list(scenarios)
     try:
-        mw().resize(1500, 950)
+        # translations made from the sources (a tree whose Python is newer than its build)
+        for qm in sorted(glob.glob(os.path.join(os.environ.get("POCHI_QM", ""), "*.qm"))) if os.environ.get("POCHI_QM") else ():
+            t = QtCore.QTranslator(QtWidgets.QApplication.instance())
+            if t.load(qm):
+                QtWidgets.QApplication.installTranslator(t)
+        mw().resize(int(os.environ.get("POCHI_W", "1500")), int(os.environ.get("POCHI_H", "950")))
         pump(1.0)
         for name in names:
             LOG.write(json.dumps({"scenario": name}, ensure_ascii=False) + "\n")
