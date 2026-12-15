@@ -1,0 +1,841 @@
+From 992895be16d815de2293c54f7fe807861e1c3c4a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 01:58:52 +0900
+Subject: [PATCH 1082/1082] a drawing of a model of many parts: its lines come,
+ and the window is not kept
+
+"Draw it" on a model of 321 parts (90 000 faces) did not come back, and was killed for the
+memory it took. Measured on that model:
+
+- adding a view kept the window 72 s: the middle of the view is the middle of the exact box
+  of the shape, and every face was measured exactly for it, twice (32 s each). Only the faces
+  whose rough box reaches as far out as the outermost vertices are measured now: 185 of
+  90 103, the same box, 1 s.
+- the exact lines of one view took more than 6 GB. The drawing of many parts (or of very many
+  faces) is made of coarse views, whose lines are found from a mesh.
+- the coarse lines were found in the thread of the window, 75 s for each view and 5.8 GB:
+  for a shape of more than 5000 faces they are found in a thread, one view after the other,
+  from a mesh no finer than the paper shows (0.1 mm; the angle left wide: 0.8 instead of 10
+  million triangles), and only the kinds of line the view shows are made.
+- a view added to a group is found the way its front view is (coarse or exact).
+- the scale, the place of each view and the title block are set before the views are added,
+  so that each view is worked out once.
+
+Now: the command comes back in 3.7 s, the three views are there after 130 s with the window
+answering all the while (longest stop 0.17 s), 4.8 GB at most.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/DrawProjGroup.cpp  |   6 +
+ src/Mod/TechDraw/App/DrawViewPart.cpp   |  65 ++++++++---
+ src/Mod/TechDraw/App/DrawViewPart.h     |   3 +
+ src/Mod/TechDraw/App/GeometryObject.cpp |  73 ++++++++----
+ src/Mod/TechDraw/App/ShapeUtils.cpp     | 140 +++++++++++++++++++++++-
+ src/Mod/TechDraw/App/ShapeUtils.h       |   3 +
+ src/Mod/Unified/DrawingAuto.py          | 114 +++++++++++--------
+ src/Mod/Unified/TestDrawingAuto.py      |  80 ++++++++++++++
+ src/Mod/Unified/TestTaskPanelsGui.py    |  40 +++++++
+ src/Mod/Unified/UnifiedChrome.py        |  21 ++--
+ 10 files changed, 453 insertions(+), 92 deletions(-)
+
+diff --git a/src/Mod/TechDraw/App/DrawProjGroup.cpp b/src/Mod/TechDraw/App/DrawProjGroup.cpp
+index 0d5b630aa..a29ee13da 100644
+--- a/src/Mod/TechDraw/App/DrawProjGroup.cpp
++++ b/src/Mod/TechDraw/App/DrawProjGroup.cpp
+@@ -479,6 +479,12 @@ App::DocumentObject* DrawProjGroup::addProjection(const char* viewProjType)
+             vecs = getDirsFromFront(view);
+             view->Direction.setValue(vecs.first);
+             view->XDirection.setValue(vecs.second);
++            // the views of a group are found the same way: the exact lines of a view added to
++            // the coarse front view of a model of many parts would start at once, and take
++            // all the memory there is
++            if (auto* front = getAnchor(); front && front->CoarseView.getValue()) {
++                view->CoarseView.setValue(true);
++            }
+             view->recomputeFeature();
+         }
+         else {//Front
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.cpp b/src/Mod/TechDraw/App/DrawViewPart.cpp
+index bdeefd718..79b5feae5 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPart.cpp
+@@ -50,6 +50,7 @@
+ #include <BRep_Tool.hxx>
+ #include <Bnd_Box.hxx>
+ #include <HLRAlgo_Projector.hxx>
++#include <QThreadPool>
+ #include <QtConcurrentRun>
+ #include <ShapeAnalysis.hxx>
+ #include <TopExp.hxx>
+@@ -314,10 +315,9 @@ void DrawViewPart::partExec(TopoDS_Shape& shape)
+ 
+     //we need to keep using the old geometryObject until the new one is fully populated
+     m_tempGeometryObject = makeGeometryForShape(shape);
+-    if (CoarseView.getValue() ||
+-        !DU::isGuiUp()) {
+-        onHlrFinished();//poly algo and console mode do not run in separate thread, so we need to invoke
+-                        //the post hlr processing manually
++    if (!waitingForHlr()) {
++        onHlrFinished();//poly algo (of a shape of few faces) and console mode do not run in a
++                        //separate thread, so we need to invoke the post hlr processing manually
+     }
+ }
+ 
+@@ -329,8 +329,15 @@ GeometryObjectPtr DrawViewPart::makeGeometryForShape(const TopoDS_Shape& shape)
+     // isn't used for anything anyway.
+     bool copyGeometry = true;
+     bool copyMesh = false;
+-    BRepBuilderAPI_Copy copier(shape, copyGeometry, copyMesh);
+-    TopoDS_Shape localShape = copier.Shape();
++    // A coarse view of a shape of very many faces (a model of some hundreds of parts): the copy
++    // alone took 7 s of the window for each view, and the lines 75 s more.  The copy is made
++    // where the lines are found, in their thread; the shape is only read and moved here.
++    const bool apart = CoarseView.getValue() && DU::isGuiUp() && ShapeUtils::hasManyFaces(shape);
++    TopoDS_Shape localShape = shape;
++    if (!apart) {
++        BRepBuilderAPI_Copy copier(shape, copyGeometry, copyMesh);
++        localShape = copier.Shape();
++    }
+ 
+     gp_Pnt gCentroid = ShapeUtils::findCentroid(localShape, getProjectionCS());
+     m_saveCentroid = Base::convertTo<Base::Vector3d>(gCentroid);
+@@ -342,10 +349,17 @@ GeometryObjectPtr DrawViewPart::makeGeometryForShape(const TopoDS_Shape& shape)
+     auto makeShape = [centered = m_saveShape,
+                       scale = getScale(),
+                       rotation = Rotation.getValue(),
+-                      viewAxis] {
++                      viewAxis,
++                      apart] {
++        if (apart && DrawUtil::fpCompare(scale, 1.0)) {
++            // the mesh the lines are found from is written into a copy, not into the model
++            // (at another scale the scaled shape is that copy)
++            BRepBuilderAPI_Copy copier(centered, true, false);
++            return scaleAndRotate(copier.Shape(), scale, rotation, viewAxis);
++        }
+         return scaleAndRotate(centered, scale, rotation, viewAxis);
+     };
+-    return buildGeometryObject(std::move(makeShape), viewAxis);
++    return buildGeometryObject(std::move(makeShape), viewAxis, apart);
+ }
+ 
+ //! Return the shape modified by scaling and rotating
+@@ -380,6 +394,13 @@ TechDraw::GeometryObjectPtr DrawViewPart::buildGeometryObject(const TopoDS_Shape
+ 
+ TechDraw::GeometryObjectPtr
+ DrawViewPart::buildGeometryObject(std::function<TopoDS_Shape()> makeShape, const gp_Ax2& viewAxis)
++{
++    return buildGeometryObject(std::move(makeShape), viewAxis, false);
++}
++
++TechDraw::GeometryObjectPtr
++DrawViewPart::buildGeometryObject(std::function<TopoDS_Shape()> makeShape, const gp_Ax2& viewAxis,
++                                  bool apart)
+ {
+     TechDraw::GeometryObjectPtr go(
+         std::make_shared<TechDraw::GeometryObject>(getNameInDocument(), this));
+@@ -389,9 +410,10 @@ DrawViewPart::buildGeometryObject(std::function<TopoDS_Shape()> makeShape, const
+     go->usePolygonHLR(CoarseView.getValue());
+     go->setScrubCount(ScrubCount.getValue());
+ 
+-    if (CoarseView.getValue()) {
++    const bool coarse = CoarseView.getValue();
++    if (coarse && !(apart && DU::isGuiUp())) {
+         //the polygon approximation HLR process runs quickly, so doesn't need to be in a
+-        //separate thread
++        //separate thread (unless the shape has very many faces)
+         go->projectShapeWithPolygonAlgo(makeShape(), viewAxis);
+         return go;
+     }
+@@ -413,10 +435,27 @@ DrawViewPart::buildGeometryObject(std::function<TopoDS_Shape()> makeShape, const
+     // We create a lambda closure to hold a copy of go, shape and viewAxis.
+     // This is important because those variables might be local to the calling
+     // function and might get destructed before the parallel processing finishes.
+-    auto lambda = [go, makeShape = std::move(makeShape), viewAxis] {
+-        go->projectShape(makeShape(), viewAxis);
++    auto lambda = [go, makeShape = std::move(makeShape), viewAxis, coarse] {
++        if (coarse) {
++            go->projectShapeWithPolygonAlgo(makeShape(), viewAxis);
++        }
++        else {
++            go->projectShape(makeShape(), viewAxis);
++        }
+     };
+-    m_hlrFuture = QtConcurrent::run(std::move(lambda));
++    if (apart) {
++        // one at a time: each view of a model of many parts takes a copy of it and its mesh,
++        // and three at once took more memory than there was
++        static QThreadPool* oneAtATime = [] {
++            auto* pool = new QThreadPool;
++            pool->setMaxThreadCount(1);
++            return pool;
++        }();
++        m_hlrFuture = QtConcurrent::run(oneAtATime, std::move(lambda));
++    }
++    else {
++        m_hlrFuture = QtConcurrent::run(std::move(lambda));
++    }
+     m_hlrWatcher.setFuture(m_hlrFuture);
+     waitingForHlr(true);
+ 
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.h b/src/Mod/TechDraw/App/DrawViewPart.h
+index a75492617..8769b9aba 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.h
++++ b/src/Mod/TechDraw/App/DrawViewPart.h
+@@ -282,6 +282,9 @@ protected:
+     /// The shape is made where the lines are found: in the thread, when there is one (scaling
+     /// the shape of a plate with 400 holes was 0.1 s of the window not answering, each time).
+     /// makeShape reads nothing of the view.
++    //! (apart: the lines of a coarse view too are found in another thread - a shape of many faces)
++    TechDraw::GeometryObjectPtr buildGeometryObject(std::function<TopoDS_Shape()> makeShape,
++                                                    const gp_Ax2& viewAxis, bool apart);
+     TechDraw::GeometryObjectPtr buildGeometryObject(std::function<TopoDS_Shape()> makeShape,
+                                                     const gp_Ax2& viewAxis);
+     virtual TechDraw::GeometryObjectPtr makeGeometryForShape(const TopoDS_Shape& shape);//const??
+diff --git a/src/Mod/TechDraw/App/GeometryObject.cpp b/src/Mod/TechDraw/App/GeometryObject.cpp
+index 0f440ddd9..037d89266 100644
+--- a/src/Mod/TechDraw/App/GeometryObject.cpp
++++ b/src/Mod/TechDraw/App/GeometryObject.cpp
+@@ -308,11 +308,32 @@ void GeometryObject::projectShapeWithPolygonAlgo(const TopoDS_Shape& input, cons
+     }
+ 
+     Handle(HLRBRep_PolyAlgo) brep_hlrPoly;
++    // A model of many parts.  Only the kinds of line the view shows are made of it (as
++    // makeTDGeometry() takes them): the hidden lines of every part inside were most of the time
++    // and of the memory, for lines that are not drawn.
++    const bool manyFaces = ShapeUtils::hasManyFaces(inCopy);
++    const auto* shown = manyFaces ? static_cast<const DrawViewPart*>(m_parent) : nullptr;
++    const bool smoothVisible = !shown || shown->SmoothVisible.getValue();
++    const bool seamVisible = !shown || shown->SeamVisible.getValue();
++    const bool hardHidden = !shown || shown->HardHidden.getValue();
++    const bool smoothHidden = !shown || shown->SmoothHidden.getValue();
++    const bool seamHidden = !shown || shown->SeamHidden.getValue();
+ 
+     try {
+         // HLRBRep_PolyAlgo will fail if the whole input shape has not been meshed.
+         // meshing the faces is not sufficient.
+-        BRepMesh_IncrementalMesh(inCopy, 0.10);
++        if (manyFaces) {
++            // The shape is at the scale of the paper, where 0.1 mm is
++            // less than the width of a line; it was the angle between the triangles (0.5 rad
++            // when it is not given) that cut every small round face fine: ten million triangles
++            // and 3 GB for 90 000 faces.  The angle is left wide and the faces are meshed side
++            // by side.
++            const double wideAngle = 1.0;
++            BRepMesh_IncrementalMesh(inCopy, 0.10, false, wideAngle, true);
++        }
++        else {
++            BRepMesh_IncrementalMesh(inCopy, 0.10);
++        }
+ 
+         brep_hlrPoly = new HLRBRep_PolyAlgo();
+         brep_hlrPoly->Load(inCopy);
+@@ -347,34 +368,46 @@ void GeometryObject::projectShapeWithPolygonAlgo(const TopoDS_Shape& input, cons
+         visHard =ShapeUtils::invertGeometry(visHard);
+         //        BRepTools::Write(visHard, "GOvisHardi.brep");            //debug
+ 
+-        visSmooth = polyhlrToShape.Rg1LineVCompound();
+-        BRepLib::BuildCurves3d(visSmooth);
+-        visSmooth =ShapeUtils::invertGeometry(visSmooth);
++        if (smoothVisible) {
++            visSmooth = polyhlrToShape.Rg1LineVCompound();
++            BRepLib::BuildCurves3d(visSmooth);
++            visSmooth =ShapeUtils::invertGeometry(visSmooth);
++        }
+ 
+-        visSeam = polyhlrToShape.RgNLineVCompound();
+-        BRepLib::BuildCurves3d(visSeam);
+-        visSeam =ShapeUtils::invertGeometry(visSeam);
++        if (seamVisible) {
++            visSeam = polyhlrToShape.RgNLineVCompound();
++            BRepLib::BuildCurves3d(visSeam);
++            visSeam =ShapeUtils::invertGeometry(visSeam);
++        }
+ 
+         visOutline = polyhlrToShape.OutLineVCompound();
+         BRepLib::BuildCurves3d(visOutline);
+         visOutline =ShapeUtils::invertGeometry(visOutline);
+ 
+-        hidHard = polyhlrToShape.HCompound();
+-        BRepLib::BuildCurves3d(hidHard);
+-        hidHard =ShapeUtils::invertGeometry(hidHard);
+-        //        BRepTools::Write(hidHard, "GOhidHardi.brep");            //debug
++        if (hardHidden) {
++            hidHard = polyhlrToShape.HCompound();
++            BRepLib::BuildCurves3d(hidHard);
++            hidHard =ShapeUtils::invertGeometry(hidHard);
++            //        BRepTools::Write(hidHard, "GOhidHardi.brep");            //debug
++        }
+ 
+-        hidSmooth = polyhlrToShape.Rg1LineHCompound();
+-        BRepLib::BuildCurves3d(hidSmooth);
+-        hidSmooth =ShapeUtils::invertGeometry(hidSmooth);
++        if (smoothHidden) {
++            hidSmooth = polyhlrToShape.Rg1LineHCompound();
++            BRepLib::BuildCurves3d(hidSmooth);
++            hidSmooth =ShapeUtils::invertGeometry(hidSmooth);
++        }
+ 
+-        hidSeam = polyhlrToShape.RgNLineHCompound();
+-        BRepLib::BuildCurves3d(hidSeam);
+-        hidSeam =ShapeUtils::invertGeometry(hidSeam);
++        if (seamHidden) {
++            hidSeam = polyhlrToShape.RgNLineHCompound();
++            BRepLib::BuildCurves3d(hidSeam);
++            hidSeam =ShapeUtils::invertGeometry(hidSeam);
++        }
+ 
+-        hidOutline = polyhlrToShape.OutLineHCompound();
+-        BRepLib::BuildCurves3d(hidOutline);
+-        hidOutline =ShapeUtils::invertGeometry(hidOutline);
++        if (hardHidden) {
++            hidOutline = polyhlrToShape.OutLineHCompound();
++            BRepLib::BuildCurves3d(hidOutline);
++            hidOutline =ShapeUtils::invertGeometry(hidOutline);
++        }
+     }
+     catch (const Standard_Failure& e) {
+         Base::Console().error(
+diff --git a/src/Mod/TechDraw/App/ShapeUtils.cpp b/src/Mod/TechDraw/App/ShapeUtils.cpp
+index edde74fe6..7a0d0eaec 100644
+--- a/src/Mod/TechDraw/App/ShapeUtils.cpp
++++ b/src/Mod/TechDraw/App/ShapeUtils.cpp
+@@ -25,10 +25,13 @@
+ //! a class to contain useful shape manipulations. these methods were originally
+ //  in GeometryObject.
+ 
++#include <array>
+ #include <limits>
+ 
+ #include <Adaptor2d_Line2d.hxx>
+ #include <BRepAlgo_NormalProjection.hxx>
++#include <BRepAdaptor_Curve.hxx>
++#include <BRepAdaptor_Surface.hxx>
+ #include <BRepBndLib.hxx>
+ #include <BRepBuilderAPI_Copy.hxx>
+ #include <BRepBuilderAPI_MakeEdge.hxx>
+@@ -49,6 +52,7 @@
+ #include <HLRBRep_PolyAlgo.hxx>
+ #include <HLRBRep_PolyHLRToShape.hxx>
+ #include <IntCurvesFace_Intersector.hxx>
++#include <Precision.hxx>
+ #include <TopExp.hxx>
+ #include <TopExp_Explorer.hxx>
+ #include <TopoDS.hxx>
+@@ -162,12 +166,144 @@ gp_Ax2 ShapeUtils::legacyViewAxis1(const Base::Vector3d origin, const Base::Vect
+     return viewAxis;
+ }
+ 
++namespace
++{
++
++//! true if the rough box BRepBndLib::Add() makes for this edge is never smaller than the edge: it
++//! is worked out from the curve (or from its poles), not from points sampled along it
++bool roughBoxHolds(const TopoDS_Edge& edge)
++{
++    if (!BRep_Tool::IsGeometric(edge)) {
++        return true;  // BRepBndLib leaves these out, exactly or not
++    }
++    switch (BRepAdaptor_Curve(edge).GetType()) {
++        case GeomAbs_Line:
++        case GeomAbs_Circle:
++        case GeomAbs_Ellipse:
++        case GeomAbs_Hyperbola:
++        case GeomAbs_Parabola:
++        case GeomAbs_BezierCurve:
++        case GeomAbs_BSplineCurve:
++            return true;
++        default:
++            return false;
++    }
++}
++
++//! the same for a face
++bool roughBoxHolds(const TopoDS_Face& face)
++{
++    if (BRep_Tool::Surface(face).IsNull()) {
++        return false;
++    }
++    switch (BRepAdaptor_Surface(face, Standard_False).GetType()) {
++        case GeomAbs_Plane: {
++            // the box of a flat face is the box of its edges
++            TopExp_Explorer edges(face, TopAbs_EDGE);
++            if (!edges.More()) {
++                return false;
++            }
++            for (; edges.More(); edges.Next()) {
++                if (!roughBoxHolds(TopoDS::Edge(edges.Current()))) {
++                    return false;
++                }
++            }
++            return true;
++        }
++        case GeomAbs_Cylinder:
++        case GeomAbs_Cone:
++        case GeomAbs_Sphere:
++        case GeomAbs_Torus:
++        case GeomAbs_BezierSurface:
++        case GeomAbs_BSplineSurface:
++            return true;
++        default:
++            return false;
++    }
++}
++
++//! Adds to box what BRepBndLib::AddOptimal(shape, box, true, false) adds, without measuring every
++//! face that way.  A face that has no mesh is measured by search, which is slow (tori and splines
++//! most of all), and a model of many parts has tens of thousands of such faces, nearly all of them
++//! inside.  A face can only set a side of the box if its rough box - never smaller than the face -
++//! reaches as far out as the outermost vertices of the shape do, so only those are measured.
++void addExactBox(const TopoDS_Shape& shape, Bnd_Box& box)
++{
++    constexpr double huge = std::numeric_limits<double>::max();
++    std::array<double, 3> low {huge, huge, huge};
++    std::array<double, 3> high {-huge, -huge, -huge};
++    double slack = 0.0;
++    bool anyVertex = false;
++    for (TopExp_Explorer it(shape, TopAbs_VERTEX); it.More(); it.Next()) {
++        const TopoDS_Vertex& vertex = TopoDS::Vertex(it.Current());
++        const gp_Pnt point = BRep_Tool::Pnt(vertex);
++        const std::array<double, 3> at {point.X(), point.Y(), point.Z()};
++        for (std::size_t axis = 0; axis < at.size(); ++axis) {
++            low[axis] = std::min(low[axis], at[axis]);
++            high[axis] = std::max(high[axis], at[axis]);
++        }
++        slack = std::max(slack, BRep_Tool::Tolerance(vertex));
++        anyVertex = true;
++    }
++    if (!anyVertex) {
++        BRepBndLib::AddOptimal(shape, box, true, false);
++        return;
++    }
++    // a vertex may sit this far from the faces and edges it closes
++    slack = 2.0 * slack + Precision::Confusion();
++
++    auto reachesOut = [&low, &high, slack](const TopoDS_Shape& part) {
++        Bnd_Box rough;
++        rough.SetGap(0.0);
++        BRepBndLib::Add(part, rough, false);
++        if (rough.IsVoid() || rough.IsOpen()) {
++            return true;
++        }
++        double xMin, yMin, zMin, xMax, yMax, zMax;
++        rough.Get(xMin, yMin, zMin, xMax, yMax, zMax);
++        return xMin <= low[0] + slack || yMin <= low[1] + slack || zMin <= low[2] + slack
++            || xMax >= high[0] - slack || yMax >= high[1] - slack || zMax >= high[2] - slack;
++    };
++
++    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
++        const TopoDS_Face& face = TopoDS::Face(it.Current());
++        TopLoc_Location where;
++        // a face that has a mesh is measured from it, which costs nothing
++        const bool meshed = !BRep_Tool::Triangulation(face, where).IsNull();
++        if (meshed || !roughBoxHolds(face) || reachesOut(face)) {
++            BRepBndLib::AddOptimal(face, box, true, false);
++        }
++    }
++    for (TopExp_Explorer it(shape, TopAbs_EDGE, TopAbs_FACE); it.More(); it.Next()) {
++        const TopoDS_Edge& edge = TopoDS::Edge(it.Current());
++        if (!roughBoxHolds(edge) || reachesOut(edge)) {
++            BRepBndLib::AddOptimal(edge, box, true, false);
++        }
++    }
++    for (TopExp_Explorer it(shape, TopAbs_VERTEX, TopAbs_EDGE); it.More(); it.Next()) {
++        BRepBndLib::AddOptimal(it.Current(), box, true, false);
++    }
++}
++
++}  // namespace
++
++bool ShapeUtils::hasManyFaces(const TopoDS_Shape& shape, int many)
++{
++    int count = 0;
++    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
++        if (++count > many) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ //! Returns the centroid of shape based on R3
+ gp_Pnt ShapeUtils::findCentroid(const TopoDS_Shape& shape)
+ {
+     Bnd_Box tBounds;
+     tBounds.SetGap(0.0);
+-    BRepBndLib::AddOptimal(shape, tBounds, true, false);
++    addExactBox(shape, tBounds);
+ 
+     Standard_Real xMin, yMin, zMin, xMax, yMax, zMax;
+     tBounds.Get(xMin, yMin, zMin, xMax, yMax, zMax);
+@@ -197,7 +333,7 @@ gp_Pnt ShapeUtils::findCentroid(const TopoDS_Shape& shape, const gp_Ax2& viewAxi
+ 
+     Bnd_Box tBounds;
+     tBounds.SetGap(0.0);
+-    BRepBndLib::AddOptimal(builder.Shape(), tBounds, true, false);
++    addExactBox(builder.Shape(), tBounds);
+ 
+     Standard_Real xMin, yMin, zMin, xMax, yMax, zMax;
+     tBounds.Get(xMin, yMin, zMin, xMax, yMax, zMax);
+diff --git a/src/Mod/TechDraw/App/ShapeUtils.h b/src/Mod/TechDraw/App/ShapeUtils.h
+index 2d8b02120..ee82b79fb 100644
+--- a/src/Mod/TechDraw/App/ShapeUtils.h
++++ b/src/Mod/TechDraw/App/ShapeUtils.h
+@@ -87,6 +87,9 @@ public:
+ 
+ //! move a shape such that its centroid is aligned with the origin point of a CoordinateSystem
+     static TopoDS_Shape centerShape(const TopoDS_Shape& input, const Base::Vector3d& centroid);
++    //! true for a shape of so many faces (a model of many parts) that its lines are worked out
++    //! from a mesh no finer than the paper shows, away from the thread of the window
++    static bool hasManyFaces(const TopoDS_Shape& shape, int many = 5000);
+ 
+ //! Returns the centroid of shape, as viewed according to direction
+     static gp_Pnt findCentroid(const TopoDS_Shape& shape);
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index ef48c3194..c237c1f6c 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -1228,64 +1228,64 @@ def place_clear_of_title_block(page, group):
+ MANY_PARTS = 12
+ 
+ 
+-def _seen_size(view, corners):
+-    """(width, height) of a box (its corners, model mm) as the view sees it"""
+-    look = App.Vector(view.Direction)
+-    along = App.Vector(view.XDirection) if hasattr(view, "XDirection") else App.Vector(0, 0, 0)
+-    if along.Length < 1e-9:
+-        along = App.Vector(0, 0, 1).cross(look) if abs(look.z) < 0.99 else App.Vector(1, 0, 0)
+-    along.normalize()
+-    up = look.cross(along)
+-    xs, ys = [p.dot(along) for p in corners], [p.dot(up) for p in corners]
+-    return max(xs) - min(xs), max(ys) - min(ys)
+-
+-
+-def outline(page, group, box, name=None):
+-    """A drawing of many parts (an assembly): its views at the standard scale at which they fit
+-    the sheet, placed inside the frame, the title block filled. Nothing here waits for the lines
+-    of the views or reads them: they are worked out in the threads of the views and come up
+-    when they are ready. The scale and the place are worked out from the box of the model (box:
+-    App.BoundBox) and from how the views of a group are laid out.
+-    (complete() waits for the lines some twelve times and reads every edge: 33 s for 60 plates,
+-    and a model of 300 parts did not come back in 8 minutes, 2026-12-16.)
+-    Returns {"scale", "fits"}"""
++MANY_FACES = 5000  # (as ShapeUtils::hasManyFaces: the lines of such a shape are found from a mesh)
++
++
++def many_faces(objs):
++    """True if the parts have so many faces between them that a drawing with sizes, which reads
++    every edge of exact lines, would keep the window (a few parts with threads cut into them)"""
++    faces = 0
++    for obj in objs:
++        try:
++            faces += obj.Shape.countElement("Face")
++        except Exception:
++            continue
++        if faces > MANY_FACES:
++            return True
++    return False
++
++
++def outline(page, sources, box, name=None):
++    """A drawing of many parts (an assembly): the three views of the whole at the standard scale
++    at which they fit the sheet, placed inside the frame, the title block filled. Nothing here
++    waits for the lines of the views or reads them: they are worked out in a thread, one view
++    after the other, and come up when they are ready.
++
++    The scale and the place are worked out from the box of the model (box: App.BoundBox) before
++    there is any view, so that each view is worked out once; and the views are coarse ones (their
++    lines found from a mesh no finer than the paper shows): the exact lines of a model of 300
++    parts took more than 6 GB for one view and never came (2026-12-16).
++    (complete() waits for the lines some twelve times and reads every edge: 33 s for 60 plates.)
++    Returns {"group", "scale", "fits"}"""
+     doc = page.Document
+-    views = list(group.Views) if group is not None else []
+-    if not views or box is None or not box.isValid():
+-        return {"scale": None, "fits": False}
+-    corners = [App.Vector(box.XMax if i & 1 else box.XMin, box.YMax if i & 2 else box.YMin,
+-                          box.ZMax if i & 4 else box.ZMin) for i in range(8)]
+-    size = {v.Name: _seen_size(v, corners) for v in views}
+-    kind = {v.Name: str(getattr(v, "Type", "Front")) for v in views}
+-    front = group.Anchor if getattr(group, "Anchor", None) is not None else views[0]
+-    fw, fh = size[front.Name]
++    if not sources or box is None or not box.isValid():
++        return {"group": None, "scale": None, "fits": False}
++    group = doc.addObject("TechDraw::DrawProjGroup", "ProjGroup")
++    page.addView(group)
++    # seen from the front (the model's -Y side, x to the right), from above and from the right
++    size = {"Front": (box.XLength, box.ZLength), "Top": (box.XLength, box.YLength), "Right": (box.YLength, box.ZLength)}
++    fw, fh = size["Front"]
+     gap = 15.0
+     # how a group lays its views out around the front one (third angle: the top view above, the
+     # right view at the right; first angle: the other way round)
+-    turn = -1.0 if "First" in str(getattr(group, "ProjectionType", "")) else 1.0
++    angle = str(getattr(group, "ProjectionType", ""))
++    if "Angle" not in angle:
++        angle = str(getattr(page, "ProjectionType", ""))
++    turn = -1.0 if "First" in angle else 1.0
+ 
+-    def centre(v, scale):
+-        w, h = size[v.Name]
+-        k = kind[v.Name]
++    def centre(kind, scale):
++        w, h = size[kind]
+         x = y = 0.0
+-        if "Right" in k:
++        if kind == "Right":
+             x = turn * ((fw + w) * scale / 2 + gap)
+-        elif "Left" in k:
+-            x = -turn * ((fw + w) * scale / 2 + gap)
+-        if "Top" in k:
++        if kind == "Top":
+             y = turn * ((fh + h) * scale / 2 + gap)
+-        elif "Bottom" in k:
+-            y = -turn * ((fh + h) * scale / 2 + gap)
+-        if k == "Rear":
+-            right = max([size[o.Name][0] for o in views if kind[o.Name] in ("Right", "Left")] or [0.0])
+-            x = turn * ((fw + w) * scale / 2 + right * scale + 2 * gap)
+         return x, y
+ 
+     def content(scale):
+         boxes = []
+-        for v in views:
+-            x, y = centre(v, scale)
+-            w, h = size[v.Name]
++        for kind, (w, h) in size.items():
++            x, y = centre(kind, scale)
+             boxes.append((x - w * scale / 2, y - h * scale / 2, x + w * scale / 2, y + h * scale / 2))
+         return _union(boxes)
+ 
+@@ -1310,7 +1310,27 @@ def outline(page, group, box, name=None):
+             texts["document_type"] = translate("DrawingAuto", "Assembly drawing")
+             tpl.EditableTexts = texts
+     doc.recompute()
+-    return {"scale": scale, "fits": at is not None}
++    # The views last, and each is worked out once: a view asked again while its lines are being
++    # found finds them a second time when they are there (35 s more for each view of 300 parts).
++    # The front view begins when it is asked, the others as they are added.
++    group.Source = list(sources)
++    front = group.addProjection("Front")
++    front.Direction = App.Vector(0, -1, 0)
++    front.XDirection = App.Vector(1, 0, 0)
++    front.CoarseView = True
++    front.recompute()
++    front.purgeTouched()
++    for kind in ("Top", "Right"):
++        view = group.addProjection(kind)
++        if not view.CoarseView:  # (a group gives it to the views added to it)
++            view.CoarseView = True
++            view.recompute()
++        # where it goes is known from the box: a group puts its views in their places only when
++        # the lines of all of them are there, and they lay on one another until then
++        view.X, view.Y = centre(kind, scale)
++        view.purgeTouched()
++    group.purgeTouched()
++    return {"group": group, "scale": scale, "fits": at is not None}
+ 
+ 
+ def scale_text(scale):
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index c007be4e5..d5262eec8 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -643,6 +643,86 @@ class TestAutomaticDimensions(unittest.TestCase):
+         self.assertNotIn(("DistanceY", "Front", 39.0), values)
+ 
+ 
++class TestTheMiddleOfAModelOfManyFaces(unittest.TestCase):
++    """The middle of what a view draws is the middle of its exact box. Every face was measured
++    exactly for it, 32 s for a model of 90 000 faces and twice for each view added (2026-12-16).
++    Only the faces that can reach the outside are measured now: the answer must be the same."""
++
++    def shapes(self):
++        import Part
++
++        def at(shape, x, y, z, axis=None, angle=0.0):
++            shape = shape.copy()
++            if axis is not None:
++                shape.rotate(App.Vector(0, 0, 0), App.Vector(*axis), angle)
++            shape.translate(App.Vector(x, y, z))
++            return shape
++
++        spline = Part.BSplineCurve()
++        spline.interpolate([App.Vector(20, 0, 0), App.Vector(34, 0, 12), App.Vector(22, 0, 25), App.Vector(30, 0, 40)])
++        turned = spline.toShape().revolve(App.Vector(0, 0, 0), App.Vector(0, 0, 1), 360)
++        swept = spline.toShape().extrude(App.Vector(0, 30, 0))
++        wires = []
++        for z, r in ((0, 20), (15, 32), (30, 14)):
++            c = Part.BSplineCurve()
++            c.interpolate([App.Vector(r, 0, z), App.Vector(0, r * 0.7, z), App.Vector(-r, 0, z), App.Vector(0, -r * 0.6, z)], PeriodicFlag=True)
++            wires.append(Part.Wire([c.toShape()]))
++        loft = Part.makeLoft(wires, True)
++        filleted = Part.makeBox(60, 40, 30)
++        filleted = filleted.makeFillet(6, filleted.Edges)
++        outside = [
++            at(Part.makeTorus(40, 9), 0, 0, 0, (1, 1, 0), 33),
++            at(Part.makeCylinder(15, 80), 120, 10, 0, (1, 0, 1), 50),
++            at(Part.makeSphere(25), -90, 60, 20),
++            at(Part.makeCone(30, 8, 50), 30, -120, 5, (0, 1, 1), 70),
++            at(turned, 200, 0, -40, (1, 2, 3), 41),
++            at(swept, -60, -200, 80, (3, 1, 0), 17),
++            at(loft, 60, 150, 120, (1, 0, 0), 25),
++            at(filleted, -150, -40, -60, (1, 1, 1), 29),
++            at(Part.makeBox(30, 20, 10), 90, 90, 200, (0, 1, 0), 12),
++        ]
++        # and the ones inside the others, which are not measured
++        inside = [at(Part.makeTorus(6, 2), 10 * i, 5 * i, 3 * i, (1, 0, 0), 20 * i) for i in range(8)]
++        inside += [at(turned.copy().scaled(0.2, App.Vector(0, 0, 0)), 20, 20, 20, (0, 1, 0), 60)]
++        wire = Part.makePolygon([App.Vector(0, 0, 0), App.Vector(5, 5, 5), App.Vector(-300, 0, 30)])
++        arc = Part.makeCircle(70, App.Vector(0, 0, 260), App.Vector(1, 1, 0), 10, 200)
++        return outside, inside, [wire, arc]
++
++    def middle(self, shape, direction):
++        import TechDraw
++
++        return TechDraw.findCentroid(shape, App.Vector(*direction))
++
++    def same(self, shape, label):
++        want = shape.optimalBoundingBox(True, False).Center
++        for direction in ((0, 0, 1), (1, 0, 0), (0, -1, 0)):
++            got = self.middle(shape, direction)
++            self.assertLess((got - want).Length, 1e-6, "{} seen along {}: {} for {}".format(label, direction, got, want))
++
++    def test_the_same_middle_as_the_box_of_every_face(self):
++        import Part
++
++        outside, inside, loose = self.shapes()
++        # no mesh on any face: every one is measured exactly, as in the copy a view works on
++        self.same(Part.Compound(outside + inside + loose).copy(), "all")
++        self.same(Part.Compound(outside + inside).copy(), "solids")
++        for i, one in enumerate(outside):
++            self.same(Part.Compound([one] + inside).copy(), "shape {}".format(i))
++        self.same(Part.Compound(loose).copy(), "wires alone")
++        # turned as a whole, so that no face is along an axis
++        whole = Part.Compound(outside + inside + loose).copy()
++        whole.rotate(App.Vector(0, 0, 0), App.Vector(2, -1, 3), 37)
++        self.same(whole.copy(), "turned")
++
++    def test_a_shape_with_a_mesh(self):
++        import Part
++
++        outside, inside, loose = self.shapes()
++        shape = Part.Compound(outside + inside + loose).copy()
++        shape.tessellate(0.5)
++        self.same(shape, "meshed")
++
++
+ class TestTemplateWhereTheLocaleIsNotInstalled(unittest.TestCase):
+     """A page gets its template where the locale the environment names is not installed
+     (LANG=ja_JP.UTF-8 on a machine that has C.UTF-8 only, as a plain WSL): the date of the title
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index 536db3e80..882382e24 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -9,6 +9,7 @@ import collections
+ import gc
+ import unittest
+ import os
++import time
+ 
+ import FreeCAD as App
+ import FreeCADGui as Gui
+@@ -965,6 +966,8 @@ class ADrawingOfManyPartsTest(unittest.TestCase):
+         self.assertEqual(len(group.Source), self.PARTS)
+         self.assertNotIn("Hidden", [o.Name for o in group.Source])
+         self.assertEqual(str(group.ScaleType), "Custom")
++        # found from a mesh: the exact lines of a model of 300 parts took all the memory
++        self.assertEqual([bool(v.CoarseView) for v in group.Views], [True, True, True])
+         self.assertIn(group.Scale, DrawingAuto.SCALES)
+         self.assertEqual([o for o in self.doc.Objects if o.isDerivedFrom("TechDraw::DrawViewDimension")], [])
+         # the views are inside the frame of the sheet: the stack is 300 x 200 x 532
+@@ -983,6 +986,43 @@ class ADrawingOfManyPartsTest(unittest.TestCase):
+                 break
+         self.assertTrue(all(v.getVisibleEdges() for v in group.Views))
+ 
++    def test_the_window_is_not_kept_by_very_many_faces(self):
++        """A model of thousands of faces: its lines are found in a thread, one view after the
++        other, and the window answers meanwhile (the coarse lines were found in the thread of
++        the window: 75 s of it for each view of a model of 90 000 faces)"""
++        import Part
++
++        import UnifiedChrome
++
++        many = Part.makeCompound(
++            [Part.makeBox(8, 8, 8, App.Vector(12 * (i % 30), 12 * (i // 30), 600)) for i in range(900)]
++        )
++        heap = self.doc.addObject("Part::Feature", "Heap")
++        heap.Shape = many
++        self.doc.recompute()
++        wait(300)
++        Gui.Selection.clearSelection()
++        self.assertEqual(len(UnifiedChrome._shapes_to_draw()), self.PARTS + 1)
++        started = time.monotonic()
++        Gui.runCommand("Unified_NewDrawing")
++        took = time.monotonic() - started
++        group = [o for o in self.doc.Objects if o.isDerivedFrom("TechDraw::DrawProjGroup")][0]
++        views = list(group.Views)
++        self.assertEqual(len(views), 3)
++        # the lines are still being found as the command comes back
++        self.assertTrue(any(v.isComputing() for v in views), "the lines were found before the command came back")
++        self.assertLess(took, 10.0)
++        longest = 0.0
++        for _ in range(240):
++            before = time.monotonic()
++            wait(250)
++            longest = max(longest, time.monotonic() - before - 0.25)
++            if not any(v.isComputing() for v in views):
++                break
++        self.assertFalse(any(v.isComputing() for v in views))
++        self.assertTrue(all(v.getVisibleEdges() for v in views))
++        self.assertLess(longest, 3.0, "the window did not answer for {:.1f} s".format(longest))
++
+     def test_what_the_view_shows_is_asked_of_the_scene(self):
+         """The whole model is in view or not: said from the box of the scene, without the
+         shape of any object (2.2 s each time a tool was opened on 600 parts)"""
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index cd33bafa1..893927078 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -153,7 +153,7 @@ class NewDrawingCommand:
+         doc = App.ActiveDocument
+         import DrawingAuto
+ 
+-        many = len(shapes) > DrawingAuto.MANY_PARTS
++        many = len(shapes) > DrawingAuto.MANY_PARTS or DrawingAuto.many_faces(shapes)
+         seen = None
+         if many:
+             # the box of the model, asked of the view of the model while it is in front
+@@ -171,6 +171,16 @@ class NewDrawingCommand:
+         if not pages:
+             return
+         page = pages[0]
++        if many:
++            # many parts: the outline of the whole, the window back at once and the lines when
++            # they are ready (a part drawing with its sizes waits for the lines, and a model of
++            # 300 parts did not come back in 8 minutes, 2026-12-16)
++            made = DrawingAuto.outline(page, shapes, seen)
++            Gui.Selection.clearSelection()
++            show_page(page)
++            if made["group"] is not None:
++                lines_coming(made["group"], len(shapes))
++            return
+         Gui.Selection.clearSelection()
+         for s in shapes:
+             Gui.Selection.addSelection(doc.Name, s.Name)
+@@ -190,15 +200,6 @@ class NewDrawingCommand:
+         # (2 of 9 s on a plate with 400 holes)
+         if Gui.Control.activeDialog():
+             Gui.Control.closeDialog()
+-        if many:
+-            # many parts: the outline of the whole, the window back at once and the lines when
+-            # they are ready (a part drawing with its sizes waits for the lines, and a model of
+-            # 300 parts did not come back in 8 minutes, 2026-12-16)
+-            DrawingAuto.outline(page, groups[0], seen)
+-            Gui.Selection.clearSelection()
+-            show_page(page)
+-            lines_coming(groups[0], len(shapes))
+-            return
+         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+         try:
+             DrawingAuto.complete(page, groups[0])
+-- 
+2.43.0
+

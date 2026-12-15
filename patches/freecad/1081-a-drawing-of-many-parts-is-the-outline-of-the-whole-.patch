@@ -1,0 +1,417 @@
+From de2402340dedfa8cf617515f8b8ec5ee9a7c5e32 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 00:44:01 +0900
+Subject: [PATCH 1081/1082] a drawing of many parts is the outline of the
+ whole, and the window comes back at once
+
+The parts of a model kept in folders were not found ("there is no part to draw yet"), and
+once found, a drawing with its sizes waited for the lines of the views a dozen times: 33 s
+for 60 plates. With more than 12 parts the views are placed at a standard scale from the box
+of the model, the title block is filled, and the lines come up when their threads are done.
+
+Whether the whole model is in view is asked of the scene once instead of taking the shape
+of every object (2.2 s each time a tool was opened on a model of 600 parts).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DrawingAuto.py                |  89 +++++++++++++
+ .../Gui/Resources/translations/Unified_ja.ts  |  15 +++
+ src/Mod/Unified/TestTaskPanelsGui.py          |  85 +++++++++++++
+ src/Mod/Unified/UnifiedChrome.py              | 118 ++++++++++++++----
+ 4 files changed, 281 insertions(+), 26 deletions(-)
+
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index 93a160567..ef48c3194 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -1224,6 +1224,95 @@ def place_clear_of_title_block(page, group):
+     group.Y = 76 + h / 2  # the title block and the width below the view
+ 
+ 
++# more parts than this in one drawing: an outline of the whole (outline()), not a part drawing
++MANY_PARTS = 12
++
++
++def _seen_size(view, corners):
++    """(width, height) of a box (its corners, model mm) as the view sees it"""
++    look = App.Vector(view.Direction)
++    along = App.Vector(view.XDirection) if hasattr(view, "XDirection") else App.Vector(0, 0, 0)
++    if along.Length < 1e-9:
++        along = App.Vector(0, 0, 1).cross(look) if abs(look.z) < 0.99 else App.Vector(1, 0, 0)
++    along.normalize()
++    up = look.cross(along)
++    xs, ys = [p.dot(along) for p in corners], [p.dot(up) for p in corners]
++    return max(xs) - min(xs), max(ys) - min(ys)
++
++
++def outline(page, group, box, name=None):
++    """A drawing of many parts (an assembly): its views at the standard scale at which they fit
++    the sheet, placed inside the frame, the title block filled. Nothing here waits for the lines
++    of the views or reads them: they are worked out in the threads of the views and come up
++    when they are ready. The scale and the place are worked out from the box of the model (box:
++    App.BoundBox) and from how the views of a group are laid out.
++    (complete() waits for the lines some twelve times and reads every edge: 33 s for 60 plates,
++    and a model of 300 parts did not come back in 8 minutes, 2026-12-16.)
++    Returns {"scale", "fits"}"""
++    doc = page.Document
++    views = list(group.Views) if group is not None else []
++    if not views or box is None or not box.isValid():
++        return {"scale": None, "fits": False}
++    corners = [App.Vector(box.XMax if i & 1 else box.XMin, box.YMax if i & 2 else box.YMin,
++                          box.ZMax if i & 4 else box.ZMin) for i in range(8)]
++    size = {v.Name: _seen_size(v, corners) for v in views}
++    kind = {v.Name: str(getattr(v, "Type", "Front")) for v in views}
++    front = group.Anchor if getattr(group, "Anchor", None) is not None else views[0]
++    fw, fh = size[front.Name]
++    gap = 15.0
++    # how a group lays its views out around the front one (third angle: the top view above, the
++    # right view at the right; first angle: the other way round)
++    turn = -1.0 if "First" in str(getattr(group, "ProjectionType", "")) else 1.0
++
++    def centre(v, scale):
++        w, h = size[v.Name]
++        k = kind[v.Name]
++        x = y = 0.0
++        if "Right" in k:
++            x = turn * ((fw + w) * scale / 2 + gap)
++        elif "Left" in k:
++            x = -turn * ((fw + w) * scale / 2 + gap)
++        if "Top" in k:
++            y = turn * ((fh + h) * scale / 2 + gap)
++        elif "Bottom" in k:
++            y = -turn * ((fh + h) * scale / 2 + gap)
++        if k == "Rear":
++            right = max([size[o.Name][0] for o in views if kind[o.Name] in ("Right", "Left")] or [0.0])
++            x = turn * ((fw + w) * scale / 2 + right * scale + 2 * gap)
++        return x, y
++
++    def content(scale):
++        boxes = []
++        for v in views:
++            x, y = centre(v, scale)
++            w, h = size[v.Name]
++            boxes.append((x - w * scale / 2, y - h * scale / 2, x + w * scale / 2, y + h * scale / 2))
++        return _union(boxes)
++
++    frame, title = sheet_areas(page)
++    scale, at = SCALES[-1], None
++    for s in SCALES:  # largest first
++        found = _position(content(s), frame, [title] if title else [])
++        if found is not None:
++            scale, at = s, found
++            break
++    group.ScaleType = "Custom"
++    group.Scale = scale
++    if at is None:
++        at = _position(content(scale), frame, [])
++    if at is not None:
++        group.X, group.Y = at
++    fill_title_block(page, name or doc.Label, scale)
++    tpl = page.Template
++    if tpl is not None and hasattr(tpl, "EditableTexts"):
++        texts = dict(tpl.EditableTexts)
++        if "document_type" in texts:
++            texts["document_type"] = translate("DrawingAuto", "Assembly drawing")
++            tpl.EditableTexts = texts
++    doc.recompute()
++    return {"scale": scale, "fits": at is not None}
++
++
+ def scale_text(scale):
+     if scale >= 1:
+         return "{:g} : 1".format(scale)
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 75742552c..82ea01437 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1701,6 +1701,14 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+         <source>Click what to measure; hold Ctrl for the second and later picks</source>
+         <translation>測りたい面・辺・点をクリックします。2 つ目からは Ctrl を押しながらクリック</translation>
+     </message>
++    <message>
++        <source>Working out the lines of the drawing ({} parts, without sizes): they come up when they are ready</source>
++        <translation>図面の線を計算しています（部品 {} 個。寸法は付けません）。計算が済むと線が出ます</translation>
++    </message>
++    <message>
++        <source>The lines of the drawing are ready</source>
++        <translation>図面の線ができました</translation>
++    </message>
+ </context>
+ <context>
+     <name>Unified_SlideOnGround</name>
+@@ -2373,4 +2381,11 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+         <translation>動かす部品を選び、Ctrl を押しながら触れさせたい相手の部品を選んでから、もう一度押してください</translation>
+     </message>
+ </context>
++<context>
++    <name>DrawingAuto</name>
++    <message>
++        <source>Assembly drawing</source>
++        <translation>組立図</translation>
++    </message>
++</context>
+ </TS>
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index 9af7bfcee..536db3e80 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -913,6 +913,91 @@ class SketchPanelOfAnEmptySketchTest(unittest.TestCase):
+         self.assertEqual(viewer.isEnabledNaviCube(), cube)
+ 
+ 
++class ADrawingOfManyPartsTest(unittest.TestCase):
++    """"Draw it" on a model of many parts kept in folders: the answer was "there is no part to
++    draw yet", and once the folders were looked into the window did not come back in 8 minutes
++    (a model of 300 parts, 2026-12-16). Its drawing is the outline of the whole: the views at a
++    standard scale inside the frame, no sizes, the window back at once and the lines when they
++    are ready."""
++
++    PARTS = 14
++
++    def setUp(self):
++        self.doc = App.newDocument("ManyParts")
++        folder = self.doc.addObject("App::DocumentObjectGroup", "Folder")
++        inner = self.doc.addObject("App::DocumentObjectGroup", "Inner")
++        folder.addObject(inner)
++        for i in range(self.PARTS):
++            box = self.doc.addObject("Part::Box", "Plate{}".format(i))
++            box.Length, box.Width, box.Height = 300, 200, 12
++            box.Placement.Base = App.Vector(0, 0, 40 * i)
++            (inner if i % 2 else folder).addObject(box)
++        hidden = self.doc.addObject("Part::Box", "Hidden")
++        hidden.Length = 5000
++        folder.addObject(hidden)
++        self.doc.recompute()
++        hidden.ViewObject.Visibility = False
++        wait(300)
++        Gui.ActiveDocument.ActiveView.viewIsometric()
++        Gui.ActiveDocument.ActiveView.fitAll()
++        wait(300)
++        Gui.Selection.clearSelection()
++
++    def tearDown(self):
++        wait(200)
++        App.closeDocument(self.doc.Name)
++        wait(200)
++
++    def test_the_parts_in_folders_are_drawn_as_an_outline(self):
++        import DrawingAuto
++        import UnifiedChrome
++
++        self.assertGreater(self.PARTS, DrawingAuto.MANY_PARTS)
++        self.assertEqual(len(UnifiedChrome._shapes_to_draw()), self.PARTS)
++        Gui.runCommand("Unified_NewDrawing")
++        # nothing has been waited for: the drawing is there as the command comes back
++        pages = [o for o in self.doc.Objects if o.isDerivedFrom("TechDraw::DrawPage")]
++        self.assertEqual(len(pages), 1)
++        groups = [o for o in self.doc.Objects if o.isDerivedFrom("TechDraw::DrawProjGroup")]
++        self.assertEqual(len(groups), 1)
++        group = groups[0]
++        self.assertEqual(len(group.Views), 3)
++        self.assertEqual(len(group.Source), self.PARTS)
++        self.assertNotIn("Hidden", [o.Name for o in group.Source])
++        self.assertEqual(str(group.ScaleType), "Custom")
++        self.assertIn(group.Scale, DrawingAuto.SCALES)
++        self.assertEqual([o for o in self.doc.Objects if o.isDerivedFrom("TechDraw::DrawViewDimension")], [])
++        # the views are inside the frame of the sheet: the stack is 300 x 200 x 532
++        frame, _title = DrawingAuto.sheet_areas(pages[0])
++        scale = group.Scale
++        wide = (300 + 200) * scale + 15
++        high = (532 + 200) * scale + 15
++        self.assertGreater(group.X.Value - 300 * scale / 2, frame[0])
++        self.assertLess(group.X.Value - 300 * scale / 2 + wide, frame[2])
++        self.assertGreater(group.Y.Value - 532 * scale / 2, frame[1])
++        self.assertLess(group.Y.Value - 532 * scale / 2 + high, frame[3])
++        # and the lines come up
++        for _ in range(60):
++            wait(500)
++            if all(v.getVisibleEdges() for v in group.Views):
++                break
++        self.assertTrue(all(v.getVisibleEdges() for v in group.Views))
++
++    def test_what_the_view_shows_is_asked_of_the_scene(self):
++        """The whole model is in view or not: said from the box of the scene, without the
++        shape of any object (2.2 s each time a tool was opened on 600 parts)"""
++        import UnifiedChrome
++
++        view = Gui.ActiveDocument.ActiveView
++        box = UnifiedChrome.shown_box(view)
++        self.assertIsNotNone(box)
++        # the hidden part (5 m long) is not in it
++        self.assertAlmostEqual(box.XLength, 300, delta=2)
++        self.assertAlmostEqual(box.YLength, 200, delta=2)
++        self.assertAlmostEqual(box.ZLength, 40 * (self.PARTS - 1) + 12, delta=2)
++        self.assertTrue(UnifiedChrome.model_in_view())
++
++
+ class LaterTest(unittest.TestCase):
+     """What is run after some milliseconds is run by one timer that stays (Later.py): the timer
+     that QTimer.singleShot of PySide makes and deletes for each call is where a sweep crashed."""
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 482f80829..cd33bafa1 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -90,12 +90,19 @@ def _shapes_to_draw():
+     if not doc:
+         return []
+     out = []
+-    for obj in UnifiedFiles.root_objects(doc):
+-        if obj.isDerivedFrom("TechDraw::DrawPage"):
+-            continue
+-        if obj.isDerivedFrom("App::Part") or obj.isDerivedFrom("Part::Feature") or obj.isDerivedFrom("App::Link"):
+-            if getattr(obj, "Visibility", True):
++
++    def walk(objs):
++        for obj in objs:
++            if obj.isDerivedFrom("TechDraw::DrawPage") or not getattr(obj, "Visibility", True):
++                continue
++            if obj.isDerivedFrom("App::Part") or obj.isDerivedFrom("Part::Feature") or obj.isDerivedFrom("App::Link"):
+                 out.append(obj)
++            elif obj.isDerivedFrom("App::DocumentObjectGroup"):
++                # the parts of a model kept in folders: "there is no part to draw yet" was the
++                # answer for a model of 300 parts, all of them in folders (2026-12-16)
++                walk(obj.Group)
++
++    walk(UnifiedFiles.root_objects(doc))
+     return out
+ 
+ 
+@@ -144,6 +151,20 @@ class NewDrawingCommand:
+             )
+             return
+         doc = App.ActiveDocument
++        import DrawingAuto
++
++        many = len(shapes) > DrawingAuto.MANY_PARTS
++        seen = None
++        if many:
++            # the box of the model, asked of the view of the model while it is in front
++            try:
++                seen = shown_box(Gui.ActiveDocument.ActiveView)
++            except Exception:
++                seen = None
++            if seen is None:
++                import ViewOnOpen
++
++                seen = ViewOnOpen.model_box(doc)
+         before = {o.Name for o in doc.Objects}
+         Gui.runCommand("TechDraw_PageDefault")
+         pages = [o for o in doc.Objects if o.Name not in before and o.isDerivedFrom("TechDraw::DrawPage")]
+@@ -169,8 +190,15 @@ class NewDrawingCommand:
+         # (2 of 9 s on a plate with 400 holes)
+         if Gui.Control.activeDialog():
+             Gui.Control.closeDialog()
+-        import DrawingAuto
+-
++        if many:
++            # many parts: the outline of the whole, the window back at once and the lines when
++            # they are ready (a part drawing with its sizes waits for the lines, and a model of
++            # 300 parts did not come back in 8 minutes, 2026-12-16)
++            DrawingAuto.outline(page, groups[0], seen)
++            Gui.Selection.clearSelection()
++            show_page(page)
++            lines_coming(groups[0], len(shapes))
++            return
+         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+         try:
+             DrawingAuto.complete(page, groups[0])
+@@ -180,6 +208,41 @@ class NewDrawingCommand:
+         show_page(page)
+ 
+ 
++def lines_coming(group, parts):
++    """The status bar says that the lines of a drawing of many parts are being worked out, until
++    they are there"""
++    bar = Gui.getMainWindow().statusBar()
++    waiting = translate(
++        "Unified", "Working out the lines of the drawing ({} parts, without sizes): they come up when they are ready"
++    ).format(parts)
++
++    seen_busy = [False]
++    started = time.monotonic()
++
++    def look():
++        try:
++            views = list(group.Views)
++            if all(hasattr(v, "isComputing") for v in views):
++                # (the lines themselves are not read to see whether they are there: a list of
++                # every edge of 300 parts each second)
++                busy = any(v.isComputing() for v in views)
++                seen_busy[0] = seen_busy[0] or busy
++                waiting_still = busy or (not seen_busy[0] and time.monotonic() - started < 5.0)
++            else:
++                waiting_still = not all(v.getVisibleEdges() for v in views)
++        except Exception:
++            return  # the drawing or its file is gone
++        if waiting_still:
++            if bar.currentMessage() in ("", waiting):
++                bar.showMessage(waiting)
++            Later.later(1000, look)
++        else:
++            bar.showMessage(translate("Unified", "The lines of the drawing are ready"), 6000)
++
++    bar.showMessage(waiting)
++    Later.later(1000, look)
++
++
+ class PlacePartCommand:
+     def GetResources(self):
+         return {
+@@ -1128,6 +1191,24 @@ def _quietly(view, action):
+                 pass
+ 
+ 
++def shown_box(view):
++    """The bounding box of what the view draws (what is hidden is not in it), or None"""
++    try:
++        from pivy import coin
++
++        viewer = view.getViewer()
++        action = coin.SoGetBoundingBoxAction(viewer.getSoRenderManager().getViewportRegion())
++        action.apply(viewer.getSceneGraph())
++        found = action.getBoundingBox()
++        if found.isEmpty():
++            return None
++        low, high = found.getMin().getValue(), found.getMax().getValue()
++        box = App.BoundBox(low[0], low[1], low[2], high[0], high[1], high[2])
++        return box if box.isValid() else None
++    except Exception:
++        return None
++
++
+ def model_in_view():
+     """Whether the whole model is in the view (None: no view or no model). Zoomed in on a part
+     of it, the view is where the user put it and is left alone: opening a tool on a part picked
+@@ -1140,25 +1221,10 @@ def model_in_view():
+         width, height = view.getSize()
+     except Exception:
+         return None
+-    box = None
+-    for o in gdoc.Document.Objects:
+-        try:
+-            if not o.ViewObject or not o.ViewObject.Visibility or not hasattr(o, "Shape"):
+-                continue
+-            shape = o.Shape
+-            # solids (not sketches, planes or axes); the kind of the shape says it, without
+-            # going through the solids of every part
+-            if shape.isNull() or shape.ShapeType not in ("Solid", "CompSolid", "Compound"):
+-                continue
+-            b = shape.BoundBox
+-            if not b.isValid():
+-                continue
+-        except Exception:
+-            continue
+-        if box is None:
+-            box = App.BoundBox(b)
+-        else:
+-            box.add(b)
++    # the box of what is drawn, asked of the scene once ("fit all" asks the same): the shape of
++    # every object was taken to add up their boxes, and a model of 600 parts stopped for 2.2 s
++    # each time a tool was opened (measured 2026-12-16)
++    box = shown_box(view)
+     if box is None:
+         return None
+     # a little over the edge is in the view: "fit all" puts the corners of the model on it, and
+-- 
+2.43.0
+
