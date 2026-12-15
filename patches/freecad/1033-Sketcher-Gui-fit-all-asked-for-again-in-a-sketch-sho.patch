@@ -1,0 +1,268 @@
+From e21c2a07457904c6b3eb416a760a7379c169b6e9 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 11:14:32 +0900
+Subject: [PATCH 1033/1033] Sketcher, Gui: fit all, asked for again in a
+ sketch, shows the same
+
+The occluded axes of a sketch in edit are drawn as long as the view is wide, and
+were outside the group that keeps the visible ones out of the bounding box of the
+scene. Each "fit all" found a box as wide as the view and widened the view by
+half again: a sketch of one line of 36 mm was shown 56 mm high, then 87, 135 ...
+2,200 km after 25, and a camera at "not a number" was seen in the end. They are
+in such a group now.
+
+A scene of nothing but a point (an empty sketch in edit, a single vertex) is
+brought to the middle of the view and the zoom is kept: fitted, it showed
+0.35 mm. A box that is not a number is not fitted at all.
+
+The test of the constraint commands leaves room around its line: fitted, the end
+of the line at the upper right is where the navigation cube takes the clicks.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/View3DInventorViewer.cpp              | 43 ++++++++++--
+ src/Gui/View3DInventorViewer.h                |  6 +-
+ src/Mod/Sketcher/CMakeLists.txt               |  1 +
+ src/Mod/Sketcher/Gui/EditModeCoinManager.cpp  |  8 ++-
+ .../TestConstraintCommandsGui.py              |  6 ++
+ .../SketcherTests/TestFitAllInEditGui.py      | 66 +++++++++++++++++++
+ src/Mod/Sketcher/TestSketcherGui.py           |  1 +
+ 7 files changed, 124 insertions(+), 7 deletions(-)
+ create mode 100644 src/Mod/Sketcher/SketcherTests/TestFitAllInEditGui.py
+
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index df86aff38..6e2913bbe 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -4457,7 +4457,7 @@ void View3DInventorViewer::moveCameraTo(const SbRotation& orientation, const SbV
+     camera->position.setValue(position);
+ }
+ 
+-bool View3DInventorViewer::getSceneBoundBox(Base::BoundBox3d& box) const
++bool View3DInventorViewer::getSceneBoundBox(Base::BoundBox3d& box, bool* withoutSize) const
+ {
+     if (!inventorSelection) {
+         return false;
+@@ -4523,6 +4523,9 @@ bool View3DInventorViewer::getSceneBoundBox(Base::BoundBox3d& box) const
+     const double minLength = 1e-7;
+     if (std::fabs(box.MinX - box.MaxX) < minLength && std::fabs(box.MinY - box.MaxY) < minLength
+         && std::fabs(box.MinZ - box.MaxZ) < minLength) {
++        if (withoutSize) {
++            *withoutSize = true;
++        }
+         const double margin = 0.1;
+         box.MinX -= margin;
+         box.MinY -= margin;
+@@ -4534,10 +4537,10 @@ bool View3DInventorViewer::getSceneBoundBox(Base::BoundBox3d& box) const
+     return true;
+ }
+ 
+-bool View3DInventorViewer::getSceneBoundBox(SbBox3f& box) const
++bool View3DInventorViewer::getSceneBoundBox(SbBox3f& box, bool* withoutSize) const
+ {
+     Base::BoundBox3d fcbox;
+-    getSceneBoundBox(fcbox);
++    getSceneBoundBox(fcbox, withoutSize);
+     if (!fcbox.IsValid()) {
+         return false;
+     }
+@@ -4668,7 +4671,23 @@ void View3DInventorViewer::viewHome()
+ void View3DInventorViewer::viewAll()
+ {
+     SbBox3f box;
+-    if (!getSceneBoundBox(box)) {
++    bool withoutSize = false;
++    if (!getSceneBoundBox(box, &withoutSize)) {
++        return;
++    }
++
++    // Nothing but a point (an empty sketch in edit, a single vertex): it is brought to the middle
++    // of the view and the zoom is kept. Fitting the view to it showed 0.35 mm, where the first
++    // line drawn was longer than the screen
++    if (withoutSize) {
++        if (SoCamera* cam = this->getSoRenderManager()->getCamera()) {
++            SbVec3f direction;
++            cam->orientation.getValue().multVec(SbVec3f(0, 0, -1), direction);
++            cam->position = box.getCenter() - direction * cam->focalDistance.getValue();
++            if (navigation) {
++                navigation->setLookTarget(box.getCenter());
++            }
++        }
+         return;
+     }
+ 
+@@ -5051,6 +5070,22 @@ int View3DInventorViewer::fitAnimated = 0;
+ 
+ void View3DInventorViewer::viewBoundBox(const SbBox3f& box)
+ {
++    // A box that is not a number, or one without any size (a single point, or nothing but what
++    // is kept out of the box): the camera has nothing to fit and is left where it is. Fitting it
++    // gave a view 0.01 mm high, or a camera at "not a number" that drew nothing from then on
++    {
++        float dx = 0.0F;
++        float dy = 0.0F;
++        float dz = 0.0F;
++        box.getSize(dx, dy, dz);
++        const SbVec3f center = box.getCenter();
++        const float size = dx + dy + dz;
++        if (box.isEmpty() || !std::isfinite(size) || !std::isfinite(center[0] + center[1] + center[2])
++            || size <= 0.0F) {
++            return;
++        }
++    }
++
+     if (canAnimate() && fitAnimated > 0) {
+         animatedViewAll(box, 10, 20);
+     }
+diff --git a/src/Gui/View3DInventorViewer.h b/src/Gui/View3DInventorViewer.h
+index 880112df6..e8475c2bf 100644
+--- a/src/Gui/View3DInventorViewer.h
++++ b/src/Gui/View3DInventorViewer.h
+@@ -622,8 +622,10 @@ public:
+ 
+     virtual PyObject* getPyObject();
+ 
+-    bool getSceneBoundBox(SbBox3f& box) const;
+-    bool getSceneBoundBox(Base::BoundBox3d& box) const;
++    /** The box of what is in the scene. withoutSize is set when there is nothing but a point (an
++     * empty sketch in edit, a single vertex): the box given is then 0.2 wide around it. */
++    bool getSceneBoundBox(SbBox3f& box, bool* withoutSize = nullptr) const;
++    bool getSceneBoundBox(Base::BoundBox3d& box, bool* withoutSize = nullptr) const;
+ 
+ Q_SIGNALS:
+     void cameraChanged();
+diff --git a/src/Mod/Sketcher/CMakeLists.txt b/src/Mod/Sketcher/CMakeLists.txt
+index 2cdb980ef..de10920ea 100644
+--- a/src/Mod/Sketcher/CMakeLists.txt
++++ b/src/Mod/Sketcher/CMakeLists.txt
+@@ -47,6 +47,7 @@ if(BUILD_GUI)
+           SketcherTests/TestEditDatumConflictGui.py
+           SketcherTests/TestPasteSelectionGui.py
+           SketcherTests/TestToolbarActionsGui.py
++          SketcherTests/TestFitAllInEditGui.py
+           SketcherTests/TestMoveGeometryRedrawGui.py
+     )
+ endif(BUILD_GUI)
+diff --git a/src/Mod/Sketcher/Gui/EditModeCoinManager.cpp b/src/Mod/Sketcher/Gui/EditModeCoinManager.cpp
+index 1a7439569..52a07922b 100644
+--- a/src/Mod/Sketcher/Gui/EditModeCoinManager.cpp
++++ b/src/Mod/Sketcher/Gui/EditModeCoinManager.cpp
+@@ -1861,7 +1861,13 @@ void EditModeCoinManager::createEditModeInventorNodes()
+     // pass for occluded transparency
+     auto* occludedOverlayRoot = new SoSeparator;
+     occludedOverlayRoot->setName("OccludedOverlayRoot");
+-    editModeScenegraphNodes.EditRoot->addChild(occludedOverlayRoot);
++    // Out of the bounding box of the scene, as the cross that is seen is: the occluded axes are
++    // as long as the view is wide, so each "fit all" found a box as wide as the view and
++    // widened the view by half again (a line of 36 mm: 56 mm high, then 87, 135 ...)
++    auto* occludedOverlaySkip = new Gui::SoSkipBoundingGroup;
++    occludedOverlaySkip->setName("OccludedOverlayRoot_SkipBBox");
++    occludedOverlaySkip->addChild(occludedOverlayRoot);
++    editModeScenegraphNodes.EditRoot->addChild(occludedOverlaySkip);
+ 
+     auto* overlayPick = new SoPickStyle;
+     overlayPick->style = SoPickStyle::UNPICKABLE;
+diff --git a/src/Mod/Sketcher/SketcherTests/TestConstraintCommandsGui.py b/src/Mod/Sketcher/SketcherTests/TestConstraintCommandsGui.py
+index 6822701ef..4dafafa09 100644
+--- a/src/Mod/Sketcher/SketcherTests/TestConstraintCommandsGui.py
++++ b/src/Mod/Sketcher/SketcherTests/TestConstraintCommandsGui.py
+@@ -31,6 +31,12 @@ class TestConstraintCommandsGui(SketcherGuiTestCase):
+         self.flush_gui(50)
+         self.view.fitAll()
+         self.flush_gui(150)
++        # room around the line: fitted, its end at the upper right is where the navigation cube
++        # takes the clicks (with the cube turned off it is picked). The view was twice as high
++        # while "fit all" took the axes of the sketch for a part of the scene
++        camera = self.view.getCameraNode()
++        camera.height.setValue(camera.height.getValue() * 2.0)
++        self.flush_gui(50)
+         self.viewport = self.view.graphicsView().viewport()
+ 
+     def tearDown(self):
+diff --git a/src/Mod/Sketcher/SketcherTests/TestFitAllInEditGui.py b/src/Mod/Sketcher/SketcherTests/TestFitAllInEditGui.py
+new file mode 100644
+index 000000000..4af4da785
+--- /dev/null
++++ b/src/Mod/Sketcher/SketcherTests/TestFitAllInEditGui.py
+@@ -0,0 +1,66 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++"""Fit all, asked for again and again while a sketch is in edit, shows the same each time.
++
++The axes of a sketch in edit are drawn as long as the view is wide, and are marked to stay out
++of the bounding box of the scene. The box of each view provider did not heed the mark: every
++"fit all" found a box wider than the view and widened the view by half again (a sketch of one
++line of 36 mm: 56 mm high, then 87, 135 ... 2,200 km after 25), and in an empty sketch the view
++ended 0.01 mm high or with a camera at "not a number"."""
++
++import math
++
++import FreeCAD
++import Part
++
++from SketcherTests.GuiTestCase import FreeCADGui, SketcherGuiTestCase
++
++
++class TestFitAllInEditGui(SketcherGuiTestCase):
++    def setUp(self):
++        super().setUp()
++        self.doc = FreeCAD.newDocument("FitAllInEdit")
++        self.sketch = self.doc.addObject("Sketcher::SketchObject", "Sketch")
++
++    def tearDown(self):
++        try:
++            if FreeCADGui.ActiveDocument and FreeCADGui.ActiveDocument.getInEdit():
++                FreeCADGui.ActiveDocument.resetEdit()
++                self.pump(50)
++        finally:
++            super().tearDown()
++
++    def heights(self, times):
++        FreeCADGui.getMainWindow().show()
++        self.doc.recompute()
++        FreeCADGui.ActiveDocument.setEdit(self.sketch.Name)
++        self.pump(300)
++        view = FreeCADGui.ActiveDocument.ActiveView
++        view.viewTop()
++        self.pump(100)
++        camera = view.getCameraNode()
++        found = []
++        for _ in range(times):
++            view.fitAll()
++            self.pump(60)
++            found.append(camera.height.getValue())
++            position = camera.position.getValue().getValue()
++            self.assertTrue(all(math.isfinite(x) for x in position), position)
++        return found
++
++    def test_fit_all_again_shows_the_same(self):
++        self.sketch.addGeometry(
++            Part.LineSegment(FreeCAD.Vector(0, 0, 0), FreeCAD.Vector(30, 20, 0))
++        )
++        found = self.heights(8)
++        self.assertGreater(found[0], 20.0)
++        self.assertLess(found[0], 200.0)
++        for height in found[1:]:
++            self.assertAlmostEqual(height, found[0], delta=found[0] * 0.01)
++
++    def test_fit_all_in_an_empty_sketch_leaves_the_view(self):
++        found = self.heights(8)
++        for height in found:
++            self.assertTrue(math.isfinite(height), found)
++            self.assertGreater(height, 0.5, found)
++            self.assertAlmostEqual(height, found[0], delta=found[0] * 0.01)
+diff --git a/src/Mod/Sketcher/TestSketcherGui.py b/src/Mod/Sketcher/TestSketcherGui.py
+index fae871263..9bb335c1f 100644
+--- a/src/Mod/Sketcher/TestSketcherGui.py
++++ b/src/Mod/Sketcher/TestSketcherGui.py
+@@ -10,6 +10,7 @@ from SketcherTests.TestEditDatumConflictGui import TestEditDatumConflictGui
+ from SketcherTests.TestPasteSelectionGui import TestPasteSelectionGui
+ from SketcherTests.TestMoveGeometryRedrawGui import TestMoveGeometryRedrawGui
+ from SketcherTests.TestToolbarActionsGui import TestToolbarActionsGui
++from SketcherTests.TestFitAllInEditGui import TestFitAllInEditGui
+ 
+ # Use the module so that code checkers don't complain (flake8)
+ (
+-- 
+2.43.0
+
