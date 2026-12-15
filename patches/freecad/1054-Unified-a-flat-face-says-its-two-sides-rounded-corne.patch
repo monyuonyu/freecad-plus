@@ -1,0 +1,154 @@
+From 37360a4990dbdfdcbfe0be8317f26bd07ac8d947 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 19:10:54 +0900
+Subject: [PATCH 1054/1057] Unified: a flat face says its two sides, rounded
+ corners and all
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../translations/UnifiedWording_ja.ts         |  8 +++
+ src/Mod/Unified/MeasureMath.py                | 54 ++++++++++++++++++-
+ src/Mod/Unified/TestMeasureMath.py            | 29 ++++++++++
+ 3 files changed, 90 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 1e4627ea7..fd57bbe91 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -11395,6 +11395,14 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <source>Center distance</source>
+         <translation>中心間</translation>
+     </message>
++    <message>
++        <source>Long side</source>
++        <translation>長い辺</translation>
++    </message>
++    <message>
++        <source>Short side</source>
++        <translation>短い辺</translation>
++    </message>
+     <message>
+         <source>Keep the dimension</source>
+         <translation>寸法を残す</translation>
+diff --git a/src/Mod/Unified/MeasureMath.py b/src/Mod/Unified/MeasureMath.py
+index 87577ad7b..5099b9072 100644
+--- a/src/Mod/Unified/MeasureMath.py
++++ b/src/Mod/Unified/MeasureMath.py
+@@ -38,6 +38,8 @@ NAMES = {
+     "diameter": T("⌀"),
+     "radius": T("R"),
+     "centers": T("Center distance"),
++    "span": T("Long side"),
++    "span2": T("Short side"),
+ }
+ # The name of a kept dimension where the bar shows only a sign
+ LABEL_NAMES = {"diameter": T("Diameter"), "radius": T("Radius")}
+@@ -205,6 +207,48 @@ def _min_distance(a, b):
+ # --- measuring ----------------------------------------------------------------------------
+ 
+ 
++def face_sides(face, normal):
++    """(long, short): the two sizes of a flat face, rounded corners and holes and all, along its
++    longest straight edge and across it. None for a face with no straight edge (a disc: its
++    diameter says it). The edges of a lid with rounded corners give the lengths up to where the
++    rounding starts; this is the size of the lid."""
++    import Part
++
++    along, longest = None, 0.0
++    for edge in face.Edges:
++        if isinstance(edge.Curve, (Part.Line, Part.LineSegment)) and edge.Length > longest:
++            a, b = edge.Vertexes[0].Point, edge.Vertexes[-1].Point
++            if (b - a).Length > TOL:
++                along, longest = _unit(b - a), edge.Length
++    if along is None:
++        return None
++    across = _unit(normal.cross(along))
++    lo, hi = [None, None], [None, None]
++    for edge in face.Edges:
++        # the ends of the edge, and where a curved one is farthest along each of the two
++        points = [v.Point for v in edge.Vertexes]
++        if not isinstance(edge.Curve, (Part.Line, Part.LineSegment)):
++            points += edge.discretize(64)
++            if isinstance(edge.Curve, (Part.Circle, Part.ArcOfCircle)):
++                c, r, axis = edge.Curve.Center, edge.Curve.Radius, edge.Curve.Axis
++                for d in (along, across):
++                    flat = d - axis * d.dot(axis)
++                    if flat.Length > TOL:
++                        for sign in (1.0, -1.0):
++                            q = c + _unit(flat) * (r * sign)
++                            if edge.distToShape(Part.Vertex(q))[0] < 1e-6:
++                                points.append(q)
++        for q in points:
++            for k, d in enumerate((along, across)):
++                t = App.Vector(q).dot(d)
++                lo[k] = t if lo[k] is None else min(lo[k], t)
++                hi[k] = t if hi[k] is None else max(hi[k], t)
++    if lo[0] is None:
++        return None
++    sizes = sorted((hi[0] - lo[0], hi[1] - lo[1]), reverse=True)
++    return sizes[0], sizes[1]
++
++
+ def measure_one(e, pick=0):
+     if e.kind == "line" or e.kind == "curve":
+         return Result([Item("length", e.shape.Length)], Keep("length", [pick]), single=True)
+@@ -215,7 +259,15 @@ def measure_one(e, pick=0):
+         items = [Item("diameter", 2 * e.radius), Item("radius", e.radius)]
+         return Result(items, Keep("diameter", [pick]), single=True)
+     if e.kind in ("plane", "surface"):
+-        return Result([Item("area", e.shape.Area, "area")], Keep("area", [pick]), single=True)
++        items = [Item("area", e.shape.Area, "area")]
++        if e.kind == "plane":
++            try:
++                sides = face_sides(e.shape, e.direction)
++            except Exception:
++                sides = None
++            if sides is not None:
++                items += [Item("span", sides[0]), Item("span2", sides[1])]
++        return Result(items, Keep("area", [pick]), single=True)
+     return Result()
+ 
+ 
+diff --git a/src/Mod/Unified/TestMeasureMath.py b/src/Mod/Unified/TestMeasureMath.py
+index 203bfc13b..6c4a91932 100644
+--- a/src/Mod/Unified/TestMeasureMath.py
++++ b/src/Mod/Unified/TestMeasureMath.py
+@@ -72,6 +72,35 @@ class TestMeasureMath(unittest.TestCase):
+         return M.measure_picks(list(picks))
+ 
+     # --- one pick
++    def test_a_flat_face_says_its_two_sides_with_the_rounded_corners(self):
++        # a lid with rounded corners: its edges give the lengths up to where the rounding starts,
++        # and what is asked is the size of the lid (2026-12-15)
++        plate = Part.makeBox(120, 70, 3)
++        lid = plate.makeFillet(10, [e for e in plate.Edges if abs(e.tangentAt(e.FirstParameter).z) > 0.9])
++        turned = App.Placement(V(300, 20, 5), App.Rotation(V(1, 2, 3), 37))
++        for placement in (App.Placement(), turned):
++            obj = self.doc.addObject("Part::Feature", "Lid")
++            obj.Shape = lid
++            obj.Placement = placement
++            top = face_with_normal(obj.Shape, placement.Rotation.multVec(V(0, 0, 1)))
++            r = self.measure((obj, top))
++            self.assertAlmostEqual(r.get("span").value, 120, places=6)
++            self.assertAlmostEqual(r.get("span2").value, 70, places=6)
++            self.assertAlmostEqual(r.get("area").value, 120 * 70 - (4 - math.pi) * 100, places=5)
++            self.doc.removeObject(obj.Name)
++        # a plain rectangle says them too; a disc has no side (its edge says the diameter)
++        plain = self.doc.addObject("Part::Feature", "Plain")
++        plain.Shape = Part.makeBox(30, 20, 2)
++        r = self.measure((plain, face_with_normal(plain.Shape, V(0, 0, 1))))
++        self.assertEqual((round(r.get("span").value, 6), round(r.get("span2").value, 6)), (30, 20))
++        disc = self.doc.addObject("Part::Feature", "Disc")
++        disc.Shape = Part.makeCylinder(10, 2)
++        r = self.measure((disc, face_with_normal(disc.Shape, V(0, 0, 1))))
++        self.assertIsNone(r.get("span"))
++        self.assertIsNotNone(r.get("area"))
++        self.doc.removeObject(plain.Name)
++        self.doc.removeObject(disc.Name)
++
+     def test_one_edge_length_and_face_area(self):
+         top = face_with_normal(self.plate.Shape, V(0, 0, 1))
+         r = self.measure((self.plate, top))
+-- 
+2.43.0
+

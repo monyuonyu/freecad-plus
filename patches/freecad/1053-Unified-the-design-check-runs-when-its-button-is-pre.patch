@@ -1,0 +1,370 @@
+From e3291b8a5ed3f48cde31e556dfbc942c73b9e70f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 19:10:54 +0900
+Subject: [PATCH 1053/1057] Unified: the design check runs when its button is
+ pressed, not after each change
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheckGui.py             |  61 ++++++++++
+ .../Gui/Resources/translations/Unified_ja.ts  |  16 +++
+ src/Mod/Unified/TestDesignCheckGui.py         | 107 ++++++++++++++----
+ 3 files changed, 160 insertions(+), 24 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index 9a5dff01d..2c3fb4993 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -871,6 +871,17 @@ def _main_thread_busy():
+         return ""
+ 
+ 
++IDLE_COLOR = "#b0b4ba"        # not checked yet, or changed since the check
++
++
++def automatic():
++    """Whether the check runs by itself after each change. Off unless asked for: it took the
++    processor from what was being done (a sketch in a model of 320 parts stood still after every
++    step), so it runs when its button is pressed (2026-12-15). On again: the preference
++    BaseApp/Preferences/Mod/Unified/DesignCheck/Automatic = true."""
++    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Unified/DesignCheck").GetBool("Automatic", False)
++
++
+ class Indicator:
+     """ステータスバーの常時表示「検査: エラー 1 · 警告 2 · 情報 0」。計算し直すたびに（少し待って）更新する"""
+ 
+@@ -911,15 +922,54 @@ class Indicator:
+         mw.statusBar().addPermanentWidget(self.cancel_button)
+         self.cancel_button.hide()
+         self.results = {}  # 文書の名前 → 最後の結果（別の文書の結果を出さないように）
++        self.changed = set()  # 文書の名前: 最後の検査のあとで変わった
+         App.addDocumentObserver(self)
+ 
+     # ドキュメントの見張り
+     def slotRecomputedDocument(self, doc):
++        if self._checking(doc):
++            return  # the check recomputes before it starts: not a change since the check
++        self.changed.add(doc.Name)
+         if doc is App.ActiveDocument:
+             self.timer.start()
+ 
++    def _checking(self, doc):
++        """The check of this document is running (the list's, or the automatic one)"""
++        panel = _open_panel
++        try:
++            if panel is not None and panel._steps is not None and panel.doc is doc:
++                return True
++        except Exception:
++            pass
++        return self.steps is not None and self.step_doc is doc
++
++    def show_idle(self, doc):
++        """Not automatic: the button says that nothing is checked yet, or that the model has
++        changed since the check, and a press checks. A result that is not of the model as it is
++        does not stay as it was (a green OK of an hour ago)."""
++        if self.button is None:
++            return
++        self.cancel_button.hide()
++        last = self.results.get(doc.Name)
++        if last is not None and doc.Name not in self.changed:
++            self.update_from(last)
++            return
++        self.button.setIcon(_dot(IDLE_COLOR))
++        if last is None:
++            self.button.setText(translate("DesignCheck", "Check"))
++            self.button.setToolTip(translate("DesignCheck",
++                "The design check: overlaps of parts, parts that float, steps and sketches that cannot be "
++                "made. Click to check now and see the list. It does not run by itself."))
++        else:
++            self.button.setText(translate("DesignCheck", "Check (changed)"))
++            self.button.setToolTip(translate("DesignCheck",
++                "The model has changed since the last check. Click to check again and see the list."))
++        self.button.setProperty("excluded", 0)
++        self.button.show()
++
+     def slotDeletedDocument(self, doc):
+         self.results.pop(doc.Name, None)
++        self.changed.discard(doc.Name)
+         DesignCheck.forget_document(doc.Name)
+         self.timer.start()
+ 
+@@ -937,6 +987,13 @@ class Indicator:
+             if self.button is not None:
+                 self.button.hide()
+             return
++        if not automatic() and doc.Name not in getattr(self, "after_save", ()):
++            # 押したときだけ調べる: ここでは「まだ」「変更あり」を出すだけ
++            if self._checking(doc):
++                return
++            self.stop()
++            self.show_idle(doc)
++            return
+         # 大きなモデルでは重いので、部品がとても多いときは常時の検査を省く（ボタンから手で検査できる）。
+         # 40 では部屋の模型（約 150 部品）で一度も走らず、部材の干渉を 70 件見逃した（0.7.9）。
+         # 重なりの計算は別のプロセスで、覚えた組は計算し直さない
+@@ -1028,6 +1085,8 @@ class Indicator:
+         """A document was saved: check it now (CheckOnSave) and say the overlaps when done"""
+         if not hasattr(self, "after_save"):
+             self.after_save = set()
++        if not automatic():
++            return  # it runs when its button is pressed: the button says what is not checked
+         self.after_save.add(doc.Name)
+         if App.ActiveDocument is doc:
+             self.timer.start(0)
+@@ -1067,6 +1126,8 @@ class Indicator:
+             return
+         doc = App.ActiveDocument
+         if doc is not None:
++            if self.results.get(doc.Name) is not sm:
++                self.changed.discard(doc.Name)  # a new result: of the model as it is
+             self.results[doc.Name] = sm
+         n_out = sm.get("excluded", 0)
+         tip = translate("DesignCheck", "Result of the design check. Click to see the list, again to close it.")
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 9486ea52f..ea09101a2 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -675,6 +675,22 @@
+         <source>Check: OK</source>
+         <translation>検査: OK</translation>
+     </message>
++    <message>
++        <source>Check</source>
++        <translation>検査</translation>
++    </message>
++    <message>
++        <source>Check (changed)</source>
++        <translation>検査（変更あり）</translation>
++    </message>
++    <message>
++        <source>The design check: overlaps of parts, parts that float, steps and sketches that cannot be made. Click to check now and see the list. It does not run by itself.</source>
++        <translation>設計の検査: 部品の重なり、浮いている部品、作れない手順やスケッチを調べます。押すと今の形を調べて一覧を出します。自動では走りません。</translation>
++    </message>
++    <message>
++        <source>The model has changed since the last check. Click to check again and see the list.</source>
++        <translation>前の検査のあとで形が変わっています。押すと調べ直して一覧を出します。</translation>
++    </message>
+     <message>
+         <source>Check failed</source>
+         <translation>検査できませんでした</translation>
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 757cbdd49..b5f3f6be2 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -13,6 +13,16 @@ import DesignCheck
+ import DesignCheckGui
+ 
+ 
++def tr(text, *args):
++    """The text as the screen says it: these tests are run with the Japanese words as well"""
++    return App.Qt.translate("DesignCheck", text).format(*args)
++
++
++def piece(english, japanese):
++    """A piece of a longer text of the screen, in the language the screen is in"""
++    return english if tr("Check: OK") == "Check: OK" else japanese
++
++
+ def wait_for(cond, ms=60000):
+     timer = QtCore.QElapsedTimer()
+     timer.start()
+@@ -48,24 +58,70 @@ class IndicatorTest(unittest.TestCase):
+ 
+     def test_no_green_ok_with_exclusions(self):
+         DesignCheckGui.indicator.update_from(self.counts())
+-        self.assertEqual(self.button.text(), "Check: OK")
++        self.assertEqual(self.button.text(), tr("Check: OK"))
+         self.assertEqual(dot_color(self.button), DesignCheckGui.OK_COLOR)
+         DesignCheckGui.indicator.update_from(self.counts(i=2, excluded=3))
+-        self.assertEqual(self.button.text(), "Check: OK (3 excluded)")
++        self.assertEqual(self.button.text(), tr("Check: OK ({0} excluded)", 3))
++        self.assertIn("3", self.button.text())
+         self.assertEqual(dot_color(self.button), DesignCheckGui.EXCLUDED_COLOR)
+         self.assertNotEqual(dot_color(self.button), DesignCheckGui.OK_COLOR)
+         tip = self.button.toolTip()
+-        self.assertIn("3 problems are excluded", tip)
+-        self.assertIn("kept in the file", tip)
++        self.assertIn(piece("3 problems are excluded", "3 件"), tip)
++        self.assertIn(piece("kept in the file", "ファイル"), tip)
+         self.assertIn("--no-ignore", tip)
+ 
++    def test_it_runs_when_asked_not_by_itself(self):
++        # it ran after each change and took the processor from the work (2026-12-15)
++        grp = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Unified/DesignCheck")
++        ind = DesignCheckGui.indicator
++        self.assertFalse(DesignCheckGui.automatic())
++        box(self.doc, "A", 0, 0, 0)
++        box(self.doc, "B", 5, 5, 5)
++        self.doc.recompute()
++        ind.timer.stop()
++        ind.run()
++        self.assertIsNone(ind.steps)
++        self.assertEqual(self.button.text(), tr("Check"))
++        self.assertEqual(dot_color(self.button), DesignCheckGui.IDLE_COLOR)
++        self.assertTrue(self.button.isVisibleTo(self.button.window()))
++        # a result, then a change: not the result of before
++        ind.update_from(self.counts())
++        self.assertEqual(self.button.text(), tr("Check: OK"))
++        ind.run()
++        self.assertEqual(self.button.text(), tr("Check: OK"))  # nothing changed: it stays
++        self.doc.A.Length = 20
++        self.doc.recompute()
++        ind.timer.stop()
++        ind.run()
++        self.assertIsNone(ind.steps)
++        self.assertEqual(self.button.text(), tr("Check (changed)"))
++        self.assertNotEqual(dot_color(self.button), DesignCheckGui.OK_COLOR)
++        # asked for: the list checks, and its result is of the model as it is
++        DesignCheckGui.check_dock.show()
++        panel = DesignCheckGui.check_dock.panel
++        self.assertTrue(wait_for(lambda: panel._steps is None))
++        self.assertNotIn(self.doc.Name, ind.changed)
++        self.assertNotIn(self.button.text(), (tr("Check"), tr("Check (changed)"), tr("Check: OK")))
++        # by itself again when the preference asks for it
++        grp.SetBool("Automatic", True)
++        try:
++            self.doc.A.Length = 10
++            self.doc.recompute()
++            ind.timer.stop()
++            ind.run()
++            self.assertIsNotNone(ind.steps)
++            ind.stop()
++        finally:
++            grp.RemBool("Automatic")
++
+     def test_errors_keep_their_look_with_the_count(self):
+         DesignCheckGui.indicator.update_from(self.counts(e=1, excluded=2))
+-        self.assertTrue(self.button.text().endswith(" · Excluded 2"), self.button.text())
+-        self.assertIn("Errors 1", self.button.text())
++        said = tr("Check: ") + DesignCheckGui._summary_text(self.counts(e=1))
++        self.assertIn(piece("Errors 1", "エラー 1"), said)
++        self.assertEqual(self.button.text(), said + " · " + tr("Excluded {0}", 2))
+         self.assertEqual(dot_color(self.button), DesignCheckGui._COLORS[DesignCheck.ERROR])
+         DesignCheckGui.indicator.update_from(self.counts(e=1))
+-        self.assertNotIn("Excluded", self.button.text())
++        self.assertEqual(self.button.text(), said)
+ 
+ 
+ class PanelTest(unittest.TestCase):
+@@ -93,10 +149,10 @@ class PanelTest(unittest.TestCase):
+         p = self.panel
+         self.assertEqual(len(self.excluded_rows()), 1)
+         head = p.head.text()
+-        self.assertIn("No active problems.", head)
+-        self.assertIn("Excluded: 1", head)
++        self.assertIn(tr("No active problems."), head)
++        self.assertIn(piece("Excluded: 1", "除外中: 1"), head)
+         item = p.tree.topLevelItem(self.excluded_rows()[0])
+-        self.assertTrue(item.text(0).startswith("Excluded"))
++        self.assertTrue(item.text(0).startswith(tr("Excluded")), item.text(0))
+         self.assertEqual(item.foreground(1).color().name(), DesignCheckGui.EXCLUDED_TEXT)
+         self.assertIn("DesignCheckOverlapOK", item.text(1))
+         self.assertTrue(p.restore_all_btn.isEnabled())
+@@ -111,7 +167,7 @@ class PanelTest(unittest.TestCase):
+         self.assertEqual(self.excluded_rows(), [])
+         self.assertIn(["Base", "Post"], [sorted(i.objects) for i in p.issues if i.rule == "interference"])
+         self.assertEqual(self.post.DesignCheckOverlapOK, [])
+-        self.assertIn("Restore a design check exclusion", self.doc.UndoNames[0])
++        self.assertIn(tr("Restore a design check exclusion"), self.doc.UndoNames[0])
+         self.doc.undo()  # one step brings the exclusion back
+         self.assertEqual(self.post.DesignCheckOverlapOK, ["Base"])
+         p.refresh()
+@@ -119,12 +175,12 @@ class PanelTest(unittest.TestCase):
+         p.on_restore_all()
+         self.assertTrue(wait_for(lambda: p._steps is None))
+         self.assertEqual(self.excluded_rows(), [])
+-        self.assertIn("Restore all design check exclusions", self.doc.UndoNames[0])
++        self.assertIn(tr("Restore all design check exclusions"), self.doc.UndoNames[0])
+ 
+     def test_tooltips_say_the_file(self):
+         p = self.panel
+         for b in (p.ignore_btn, p.restore_btn, p.restore_all_btn):
+-            self.assertIn("file", b.toolTip())
++            self.assertIn(piece("file", "ファイル"), b.toolTip())
+         self.assertTrue(p.help_btn.toolTip())
+ 
+ 
+@@ -166,7 +222,7 @@ class RegionTest(unittest.TestCase):
+         self.assertEqual(len(issue.bbox), 6)
+         p.tree.setCurrentItem(p.tree.topLevelItem(k))
+         self.assertTrue(p.region_btn.isEnabled())
+-        self.assertIn("file", p.region_btn.toolTip())
++        self.assertIn(piece("file", "ファイル"), p.region_btn.toolTip())
+         box_ = DesignCheckGui.RegionDialog(self.doc, issue)
+         # the overlap is a pin and a foot: no round face holds both, so its box
+         self.assertEqual(box_.kind.currentData(), "box")
+@@ -178,7 +234,7 @@ class RegionTest(unittest.TestCase):
+         box_.fields["diameter"].setText("6.2")
+         box_.fields["length"].setText("40")
+         box_.apply()
+-        self.assertIn("Allow an overlap in a region", self.doc.UndoNames[0])
++        self.assertIn(tr("Allow an overlap in a region"), self.doc.UndoNames[0])
+         self.assertEqual(len(DesignCheck.allowed_regions(self.doc)), 1)
+         p.refresh()
+         self.assertTrue(wait_for(lambda: p._steps is None))
+@@ -186,7 +242,7 @@ class RegionTest(unittest.TestCase):
+         self.assertAlmostEqual(issue.volume, 200, places=2)  # the foot is still there
+         k, allowed = self.row("overlap_allowed")
+         self.assertIsNotNone(allowed)
+-        self.assertIn("Allowed inside their regions: 1 overlaps", p.head.text())
++        self.assertIn(piece("Allowed inside their regions: 1 overlaps", "許した範囲の中の重なり: 1 件"), p.head.text())
+         # taken back from its line
+         p.tree.setCurrentItem(p.tree.topLevelItem(k))
+         self.assertTrue(p.restore_btn.isEnabled())
+@@ -206,8 +262,8 @@ class RegionTest(unittest.TestCase):
+         DesignCheck.allow_overlap(self.doc.Base, self.post)
+         p.refresh()
+         self.assertTrue(wait_for(lambda: p._steps is None))
+-        self.assertIn("The exclusions hide 1 overlaps", p.head.text())
+-        self.assertIn("This region only", p.head.text())
++        self.assertIn(piece("The exclusions hide 1 overlaps", "除外が隠している重なり: 1 件"), p.head.text())
++        self.assertIn(tr("This region only"), p.head.text())
+         k, issue = self.row("interference", excluded=True)
+         p.tree.setCurrentItem(p.tree.topLevelItem(k))
+         self.assertTrue(p.region_btn.isEnabled())
+@@ -229,8 +285,10 @@ class RegionTest(unittest.TestCase):
+                                               "excluded": 12, "hidden": {"overlaps": 83, "volume": 4500.0,
+                                                                          "pairwide": 83, "exclusions": 12,
+                                                                          "issues": 83}})  # fmt: skip
+-        self.assertEqual(b.text(), "Check: OK (12 excluded) · exclusions hide 83 overlaps, 4,500 mm³")
+-        self.assertIn("This region only", b.toolTip())
++        self.assertEqual(b.text(), tr("Check: OK ({0} excluded)", 12) + " · "
++                         + tr("exclusions hide {0} overlaps, {1} mm³", 83, "4,500"))
++        self.assertIn("12", b.text())
++        self.assertIn(tr("This region only"), b.toolTip())
+         self.assertEqual(dot_color(b), DesignCheckGui.EXCLUDED_COLOR)
+ 
+ 
+@@ -268,9 +326,9 @@ class MoveAsSuggestedTest(unittest.TestCase):
+         p.on_move()
+         self.assertTrue(p.last_move["resolved"], p.last_move)
+         self.assertAlmostEqual(self.boss.Placement.Base.z, 10.0, delta=2e-3)
+-        self.assertIn("Move as suggested", self.doc.UndoNames[0])
+-        self.assertIn("Boss +Z by 0.30 mm", p.done.text())
+-        self.assertIn("no new overlap", p.done.text())
++        self.assertIn(tr("Move as suggested"), self.doc.UndoNames[0])
++        self.assertIn(tr("Moved {0} {1} by {2} mm.", "Boss", "+Z", "0.30"), p.done.text())
++        self.assertIn(piece("no new overlap", "新しい重なりも浮きも無い"), p.done.text())
+         self.assertTrue(wait_for(lambda: p._steps is None))
+         self.assertEqual([i for i in p.issues if i.rule == "interference"], [])
+         self.doc.undo()
+@@ -439,6 +497,7 @@ class SnapContactAsideTest(unittest.TestCase):
+         b = plate(self.doc, "B", 50)  # 60 wide: they overlap by 10, a minute of booleans
+         self.doc.recompute()
+         before = App.Placement(a.Placement)
++        undo_before = list(self.doc.UndoNames)
+         Gui.Selection.clearSelection()
+         Gui.Selection.addSelection(a)
+         Gui.Selection.addSelection(b)
+@@ -457,7 +516,7 @@ class SnapContactAsideTest(unittest.TestCase):
+         finally:
+             presser.stop()
+         self.assertTrue(a.Placement.isSame(before, 1e-9))
+-        self.assertFalse(self.doc.UndoNames and self.doc.UndoNames[0] == "Move Until Touching")
++        self.assertEqual(list(self.doc.UndoNames), undo_before)
+ 
+ 
+ class WaitsWhileDrawnTest(unittest.TestCase):
+-- 
+2.43.0
+

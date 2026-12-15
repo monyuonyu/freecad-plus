@@ -237,6 +237,36 @@ def dock_view():
     Gui.runCommand("Std_ViewDockUndockFullscreen", 0)
 
 
+def maximize_view():
+    area = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
+    if area is not None and area.currentSubWindow() is not None:
+        area.currentSubWindow().showMaximized()
+
+
+def transform_several():
+    """The transform dragger on several selected objects (0.10.31), opened and closed again"""
+    geo = [o for o in App.ActiveDocument.Objects if o.isDerivedFrom("App::GeoFeature") and not o.InList][:3]
+    if len(geo) < 2:
+        return
+    Gui.Selection.clearSelection()
+    for o in geo:
+        Gui.Selection.addSelection(o)
+    if not Gui.isCommandActive("Std_TransformManip"):
+        Gui.Selection.clearSelection()
+        raise RuntimeError("several selected objects cannot be moved together")
+    Gui.runCommand("Std_TransformManip")
+    QtWidgets.QApplication.processEvents()
+    Gui.ActiveDocument.resetEdit()
+    Gui.Selection.clearSelection()
+
+
+def measure_open_close():
+    """The measurement panel, opened and closed (while it is open a mesh gives points)"""
+    Gui.runCommand("Std_Measure")
+    QtWidgets.QApplication.processEvents()
+    Gui.Control.closeDialog()
+
+
 def workbench_steps():
     names = sorted(n for n in Gui.listWorkbenches() if n not in ("NoneWorkbench",))
     return [("workbench " + n, (lambda n=n: Gui.activateWorkbench(n))) for n in names]
@@ -256,6 +286,13 @@ STEPS = [
     ("as is", lambda: Gui.runCommand("Std_DrawStyle", 0)),
     ("undock view", undock_view),
     ("dock view again", dock_view),
+    # the tabs allow these too: the views behind the tab in front can be seen then
+    ("tile windows", lambda: Gui.runCommand("Std_TileWindows")),
+    ("move one, tiled", move_one),
+    ("cascade windows", lambda: Gui.runCommand("Std_CascadeWindows")),
+    ("maximize view", maximize_view),
+    ("transform several", transform_several),
+    ("measure, open and close", measure_open_close),
     ("hide all", toggle_all),
     ("show all", toggle_all),
     ("move one", move_one),

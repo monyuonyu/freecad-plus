@@ -1,0 +1,189 @@
+From e3634226b9016e16923f43f9c4c5d80a846ecdbb Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 19:10:54 +0900
+Subject: [PATCH 1055/1057] Unified: a view zoomed in on a part stays where it
+ was put when a tool is opened
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/ContextRules.py      |  3 +-
+ src/Mod/Unified/TestTaskPanelsGui.py | 61 ++++++++++++++++++++++++++++
+ src/Mod/Unified/UnifiedChrome.py     | 44 +++++++++++++++-----
+ 3 files changed, 97 insertions(+), 11 deletions(-)
+
+diff --git a/src/Mod/Unified/ContextRules.py b/src/Mod/Unified/ContextRules.py
+index 4a191874e..df2912a3b 100644
+--- a/src/Mod/Unified/ContextRules.py
++++ b/src/Mod/Unified/ContextRules.py
+@@ -535,10 +535,11 @@ def run_with_value(command, text):
+     UnifiedChrome.band().finish()
+     QtWidgets.QApplication.processEvents()
+     try:
++        was_in_view = UnifiedChrome.model_in_view()
+         setattr(obj, field[0], value)
+         obj.Document.recompute()
+         App.ParamGet("User parameter:BaseApp/Preferences/Mod/Unified/ContextBar").SetString(command, text)
+         # The new shape may be larger than the view (a 50 mm pillar from a 20 mm square)
+-        UnifiedChrome.keep_model_in_view()
++        UnifiedChrome.keep_model_in_view(was_in_view)
+     except Exception as e:
+         App.Console.PrintWarning("Context bar: {}: {}\n".format(command, e))
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index ccac8c290..b9d87224d 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -276,6 +276,67 @@ class ClosedIsEndedTest(unittest.TestCase):
+         self.assertLessEqual(once, 1)
+ 
+ 
++class ZoomedInViewStaysTest(unittest.TestCase):
++    """A tool opened on a part picked in a close view leaves the view where the user put it:
++    the view went out to the whole model each time (2026-12-15)"""
++
++    setUp = ClosedIsEndedTest.setUp
++    tearDown = ClosedIsEndedTest.tearDown
++    edit_and_leave = ClosedIsEndedTest.edit_and_leave
++
++    def camera(self):
++        cam = Gui.ActiveDocument.ActiveView.getCameraNode()
++        p = cam.position.getValue()
++        size = cam.height.getValue() if hasattr(cam, "height") else cam.focalDistance.getValue()
++        return (round(p[0], 3), round(p[1], 3), round(p[2], 3), round(size, 3))
++
++    def zoom_in(self):
++        from pivy import coin
++
++        view = Gui.ActiveDocument.ActiveView
++        view.viewIsometric()
++        view.fitAll()
++        wait(300)
++        cam = view.getCameraNode()
++        if hasattr(cam, "height"):
++            cam.height.setValue(cam.height.getValue() / 6)
++        else:
++            towards = cam.orientation.getValue().multVec(coin.SbVec3f(0, 0, -1))
++            cam.position.setValue(cam.position.getValue() + towards * (cam.focalDistance.getValue() * 0.85))
++        wait(300)
++
++    def test_the_view_is_where_it_was_put(self):
++        import UnifiedChrome
++
++        view = Gui.ActiveDocument.ActiveView
++        view.setAnimationEnabled(False)
++        view.viewIsometric()
++        view.fitAll()
++        wait(300)
++        self.assertTrue(UnifiedChrome.model_in_view())
++        self.zoom_in()
++        self.assertFalse(UnifiedChrome.model_in_view())
++        before = self.camera()
++        self.edit_and_leave("Pad")
++        self.assertEqual(self.camera(), before)
++        # nor after a number that made the model larger (it is zoomed out only from a view of
++        # the whole model)
++        UnifiedChrome.keep_model_in_view(UnifiedChrome.model_in_view())
++        self.assertEqual(self.camera(), before)
++        # a view of the whole model is still kept whole
++        view.fitAll()
++        wait(300)
++        whole = self.camera()
++        self.doc.Pad.Length = 400
++        self.doc.recompute()
++        wait(200)
++        self.assertFalse(UnifiedChrome.model_in_view())
++        UnifiedChrome.keep_model_in_view(True)
++        wait(200)
++        self.assertNotEqual(self.camera(), whole)
++        self.assertTrue(UnifiedChrome.model_in_view())
++
++
+ class LaterTest(unittest.TestCase):
+     """What is run after some milliseconds is run by one timer that stays (Later.py): the timer
+     that QTimer.singleShot of PySide makes and deletes for each call is where a sweep crashed."""
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index e948f4b3a..062b719c5 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -885,24 +885,31 @@ def _quietly(view, action):
+                 pass
+ 
+ 
+-def keep_model_in_view():
+-    """Zoom out (never in) when a part of the model is off the view"""
++def model_in_view():
++    """Whether the whole model is in the view (None: no view or no model). Zoomed in on a part
++    of it, the view is where the user put it and is left alone: opening a tool on a part picked
++    in a close view went out to the whole model (2026-12-15)."""
+     gdoc = Gui.ActiveDocument
+     if gdoc is None:
+-        return
++        return None
+     try:
+         view = gdoc.ActiveView
+         width, height = view.getSize()
+     except Exception:
+-        return
++        return None
+     box = None
+     for o in gdoc.Document.Objects:
+         try:
+-            if not o.ViewObject or not o.ViewObject.Visibility or not hasattr(o, "Shape") or o.Shape.isNull():
++            if not o.ViewObject or not o.ViewObject.Visibility or not hasattr(o, "Shape"):
++                continue
++            shape = o.Shape
++            # solids (not sketches, planes or axes); the kind of the shape says it, without
++            # going through the solids of every part
++            if shape.isNull() or shape.ShapeType not in ("Solid", "CompSolid", "Compound"):
+                 continue
+-            if not o.Shape.Solids:
++            b = shape.BoundBox
++            if not b.isValid():
+                 continue
+-            b = o.Shape.BoundBox
+         except Exception:
+             continue
+         if box is None:
+@@ -910,13 +917,25 @@ def keep_model_in_view():
+         else:
+             box.add(b)
+     if box is None:
+-        return
++        return None
+     for i in range(8):
+         p = App.Vector(box.XMax if i & 1 else box.XMin, box.YMax if i & 2 else box.YMin, box.ZMax if i & 4 else box.ZMin)
+         x, y = view.getPointOnViewport(p)
+         if x < 0 or y < 0 or x > width or y > height:
+-            _quietly(view, lambda: (view.fitAll(), clear_of_panel()))
+-            return
++            return False
++    return True
++
++
++def keep_model_in_view(was_in_view=True):
++    """Zoom out (never in) when a part of the model has gone off the view by what was just done.
++    was_in_view: model_in_view() before it; a view that was zoomed in already is not touched."""
++    if not was_in_view or model_in_view() is not False:
++        return
++    try:
++        view = Gui.ActiveDocument.ActiveView
++    except Exception:
++        return
++    _quietly(view, lambda: (view.fitAll(), clear_of_panel()))
+ 
+ 
+ def clear_of_panel():
+@@ -1197,6 +1216,11 @@ class StepBand(QtWidgets.QToolBar):
+                     view = gdoc.ActiveView
+                 except Exception:
+                     return
++                # only a view that shows the whole model: zoomed in on a part, it stays where
++                # the user put it (a part picked in a close view and "Move": out to the whole
++                # model each time, 2026-12-15)
++                if model_in_view() is False:
++                    return
+                 _quietly(view, lambda: (Gui.SendMsgToActiveView("ViewFit"), clear_of_panel()))
+ 
+             QtCore.QTimer.singleShot(0, fit_beside_panel)
+-- 
+2.43.0
+

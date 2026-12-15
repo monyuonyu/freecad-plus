@@ -1,0 +1,432 @@
+From d6d1dd59edf669c8d1a57bbe1eeb4a9ccf61079b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 17:54:50 +0900
+Subject: [PATCH 1044/1057] Mesh: a mesh under the mouse keeps its form, and a
+ length is measured on it with two clicks
+
+The highlight colour was the whole emission of a lit surface: with a light
+colour a mesh under the mouse was one white area. A quarter of the colour
+glows now and the rest is what the surface reflects.
+
+A mesh is selected as a whole, so the second click on it selected nothing
+new and no distance came out of the measurement. While the measurement panel
+is open every click on such an object is a point of its own (on the corner of
+the mesh next to the click, if one is within a dozen pixels): two clicks are
+the two ends of a length, a third starts the next.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Selection/SoFCSelection.cpp        | 94 +++++++++++++++++++++-
+ src/Gui/Selection/SoFCSelection.h          | 19 +++++
+ src/Gui/Selection/SoFCUnifiedSelection.cpp | 16 ++++
+ src/Mod/Measure/Gui/AppMeasureGui.cpp      |  9 +++
+ src/Mod/Mesh/Gui/AppMeshGui.cpp            | 35 ++++++++
+ src/Mod/Mesh/MeshTestsGui.py               | 82 +++++++++++++++++++
+ 6 files changed, 252 insertions(+), 3 deletions(-)
+
+diff --git a/src/Gui/Selection/SoFCSelection.cpp b/src/Gui/Selection/SoFCSelection.cpp
+index 941bcdd7b..fc89d784d 100644
+--- a/src/Gui/Selection/SoFCSelection.cpp
++++ b/src/Gui/Selection/SoFCSelection.cpp
+@@ -33,6 +33,12 @@
+ #include <Inventor/elements/SoMaterialBindingElement.h>
+ #include <Inventor/elements/SoOverrideElement.h>
+ #include <Inventor/elements/SoWindowElement.h>
++#include <Inventor/elements/SoViewVolumeElement.h>
++#include <Inventor/elements/SoViewportRegionElement.h>
++#include <Inventor/actions/SoHandleEventAction.h>
++
++#include <algorithm>
++#include <string>
+ #include <Inventor/events/SoKeyboardEvent.h>
+ #include <Inventor/events/SoLocation2Event.h>
+ #include <Inventor/events/SoMouseButtonEvent.h>
+@@ -67,6 +73,61 @@ void printPreselectionInfo(
+ 
+ SoFullPath* Gui::SoFCSelection::currenthighlight = nullptr;
+ 
++namespace
++{
++SoFCSelection::PointPicking pointPicking;
++SoFCSelection::PointSnapper pointSnapper;
++}  // namespace
++
++void SoFCSelection::setPointPicking(PointPicking asked)
++{
++    pointPicking = std::move(asked);
++}
++
++bool SoFCSelection::isPointPicking()
++{
++    return pointPicking && pointPicking();
++}
++
++void SoFCSelection::setPointSnapper(PointSnapper snapper)
++{
++    pointSnapper = std::move(snapper);
++}
++
++float SoFCSelection::pointTolerance(SoState* state, const SbVec3f& point)
++{
++    // a corner is meant when the click is within a dozen pixels of it
++    const SbViewVolume& volume = SoViewVolumeElement::get(state);
++    const SbVec2s size = SoViewportRegionElement::get(state).getViewportSizePixels();
++    const float pixels = 12.0F;
++    return volume.getWorldToScreenScale(point, pixels / static_cast<float>(std::max<short>(size[1], 1)));
++}
++
++void SoFCSelection::pickPoint(const char* doc, const char* obj, const SbVec3f& picked, float tolerance)
++{
++    SbVec3f point = picked;
++    if (pointSnapper) {
++        pointSnapper(doc, obj, point, tolerance);
++    }
++    // The first click is one end and the second the other; a third starts anew
++    if (Gui::Selection().getSelection(doc, ResolveMode::NoResolve).size() != 1) {
++        Gui::Selection().clearSelection(doc);
++    }
++    static int serial = 0;
++    const std::string name = "Pick" + std::to_string(++serial);
++    Gui::Selection().addSelection(
++        doc,
++        obj,
++        name.c_str(),
++        point[0],
++        point[1],
++        point[2],
++        nullptr,
++        true,
++        Gui::SelectionChanges::PickedPoint::Valid
++    );
++}
++
+ 
+ // *************************************************************************
+ 
+@@ -451,7 +512,15 @@ void SoFCSelection::handleEvent(SoHandleEventAction* action)
+             const SoPickedPoint* pp = this->getPickedPoint(action);
+             if (pp && pp->getPath()->containsPath(action->getCurPath())) {
+                 const auto& pt = pp->getPoint();
+-                if (bCtrl) {
++                if (isPointPicking()) {
++                    pickPoint(
++                        documentName.getValue().getString(),
++                        objectName.getValue().getString(),
++                        pt,
++                        pointTolerance(action->getState(), pt)
++                    );
++                }
++                else if (bCtrl) {
+                     if (Gui::Selection().isSelected(
+                             documentName.getValue().getString(),
+                             objectName.getValue().getString(),
+@@ -759,6 +828,26 @@ bool SoFCSelection::setOverride(SoGLRenderAction* action, SelContextPtr ctx)
+     SoMaterialBindingElement::set(state, SoMaterialBindingElement::OVERALL);
+     SoOverrideElement::setMaterialBindingOverride(state, this, true);
+ 
++    const bool unlit = SoLazyElement::getLightModel(state) == SoLazyElement::BASE_COLOR
++        || mystyle == SoFCSelection::EMISSIVE_DIFFUSE;
++    if (!unlit && ctx) {
++        // A lit surface keeps its shading. The whole colour as emission, on top of the light the
++        // surface reflects in its own colour, went past white wherever the colour is a light
++        // one: a mesh under the mouse was one white area, its form gone. A quarter of the colour
++        // glows and the rest is what the surface reflects, so that it is the colour where the
++        // light falls on it and darker where it does not.
++        const SbColor& colour = preselected ? ctx->highlightColor : ctx->selectionColor;
++        const float glow = 0.25F;
++        const SbColor emissive = colour * glow;
++        shadedColor = colour * (1.0F - glow);
++        SoLazyElement::setEmissive(state, &emissive);
++        SoOverrideElement::setEmissiveColorOverride(state, this, true);
++        SoLazyElement::setDiffuse(state, this, 1, &shadedColor, &colorpacker);
++        SoOverrideElement::setDiffuseColorOverride(state, this, true);
++        this->uniqueId = oldId;
++        return true;
++    }
++
+     if (!preselected && ctx) {
+         SoLazyElement::setEmissive(state, &ctx->selectionColor);
+     }
+@@ -767,8 +856,7 @@ bool SoFCSelection::setOverride(SoGLRenderAction* action, SelContextPtr ctx)
+     }
+     SoOverrideElement::setEmissiveColorOverride(state, this, true);
+ 
+-    if (SoLazyElement::getLightModel(state) == SoLazyElement::BASE_COLOR
+-        || mystyle == SoFCSelection::EMISSIVE_DIFFUSE) {
++    if (unlit) {
+         if (!preselected && ctx) {
+             SoLazyElement::setDiffuse(state, this, 1, &ctx->selectionColor, &colorpacker);
+         }
+diff --git a/src/Gui/Selection/SoFCSelection.h b/src/Gui/Selection/SoFCSelection.h
+index 0ca51b7c8..154be05ae 100644
+--- a/src/Gui/Selection/SoFCSelection.h
++++ b/src/Gui/Selection/SoFCSelection.h
+@@ -41,6 +41,8 @@
+ #include <Inventor/fields/SoSFString.h>
+ #include <Inventor/nodes/SoGroup.h>
+ 
++#include <functional>
++
+ #include "SoFCSelectionContext.h"
+ 
+ 
+@@ -121,6 +123,22 @@ public:
+     void GLRenderInPath(SoGLRenderAction* action) override;
+     static void turnOffCurrentHighlight(SoGLRenderAction* action);
+ 
++    /** While points are picked (a measurement is open) every click on the object of such a node
++     * is a point of its own in the selection: the object has no faces or edges to select, and a
++     * second click on it selected nothing new. Two clicks are the two ends of a distance. */
++    using PointPicking = std::function<bool()>;
++    /// Who tells whether points are picked now (asked at every click: nothing is left switched on)
++    static void setPointPicking(PointPicking asked);
++    static bool isPointPicking();
++    /// Moves a picked point (world) onto a point of the object not farther than the tolerance
++    using PointSnapper
++        = std::function<bool(const char* doc, const char* obj, SbVec3f& point, float tolerance)>;
++    static void setPointSnapper(PointSnapper snapper);
++    /// How far from a click a point of the object may be to be the one that is meant
++    static float pointTolerance(SoState* state, const SbVec3f& point);
++    /// Adds the clicked point of an object to the selection as a point of its own
++    static void pickPoint(const char* doc, const char* obj, const SbVec3f& point, float tolerance);
++
+ protected:
+     ~SoFCSelection() override;
+ 
+@@ -145,6 +163,7 @@ private:
+ 
+     SbBool highlighted;
+     SoColorPacker colorpacker;
++    SbColor shadedColor;  // what a lit surface reflects while it is highlighted or selected
+ 
+     SbBool bShift;
+     SbBool bCtrl;
+diff --git a/src/Gui/Selection/SoFCUnifiedSelection.cpp b/src/Gui/Selection/SoFCUnifiedSelection.cpp
+index b82f77065..cf13b23aa 100644
+--- a/src/Gui/Selection/SoFCUnifiedSelection.cpp
++++ b/src/Gui/Selection/SoFCUnifiedSelection.cpp
+@@ -89,6 +89,7 @@
+ #include "DocumentObserver.h"
+ #include "MainWindow.h"
+ #include "SoFCInteractiveElement.h"
++#include "SoFCSelection.h"
+ #include "SoFCSelectionAction.h"
+ #include "ViewParams.h"
+ #include "ViewProvider.h"
+@@ -812,6 +813,11 @@ bool SoFCUnifiedSelection::setPreselect(
+     return highlighted;
+ }
+ 
++namespace
++{
++float clickTolerance = 0.0F;  // of the click that is being handled
++}
++
+ bool SoFCUnifiedSelection::setSelection(const std::vector<PickedInfo>& infos, bool ctrlDown)
+ {
+     if (infos.empty() || !infos[0].vpd) {
+@@ -867,6 +873,12 @@ bool SoFCUnifiedSelection::setSelection(const std::vector<PickedInfo>& infos, bo
+     SoDetail* detNext = nullptr;
+     auto pPath = Gui::toFullPath(pp->getPath());
+     const auto& pt = pp->getPoint();
++    if (SoFCSelection::isPointPicking() && info.element.empty()) {
++        // An object without faces or edges of its own (a mesh), while a measurement is open:
++        // the click is a point on it, and two clicks are the two ends of a length
++        SoFCSelection::pickPoint(docname, objname, pt, clickTolerance);
++        return true;
++    }
+     SoSelectionElementAction::Type type = SoSelectionElementAction::None;
+     auto preselectionMode = static_cast<SelectionModes>(this->preselectionMode.getValue());
+     static char buf[513];
+@@ -1028,6 +1040,10 @@ void SoFCUnifiedSelection::handleEvent(SoHandleEventAction* action)
+         if (SoMouseButtonEvent::isButtonReleaseEvent(e, SoMouseButtonEvent::BUTTON1)) {
+             // check to see if the mouse is over a geometry...
+             auto infos = this->getPickedList(action, !Selection().needPickedList());
++            if (!infos.empty() && infos[0].pp) {
++                clickTolerance
++                    = SoFCSelection::pointTolerance(action->getState(), infos[0].pp->getPoint());
++            }
+             bool greedySel = Gui::Selection().getSelectionStyle()
+                 == Gui::SelectionSingleton::SelectionStyle::GreedySelection;
+             greedySel = greedySel || event->wasCtrlDown();
+diff --git a/src/Mod/Measure/Gui/AppMeasureGui.cpp b/src/Mod/Measure/Gui/AppMeasureGui.cpp
+index 0168e1c59..fcd21fa7b 100644
+--- a/src/Mod/Measure/Gui/AppMeasureGui.cpp
++++ b/src/Mod/Measure/Gui/AppMeasureGui.cpp
+@@ -28,7 +28,9 @@
+ #include <Base/PyObjectBase.h>
+ #include <Base/Tools.h>
+ #include <Gui/Application.h>
++#include <Gui/Control.h>
+ #include <Gui/Language/Translator.h>
++#include <Gui/Selection/SoFCSelection.h>
+ #include <Gui/WidgetFactory.h>
+ 
+ #include "DlgPrefsMeasureAppearanceImp.h"
+@@ -38,6 +40,7 @@
+ #include "ViewProviderMeasureBase.h"
+ #include "SoScreenSpaceScale.h"
+ #include "ViewProviderMassPropertiesResult.h"
++#include "TaskMeasure.h"
+ 
+ 
+ // use a different name to CreateCommand()
+@@ -90,6 +93,12 @@ PyMOD_INIT_FUNC(MeasureGui)
+ 
+     // instantiating the commands
+     CreateMeasureCommands();
++
++    // While the measurement panel is open, a mesh (which has nothing but its surface to click)
++    // gives a point for every click on it: two clicks are the two ends of a length
++    Gui::SoFCSelection::setPointPicking([] {
++        return dynamic_cast<MeasureGui::TaskMeasure*>(Gui::Control().activeDialog()) != nullptr;
++    });
+     CreateMassPropertiesCommands();
+ 
+     // clang-format off
+diff --git a/src/Mod/Mesh/Gui/AppMeshGui.cpp b/src/Mod/Mesh/Gui/AppMeshGui.cpp
+index 961eb2f2e..0ef39c8b3 100644
+--- a/src/Mod/Mesh/Gui/AppMeshGui.cpp
++++ b/src/Mod/Mesh/Gui/AppMeshGui.cpp
+@@ -35,6 +35,10 @@
+ #include <Gui/Application.h>
+ #include <Gui/BitmapFactory.h>
+ #include <Gui/Language/Translator.h>
++#include <Gui/Selection/SoFCSelection.h>
++#include <App/Application.h>
++#include <App/Document.h>
++#include <Mod/Mesh/App/MeshFeature.h>
+ #include <Gui/WidgetFactory.h>
+ 
+ #include "DlgEvaluateMeshImp.h"
+@@ -160,6 +164,37 @@ PyMOD_INIT_FUNC(MeshGui)
+     );
+ 
+     Mesh::Extension3MFFactory::addProducer(new MeshGui::ThumbnailExtensionProducer);
++
++    // A point picked on a mesh (while measuring) goes onto the corner of the mesh next to it
++    Gui::SoFCSelection::setPointSnapper(
++        [](const char* docName, const char* objName, SbVec3f& point, float tolerance) {
++            App::Document* doc = App::GetApplication().getDocument(docName);
++            auto mesh = doc ? freecad_cast<Mesh::Feature*>(doc->getObject(objName)) : nullptr;
++            if (!mesh) {
++                return false;
++            }
++            const Base::Placement place = mesh->globalPlacement();
++            Base::Vector3f local;
++            place.inverse().multVec(Base::Vector3f(point[0], point[1], point[2]), local);
++            const MeshCore::MeshPointArray& points = mesh->Mesh.getValue().getKernel().GetPoints();
++            float best = tolerance * tolerance;
++            const MeshCore::MeshPoint* found = nullptr;
++            for (const MeshCore::MeshPoint& p : points) {
++                const float d = Base::DistanceP2(p, local);
++                if (d <= best) {
++                    best = d;
++                    found = &p;
++                }
++            }
++            if (!found) {
++                return false;
++            }
++            Base::Vector3f world;
++            place.multVec(*found, world);
++            point.setValue(world.x, world.y, world.z);
++            return true;
++        }
++    );
+     // NOLINTEND
+ 
+     // clang-format off
+diff --git a/src/Mod/Mesh/MeshTestsGui.py b/src/Mod/Mesh/MeshTestsGui.py
+index b26c55d90..1bc447e50 100644
+--- a/src/Mod/Mesh/MeshTestsGui.py
++++ b/src/Mod/Mesh/MeshTestsGui.py
+@@ -202,3 +202,85 @@ class DrawnOnceCases(unittest.TestCase):
+         view = self.mesh.ViewObject
+         for red in (0.2, 0.6):
+             self.assertEqual(self.drawings(lambda: setattr(view, "ShapeColor", (red, 0.5, 0.5))), 1)
++
++
++class MeasureOnAMeshCases(unittest.TestCase):
++    """A length is measured on a mesh by clicking its two ends. A mesh is selected as a whole:
++    the second click on it selected nothing new, and no distance came out of two clicks."""
++
++    def setUp(self):
++        import Part
++        from PySide import QtWidgets
++
++        self.doc = FreeCAD.newDocument("MeshMeasure")
++        self.mesh = self.doc.addObject("Mesh::Feature", "Mesh")
++        self.mesh.Mesh = Mesh.Mesh(Part.makeBox(40, 30, 20).tessellate(0.1))
++        self.mesh.Placement.Base = FreeCAD.Vector(100, 50, 0)
++        self.doc.recompute()
++        self.view = FreeCADGui.ActiveDocument.ActiveView
++        self.view.viewIsometric()
++        FreeCADGui.SendMsgToActiveView("ViewFit")
++        self.viewport = self.view.graphicsView().viewport()
++        if self.viewport.devicePixelRatioF() != 1.0:
++            self.skipTest("the clicks below are worked out for a device pixel ratio of 1")
++        DrawnOnceCases.pump(1.0)
++        FreeCADGui.Selection.clearSelection()
++
++    def tearDown(self):
++        FreeCADGui.Control.closeDialog()
++        DrawnOnceCases.pump(0.2)
++        FreeCAD.closeDocument(self.doc.Name)
++
++    def click_near(self, corner, pixels=6.0):
++        """Click on the front face, some pixels from the corner towards the middle of the face."""
++        from PySide import QtCore, QtGui, QtWidgets
++
++        base = FreeCAD.Vector(100, 50, 0)
++        c = self.view.getPointOnViewport(base + corner)
++        m = self.view.getPointOnViewport(base + FreeCAD.Vector(20, 0, 10))
++        dx, dy = m[0] - c[0], m[1] - c[1]
++        n = (dx * dx + dy * dy) ** 0.5
++        x, y = c[0] + dx / n * pixels, c[1] + dy / n * pixels
++        pos = QtCore.QPointF(x, self.viewport.height() - y)
++        gpos = QtCore.QPointF(self.viewport.mapToGlobal(pos.toPoint()))
++        left, none = QtCore.Qt.LeftButton, QtCore.Qt.NoButton
++        for kind, button, buttons in (
++            (QtCore.QEvent.MouseMove, none, none),
++            (QtCore.QEvent.MouseButtonPress, left, left),
++            (QtCore.QEvent.MouseButtonRelease, left, none),
++        ):
++            event = QtGui.QMouseEvent(kind, pos, gpos, button, buttons, QtCore.Qt.NoModifier)
++            QtWidgets.QApplication.sendEvent(self.viewport, event)
++            DrawnOnceCases.pump(0.3)
++
++    def distance(self):
++        found = [o for o in self.doc.Objects if o.TypeId == "Measure::MeasureDistanceDetached"]
++        return found[0].Distance.Value if found else None
++
++    def testTwoClicksAreALength(self):
++        FreeCADGui.runCommand("Std_Measure")
++        DrawnOnceCases.pump(0.5)
++        self.click_near(FreeCAD.Vector(0, 0, 20))
++        self.assertEqual(len(FreeCADGui.Selection.getSelectionEx("", 0)), 1)
++        self.click_near(FreeCAD.Vector(40, 0, 20))
++        # the clicks went onto the corners next to them: the length of the edge, not about it
++        self.assertAlmostEqual(self.distance(), 40.0, places=3)
++        # a third click is the first end of the next length
++        self.click_near(FreeCAD.Vector(40, 0, 0))
++        self.assertEqual(len(FreeCADGui.Selection.getSelection()), 1)
++        self.click_near(FreeCAD.Vector(40, 0, 20))
++        self.assertAlmostEqual(self.distance(), 20.0, places=3)
++
++    def testAwayFromACornerThePointIsWhereTheClickIs(self):
++        FreeCADGui.runCommand("Std_Measure")
++        DrawnOnceCases.pump(0.5)
++        self.click_near(FreeCAD.Vector(0, 0, 20), pixels=60.0)
++        self.click_near(FreeCAD.Vector(40, 0, 20), pixels=60.0)
++        d = self.distance()
++        self.assertIsNotNone(d)
++        self.assertTrue(5.0 < d < 39.0, d)
++
++    def testWithoutMeasuringAMeshIsSelectedAsBefore(self):
++        self.click_near(FreeCAD.Vector(0, 0, 20), pixels=60.0)
++        sel = FreeCADGui.Selection.getSelectionEx("", 0)
++        self.assertEqual([(s.ObjectName, s.SubElementNames) for s in sel], [("Mesh", ())])
+-- 
+2.43.0
+

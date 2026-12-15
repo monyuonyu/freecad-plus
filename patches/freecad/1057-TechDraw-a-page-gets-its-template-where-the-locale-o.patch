@@ -1,0 +1,129 @@
+From 48a191c3652e9efda6230db24bdced53eba7c3ac Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 19:27:54 +0900
+Subject: [PATCH 1057/1057] TechDraw: a page gets its template where the locale
+ of the environment is not installed
+
+std::locale("") throws where the locale LANG names is not installed (ja_JP.UTF-8 on a machine
+with C.UTF-8 only, as a plain WSL), and no drawing could be made. Found by running the tests in
+a Japanese environment. Also: the view counts as showing the whole model with its corners a
+little over the edge, and a test that looked for an English word in a tooltip.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/DrawTemplate.cpp | 11 ++++++++-
+ src/Mod/Unified/TestDrawingAuto.py    | 35 +++++++++++++++++++++++++++
+ src/Mod/Unified/TestGuiScript.py      |  2 +-
+ src/Mod/Unified/UnifiedChrome.py      |  5 +++-
+ 4 files changed, 50 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/TechDraw/App/DrawTemplate.cpp b/src/Mod/TechDraw/App/DrawTemplate.cpp
+index 29067c029..459a0e3c0 100644
+--- a/src/Mod/TechDraw/App/DrawTemplate.cpp
++++ b/src/Mod/TechDraw/App/DrawTemplate.cpp
+@@ -28,6 +28,8 @@
+ # include <QDateTime>
+ 
+ 
++#include <stdexcept>
++
+ #include <Base/Console.h>
+ 
+ #include <App/Application.h>
+@@ -154,7 +156,14 @@ std::string DrawTemplate::getAutofillValue(const std::string& id) const
+             return oss.str();
+         }
+ 
+-        oss.imbue(std::locale(""));       // Set output stream's locale to user native locale
++        try {
++            oss.imbue(std::locale(""));  // Set output stream's locale to user native locale
++        }
++        catch (const std::runtime_error&) {
++            // The locale the environment names is not installed (LANG=ja_JP.UTF-8 on a machine
++            // that has C.UTF-8 only, as a plain WSL): std::locale("") throws there, and a page
++            // could not be given its template at all. The date in the plain form.
++        }
+         oss << std::put_time(&cal, "%x"); // %x format for localized date format
+         return oss.str();
+     }
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 34f91b232..c007be4e5 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -643,6 +643,41 @@ class TestAutomaticDimensions(unittest.TestCase):
+         self.assertNotIn(("DistanceY", "Front", 39.0), values)
+ 
+ 
++class TestTemplateWhereTheLocaleIsNotInstalled(unittest.TestCase):
++    """A page gets its template where the locale the environment names is not installed
++    (LANG=ja_JP.UTF-8 on a machine that has C.UTF-8 only, as a plain WSL): the date of the title
++    block asked for the locale of the user, which is an error there, and no drawing could be made
++    ("locale::facet::_S_create_c_locale name not valid"; found when the tests were first run in a
++    Japanese environment, 2026-12-15)"""
++
++    def test_a_page_with_a_template(self):
++        import DrawingPdf
++
++        tmp = tempfile.mkdtemp()
++        try:
++            script = os.path.join(tmp, "page.py")
++            with open(script, "w", encoding="utf-8") as f:
++                f.write(
++                    "import os, FreeCAD as App\n"
++                    "doc = App.newDocument('Locale')\n"
++                    "page = doc.addObject('TechDraw::DrawPage', 'Page')\n"
++                    "tpl = doc.addObject('TechDraw::DrawSVGTemplate', 'Template')\n"
++                    "tpl.Template = os.path.join(App.getHomePath(), 'Mod', 'Unified', 'A4_Landscape_JIS_ja.svg')\n"
++                    "page.Template = tpl\n"
++                    "doc.recompute()\n"
++                    "print('template set', bool(tpl.Template), tpl.isValid())\n"
++                )
++            # a locale no machine has: the same as a Japanese one where it is not installed
++            env = dict(os.environ, LANG="zz_ZZ.UTF-8", LC_ALL="zz_ZZ.UTF-8")
++            proc = subprocess.run([DrawingPdf._freecadcmd(), script], capture_output=True, timeout=300,
++                                  stdin=subprocess.DEVNULL, env=env)  # fmt: skip
++            out = (proc.stdout + proc.stderr).decode("utf-8", "replace")
++            self.assertIn("template set True True", out, out[-600:])
++            self.assertNotIn("locale::facet", out)
++        finally:
++            shutil.rmtree(tmp)
++
++
+ class TestDrawingCommandLine(unittest.TestCase):
+     """3D → automatic drawing: -o x.pdf and --export-drawings of a model without pages, with and
+     without --no-dimensions; the words of the PDF do not overlap"""
+diff --git a/src/Mod/Unified/TestGuiScript.py b/src/Mod/Unified/TestGuiScript.py
+index bc2ae446e..d8136da11 100644
+--- a/src/Mod/Unified/TestGuiScript.py
++++ b/src/Mod/Unified/TestGuiScript.py
+@@ -162,7 +162,7 @@ class FormulaFieldTest(unittest.TestCase):
+             "QTest.keyClick(box, QtCore.Qt.Key_5)\n"
+             "for _ in range(20): QtWidgets.QApplication.processEvents()\n"
+             "print('read only', box.isReadOnly())\n"
+-            "print('hint', 'formula' in QtWidgets.QToolTip.text())\n"
++            "print('hint', any(w in QtWidgets.QToolTip.text() for w in ('formula', '式')))\n"
+         )
+         self.assertEqual(code, 0, err)
+         self.assertIn("read only True", out)
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 062b719c5..3361594f2 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -918,10 +918,13 @@ def model_in_view():
+             box.add(b)
+     if box is None:
+         return None
++    # a little over the edge is in the view: "fit all" puts the corners of the model on it, and
++    # those of a high part some 40 pixels over the top
++    mx, my = 0.1 * width, 0.1 * height
+     for i in range(8):
+         p = App.Vector(box.XMax if i & 1 else box.XMin, box.YMax if i & 2 else box.YMin, box.ZMax if i & 4 else box.ZMin)
+         x, y = view.getPointOnViewport(p)
+-        if x < 0 or y < 0 or x > width or y > height:
++        if x < -mx or y < -my or x > width + mx or y > height + my:
+             return False
+     return True
+ 
+-- 
+2.43.0
+

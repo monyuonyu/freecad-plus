@@ -1,0 +1,464 @@
+From 250ef8de68b593cdd8a08388a0f605898b702465 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 17:21:08 +0900
+Subject: [PATCH 1043/1057] Gui: several selected objects are moved together
+ with the transform dragger
+
+The command was only active for exactly one selected object. With several
+selected, the first one carries the dragger and the others follow it as one
+rigid piece, on screen while dragging and in the document when the placement
+is written, inside one undo step.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/CommandDoc.cpp                  |  76 ++++++++++++---
+ src/Gui/ViewProviderDragger.cpp         |  67 +++++++++++++
+ src/Gui/ViewProviderDragger.h           |  26 ++++++
+ src/Mod/Part/TestPartGui.py             | 119 ++++++++++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignGui.py |  35 +++++++
+ 5 files changed, 308 insertions(+), 15 deletions(-)
+
+diff --git a/src/Gui/CommandDoc.cpp b/src/Gui/CommandDoc.cpp
+index 0acf58420..744ed88ad 100644
+--- a/src/Gui/CommandDoc.cpp
++++ b/src/Gui/CommandDoc.cpp
+@@ -22,6 +22,7 @@
+ 
+ #include <Inventor/nodes/SoCamera.h>
+ #include <algorithm>
++#include <ranges>
+ 
+ #include <QApplication>
+ #include <QCheckBox>
+@@ -75,6 +76,7 @@
+ #include "View3DInventor.h"
+ #include "View3DInventorViewer.h"
+ #include "ViewProvider.h"
++#include "ViewProviderDragger.h"
+ #include "WaitCursor.h"
+ 
+ FC_LOG_LEVEL_INIT("Command", false)
+@@ -2062,42 +2064,86 @@ StdCmdTransformManip::StdCmdTransformManip()
+ {
+     sGroup = "Edit";
+     sMenuText = QT_TR_NOOP("Trans&form");
+-    sToolTipText = QT_TR_NOOP("Transforms the selected object in the 3D view");
++    sToolTipText = QT_TR_NOOP("Transforms the selected objects in the 3D view");
+     sStatusTip = sToolTipText;
+     sWhatsThis = "Std_TransformManip";
+     sPixmap = "Std_TransformManip";
+ }
+ 
+-void StdCmdTransformManip::activated(int iMsg)
++namespace
++{
++// What the command moves: the selected objects that have a placement, without those that are
++// inside another selected one (they move with it)
++std::vector<App::DocumentObject*> objectsToTransform()
+ {
+-    Q_UNUSED(iMsg);
+-    if (getActiveGuiDocument()->getInEdit()) {
+-        getActiveGuiDocument()->resetEdit();
+-    }
+     std::vector<App::DocumentObject*> sel = Gui::Selection().getObjectsOfType(
+         App::GeoFeature::getClassTypeId(),
+         nullptr,
+         ResolveMode::FollowLink
+     );
++    if (sel.size() > 1) {
++        // A step of a body (a pad, a sketch) among several objects stands for its body: the
++        // steps have no place of their own to be moved to
++        static const Base::Type body = Base::Type::fromName("PartDesign::Body");
++        for (auto& obj : sel) {
++            auto holder = App::GeoFeatureGroupExtension::getGroupOfObject(obj);
++            if (holder && !body.isBad() && holder->isDerivedFrom(body)) {
++                obj = holder;
++            }
++        }
++    }
++    std::vector<App::DocumentObject*> out;
++    for (auto obj : sel) {
++        bool inside = false;
++        for (auto holder = App::GeoFeatureGroupExtension::getGroupOfObject(obj); holder;
++             holder = App::GeoFeatureGroupExtension::getGroupOfObject(holder)) {
++            if (std::ranges::find(sel, holder) != sel.end()) {
++                inside = true;
++                break;
++            }
++        }
++        if (!inside && std::ranges::find(out, obj) == out.end()) {
++            out.push_back(obj);
++        }
++    }
++    return out;
++}
++
++bool canBeTransformed(const App::DocumentObject* obj)
++{
++    return !obj->isFreezed() && obj->getPlacementProperty()
++        && !obj->getPlacementProperty()->isReadOnly();
++}
++}  // namespace
++
++void StdCmdTransformManip::activated(int iMsg)
++{
++    Q_UNUSED(iMsg);
++    if (getActiveGuiDocument()->getInEdit()) {
++        getActiveGuiDocument()->resetEdit();
++    }
++    std::vector<App::DocumentObject*> sel = objectsToTransform();
++    if (sel.empty()) {
++        return;
++    }
+     Gui::ViewProvider* vp = Application::Instance->getViewProvider(sel.front());
+     // FIXME: Need a way to force 'Transform' edit mode
+     // #0000477: Proper interface for edit modes of view provider
+     if (vp) {
++        // Several objects: the arrows are those of the first one, and the others go along
++        // with it as one piece
++        if (auto dragger = freecad_cast<ViewProviderDragger*>(vp)) {
++            dragger->setTransformCompanions({sel.begin() + 1, sel.end()});
++        }
+         getActiveGuiDocument()->setEdit(vp, Gui::ViewProvider::Transform);
+     }
+ }
+ 
+ bool StdCmdTransformManip::isActive()
+ {
+-    std::vector<App::DocumentObject*> sel = Gui::Selection().getObjectsOfType(
+-        App::GeoFeature::getClassTypeId(),
+-        nullptr,
+-        ResolveMode::FollowLink
+-    );
+-    return (
+-        sel.size() == 1 && !sel.front()->isFreezed() && sel.front()->getPlacementProperty()
+-        && !sel.front()->getPlacementProperty()->isReadOnly()
+-    );
++    // one object, or several that can all be moved (they are moved as one piece)
++    const std::vector<App::DocumentObject*> sel = objectsToTransform();
++    return !sel.empty() && std::ranges::all_of(sel, canBeTransformed);
+ }
+ 
+ //===========================================================================
+diff --git a/src/Gui/ViewProviderDragger.cpp b/src/Gui/ViewProviderDragger.cpp
+index ecc9593ff..60f527f76 100644
+--- a/src/Gui/ViewProviderDragger.cpp
++++ b/src/Gui/ViewProviderDragger.cpp
+@@ -30,6 +30,7 @@
+ #include <Inventor/nodes/SoSwitch.h>
+ #include <Inventor/nodes/SoTransform.h>
+ 
++#include <App/Document.h>
+ #include <App/GeoFeature.h>
+ #include <App/DocumentObjectGroup.h>
+ #include <Base/Tools.h>
+@@ -88,11 +89,75 @@ void ViewProviderDragger::updateData(const App::Property* prop)
+         // This means that the center point must be the origin!
+         Base::Placement p = static_cast<const App::PropertyPlacement*>(prop)->getValue();
+         updateTransform(p, pcTransform);
++        moveCompanionsTo(p);
+     }
+ 
+     ViewProviderDocumentObject::updateData(prop);
+ }
+ 
++void ViewProviderDragger::setTransformCompanions(const std::vector<App::DocumentObject*>& objects)
++{
++    companions.clear();
++    companionsLocal = getObjectPlacement();
++    companionsGlobal = App::GeoFeature::getGlobalPlacement(getObject());
++    for (auto object : objects) {
++        const auto placement = object ? object->getPlacementProperty() : nullptr;
++        if (!placement || object == getObject()) {
++            continue;
++        }
++        companions.push_back(
++            {App::DocumentObjectT(object), placement->getValue(), App::GeoFeature::getGlobalPlacement(object)}
++        );
++    }
++}
++
++Base::Placement ViewProviderDragger::companionPlacement(
++    const Companion& companion,
++    const Base::Placement& mine
++) const
++{
++    // What holds this object (a part it is in) stays where it is: with that, this object's
++    // Placement says where the object is in the document, and so how far it has gone
++    const Base::Placement holder = companionsGlobal * companionsLocal.inverse();
++    const Base::Placement gone = (holder * mine) * companionsGlobal.inverse();
++    // the same way for the companion, in the terms of what holds it
++    return companion.local * companion.global.inverse() * gone * companion.global;
++}
++
++void ViewProviderDragger::showCompanionsAt(const Base::Placement& mine)
++{
++    for (const auto& companion : companions) {
++        auto provider = freecad_cast<ViewProviderDragger*>(
++            Application::Instance->getViewProvider(companion.object.getObject())
++        );
++        if (provider) {
++            updateTransform(companionPlacement(companion, mine), provider->pcTransform);
++        }
++    }
++}
++
++void ViewProviderDragger::moveCompanionsTo(const Base::Placement& mine)
++{
++    if (companions.empty()) {
++        return;
++    }
++    // undone or redone: the companions are put back by the same step
++    if (auto document = getObject()->getDocument(); document && document->isPerformingTransaction()) {
++        return;
++    }
++    for (const auto& companion : companions) {
++        auto object = companion.object.getObject();
++        auto placement = object ? object->getPlacementProperty() : nullptr;
++        if (!placement) {
++            continue;
++        }
++        const Base::Placement to = companionPlacement(companion, mine);
++        if (!placement->getValue().isSame(to, 1e-9)) {  // NOLINT
++            placement->setValue(to);
++        }
++    }
++}
++
+ void ViewProviderDragger::setTransformOrigin(const Base::Placement& placement)
+ {
+     TransformOrigin.setValue(placement);
+@@ -232,6 +297,7 @@ void ViewProviderDragger::unsetEdit(int ModNum)
+     Q_UNUSED(ModNum);
+ 
+     transformDragger.reset();
++    companions.clear();
+ 
+     Gui::Control().closeDialog(getDocument()->getDocument());
+ }
+@@ -425,6 +491,7 @@ void ViewProviderDragger::updateTransformFromDragger()
+ 
+     pcTransform->translation.setValue(Base::convertTo<SbVec3f>(placement.getPosition()));
+     pcTransform->rotation.setValue(Base::convertTo<SbRotation>(placement.getRotation()));
++    showCompanionsAt(placement);
+ }
+ 
+ Base::Placement ViewProviderDragger::getObjectPlacement() const
+diff --git a/src/Gui/ViewProviderDragger.h b/src/Gui/ViewProviderDragger.h
+index 55d90427f..d11391700 100644
+--- a/src/Gui/ViewProviderDragger.h
++++ b/src/Gui/ViewProviderDragger.h
+@@ -25,6 +25,7 @@
+ 
+ #include "ViewProviderDocumentObject.h"
+ #include <Base/Placement.h>
++#include <App/DocumentObserver.h>
+ #include <App/PropertyGeo.h>
+ #include <Base/Bitmask.h>
+ 
+@@ -138,7 +139,32 @@ protected:
+ 
+     CoinPtr<SoSwitch> pcPlacement;
+ 
++public:
++    /** The objects that move along while this one is transformed: each keeps its place relative
++     * to this object, as if they were one piece. Set before the object is edited; forgotten when
++     * the editing ends. */
++    void setTransformCompanions(const std::vector<App::DocumentObject*>& objects);
++    std::size_t transformCompanions() const
++    {
++        return companions.size();
++    }
++
+ private:
++    struct Companion
++    {
++        App::DocumentObjectT object;
++        Base::Placement local;   // its Placement when the editing began
++        Base::Placement global;  // and where that put it in the document
++    };
++    // Where the companion is to be when this object's Placement is the given one
++    Base::Placement companionPlacement(const Companion& companion, const Base::Placement& mine) const;
++    void showCompanionsAt(const Base::Placement& mine);
++    void moveCompanionsTo(const Base::Placement& mine);
++
++    std::vector<Companion> companions;
++    Base::Placement companionsLocal;   // this object's Placement when the editing began
++    Base::Placement companionsGlobal;  // and where that put it in the document
++
+     static void dragStartCallback(void* data, SoDragger* d);
+     static void dragFinishCallback(void* data, SoDragger* d);
+     static void dragMotionCallback(void* data, SoDragger* d);
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 15bba9b79..349788d2c 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -1324,3 +1324,122 @@ class LabelDrawnOnceTestCases(unittest.TestCase):
+         self.label.getField("string").set('"0 mm"')
+         self.pump(0.4)
+         self.assertEqual(self.widthOfImage(), short)
++
++
++class TransformSeveralTestCases(unittest.TestCase):
++    """Several selected objects are transformed as one piece.
++
++    The command took one object only and was greyed out for more. Now the arrows are those of
++    the first selected object, and the others keep their place relative to it."""
++
++    def setUp(self):
++        self.doc = FreeCAD.newDocument("TransformSeveral")
++        self.one = self.doc.addObject("Part::Feature", "One")
++        self.one.Shape = Part.makeBox(10, 10, 10)
++        self.two = self.doc.addObject("Part::Feature", "Two")
++        self.two.Shape = Part.makeBox(5, 5, 5)
++        self.two.Placement.Base = FreeCAD.Vector(30, 0, 0)
++        self.part = self.doc.addObject("App::Part", "Part")
++        self.part.Placement = FreeCAD.Placement(
++            FreeCAD.Vector(0, 50, 0), FreeCAD.Rotation(FreeCAD.Vector(0, 0, 1), 90)
++        )
++        self.inside = self.doc.addObject("Part::Feature", "Inside")
++        self.inside.Shape = Part.makeBox(4, 4, 4)
++        self.part.addObject(self.inside)
++        self.inside.Placement.Base = FreeCAD.Vector(7, 0, 0)
++        self.doc.recompute()
++        self.pump()
++
++    def tearDown(self):
++        FreeCADGui.Control.closeDialog()
++        if FreeCADGui.ActiveDocument and FreeCADGui.ActiveDocument.getInEdit():
++            FreeCADGui.ActiveDocument.resetEdit()
++        FreeCAD.closeDocument(self.doc.Name)
++
++    @staticmethod
++    def pump():
++        for _ in range(5):
++            QtWidgets.QApplication.processEvents()
++
++    def select(self, *objects):
++        FreeCADGui.Selection.clearSelection()
++        for obj in objects:
++            FreeCADGui.Selection.addSelection(obj)
++        self.pump()
++
++    def start(self, *objects):
++        self.select(*objects)
++        self.assertTrue(FreeCADGui.isCommandActive("Std_TransformManip"))
++        FreeCADGui.runCommand("Std_TransformManip")
++        self.pump()
++        self.assertIsNotNone(FreeCADGui.ActiveDocument.getInEdit())
++
++    def testActiveForOneAndForSeveral(self):
++        self.select(self.one)
++        self.assertTrue(FreeCADGui.isCommandActive("Std_TransformManip"))
++        self.select(self.one, self.two, self.inside)
++        self.assertTrue(FreeCADGui.isCommandActive("Std_TransformManip"))
++        FreeCADGui.Selection.clearSelection()
++        self.pump()
++        self.assertFalse(FreeCADGui.isCommandActive("Std_TransformManip"))
++
++    def testTheOthersMoveAlong(self):
++        self.start(self.one, self.two)
++        self.one.Placement = FreeCAD.Placement(FreeCAD.Vector(1, 2, 3), FreeCAD.Rotation())
++        self.pump()
++        self.assertTrue(self.two.Placement.Base.isEqual(FreeCAD.Vector(31, 2, 3), 1e-7))
++        # and again: from where the editing began, not on top of the step before
++        self.one.Placement = FreeCAD.Placement(FreeCAD.Vector(-5, 0, 0), FreeCAD.Rotation())
++        self.pump()
++        self.assertTrue(self.two.Placement.Base.isEqual(FreeCAD.Vector(25, 0, 0), 1e-7))
++
++    def testTurnedAsOnePiece(self):
++        self.start(self.one, self.two)
++        self.one.Placement = FreeCAD.Placement(
++            FreeCAD.Vector(0, 0, 0), FreeCAD.Rotation(FreeCAD.Vector(0, 0, 1), 90)
++        )
++        self.pump()
++        # what was 30 along x from the first one is 30 along y now, and turned like it
++        self.assertTrue(self.two.Placement.Base.isEqual(FreeCAD.Vector(0, 30, 0), 1e-7))
++        self.assertTrue(
++            self.two.Placement.Rotation.isSame(FreeCAD.Rotation(FreeCAD.Vector(0, 0, 1), 90), 1e-7)
++        )
++
++    def testObjectInsideAPartGoesTheSameWayInTheDocument(self):
++        before = self.inside.getGlobalPlacement().Base
++        self.start(self.one, self.inside)
++        self.one.Placement = FreeCAD.Placement(FreeCAD.Vector(10, 0, 0), FreeCAD.Rotation())
++        self.pump()
++        after = self.inside.getGlobalPlacement().Base
++        self.assertTrue((after - before).isEqual(FreeCAD.Vector(10, 0, 0), 1e-7))
++
++    def testObjectInsideASelectedPartIsNotMovedTwice(self):
++        before = self.inside.getGlobalPlacement().Base
++        local = self.inside.Placement
++        self.start(self.one, self.part, self.inside)
++        self.one.Placement = FreeCAD.Placement(FreeCAD.Vector(0, 0, 10), FreeCAD.Rotation())
++        self.pump()
++        self.assertTrue(self.inside.Placement.isSame(local, 1e-9))
++        after = self.inside.getGlobalPlacement().Base
++        self.assertTrue((after - before).isEqual(FreeCAD.Vector(0, 0, 10), 1e-7))
++
++    def testOneUndoTakesAllBack(self):
++        self.start(self.one, self.two)
++        self.one.Placement = FreeCAD.Placement(FreeCAD.Vector(1, 2, 3), FreeCAD.Rotation())
++        self.pump()
++        FreeCADGui.ActiveDocument.resetEdit()
++        self.doc.commitTransaction()
++        self.pump()
++        self.assertTrue(self.two.Placement.Base.isEqual(FreeCAD.Vector(31, 2, 3), 1e-7))
++        self.doc.undo()
++        self.pump()
++        self.assertTrue(self.one.Placement.Base.isEqual(FreeCAD.Vector(0, 0, 0), 1e-7))
++        self.assertTrue(self.two.Placement.Base.isEqual(FreeCAD.Vector(30, 0, 0), 1e-7))
++
++    def testAfterTheEditingNothingGoesAlong(self):
++        self.start(self.one, self.two)
++        FreeCADGui.ActiveDocument.resetEdit()
++        self.pump()
++        self.one.Placement = FreeCAD.Placement(FreeCAD.Vector(9, 9, 9), FreeCAD.Rotation())
++        self.pump()
++        self.assertTrue(self.two.Placement.Base.isEqual(FreeCAD.Vector(30, 0, 0), 1e-7))
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index 07bac6db6..ffbb4c308 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -1030,3 +1030,38 @@ class TestPatternWithoutUpdateView(unittest.TestCase):
+ 
+         self.assertNotIn("Touched", self.Pattern.State)
+         self.assertAlmostEqual(self.Pattern.Shape.Volume, 3000, places=3)
++
++
++class TestTransformSeveralWithAStepOfABodyGui(unittest.TestCase):
++    """Several objects are transformed as one piece (Std_TransformManip). A step of a body among
++    them stands for its body: the body is what goes along, the step keeps its place in it."""
++
++    def setUp(self):
++        self.doc = FreeCAD.newDocument("TransformWithBody")
++        self.box = self.doc.addObject("Part::Feature", "Box")
++        self.box.Shape = Part.makeBox(10, 10, 10)
++        self.body = self.doc.addObject("PartDesign::Body", "Body")
++        self.body.Placement.Base = FreeCAD.Vector(40, 0, 0)
++        self.step = self.body.newObject("PartDesign::AdditiveBox", "Step")
++        self.doc.recompute()
++        QApplication.processEvents()
++
++    def tearDown(self):
++        FreeCADGui.Control.closeDialog()
++        if FreeCADGui.ActiveDocument and FreeCADGui.ActiveDocument.getInEdit():
++            FreeCADGui.ActiveDocument.resetEdit()
++        FreeCAD.closeDocument(self.doc.Name)
++
++    def testTheBodyGoesAlongAndTheStepStays(self):
++        step = self.step.Placement
++        FreeCADGui.Selection.clearSelection()
++        FreeCADGui.Selection.addSelection(self.box)
++        FreeCADGui.Selection.addSelection(self.step)
++        QApplication.processEvents()
++        self.assertTrue(FreeCADGui.isCommandActive("Std_TransformManip"))
++        FreeCADGui.runCommand("Std_TransformManip")
++        QApplication.processEvents()
++        self.box.Placement = FreeCAD.Placement(FreeCAD.Vector(0, 5, 0), FreeCAD.Rotation())
++        QApplication.processEvents()
++        self.assertTrue(self.body.Placement.Base.isEqual(FreeCAD.Vector(40, 5, 0), 1e-7))
++        self.assertTrue(self.step.Placement.isSame(step, 1e-9))
+-- 
+2.43.0
+

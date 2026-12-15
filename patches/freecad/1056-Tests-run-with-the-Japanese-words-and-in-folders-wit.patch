@@ -1,0 +1,355 @@
+From cd8883a244cff2a51e70567ea64321d4778521df Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 19:10:54 +0900
+Subject: [PATCH 1056/1057] Tests: run with the Japanese words and in folders
+ with Japanese names; the tests that compare words ask for the English ones
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Mesh/MeshTestsGui.py       | 45 ++++++++++++--
+ src/Mod/Part/TestPartGui.py        | 98 +++++++++++++++++++++++++++++-
+ src/Mod/Unified/CMakeLists.txt     |  1 +
+ src/Mod/Unified/TestDesignCheck.py | 12 ++++
+ src/Mod/Unified/TestWords.py       | 82 +++++++++++++++++++++++++
+ 5 files changed, 230 insertions(+), 8 deletions(-)
+ create mode 100644 src/Mod/Unified/TestWords.py
+
+diff --git a/src/Mod/Mesh/MeshTestsGui.py b/src/Mod/Mesh/MeshTestsGui.py
+index 1bc447e50..3bdf8eec3 100644
+--- a/src/Mod/Mesh/MeshTestsGui.py
++++ b/src/Mod/Mesh/MeshTestsGui.py
+@@ -231,6 +231,22 @@ class MeasureOnAMeshCases(unittest.TestCase):
+         DrawnOnceCases.pump(0.2)
+         FreeCAD.closeDocument(self.doc.Name)
+ 
++    def measure(self):
++        """The measure panel open, and the whole mesh in the view with room around it: the panel
++        takes of the view's width, and a corner was clicked outside the view (it was hit or
++        not by a few pixels: not with the Japanese words, whose bars are 4 pixels higher)"""
++        FreeCADGui.runCommand("Std_Measure")
++        DrawnOnceCases.pump(0.5)
++        FreeCADGui.SendMsgToActiveView("ViewFit")
++        DrawnOnceCases.pump(0.2)
++        camera = self.view.getCameraNode()
++        if hasattr(camera, "height"):
++            camera.height.setValue(camera.height.getValue() * 1.5)
++        else:
++            away = camera.orientation.getValue().multVec(coin.SbVec3f(0, 0, 1))
++            camera.position.setValue(camera.position.getValue() + away * (camera.focalDistance.getValue() * 0.5))
++        DrawnOnceCases.pump(0.5)
++
+     def click_near(self, corner, pixels=6.0):
+         """Click on the front face, some pixels from the corner towards the middle of the face."""
+         from PySide import QtCore, QtGui, QtWidgets
+@@ -241,6 +257,8 @@ class MeasureOnAMeshCases(unittest.TestCase):
+         dx, dy = m[0] - c[0], m[1] - c[1]
+         n = (dx * dx + dy * dy) ** 0.5
+         x, y = c[0] + dx / n * pixels, c[1] + dy / n * pixels
++        self.clicked = (x, y)
++        self.assertTrue(0 < x < self.viewport.width() and 0 < y < self.viewport.height(), self.state())
+         pos = QtCore.QPointF(x, self.viewport.height() - y)
+         gpos = QtCore.QPointF(self.viewport.mapToGlobal(pos.toPoint()))
+         left, none = QtCore.Qt.LeftButton, QtCore.Qt.NoButton
+@@ -253,27 +271,42 @@ class MeasureOnAMeshCases(unittest.TestCase):
+             QtWidgets.QApplication.sendEvent(self.viewport, event)
+             DrawnOnceCases.pump(0.3)
+ 
++    def state(self):
++        """What a failure says: where the click went and what was there"""
++        from PySide import QtWidgets
++
++        x, y = getattr(self, "clicked", (0, 0))
++        return {
++            "clicked": (x, y),
++            "there": self.view.getObjectInfo((int(x), int(y))),
++            "view": self.view.getSize(),
++            "viewport": (self.viewport.width(), self.viewport.height()),
++            "selection": [(s.ObjectName, s.SubElementNames) for s in FreeCADGui.Selection.getSelectionEx("", 0)],
++            "dialog": FreeCADGui.Control.activeDialog(),
++            "busy cursor": QtWidgets.QApplication.overrideCursor() is not None,
++            "modal": type(QtWidgets.QApplication.activeModalWidget()).__name__,
++            "popup": type(QtWidgets.QApplication.activePopupWidget()).__name__,
++        }
++
+     def distance(self):
+         found = [o for o in self.doc.Objects if o.TypeId == "Measure::MeasureDistanceDetached"]
+         return found[0].Distance.Value if found else None
+ 
+     def testTwoClicksAreALength(self):
+-        FreeCADGui.runCommand("Std_Measure")
+-        DrawnOnceCases.pump(0.5)
++        self.measure()
+         self.click_near(FreeCAD.Vector(0, 0, 20))
+-        self.assertEqual(len(FreeCADGui.Selection.getSelectionEx("", 0)), 1)
++        self.assertEqual(len(FreeCADGui.Selection.getSelectionEx("", 0)), 1, self.state())
+         self.click_near(FreeCAD.Vector(40, 0, 20))
+         # the clicks went onto the corners next to them: the length of the edge, not about it
+         self.assertAlmostEqual(self.distance(), 40.0, places=3)
+         # a third click is the first end of the next length
+         self.click_near(FreeCAD.Vector(40, 0, 0))
+-        self.assertEqual(len(FreeCADGui.Selection.getSelection()), 1)
++        self.assertEqual(len(FreeCADGui.Selection.getSelection()), 1, self.state())
+         self.click_near(FreeCAD.Vector(40, 0, 20))
+         self.assertAlmostEqual(self.distance(), 20.0, places=3)
+ 
+     def testAwayFromACornerThePointIsWhereTheClickIs(self):
+-        FreeCADGui.runCommand("Std_Measure")
+-        DrawnOnceCases.pump(0.5)
++        self.measure()
+         self.click_near(FreeCAD.Vector(0, 0, 20), pixels=60.0)
+         self.click_near(FreeCAD.Vector(40, 0, 20), pixels=60.0)
+         d = self.distance()
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 349788d2c..3b035b41f 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -1333,6 +1333,10 @@ class TransformSeveralTestCases(unittest.TestCase):
+     the first selected object, and the others keep their place relative to it."""
+ 
+     def setUp(self):
++        # (a test before this one may have left its filter of what can be selected: nothing
++        # was selected here then, when all the tests of the file ran)
++        FreeCADGui.Control.closeDialog()
++        FreeCADGui.Selection.removeSelectionGate()
+         self.doc = FreeCAD.newDocument("TransformSeveral")
+         self.one = self.doc.addObject("Part::Feature", "One")
+         self.one.Shape = Part.makeBox(10, 10, 10)
+@@ -1367,16 +1371,27 @@ class TransformSeveralTestCases(unittest.TestCase):
+             FreeCADGui.Selection.addSelection(obj)
+         self.pump()
+ 
++    def state(self):
++        """What the command looks at, for the message of a failure"""
++        gui = FreeCADGui.ActiveDocument
++        return {
++            "selection": [(s.DocumentName, s.ObjectName) for s in FreeCADGui.Selection.getSelectionEx("*", 0)],
++            "document": FreeCAD.ActiveDocument.Name if FreeCAD.ActiveDocument else None,
++            "gui document": gui.Document.Name if gui else None,
++            "in edit": bool(gui and gui.getInEdit()),
++            "dialog": bool(FreeCADGui.Control.activeDialog()),
++        }
++
+     def start(self, *objects):
+         self.select(*objects)
+-        self.assertTrue(FreeCADGui.isCommandActive("Std_TransformManip"))
++        self.assertTrue(FreeCADGui.isCommandActive("Std_TransformManip"), self.state())
+         FreeCADGui.runCommand("Std_TransformManip")
+         self.pump()
+         self.assertIsNotNone(FreeCADGui.ActiveDocument.getInEdit())
+ 
+     def testActiveForOneAndForSeveral(self):
+         self.select(self.one)
+-        self.assertTrue(FreeCADGui.isCommandActive("Std_TransformManip"))
++        self.assertTrue(FreeCADGui.isCommandActive("Std_TransformManip"), self.state())
+         self.select(self.one, self.two, self.inside)
+         self.assertTrue(FreeCADGui.isCommandActive("Std_TransformManip"))
+         FreeCADGui.Selection.clearSelection()
+@@ -1443,3 +1458,82 @@ class TransformSeveralTestCases(unittest.TestCase):
+         self.one.Placement = FreeCAD.Placement(FreeCAD.Vector(9, 9, 9), FreeCAD.Rotation())
+         self.pump()
+         self.assertTrue(self.two.Placement.Base.isEqual(FreeCAD.Vector(30, 0, 0), 1e-7))
++
++
++class TreeNameNotCutTestCases(unittest.TestCase):
++    """A name is shown whole in a tree that is wide enough for it. The width of a row was worked
++    out from what the ink of the text covers, which is less than the room the text takes when it
++    ends with a full-width closing bracket: such a name had "\u2026" in its middle, however wide
++    the tree was."""
++
++    HEAD = "\u30c6\u30b9\u30c8\u90e8\u54c1"  # five wide characters
++    TAIL = "\uff08\u6539\uff09"  # "(x)" in full-width brackets
++
++    def setUp(self):
++        trees = [
++            t
++            for t in FreeCADGui.getMainWindow().findChildren(QtWidgets.QTreeWidget)
++            if t.metaObject().className() == "Gui::TreeWidget" and t.isVisible()
++        ]
++        if not trees:
++            self.skipTest("no tree is shown")
++        self.tree = trees[0]
++        self.doc = FreeCAD.newDocument("TreeNameNotCut")
++        self.box = self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++
++    def tearDown(self):
++        FreeCAD.closeDocument(self.doc.Name)
++
++    def row(self, obj, label):
++        """The picture of the row of the file (obj None) or of the object, with this name"""
++        import time
++        from PySide import QtGui
++
++        if obj is None:
++            self.doc.Label = label
++        else:
++            obj.Label = label
++        # not under the mouse: a row under it is drawn differently
++        QtGui.QCursor.setPos(FreeCADGui.getMainWindow().mapToGlobal(QtCore.QPoint(900, 700)))
++        end = time.time() + 0.5
++        while time.time() < end:
++            QtWidgets.QApplication.processEvents()
++            time.sleep(0.01)
++        top = [
++            self.tree.topLevelItem(i)
++            for i in range(self.tree.topLevelItemCount())
++            if self.tree.topLevelItem(i).text(0) == self.doc.Label
++        ][0]
++        rect = self.tree.visualItemRect(top if obj is None else top.child(0))
++        rect.setLeft(0)
++        rect.setWidth(self.tree.viewport().width())
++        return self.tree.viewport().grab(rect).toImage()
++
++    @staticmethod
++    def first_difference(a, b):
++        for x in range(min(a.width(), b.width())):
++            for y in range(min(a.height(), b.height())):
++                if a.pixel(x, y) != b.pixel(x, y):
++                    return x
++        return min(a.width(), b.width())
++
++    def check(self, obj):
++        # Three names: the one in question, the same with a letter after it, and the head with
++        # that letter. The second and the third are not cut (they end with a narrow letter) and
++        # differ from where the brackets begin. The first is the second up to its last bracket,
++        # so it differs from it further to the right than the third does - unless its middle
++        # was replaced by "\u2026".
++        whole = self.row(obj, self.HEAD + self.TAIL + "A")
++        head = self.row(obj, self.HEAD + "A")
++        name = self.row(obj, self.HEAD + self.TAIL)
++        brackets_begin = self.first_difference(whole, head)
++        if brackets_begin >= whole.width() - 40:
++            self.skipTest("the tree is too narrow for the names here")
++        self.assertGreater(self.first_difference(whole, name), brackets_begin)
++
++    def testNameOfAFileEndingWithAWideBracket(self):
++        self.check(None)
++
++    def testNameOfAnObjectEndingWithAWideBracket(self):
++        self.check(self.box)
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 32ee8c29c..d91d94ff3 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -29,6 +29,7 @@ set(Unified_Scripts
+     TestCliExport.py
+     ExpressionRelink.py
+     TestDesignCheck.py
++    TestWords.py
+     TestMjcfExport.py
+     TestPlateCut.py
+     TestUpdate.py
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index bad6e06ee..4f2e9bd12 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -17,6 +17,18 @@ import Part
+ import DesignCheck
+ 
+ 
++def setUpModule():
++    import TestWords
++
++    TestWords.english()  # the words of the reports are compared with the English ones
++
++
++def tearDownModule():
++    import TestWords
++
++    TestWords.restore()
++
++
+ def box(doc, name, x, y, z, l=10, w=10, h=10):
+     o = doc.addObject("Part::Box", name)
+     o.Length, o.Width, o.Height = l, w, h
+diff --git a/src/Mod/Unified/TestWords.py b/src/Mod/Unified/TestWords.py
+new file mode 100644
+index 000000000..cb0991308
+--- /dev/null
++++ b/src/Mod/Unified/TestWords.py
+@@ -0,0 +1,82 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The tests are run in a Japanese environment: the Japanese words on the screen, a home and a
++working folder with Japanese names (2026-12-15: run in English and in plain paths only, they had
++not seen a file in a Japanese folder that could not be opened, nor a name cut in the tree).
++
++A test that looks at the words of a report compares them with the English ones. Such a module
++asks for the English words while it runs, and for nothing else: the folders, the home and the
++encoding stay as they are.
++
++    def setUpModule():
++        TestWords.english()
++
++    def tearDownModule():
++        TestWords.restore()
++"""
++
++import os
++
++import FreeCAD as App
++
++_KEYS = ("LANG", "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LC_CTYPE")
++_saved = []
++
++
++def english():
++    """The English words from here on: in this process, and in those started from it"""
++    state = {"env": {k: os.environ.get(k) for k in _KEYS}, "gui": None, "cli": None}
++    # the encoding of the names of files stays UTF-8; only the words are English
++    ctype = os.environ.get("LC_ALL") or os.environ.get("LC_CTYPE") or os.environ.get("LANG") or ""
++    os.environ.pop("LC_ALL", None)
++    os.environ.pop("LANGUAGE", None)
++    os.environ["LC_CTYPE"] = ctype if "UTF-8" in ctype.upper().replace("UTF8", "UTF-8") else "C.UTF-8"
++    os.environ["LC_MESSAGES"] = "C"
++    os.environ["LANG"] = "C.UTF-8"
++    try:
++        import DesignCheck
++
++        state["cli"] = list(DesignCheck._translator)
++        DesignCheck._translator[:] = [None]
++    except Exception:
++        pass
++    if App.GuiUp:
++        import FreeCADGui as Gui
++
++        try:
++            state["gui"] = Gui.getLocale()
++            if state["gui"] != "English":
++                Gui.setLocale("English")
++        except Exception:
++            state["gui"] = None
++    _saved.append(state)
++
++
++def restore():
++    """The words as they were before english()"""
++    if not _saved:
++        return
++    state = _saved.pop()
++    for key, value in state["env"].items():
++        if value is None:
++            os.environ.pop(key, None)
++        else:
++            os.environ[key] = value
++    if state["cli"] is not None:
++        try:
++            import DesignCheck
++
++            DesignCheck._translator[:] = state["cli"]
++        except Exception:
++            pass
++    if state["gui"] and state["gui"] != "English":
++        import FreeCADGui as Gui
++
++        try:
++            Gui.setLocale(state["gui"])
++        except Exception:
++            pass
++
++
++def japanese_shown():
++    """Whether the words shown are the Japanese ones now"""
++    return App.Qt.translate("DesignCheck", "Check: OK") != "Check: OK"
+-- 
+2.43.0
+

@@ -1,0 +1,492 @@
+From 511367ab07547c5e348d4612118794c1be0462e4 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 17:54:50 +0900
+Subject: [PATCH 1045/1057] Gui: the navigation cube has few buttons and sits
+ nearer to the top, and Ctrl and a drag moves it
+
+In the integrated environment the arrows around the cube are gone (the ring
+turns the view, the cube is dragged): the home, the other-side and the menu
+buttons are left, small flat signs in the corners the ring leaves free. The
+room the arrows took above the cube is given back to the view.
+
+Ctrl and a drag on the cube or its ring moves it; the place is kept for the
+other views and the next start, until another corner is chosen.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Inventor/SoNaviCube.cpp       | 82 +++++++++++++++++++--------
+ src/Gui/Inventor/SoNaviCube.h         |  3 +
+ src/Gui/NaviCube.cpp                  | 48 +++++++++++++++-
+ src/Gui/NaviCube.h                    |  3 +
+ src/Gui/View3DSettings.cpp            | 19 ++++++-
+ src/Mod/Unified/TestNaviCompassGui.py | 73 +++++++++++++++++++++---
+ 6 files changed, 194 insertions(+), 34 deletions(-)
+
+diff --git a/src/Gui/Inventor/SoNaviCube.cpp b/src/Gui/Inventor/SoNaviCube.cpp
+index 1949e9e55..d0253da7a 100644
+--- a/src/Gui/Inventor/SoNaviCube.cpp
++++ b/src/Gui/Inventor/SoNaviCube.cpp
+@@ -486,6 +486,17 @@ SoNaviCube::~SoNaviCube()
+     }
+ }
+ 
++void SoNaviCube::setFewButtons(bool few)
++{
++    if (few != fewButtons) {
++        fewButtons = few;
++        style.buttonDirty = true;
++        geometryDirty = true;
++        sceneDirty = true;
++        touch();
++    }
++}
++
+ void SoNaviCube::setChamfer(float chamfer)
+ {
+     float clamped = std::clamp(chamfer, 0.05F, 0.18F);
+@@ -1472,30 +1483,30 @@ void SoNaviCube::updateButtons(const RenderParams& params) const
+         || !nearlyEqual(style.buttonsOutlineTr, params.emphTr)
+         || !nearlyEqual(style.buttonsLineWidth, params.bw);
+ 
+-    const auto updateButtonFill = [&](PickId id, bool hilite) {
+-        ButtonNodes& nodes = buttonNodes[pickIndex(id)];
+-        if (!nodes.fillMaterial) {
+-            return;
++    // The few buttons are flat signs in the colour of the letters, without a line around them;
++    // the many are light with a dark line, as the cube is
++    const auto paint = [&](ButtonNodes& nodes, bool hilite) {
++        const SbColor& fill = hilite ? params.hiliteRgb : (fewButtons ? params.emphRgb : params.baseRgb);
++        const float fillTr = hilite ? params.hiliteTr : (fewButtons ? params.emphTr : params.baseTr);
++        if (nodes.fillMaterial) {
++            nodes.fillMaterial->diffuseColor.setValue(fill);
++            nodes.fillMaterial->transparency = fillTr;
++        }
++        if (nodes.outlineMaterial) {
++            nodes.outlineMaterial->diffuseColor.setValue(fewButtons ? fill : params.emphRgb);
++            nodes.outlineMaterial->transparency = fewButtons ? fillTr : params.emphTr;
++        }
++        if (nodes.outlineDrawStyle) {
++            nodes.outlineDrawStyle->lineWidth = fewButtons ? 1.0F : params.bw;
+         }
+-        nodes.fillMaterial->diffuseColor.setValue(hilite ? params.hiliteRgb : params.baseRgb);
+-        nodes.fillMaterial->transparency = hilite ? params.hiliteTr : params.baseTr;
++    };
++    const auto updateButtonFill = [&](PickId id, bool hilite) {
++        paint(buttonNodes[pickIndex(id)], hilite);
+     };
+ 
+     if (buttonsStyleChanged) {
+         for (PickId pickId : kButtonPickIds) {
+-            ButtonNodes& nodes = buttonNodes[pickIndex(pickId)];
+-            if (nodes.fillMaterial) {
+-                const bool hilite = (pickId == params.hilitePick);
+-                nodes.fillMaterial->diffuseColor.setValue(hilite ? params.hiliteRgb : params.baseRgb);
+-                nodes.fillMaterial->transparency = hilite ? params.hiliteTr : params.baseTr;
+-            }
+-            if (nodes.outlineMaterial) {
+-                nodes.outlineMaterial->diffuseColor.setValue(params.emphRgb);
+-                nodes.outlineMaterial->transparency = params.emphTr;
+-            }
+-            if (nodes.outlineDrawStyle) {
+-                nodes.outlineDrawStyle->lineWidth = params.bw;
+-            }
++            paint(buttonNodes[pickIndex(pickId)], pickId == params.hilitePick);
+         }
+         style.buttonsBaseRgb = params.baseRgb;
+         style.buttonsHiliteRgb = params.hiliteRgb;
+@@ -2403,12 +2414,14 @@ void SoNaviCube::rebuildButtonFaces() const
+     for (auto& rect : buttonHitRects) {
+         rect = {};
+     }
+-    addButtonFace(PickId::ArrowNorth);
+-    addButtonFace(PickId::ArrowSouth);
+-    addButtonFace(PickId::ArrowEast);
+-    addButtonFace(PickId::ArrowWest);
+-    addButtonFace(PickId::ArrowLeft);
+-    addButtonFace(PickId::ArrowRight);
++    if (!fewButtons) {
++        addButtonFace(PickId::ArrowNorth);
++        addButtonFace(PickId::ArrowSouth);
++        addButtonFace(PickId::ArrowEast);
++        addButtonFace(PickId::ArrowWest);
++        addButtonFace(PickId::ArrowLeft);
++        addButtonFace(PickId::ArrowRight);
++    }
+     addButtonFace(PickId::Backside);
+     addButtonFace(PickId::Home);
+     addButtonFace(PickId::ViewMenu);
+@@ -2516,6 +2529,11 @@ void SoNaviCube::addButtonFace(PickId pickId) const
+         case PickId::ViewMenu: {
+             offx = 0.90F;
+             offy = 0.95F;
++            if (fewButtons) {
++                scale = 0.0036F;
++                offx = 0.78F;
++                offy = 0.825F;
++            }
+             const auto bar = appendLoop({-13.0F, -20.0F, 13.0F, -20.0F, 13.0F, -16.0F, -13.0F, -16.0F});
+             appendTriangles(bar, {0, 1, 2, 0, 2, 3});
+             const auto triangle = appendLoop({-13.0F, -12.0F, 13.0F, -12.0F, 0.0F, 0.0F});
+@@ -2526,6 +2544,12 @@ void SoNaviCube::addButtonFace(PickId pickId) const
+         case PickId::Home: {
+             offx = 0.09F;
+             offy = 0.09F;
++            if (fewButtons) {
++                // tucked into the corner the ring leaves free: nothing else is up there
++                scale = 0.0036F;
++                offx = 0.245F;
++                offy = 0.255F;
++            }
+             const auto base = appendLoop({0.0F,   -18.0F, 18.0F,  -6.0F, 12.0F,  -6.0F, 12.0F, 8.0F,
+                                           4.0F,   8.0F,   4.0F,   0.0F,  -4.0F,  0.0F,  -4.0F, 8.0F,
+                                           -12.0F, 8.0F,   -12.0F, -6.0F, -18.0F, -6.0F});
+@@ -2552,11 +2576,19 @@ void SoNaviCube::addButtonFace(PickId pickId) const
+                                    leftWallTop,     leftWallBottom,  doorLeftBottom,
+                                    doorLeftLintel,  doorRightTop,    doorRightLintel,
+                                    doorLeftLintel,  doorLeftTop,     doorRightTop});
++            if (fewButtons) {
++                setHitRectFromVerts(BUTTON_HIT_SLOP);  // the door and around the roof too
++            }
+             break;
+         }
+         case PickId::Backside: {
+             offx = 0.80F;
+             offy = 0.0F;
++            if (fewButtons) {
++                scale = 0.0036F;
++                offx = 0.70F;
++                offy = 0.175F;
++            }
+             // The icon has two disconnected arrow loops; keep the center gap clickable.
+             const auto loop1 = appendLoop(
+                 {24.0F, 21.5F, 17.0F, 29.1F, 16.7F, 25.6F, 12.0F, 25.3F, 8.2F,  24.0F, 4.0F,
+diff --git a/src/Gui/Inventor/SoNaviCube.h b/src/Gui/Inventor/SoNaviCube.h
+index a5120f179..0b6dbe881 100644
+--- a/src/Gui/Inventor/SoNaviCube.h
++++ b/src/Gui/Inventor/SoNaviCube.h
+@@ -127,6 +127,8 @@ public:
+     };
+ 
+     void setChamfer(float chamfer);
++    /// Only the home and the other-side buttons (and the menu), close to the ring: no arrows
++    void setFewButtons(bool few);
+     void setLabelImage(PickId id, const SbVec2s& size, int numComponents, const unsigned char* pixels);
+     void clearLabelTextures();
+     [[nodiscard]] PickId pickAt(const SbVec2s& point) const;
+@@ -355,6 +357,7 @@ private:
+     mutable StyleState style;
+     mutable bool sceneDirty {true};
+     float chamfer {0.12F};
++    bool fewButtons {false};
+     mutable bool geometryDirty {true};
+     mutable std::array<std::vector<SbVec3f>, kPickIdCount> faces;
+     mutable std::array<std::vector<SbVec3f>, kPickIdCount> buttonOverlayVerts;
+diff --git a/src/Gui/NaviCube.cpp b/src/Gui/NaviCube.cpp
+index e97b0ec0e..440492c45 100644
+--- a/src/Gui/NaviCube.cpp
++++ b/src/Gui/NaviCube.cpp
+@@ -98,6 +98,7 @@ public:
+     void createCompassTextures(QFont font);
+ 
+     void moveToCorner(NaviCube::Corner c);
++    void moveTo(float x, float y);
+     void setLabels(const std::vector<std::string>& labels);
+ 
+     bool processSoEvent(const SoEvent* ev);
+@@ -166,6 +167,7 @@ public:
+     bool pickZones = false;
+     bool showTips = false;
+     bool showCompass = false;
++    bool fewButtons = false;
+     QString compassLanguage;  // "N" in the language its labels were drawn in
+     PickId tipId = PickId::None;
+     void showTip(PickId pick);
+@@ -179,6 +181,8 @@ public:
+     bool prepared = false;
+     static vector<string> commands;
+     bool draggable = false;
++    bool moveAsked = false;  // the press came with Ctrl: this drag moves the cube
++    void storePlace() const;
+     SbVec2s viewSize = SbVec2s(0, 0);
+ 
+ private:
+@@ -271,6 +275,29 @@ void NaviCube::setOffset(int x, int y)
+     naviCubeImplementation->requestRedraw();
+ }
+ 
++void NaviCube::setPlace(float x, float y)
++{
++    naviCubeImplementation->moveTo(x, y);
++}
++
++void NaviCubeImplementation::moveTo(float x, float y)
++{
++    relPos = SbVec2f(std::clamp(x, 0.0F, 1.0F), std::clamp(y, 0.0F, 1.0F));
++    requestRedraw();
++}
++
++// The place the cube was dragged to is kept: for the other views and for the next start
++void NaviCubeImplementation::storePlace() const
++{
++    const float x = relPos[0];
++    const float y = relPos[1];
++    auto group = App::GetApplication().GetParameterGroupByPath(
++        "User parameter:BaseApp/Preferences/NaviCube"
++    );
++    group->SetFloat("PlaceX", x);
++    group->SetFloat("PlaceY", y);
++}
++
+ bool NaviCube::isDraggable()
+ {
+     return naviCubeImplementation->draggable;
+@@ -398,6 +425,13 @@ void NaviCube::setShowTips(bool show)
+     naviCubeImplementation->showTips = show;
+ }
+ 
++void NaviCube::setFewButtons(bool few)
++{
++    naviCubeImplementation->fewButtons = few;
++    naviCubeImplementation->viewSize = SbVec2s(0, 0);  // the place depends on it
++    naviCubeImplementation->requestRedraw();
++}
++
+ void NaviCube::setShowCompass(bool show)
+ {
+     naviCubeImplementation->showCompass = show;
+@@ -950,6 +984,7 @@ void NaviCubeImplementation::prepare()
+     }
+ 
+     soNaviCube->setChamfer(chamfer);
++    soNaviCube->setFewButtons(fewButtons);
+ 
+     createCubeFaceTextures();
+     prepared = true;
+@@ -1046,7 +1081,10 @@ void NaviCubeImplementation::handleResize(const SbVec2s& viewSize)
+         devicePixelRatio = currentDevicePixelRatio;
+         qreal physicalCubeWidgetSize = getPhysicalCubeWidgetSize();
+         posAreaBase[0] = std::min((int)(posOffset[0] + physicalCubeWidgetSize * 0.55), viewSize[0] / 2);
+-        posAreaBase[1] = std::min((int)(posOffset[1] + physicalCubeWidgetSize * 0.55), viewSize[1] / 2);
++        // The integrated environment has the cube nearer to the top: without the arrows around it the
++        // buttons end at 0.325 of the widget above the middle, the rest was an empty band
++        const double up = fewButtons ? 0.34 : 0.55;
++        posAreaBase[1] = std::min((int)(posOffset[1] + physicalCubeWidgetSize * up), viewSize[1] / 2);
+         posAreaSize[0] = viewSize[0] - 2 * posAreaBase[0];
+         posAreaSize[1] = viewSize[1] - 2 * posAreaBase[1];
+         this->viewSize = viewSize;
+@@ -1101,6 +1139,10 @@ bool NaviCubeImplementation::mousePressed(short x, short y)
+         // The ring and its labels turn the view about the vertical axis
+         dragMode = draggable ? MouseDragMode::MoveNaviCube : MouseDragMode::TurnCompass;
+     }
++    if (moveAsked) {
++        // Ctrl and a drag, anywhere on the cube or its ring, moves it
++        dragMode = MouseDragMode::MoveNaviCube;
++    }
+     return true;
+ }
+ 
+@@ -1229,6 +1271,9 @@ bool NaviCubeImplementation::mouseReleased(short x, short y)
+     dragMode = MouseDragMode::None;
+ 
+     if (wasDragging) {
++        if (releasedDragMode == MouseDragMode::MoveNaviCube) {
++            storePlace();
++        }
+         if (releasedDragMode == MouseDragMode::RotateCamera) {
+             if (auto* navigation = viewer->navigationStyle()) {
+                 navigation->endOrbitDrag();
+@@ -1673,6 +1718,7 @@ bool NaviCubeImplementation::processSoEvent(const SoEvent* ev)
+     if (ev->getTypeId().isDerivedFrom(SoMouseButtonEvent::getClassTypeId())) {
+         const auto mbev = static_cast<const SoMouseButtonEvent*>(ev);
+         if (mbev->isButtonPressEvent(mbev, SoMouseButtonEvent::BUTTON1)) {
++            moveAsked = ev->wasCtrlDown();
+             return mousePressed(rx, ry);
+         }
+         if (mbev->isButtonReleaseEvent(mbev, SoMouseButtonEvent::BUTTON1)) {
+diff --git a/src/Gui/NaviCube.h b/src/Gui/NaviCube.h
+index 0e8a82825..0af8fb436 100644
+--- a/src/Gui/NaviCube.h
++++ b/src/Gui/NaviCube.h
+@@ -53,6 +53,8 @@ public:
+     bool processSoEvent(const SoEvent* ev);
+     void setCorner(Corner);
+     void setOffset(int x, int y);
++    /// Where the cube is in the view, 0..1 from the left and from the bottom (as it was dragged to)
++    void setPlace(float x, float y);
+     bool isDraggable();
+     void updateColors();
+     void setDraggable(bool draggable);
+@@ -86,6 +88,7 @@ public:
+     /// Show a compass ring around the base of the cube: dragging it turns the view about the
+     /// vertical axis, a click on a direction (north +Y, east +X, south, west) views from there
+     void setShowCompass(bool show);
++    void setFewButtons(bool few);
+     static bool defaultShowCompass();
+     // Label order: front, top, right, rear, bottom, left
+     void setNaviCubeLabels(const std::vector<std::string>& labels);
+diff --git a/src/Gui/View3DSettings.cpp b/src/Gui/View3DSettings.cpp
+index 72e80429f..2add65079 100644
+--- a/src/Gui/View3DSettings.cpp
++++ b/src/Gui/View3DSettings.cpp
+@@ -586,6 +586,11 @@ NaviCubeSettings::NaviCubeSettings(ParameterGrp::handle hGrp, View3DInventorView
+             // same name elsewhere (the offset of a docked panel, stored whenever the panels are
+             // laid out) set the cube's offset again and had the scene drawn
+             if (group == static_cast<ParameterGrp*>(this->hGrp)) {
++                if (Name && strcmp(Name, "CornerNaviCube") == 0) {
++                    // another corner is chosen: the place the cube was dragged to is given up
++                    this->hGrp->RemoveFloat("PlaceX");
++                    this->hGrp->RemoveFloat("PlaceY");
++                }
+                 parameterChanged(Name);
+             }
+         }
+@@ -620,6 +625,7 @@ void NaviCubeSettings::applySettings()
+     parameterChanged("PickZones");
+     parameterChanged("ShowTips");
+     parameterChanged("ShowCompass");
++    parameterChanged("FewButtons");
+     parameterChanged("TextFront");  // Updates all labels
+ }
+ 
+@@ -645,11 +651,22 @@ void NaviCubeSettings::parameterChanged(const char* Name)
+     else if (strcmp(Name, "ShowTips") == 0) {
+         nc->setShowTips(hGrp->GetBool("ShowTips", modern));
+     }
++    else if (strcmp(Name, "FewButtons") == 0) {
++        // no arrows around the cube: the ring turns the view, the cube is dragged
++        nc->setFewButtons(hGrp->GetBool("FewButtons", modern));
++    }
+     else if (strcmp(Name, "ShowCompass") == 0) {
+         nc->setShowCompass(hGrp->GetBool("ShowCompass", NaviCube::defaultShowCompass()));
+     }
+-    else if (strcmp(Name, "CornerNaviCube") == 0) {
++    else if (strcmp(Name, "CornerNaviCube") == 0 || strcmp(Name, "PlaceX") == 0
++             || strcmp(Name, "PlaceY") == 0) {
+         nc->setCorner(static_cast<NaviCube::Corner>(hGrp->GetInt("CornerNaviCube", 1)));
++        // where it was dragged to (with Ctrl) comes before the corner
++        const double x = hGrp->GetFloat("PlaceX", -1.0);
++        const double y = hGrp->GetFloat("PlaceY", -1.0);
++        if (x >= 0.0 && y >= 0.0) {
++            nc->setPlace(static_cast<float>(x), static_cast<float>(y));
++        }
+     }
+     else if (strcmp(Name, "OffsetX") == 0 || strcmp(Name, "OffsetY") == 0) {
+         nc->setOffset(hGrp->GetInt("OffsetX", 0), hGrp->GetInt("OffsetY", 0));
+diff --git a/src/Mod/Unified/TestNaviCompassGui.py b/src/Mod/Unified/TestNaviCompassGui.py
+index 72005fa5c..f987244e5 100644
+--- a/src/Mod/Unified/TestNaviCompassGui.py
++++ b/src/Mod/Unified/TestNaviCompassGui.py
+@@ -31,10 +31,15 @@ class NaviCompassTest(unittest.TestCase):
+         self.grp = App.ParamGet("User parameter:BaseApp/Preferences/NaviCube")
+         self.saved = {
+             "ShowCompass": (self.grp.GetBool("ShowCompass", True), self.grp.GetBool),
++            "FewButtons": (self.grp.GetBool("FewButtons", True), self.grp.GetBool),
+             "CubeSize": (self.grp.GetInt("CubeSize", 0), self.grp.GetInt),
+             "CornerNaviCube": (self.grp.GetInt("CornerNaviCube", 1), self.grp.GetInt),
+         }
++        self.moved = None
++        self.grp.RemFloat("PlaceX")
++        self.grp.RemFloat("PlaceY")
+         self.grp.SetBool("ShowCompass", True)
++        self.grp.SetBool("FewButtons", True)
+         self.grp.SetInt("CubeSize", 160)
+         self.grp.SetInt("CornerNaviCube", 1)  # top right
+         self.doc = App.newDocument("NaviCompass")
+@@ -51,6 +56,8 @@ class NaviCompassTest(unittest.TestCase):
+ 
+     def tearDown(self):
+         App.closeDocument(self.doc.Name)
++        self.grp.RemFloat("PlaceX")
++        self.grp.RemFloat("PlaceY")
+         for name, (value, _) in self.saved.items():
+             if isinstance(value, bool):
+                 self.grp.SetBool(name, value)
+@@ -65,7 +72,10 @@ class NaviCompassTest(unittest.TestCase):
+         size = 160
+         w, h = self.widget.width(), self.widget.height()
+         base = int(size * 0.55)
+-        center = QtCore.QPointF(w - base, base - 1)  # Coin counts y up from the bottom row
++        up = int(size * 0.34)  # nearer to the top than to the side
++        center = QtCore.QPointF(w - base, up - 1)  # Coin counts y up from the bottom row
++        if self.moved is not None:
++            center = QtCore.QPointF(center.x() + self.moved[0], center.y() + self.moved[1])
+         camera = self.view.getCameraOrientation().inverted().multVec(point * SCALE)
+         return QtCore.QPointF(
+             center.x() + camera.x / (2 * EXTENT) * size, center.y() - camera.y / (2 * EXTENT) * size
+@@ -171,18 +181,67 @@ class NaviCompassTest(unittest.TestCase):
+         self.wait_still()
+         self.assertTrue(self.direction().isEqual(before, 1e-6), self.direction())
+ 
+-    def test_arrow_button_still_picks(self):
+-        # The arrow above the cube (shown under the mouse) turns the view up by a step
++    def ctrl_drag(self, start, by):
++        def send(kind, pos, button, buttons):
++            event = QtGui.QMouseEvent(
++                kind, pos, self.widget.mapToGlobal(pos), button, buttons, QtCore.Qt.ControlModifier
++            )
++            QtWidgets.QApplication.sendEvent(self.widget, event)
++            QtWidgets.QApplication.processEvents()
++
++        left, none = QtCore.Qt.LeftButton, QtCore.Qt.NoButton
++        send(QtCore.QEvent.MouseMove, start, none, none)
++        send(QtCore.QEvent.MouseButtonPress, start, left, left)
++        for k in range(1, 6):
++            p = QtCore.QPointF(start.x() + by[0] * k / 5.0, start.y() + by[1] * k / 5.0)
++            send(QtCore.QEvent.MouseMove, p, none, left)
++        send(QtCore.QEvent.MouseButtonRelease, p, left, none)
++
++    def test_ctrl_and_a_drag_moves_the_cube_and_the_place_is_kept(self):
++        # The cube was where the corner put it and nowhere else (0.10.30)
++        self.view.viewTop()
++        self.wait_still()
++        top = self.direction()
++        south = self.ring_point(-90)
++        self.ctrl_drag(south, (-300, 200))
++        wait(200)
++        self.assertTrue(self.direction().isEqual(top, 1e-6), "the view turned instead")
++        x, y = self.grp.GetFloat("PlaceX", -1.0), self.grp.GetFloat("PlaceY", -1.0)
++        self.assertTrue(0.0 <= x < 0.95 and 0.0 <= y < 0.95, (x, y))
++        # nothing of it is left at the corner
++        self.click(south)
++        self.wait_still()
++        self.assertTrue(self.direction().isEqual(top, 1e-6), "the cube is still at the corner")
++        # and it works where it is now
++        self.moved = (-300, 200)
++        self.click(self.ring_point(-90))
++        self.wait_still()
++        d = self.direction()
++        self.assertTrue(d.isEqual(App.Vector(0, 1, 0), 1e-3), d)
++        # another corner gives the place up
++        self.grp.SetInt("CornerNaviCube", 0)
++        wait(100)
++        self.assertEqual(self.grp.GetFloat("PlaceX", -1.0), -1.0)
++
++    def test_no_arrows_around_the_cube_and_home_works(self):
++        # Only the home and the other-side buttons are left (0.10.30): the arrows took the room
++        # above the cube
+         self.view.viewTop()
+         self.wait_still()
+         size = 160
+         base = int(size * 0.55)
+-        arrow = QtCore.QPointF(self.widget.width() - base, base - 1 - 0.43 * size)
+-        self.click(arrow)
++        middle = QtCore.QPointF(self.widget.width() - base, int(size * 0.34) - 1)
++        self.click(middle + QtCore.QPointF(0, -0.43 * size))  # where the arrow was
+         self.wait_still()
+         d = self.direction()
+-        self.assertFalse(d.isEqual(App.Vector(0, 0, -1), 1e-3), d)
+-        self.assertAlmostEqual(d.x, 0.0, places=4)
++        self.assertTrue(d.isEqual(App.Vector(0, 0, -1), 1e-3), d)
++        # the house: its roof is at (0.245, 0.22) of the widget from its top left
++        self.view.viewFront()
++        self.wait_still()
++        self.click(middle + QtCore.QPointF((0.245 - 0.5) * size, (0.22 - 0.5) * size))
++        self.wait_still()
++        d = self.direction()
++        self.assertTrue(d.isEqual(App.Vector(0, 0, -1), 1e-3), d)  # home is the view from above
+ 
+     def test_cube_face_still_picks(self):
+         # The cube's own faces are not taken by the ring: a click on the top face views from above
+-- 
+2.43.0
+

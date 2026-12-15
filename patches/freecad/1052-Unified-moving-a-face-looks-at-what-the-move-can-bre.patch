@@ -1,0 +1,290 @@
+From 0950ac0043e103f0e0f6ac0437cfae2b4c0260b2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 19:10:54 +0900
+Subject: [PATCH 1052/1057] Unified: moving a face looks at what the move can
+ break, not at every part of the model
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DimensionLabels.py |  6 ++-
+ src/Mod/Unified/PushPull.py        | 82 +++++++++++++++++++++++++-----
+ src/Mod/Unified/PushPullGui.py     | 19 ++++---
+ src/Mod/Unified/TestPushPull.py    | 54 ++++++++++++++++++++
+ 4 files changed, 140 insertions(+), 21 deletions(-)
+
+diff --git a/src/Mod/Unified/DimensionLabels.py b/src/Mod/Unified/DimensionLabels.py
+index 5d5ae744a..929649b9c 100644
+--- a/src/Mod/Unified/DimensionLabels.py
++++ b/src/Mod/Unified/DimensionLabels.py
+@@ -469,8 +469,8 @@ def set_dimension(dim, text, title="Change a dimension"):
+         return "empty"
+     obj = dim.obj
+     doc = obj.Document
+-    broken = PP.broken(doc)
+     doc.openTransaction(title)
++    watch = PP.Watch(doc)  # what the number can break, not every part of the model
+     try:
+         if text.startswith("="):
+             obj.setExpression(dim.path, text[1:].strip())
+@@ -491,14 +491,16 @@ def set_dimension(dim, text, title="Change a dimension"):
+                 else:
+                     setattr(obj, dim.prop, q)
+         doc.recompute()
+-        if not PP.broken(doc) <= broken:
++        if not watch.ok():
+             raise ValueError("the model cannot be made with this value")
+     except Exception as e:
++        watch.close()
+         doc.abortTransaction()
+         try:
+             doc.recompute()
+         except Exception:
+             pass
+         return str(e) or "error"
++    watch.close()
+     doc.commitTransaction()
+     return None
+diff --git a/src/Mod/Unified/PushPull.py b/src/Mod/Unified/PushPull.py
+index f522be164..95596eda3 100644
+--- a/src/Mod/Unified/PushPull.py
++++ b/src/Mod/Unified/PushPull.py
+@@ -949,22 +949,80 @@ def make_pushpull(base, element, distance=0.0, mode="Face"):
+     return obj
+ 
+ 
++def is_broken(o):
++    """The object cannot be made: in error, or a solid that has become flat (no volume)"""
++    if not o.isValid():
++        return True
++    try:
++        if o.isDerivedFrom("Part::Feature") and not o.isDerivedFrom("Part::Part2DObject"):
++            solids = o.Shape.Solids
++            return bool(solids) and sum(abs(x.Volume) for x in solids) < 1e-6
++    except Exception:
++        pass
++    return False
++
++
+ def broken(doc):
+-    """What cannot be made: objects in error, and solids that have become flat (no volume).
+-    A change is kept only when this does not grow."""
+-    out = set()
+-    for o in doc.Objects:
+-        if not o.isValid():
+-            out.add(o.Name)
+-            continue
++    """What cannot be made, of the whole document. A change is kept only when this does not grow:
++    asked through Watch, which looks at what the change can reach only (the volumes of every part
++    took 10 s in a model of 320 parts, at the press of the button and again at each digit typed)."""
++    return {o.Name for o in doc.Objects if is_broken(o)}
++
++
++class Watch:
++    """What a change breaks, looking only at what it can reach: the objects changed while this
++    watches, those made from them (taken before the change, as they were) and those created.
++    ok() is asked after the recompute; close() ends the watch."""
++
++    def __init__(self, doc):
++        self.doc = doc
++        self.doc_name = doc.Name
++        self.names = set()
++        self.before = set()  # of them, broken already before the change: they do not count
++        self.watching = True
++        App.addDocumentObserver(self)
++
++    def _take(self, obj):
++        self.names.add(obj.Name)
+         try:
+-            if o.isDerivedFrom("Part::Feature") and not o.isDerivedFrom("Part::Part2DObject"):
+-                solids = o.Shape.Solids
+-                if solids and sum(abs(x.Volume) for x in solids) < 1e-6:
+-                    out.add(o.Name)
++            if is_broken(obj):
++                self.before.add(obj.Name)
+         except Exception:
+             pass
+-    return out
++
++    def slotBeforeChangeObject(self, obj, prop):
++        try:
++            if not self.watching or obj.Name in self.names or obj.Document.Name != self.doc_name:
++                return
++            self._take(obj)
++            for o in obj.InListRecursive:
++                if o.Name not in self.names:
++                    self._take(o)
++        except Exception:
++            pass
++
++    def slotCreatedObject(self, obj):
++        try:
++            if self.watching and obj.Document.Name == self.doc_name:
++                self.names.add(obj.Name)  # new: broken counts as broken by the change
++        except Exception:
++            pass
++
++    def broken(self):
++        out = set()
++        for name in self.names:
++            o = self.doc.getObject(name)
++            if o is not None and is_broken(o):
++                out.add(name)
++        return out
++
++    def ok(self):
++        return self.broken() <= self.before
++
++    def close(self):
++        if self.watching:
++            self.watching = False
++            App.removeDocumentObserver(self)
+ 
+ 
+ # --------------------------------------------------------------------------- drag helpers
+diff --git a/src/Mod/Unified/PushPullGui.py b/src/Mod/Unified/PushPullGui.py
+index 390a40f9c..c916c49a3 100644
+--- a/src/Mod/Unified/PushPullGui.py
++++ b/src/Mod/Unified/PushPullGui.py
+@@ -307,24 +307,24 @@ class Session:
+     def __init__(self, plan, title):
+         self.doc = plan.doc
+         self.doc.openTransaction(title)
++        # what the move can break is looked at, not every part of the model (PP.Watch); what
++        # was broken already does not count
++        self.watch = PP.Watch(self.doc)
+         try:
+             used = plan.begin()
+         except Exception as e:
+             App.Console.PrintWarning("Push/pull: {}\n".format(e))
+             used = None
+         if used is None:
++            self.watch.close()
+             self.doc.abortTransaction()
+             raise CannotMove()
+         self.plan = used
+-        self.broken = self._broken()  # what was broken already does not count
+         self.applied = 0.0
+         self.good = 0.0
+         self.error = False
+         self.closed = False
+ 
+-    def _broken(self):
+-        return PP.broken(self.doc)
+-
+     def apply(self, d):
+         """Move the face to d (from where it was); a step that fails goes back to the last
+         good one."""
+@@ -333,7 +333,7 @@ class Session:
+             return
+         try:
+             self.plan.apply(d)
+-            ok = self._broken() <= self.broken
++            ok = self.watch.ok()
+         except Exception as e:
+             App.Console.PrintLog("Push/pull: {}\n".format(e))
+             ok = False
+@@ -354,16 +354,19 @@ class Session:
+             return
+         self.closed = True
+         if abs(self.good) < 1e-9:
++            self.watch.close()
+             self.doc.abortTransaction()
+             return
+         if abs(self.applied - self.good) > 1e-9:
+             self.plan.apply(self.good)
++        self.watch.close()
+         self.doc.commitTransaction()
+ 
+     def cancel(self):
+         if self.closed:
+             return
+         self.closed = True
++        self.watch.close()
+         self.doc.abortTransaction()
+         try:
+             self.doc.recompute()
+@@ -837,12 +840,14 @@ class Manager(QtCore.QObject):
+             return
+         if self.typed is not None:
+             self.typed._close(False)
++        if self.arrow is None:
++            # before the field: it shows where the face goes as soon as it is made (started from
++            # the button with no arrow shown yet, it failed on the arrow that was not there)
++            self.arrow = Arrow(self.view)
+         try:
+             self.typed = TypedEdit(self, self.view, self.viewport, plan, diameter)
+         except CannotMove:
+             return
+-        if self.arrow is None:
+-            self.arrow = Arrow(self.view)
+         self.show_typed(self.typed)
+ 
+     def show_typed(self, typed):
+diff --git a/src/Mod/Unified/TestPushPull.py b/src/Mod/Unified/TestPushPull.py
+index ad465d766..fb150a6cd 100644
+--- a/src/Mod/Unified/TestPushPull.py
++++ b/src/Mod/Unified/TestPushPull.py
+@@ -373,6 +373,60 @@ class PushPullTest(unittest.TestCase):
+         self.assertAlmostEqual(pp.Shape.Volume, 10 * 20 * 27, 3)
+         self.assertEqual(len(self.doc.Objects), 2)
+ 
++    def test_only_what_the_move_reaches_is_looked_at(self):
++        # every part of the model was measured at the press of the button and at each digit typed:
++        # 10 s each time in a model of 320 parts (2026-12-15)
++        others = [self.imported(Part.makeBox(5, 5, 5, App.Vector(10 * k, 100, 0)), "Other") for k in range(40)]
++        flat = self.imported(Part.makeBox(5, 5, 5), "Flat")
++        solid = self.imported(Part.makeBox(10, 20, 30))
++        user = self.doc.addObject("Part::MultiFuse", "User")
++        user.Shapes = [solid, others[0]]
++        self.doc.recompute()
++        top = _face_with(solid.Shape, (0, 0, 1))
++        plan = self.plan(solid, top)
++        self.doc.openTransaction("Push/pull")
++        watch = PP.Watch(self.doc)
++        try:
++            used = plan.begin()
++            used.apply(5)
++            self.assertTrue(watch.ok())
++            # what the move made (the part itself is not changed: it is hidden), not the 40 others
++            self.assertIn(used.feature.Name, watch.names)
++            self.assertTrue(watch.names.isdisjoint(o.Name for o in others[1:]), sorted(watch.names))
++            self.assertNotIn(flat.Name, watch.names)
++            self.assertLess(len(watch.names), 8, sorted(watch.names))
++            # a part that was there and cannot be made after a change: seen, and seen to be mended
++            user.Shapes = []
++            self.doc.recompute()
++            self.assertFalse(user.isValid())
++            self.assertFalse(watch.ok())
++            self.assertEqual(watch.broken(), {user.Name})
++            user.Shapes = [solid, others[0]]
++            self.doc.recompute()
++            self.assertTrue(watch.ok())
++        finally:
++            watch.close()
++            self.doc.commitTransaction()
++        # closed: it does not watch any more
++        before = set(watch.names)
++        others[5].Placement.Base = App.Vector(1, 2, 3)
++        self.assertEqual(watch.names, before)
++
++    def test_broken_before_the_move_does_not_count(self):
++        solid = self.imported(Part.makeBox(10, 20, 30))
++        cut = self.doc.addObject("Part::Cut", "Gone")  # nothing is left of it already
++        cut.Base, cut.Tool = solid, self.imported(Part.makeBox(100, 100, 100, App.Vector(-10, -10, -10)), "Big")
++        self.doc.recompute()
++        self.doc.openTransaction("Push/pull")
++        watch = PP.Watch(self.doc)
++        try:
++            used = self.plan(solid, _face_with(solid.Shape, (0, 0, 1))).begin()
++            used.apply(5)
++            self.assertTrue(watch.ok(), (watch.broken(), watch.before))
++        finally:
++            watch.close()
++            self.doc.commitTransaction()
++
+     def test_plain_solid_side_face_pushed_in(self):
+         solid = self.imported(Part.makeBox(10, 20, 30))
+         side = _face_with(solid.Shape, (0, 1, 0))
+-- 
+2.43.0
+

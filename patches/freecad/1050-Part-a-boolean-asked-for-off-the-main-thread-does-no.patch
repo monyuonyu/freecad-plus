@@ -1,0 +1,202 @@
+From 094efe293bd37b4beb3bc3e2c3626052a2787b26 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 19:10:54 +0900
+Subject: [PATCH 1050/1057] Part: a boolean asked for off the main thread does
+ not write the names of its elements into the table of the document
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/TopoShapePyImp.cpp     | 75 ++++++++++++++-----------
+ src/Mod/Part/TestPartApp.py             |  1 +
+ src/Mod/Part/parttests/TopoShapeTest.py | 69 +++++++++++++++++++++++
+ 3 files changed, 112 insertions(+), 33 deletions(-)
+
+diff --git a/src/Mod/Part/App/TopoShapePyImp.cpp b/src/Mod/Part/App/TopoShapePyImp.cpp
+index 1f8dfce4c..6995f84f5 100644
+--- a/src/Mod/Part/App/TopoShapePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapePyImp.cpp
+@@ -771,38 +771,6 @@ PyObject* TopoShapePy::check(PyObject* args) const
+     Py_Return;
+ }
+ 
+-static PyObject* makeShape(const char* op, const TopoShape& shape, PyObject* args, PyObject* keywds)
+-{
+-    double tol = 0;
+-    PyObject* pcObj;
+-    PyObject* noElementMap = Py_False;
+-    static const std::array<const char*, 4> kwd_list {"tools", "tolerance", "noElementMap", nullptr};
+-    if (!Base::Wrapped_ParseTupleAndKeywords(
+-            args,
+-            keywds,
+-            "O|d$O!",
+-            kwd_list,
+-            &pcObj,
+-            &tol,
+-            &PyBool_Type,
+-            &noElementMap
+-        )) {
+-        return 0;
+-    }
+-    PY_TRY
+-    {
+-        auto elementMapPolicy = Base::asBoolean(noElementMap) ? ElementMapPolicy::Drop
+-                                                              : ElementMapPolicy::Propagate;
+-        std::vector<TopoShape> shapes;
+-        shapes.push_back(shape);
+-        getPyShapes(pcObj, shapes);
+-        return Py::new_reference_to(
+-            shape2pyshape(TopoShape().makeElementBoolean(op, shapes, 0, tol, elementMapPolicy))
+-        );
+-    }
+-    PY_CATCH_OCC
+-}
+-
+ // A boolean called from a thread other than the main one (a check left running in the
+ // background) lets go of the GIL while OCC computes, so the main thread and its window go on
+ // meanwhile. On the main thread nothing changes.
+@@ -840,11 +808,52 @@ TopoShape booleanOffMain(const char* op, const std::vector<TopoShape>& shapes, d
+     if (!offMainThread()) {
+         return TopoShape().makeElementBoolean(op, shapes, nullptr, tol, policy);
+     }
++    // Off the main thread the shapes go in without the names of their elements. The names are
++    // kept in a table of the document (App::StringHasher), which is not made for two threads:
++    // the result's names were written into it while the main thread drew or picked, and the
++    // application went down in StringHasher::getID (a design check of a model of 320 parts,
++    // 2026-12-15). What is computed aside is measured and dropped: nobody asks for its names,
++    // and the boolean is done sooner without them.
++    std::vector<TopoShape> bare;
++    bare.reserve(shapes.size());
++    for (const auto& shape : shapes) {
++        bare.emplace_back(shape.getShape());
++    }
+     Base::PyGILStateRelease release;
+-    return TopoShape().makeElementBoolean(op, shapes, nullptr, tol, policy);
++    return TopoShape().makeElementBoolean(op, bare, nullptr, tol, ElementMapPolicy::Drop);
+ }
+ }  // namespace
+ 
++static PyObject* makeShape(const char* op, const TopoShape& shape, PyObject* args, PyObject* keywds)
++{
++    double tol = 0;
++    PyObject* pcObj;
++    PyObject* noElementMap = Py_False;
++    static const std::array<const char*, 4> kwd_list {"tools", "tolerance", "noElementMap", nullptr};
++    if (!Base::Wrapped_ParseTupleAndKeywords(
++            args,
++            keywds,
++            "O|d$O!",
++            kwd_list,
++            &pcObj,
++            &tol,
++            &PyBool_Type,
++            &noElementMap
++        )) {
++        return 0;
++    }
++    PY_TRY
++    {
++        auto elementMapPolicy = Base::asBoolean(noElementMap) ? ElementMapPolicy::Drop
++                                                              : ElementMapPolicy::Propagate;
++        std::vector<TopoShape> shapes;
++        shapes.push_back(shape);
++        getPyShapes(pcObj, shapes);
++        return Py::new_reference_to(shape2pyshape(booleanOffMain(op, shapes, tol, elementMapPolicy)));
++    }
++    PY_CATCH_OCC
++}
++
+ static PyObject* makeShape(const char* op, const TopoShape& shape, PyObject* args)
+ {
+     double tol = 0;
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index b4f9ee154..2ad2f2a4f 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -38,6 +38,7 @@ from parttests.TopoShapeListTest import TopoShapeListTest
+ from parttests.TopoShapeTest import TopoShapeTest
+ from parttests.TopoShapeTest import DistToShapeSupportTest
+ from parttests.TopoShapeTest import MassOffMainTest
++from parttests.TopoShapeTest import BooleanOffMainTest
+ from parttests.TestLinkArrayCircular import TestLinkArrayCircular
+ from parttests.TestLinkArrayLinear import TestLinkArrayLinear
+ from parttests.TestLinkArrayPath import TestLinkArrayPath
+diff --git a/src/Mod/Part/parttests/TopoShapeTest.py b/src/Mod/Part/parttests/TopoShapeTest.py
+index ec9bf112c..341711a56 100644
+--- a/src/Mod/Part/parttests/TopoShapeTest.py
++++ b/src/Mod/Part/parttests/TopoShapeTest.py
+@@ -1210,3 +1210,72 @@ class MassOffMainTest(unittest.TestCase):
+             self.assertAlmostEqual(v, volume)
+         # the main thread waited for Python at most a few switches, not a whole volume
+         self.assertLess(longest, max(0.03, once / 3))
++
++
++class BooleanOffMainTest(unittest.TestCase):
++    """A boolean asked for from another thread does not write the names of its elements: they
++    are kept in a table of the document that two threads cannot write at once (a design check
++    running aside took the application down in StringHasher::getID, 2026-12-15)"""
++
++    def setUp(self):
++        self.doc = App.newDocument("BooleanOffMain")
++        self.a = self.doc.addObject("Part::Box", "A")
++        self.b = self.doc.addObject("Part::Box", "B")
++        self.b.Placement.Base = App.Vector(5, 5, 5)
++        self.cut = self.doc.addObject("Part::Cut", "Cut")
++        self.cut.Base, self.cut.Tool = self.a, self.b
++        self.doc.recompute()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def test_no_names_off_the_main_thread(self):
++        import threading
++
++        a, b = self.a.Shape, self.b.Shape
++        here = a.common(b)
++        self.assertGreater(here.ElementMapSize, 0)
++        found = {}
++
++        def work():
++            found["common"] = a.common(b)
++            found["cut"] = a.cut(b)
++            found["fuse"] = a.fuse(b)
++            found["again"] = found["common"].common(b)
++
++        worker = threading.Thread(target=work)
++        worker.start()
++        worker.join()
++        self.assertAlmostEqual(found["common"].Volume, 125.0)
++        self.assertAlmostEqual(found["cut"].Volume, 875.0)
++        self.assertAlmostEqual(found["fuse"].Volume, 1875.0)
++        self.assertAlmostEqual(found["again"].Volume, 125.0)
++        for shape in found.values():
++            self.assertEqual(shape.ElementMapSize, 0)
++        # on the main thread nothing changes
++        self.assertGreater(a.cut(b).ElementMapSize, 0)
++
++    def test_while_the_document_is_recomputed(self):
++        import threading
++
++        a, b = self.a.Shape, self.b.Shape
++        found = {"n": 0}
++        stop = threading.Event()
++
++        def work():
++            while not stop.is_set():
++                a.common(b)
++                a.cut(b)
++                found["n"] += 1
++
++        worker = threading.Thread(target=work)
++        worker.start()
++        try:
++            for k in range(150):
++                self.b.Placement.Base = App.Vector(5, 5, 4 + (k % 3))
++                self.doc.recompute()
++        finally:
++            stop.set()
++            worker.join()
++        self.assertGreater(found["n"], 0)
++        self.assertTrue(self.cut.isValid())
+-- 
+2.43.0
+

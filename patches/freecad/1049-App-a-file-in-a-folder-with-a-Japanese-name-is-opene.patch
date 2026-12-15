@@ -1,0 +1,56 @@
+From bebaf4b4c40b6d9448bf038ebd7f530a71bb797e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 19:10:54 +0900
+Subject: [PATCH 1049/1057] App: a file in a folder with a Japanese name is
+ opened on Windows, and a file not opened is not said to be opened
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/Application.cpp | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 005de9661..f20644bac 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -1392,7 +1392,13 @@ std::string Application::getExecutableName()
+ // "basic_ios::clear: iostream error" (trial report 2026-12, N2 and G16); "" when it starts like a zip
+ std::string App::whyNotADocument(const std::string& path)
+ {
+-    std::ifstream in(Base::FileInfo(path).filePath(), std::ios::binary);
++    // Base::ifstream: on Windows a std::ifstream takes the name in the code page of the system,
++    // not in UTF-8, and did not open a file in a folder with a Japanese name. That was told as
++    // "the file is empty" and no document under such a path opened at all (0.10.29 and before).
++    Base::ifstream in(Base::FileInfo(path), std::ios::in | std::ios::binary);
++    if (!in) {
++        return {};  // not to be read here: the opening itself says why
++    }
+     char head[4] = {};
+     in.read(head, sizeof(head));
+     if (in.gcount() == 4 && head[0] == 'P' && head[1] == 'K' && head[2] == 3 && head[3] == 4) {
+@@ -3998,8 +4004,11 @@ void Application::processCmdLineFiles()
+         const std::list<std::string> processed = processFiles(files);
+         if (sayOpening) {
+             const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - openStart).count();
+-            std::cerr << "進行: " << Base::FileInfo(models.front()).fileName() << " を開いた "
+-                      << std::fixed << std::setprecision(1) << secs << " 秒" << std::endl;
++            // not "opened" for a file that was not (its error is printed above this line)
++            const bool opened = std::ranges::find(processed, models.front()) != processed.end();
++            std::cerr << "進行: " << Base::FileInfo(models.front()).fileName()
++                      << (opened ? " を開いた " : " を開けなかった ") << std::fixed << std::setprecision(1)
++                      << secs << " 秒" << std::endl;
+         }
+         if (files.empty()) {
+             if (mConfig["RunMode"] == "Exit")
+@@ -4087,7 +4096,7 @@ void Application::processCmdLineFiles()
+         const Base::FileInfo fi(output);
+         // Some exporters only print an error and return, so check that the file was
+         // actually written (created or modified) before reporting success
+-        const fs::path target(it->second);
++        const fs::path target = Base::FileInfo::stringToPath(it->second);  // UTF-8, on Windows too
+         std::error_code ec;
+         const bool existedBefore = fs::exists(target, ec);
+         const auto timeBefore = existedBefore ? fs::last_write_time(target, ec) : fs::file_time_type {};
+-- 
+2.43.0
+

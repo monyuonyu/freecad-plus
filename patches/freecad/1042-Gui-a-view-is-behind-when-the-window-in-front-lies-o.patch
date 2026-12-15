@@ -1,0 +1,229 @@
+From dcb114565164aac1e5fa98fec651663015c044bf Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 16:56:42 +0900
+Subject: [PATCH 1042/1057] Gui: a view is behind when the window in front lies
+ over all of it, and then draws for nothing
+
+Which 3D views are behind was taken from the tabs: every view but the one
+of the tab in front. But the tabs allow the windows to be tiled and
+cascaded, and then the other views can be seen -- and were not drawn any
+more. Now a view is behind when the window in front lies over all of it,
+looked at again whenever a window of the MDI area is moved, gets another
+size or state, is shown or hidden.
+
+A view behind is covered rather than held: it does not draw for a new size
+either. A window that goes behind another gets its small size back, and
+the view was drawn once more for that with every change of the tab.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/MainWindow.cpp             | 25 +++++++++++++++++------
+ src/Gui/Quarter/QuarterWidget.cpp  | 20 ++++++++++++++++++-
+ src/Gui/Quarter/QuarterWidget.h    |  7 ++++++-
+ src/Gui/Quarter/QuarterWidgetP.cpp |  2 +-
+ src/Mod/Part/TestPartGui.py        | 32 ++++++++++++++++++++++++++++++
+ 5 files changed, 77 insertions(+), 9 deletions(-)
+
+diff --git a/src/Gui/MainWindow.cpp b/src/Gui/MainWindow.cpp
+index 407873436..5f7dca8af 100644
+--- a/src/Gui/MainWindow.cpp
++++ b/src/Gui/MainWindow.cpp
+@@ -1355,6 +1355,12 @@ bool MainWindow::event(QEvent* e)
+ bool MainWindow::eventFilter(QObject* o, QEvent* e)
+ {
+     if (o != this) {
++        if ((e->type() == QEvent::Move || e->type() == QEvent::Resize || e->type() == QEvent::Show
++             || e->type() == QEvent::Hide)
++            && qobject_cast<QMdiSubWindow*>(o)) {
++            // which views lie behind the window in front may have changed
++            holdCoveredViews();
++        }
+         if (e->type() == QEvent::WindowStateChange) {
+             // notify all mdi views when the active view receives a show normal, show minimized
+             // or show maximized event
+@@ -1466,6 +1472,8 @@ void MainWindow::addWindow(MDIView* view)
+         connect(action, &QAction::triggered, d->mdiArea, &QMdiArea::closeAllSubWindows);
+         d->mdiArea->addSubWindow(child);
+         connect(child, &QMdiSubWindow::windowStateChanged, this, [this] { holdCoveredViews(); });
++        // and when it is moved or gets another size (see eventFilter)
++        child->installEventFilter(this);
+     }
+ 
+     connect(view, &MDIView::message, this, &MainWindow::showMessage);
+@@ -1487,20 +1495,25 @@ void MainWindow::addWindow(MDIView* view)
+ }
+ 
+ /**
+- * A 3D view behind the tab in front is not drawn: nothing of it can be seen, and Qt, which
++ * A 3D view behind the window in front is not drawn: nothing of it can be seen, and Qt, which
+  * does not take the windows of the MDI area for opaque, would draw the view in front once
+  * more with each drawing of a view behind it. What changes meanwhile is drawn once, when the
+- * view comes to the front.
++ * view can be seen again.
++ *
++ * Behind means that the window in front lies over all of it, which is the case of the other
++ * tabs as long as the tab in front is maximized. It is not what the tabs alone say: with the
++ * windows tiled or cascaded (which the tabs allow) the other views can be seen.
+  */
+ void MainWindow::holdCoveredViews()
+ {
+     QList<View3DInventor*> covered;
+     QMdiSubWindow* front = d->mdiArea->currentSubWindow();
+-    if (front && (d->mdiArea->viewMode() == QMdiArea::TabbedView || front->isMaximized())) {
++    if (front && front->isVisible() && !front->isMinimized() && !front->isShaded()) {
++        const QRect over = front->geometry();
+         const auto subWindows = d->mdiArea->subWindowList();
+         for (QMdiSubWindow* sub : subWindows) {
+             auto view = qobject_cast<View3DInventor*>(sub->widget());
+-            if (view && sub != front) {
++            if (view && sub != front && over.contains(sub->geometry())) {
+                 covered.push_back(view);
+             }
+         }
+@@ -1511,7 +1524,7 @@ void MainWindow::holdCoveredViews()
+             it = d->coveredViews.erase(it);
+         }
+         else if (!covered.contains(it->data())) {
+-            (*it)->getViewer()->holdRedraw(false);
++            (*it)->getViewer()->setCovered(false);
+             it = d->coveredViews.erase(it);
+         }
+         else {
+@@ -1520,7 +1533,7 @@ void MainWindow::holdCoveredViews()
+         }
+     }
+     for (View3DInventor* view : covered) {
+-        view->getViewer()->holdRedraw(true);
++        view->getViewer()->setCovered(true);
+         d->coveredViews.push_back(view);
+     }
+ }
+diff --git a/src/Gui/Quarter/QuarterWidget.cpp b/src/Gui/Quarter/QuarterWidget.cpp
+index 8afbddf93..64510b0a7 100644
+--- a/src/Gui/Quarter/QuarterWidget.cpp
++++ b/src/Gui/Quarter/QuarterWidget.cpp
+@@ -844,7 +844,19 @@ void QuarterWidget::holdRedraw(bool on)
+         ++redrawHolders;
+         return;
+     }
+-    if (redrawHolders > 0 && --redrawHolders == 0 && redrawAsked) {
++    if (redrawHolders > 0 && --redrawHolders == 0 && redrawAsked && !covered) {
++        redrawAsked = false;
++        this->viewport()->update();
++    }
++}
++
++void QuarterWidget::setCovered(bool on)
++{
++    if (covered == on) {
++        return;
++    }
++    covered = on;
++    if (!covered && redrawHolders == 0 && redrawAsked) {
+         redrawAsked = false;
+         this->viewport()->update();
+     }
+@@ -861,6 +873,12 @@ void QuarterWidget::paintEvent(QPaintEvent* event)
+         redrawAsked = true;
+         return;
+     }
++    // Covered: nothing of it can be seen, whatever its size (a window of the MDI area that goes
++    // behind another one gets its small size back, and was drawn once more for that)
++    if (covered && initialized) {
++        redrawAsked = true;
++        return;
++    }
+ 
+     if (updateDevicePixelRatio()) {
+         qreal dev_pix_ratio = devicePixelRatio();
+diff --git a/src/Gui/Quarter/QuarterWidget.h b/src/Gui/Quarter/QuarterWidget.h
+index 6bdeedc55..50a95392c 100644
+--- a/src/Gui/Quarter/QuarterWidget.h
++++ b/src/Gui/Quarter/QuarterWidget.h
+@@ -198,7 +198,11 @@ public Q_SLOTS:
+    * for before the hold, waits until the last holder lets go. For a work that lets the window
+    * catch up from time to time and must not pay for a drawing of the scene each time. */
+   void holdRedraw(bool on);
+-  bool redrawHeld() const { return redrawHolders > 0; }
++  bool redrawHeld() const { return redrawHolders > 0 || covered; }
++  /** A view of which nothing can be seen (behind the tab in front) does not draw at all, not
++   * even for a new size: what was asked for meanwhile is drawn when it can be seen again. */
++  void setCovered(bool on);
++  bool isCovered() const { return covered; }
+   /// Whether a drawing was asked for while the view was held
+   bool redrawPending() const { return redrawAsked; }
+ 
+@@ -230,6 +234,7 @@ private:
+   // meanwhile, and the size of what the viewport shows (a viewport of a new size has
+   // nothing to show yet and is drawn all the same)
+   int redrawHolders = 0;
++  bool covered = false;
+   bool redrawAsked = false;
+   QSize drawnSize;
+ };
+diff --git a/src/Gui/Quarter/QuarterWidgetP.cpp b/src/Gui/Quarter/QuarterWidgetP.cpp
+index f2e29cca6..322b5ff2d 100644
+--- a/src/Gui/Quarter/QuarterWidgetP.cpp
++++ b/src/Gui/Quarter/QuarterWidgetP.cpp
+@@ -207,7 +207,7 @@ void
+ QuarterWidgetP::issueRedraw()
+ {
+   this->redrawdeferred = false;
+-  if (this->master->redrawHolders > 0) {
++  if (this->master->redrawHolders > 0 || this->master->covered) {
+     // Held (QuarterWidget::holdRedraw): remembered, and asked for when the hold is over
+     this->master->redrawAsked = true;
+     return;
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 5d72132d2..15bba9b79 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -1141,6 +1141,9 @@ class ViewBehindATabIsNotDrawnTestCases(unittest.TestCase):
+         self.bringToFront(self.behind)
+         self.pump(0.8)
+         self.assertGreaterEqual(self.drawn["behind"], 1)
++        # the view that went behind was not drawn for it (its window gets its small size back
++        # there, and a view that is held draws for a new size)
++        self.assertEqual(self.drawn["front"], 0)
+         # and the other view is the one behind now
+         self.reset()
+         self.front.Other.Shape = Part.makeCylinder(8, 10)
+@@ -1221,6 +1224,35 @@ class ViewBehindATabIsNotDrawnTestCases(unittest.TestCase):
+         self.assertGreaterEqual(self.drawn["behind"], 1)
+         self.assertGreaterEqual(self.drawn["front"], 1)
+ 
++    def testViewsSideBySideAreDrawn(self):
++        # the tabs allow the windows to be tiled: the view that was behind can be seen then
++        area = FreeCADGui.getMainWindow().findChild(QtWidgets.QMdiArea)
++        FreeCADGui.runCommand("Std_TileWindows")
++        self.pump(0.8)
++        try:
++            self.reset()
++            self.box.Shape = Part.makeBox(25, 10, 10)
++            self.behind.recompute()
++            self.pump(0.6)
++            self.assertGreaterEqual(self.drawn["behind"], 1)
++            self.assertEqual(self.drawn["front"], 0)
++            FreeCADGui.runCommand("Std_CascadeWindows")
++            self.pump(0.8)
++            self.reset()
++            self.box.Shape = Part.makeBox(26, 10, 10)
++            self.behind.recompute()
++            self.pump(0.6)
++            self.assertGreaterEqual(self.drawn["behind"], 1)
++        finally:
++            area.currentSubWindow().showMaximized()
++            self.pump(0.8)
++        # behind again
++        self.reset()
++        self.box.Shape = Part.makeBox(27, 10, 10)
++        self.behind.recompute()
++        self.pump(0.6)
++        self.assertEqual(self.drawn, {"behind": 0, "front": 0})
++
+ 
+ class LabelDrawnOnceTestCases(unittest.TestCase):
+     """A label whose text changes has the scene drawn once.
+-- 
+2.43.0
+

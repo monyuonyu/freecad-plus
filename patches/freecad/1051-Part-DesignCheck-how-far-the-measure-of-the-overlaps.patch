@@ -1,0 +1,148 @@
+From 4a2a42abeebb94d2c4f9eb5a8380de605db443ca Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 19:10:54 +0900
+Subject: [PATCH 1051/1057] Part, DesignCheck: how far the measure of the
+ overlaps is can be asked, and the count of the check says it
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/ViewTools.cpp          | 12 +++++++++++-
+ src/Mod/Part/App/ViewTools.h            |  6 ++++++
+ src/Mod/Part/App/ViewToolsPy.cpp        | 11 +++++++++++
+ src/Mod/Part/parttests/TestPartViews.py |  3 +++
+ src/Mod/Unified/DesignCheck.py          |  8 ++++++--
+ 5 files changed, 37 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index f69c17ac0..1d1f826ee 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -2205,6 +2205,9 @@ namespace
+ // design check computed in the background; its threads ran on into the torn-down OCC: SEGV,
+ // exit code 1 after a normal close)
+ std::atomic<unsigned> interferenceGeneration {0};
++// of the run that started last: its pairs and how many of them are measured
++std::atomic<std::size_t> interferencePairs {0};
++std::atomic<std::size_t> interferencePairsDone {0};
+ 
+ // What a boolean asks, at each of its steps, whether to go on. It is told to stop when the run
+ // was cancelled (a pair of heavy solids took seconds more before it was looked at), and a run
+@@ -2280,6 +2283,11 @@ void Part::ViewTools::cancelInterferences()
+     ++interferenceGeneration;
+ }
+ 
++std::pair<std::size_t, std::size_t> Part::ViewTools::interferenceProgress()
++{
++    return {interferencePairsDone.load(), interferencePairs.load()};
++}
++
+ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+     const std::vector<TopoDS_Shape>& shapes,
+     double tolerance,
+@@ -2357,6 +2365,8 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+     nthreads = std::min<int>(nthreads, std::max<int>(1, (int)candidates.size()));
+     std::atomic<size_t> next {0};
+     const unsigned generation = interferenceGeneration.load();
++    interferencePairsDone = 0;
++    interferencePairs = candidates.size();
+     std::mutex errorMutex;
+     std::string firstError;
+     auto worker = [&]() {
+@@ -2374,7 +2384,7 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+             return it->second;
+         };
+         Handle(InterferenceProgress) progress = new InterferenceProgress(generation, background);
+-        for (size_t k = next++; k < candidates.size(); k = next++) {
++        for (size_t k = next++; k < candidates.size(); ++interferencePairsDone, k = next++) {
+             progress->wait();
+             if (progress->cancelled()) {
+                 break;  // cancelled: the pairs not done stay at 0
+diff --git a/src/Mod/Part/App/ViewTools.h b/src/Mod/Part/App/ViewTools.h
+index 1b8e7ecb1..0587ec738 100644
+--- a/src/Mod/Part/App/ViewTools.h
++++ b/src/Mod/Part/App/ViewTools.h
+@@ -14,6 +14,7 @@
+ #include <cstdint>
+ #include <string>
+ #include <vector>
++#include <utility>
+ 
+ #include <gp_Dir.hxx>
+ #include <gp_Pnt.hxx>
+@@ -197,6 +198,11 @@ struct InterferenceStats
+  * application quits, a document closes. Each call returns at its next pair. */
+ PartExport void cancelInterferences();
+ 
++/** How far the findInterferences running now has come: the pairs measured and the pairs it
++ * measures (0, 0 when none runs). For the one who waits for it in another thread: a check of
++ * hundreds of pairs said "1 of 665" for minutes. */
++PartExport std::pair<std::size_t, std::size_t> interferenceProgress();
++
+ PartExport std::vector<InterferencePair> findInterferences(
+     const std::vector<TopoDS_Shape>& shapes,
+     double tolerance,
+diff --git a/src/Mod/Part/App/ViewToolsPy.cpp b/src/Mod/Part/App/ViewToolsPy.cpp
+index f675826c9..b3f65f890 100644
+--- a/src/Mod/Part/App/ViewToolsPy.cpp
++++ b/src/Mod/Part/App/ViewToolsPy.cpp
+@@ -700,6 +700,12 @@ PyObject* cancelInterferencesPy(PyObject* /*self*/, PyObject* /*args*/)
+     Py_RETURN_NONE;
+ }
+ 
++PyObject* interferenceProgressPy(PyObject* /*self*/, PyObject* /*args*/)
++{
++    const auto [done, total] = interferenceProgress();
++    return Py_BuildValue("(nn)", static_cast<Py_ssize_t>(done), static_cast<Py_ssize_t>(total));
++}
++
+ PyObject* findInterferencesPy(PyObject* /*self*/, PyObject* args, PyObject* kwds)
+ {
+     static const char* kwlist[] = {"shapes", "tolerance", "minVolume", "threads", "stats", "moving", "centers", "background", nullptr};
+@@ -949,6 +955,11 @@ PyMethodDef methods[] = {
+      "cancelInterferences()\n"
+      "Stop the findInterferences running now (in other threads): each returns at its next pair, "
+      "the pairs not checked left out. For an application that quits or a document that closes."},
++    {"interferenceProgress",
++     reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(interferenceProgressPy)),
++     METH_NOARGS,
++     "interferenceProgress()\n"
++     "(pairs measured, pairs to measure) of the findInterferences that runs now in another thread."},
+     {"findInterferences",
+      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(findInterferencesPy)),
+      METH_VARARGS | METH_KEYWORDS,
+diff --git a/src/Mod/Part/parttests/TestPartViews.py b/src/Mod/Part/parttests/TestPartViews.py
+index 693c88cf9..f91f5a1b4 100644
+--- a/src/Mod/Part/parttests/TestPartViews.py
++++ b/src/Mod/Part/parttests/TestPartViews.py
+@@ -559,6 +559,9 @@ class TestPartViews(unittest.TestCase):
+         self.assertAlmostEqual(pairs[0][2], 125, places=6)
+         self.assertAlmostEqual(pairs[1][2], 125, places=6)
+         self.assertEqual(stats["candidates"], 2)  # a and c only touch: their boxes share no volume, no boolean
++        # how far a measure is can be asked while it runs (the design check says it in its count,
++        # which stayed at 1 of 665 until every pair was done); after it, all of them are done
++        self.assertEqual(Part.interferenceProgress(), (2, 2))
+         self.assertEqual(Part.findInterferences([a, d]), [])
+         self.assertEqual(len(Part.findInterferences([a, b, c, d], threads=1)), 2)
+         # moving: only pairs with a moving shape (c moves: b-c stays, a-b is not tested)
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index fef756585..dd1bcb648 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -1521,8 +1521,12 @@ def iter_interference(doc, issues, opt, shapes):
+             mine.start()
+         # (a measure running for a check that was dropped is waited for: some of these pairs may
+         # be among its own, and two at once take the cores from each other)
+-        p = Progress(0, len(pairs), translate("DesignCheck", "Checking whether {0} pairs of parts overlap").format(
+-            len(todo)))  # fmt: skip
++        # how far the measure is, said in pairs of parts: it measures all of them at once and
++        # the count stayed at "1 of 665" until the last one was done
++        measured_now, to_measure = Part.interferenceProgress() if hasattr(Part, "interferenceProgress") else (0, 0)
++        share = measured_now / to_measure if to_measure else 0.0
++        p = Progress(min(len(pairs) - 1, int(len(pairs) * share)), len(pairs),
++                     translate("DesignCheck", "Checking whether {0} pairs of parts overlap").format(len(todo)))  # fmt: skip
+         p.waiting = True
+         yield p
+         _wait_a_little(running, opt)
+-- 
+2.43.0
+
