@@ -1,0 +1,75 @@
+From ec5a1455a9dcf1772dd9c1ebb4cc7e870daf6d53 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 15:56:36 +0900
+Subject: [PATCH 1040/1040] Part: tests that a view comes out of its hold when
+ the tab in front closes or is undocked
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/TestPartGui.py | 53 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index cadf5d52c..ab53c02bc 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -1167,3 +1167,56 @@ class ViewBehindATabIsNotDrawnTestCases(unittest.TestCase):
+             self.behind.recompute()
+             self.pump(0.4)
+         self.assertEqual(self.drawn, {"behind": 0, "front": 0})
++
++    def testDrawnWhenTheTabInFrontIsClosed(self):
++        self.reset()
++        self.box.Shape = Part.makeBox(60, 10, 10)
++        self.behind.recompute()
++        self.pump(0.4)
++        self.assertEqual(self.drawn["behind"], 0)
++        view, counter = self.counters.pop()
++        view.getSceneGraph().removeChild(counter)
++        FreeCAD.closeDocument(self.front.Name)
++        self.pump(0.8)
++        try:
++            self.assertGreaterEqual(self.drawn["behind"], 1)
++            # and it is not held any more
++            self.reset()
++            self.box.Shape = Part.makeBox(70, 10, 10)
++            self.behind.recompute()
++            self.pump(0.6)
++            self.assertGreaterEqual(self.drawn["behind"], 1)
++        finally:
++            self.front = FreeCAD.newDocument("InFront")
++
++    def testViewTakenOutOfTheMainWindowIsDrawn(self):
++        # the view in front becomes a window of its own (a copy of it does, the view itself is
++        # closed): it covers no view, and no view covers it
++        from pivy import coin
++
++        FreeCADGui.runCommand("Std_ViewDockUndockFullscreen", 1)
++        self.pump(0.8)
++        area = FreeCADGui.getMainWindow().findChild(QtWidgets.QMdiArea)
++        self.assertFalse(
++            [sub for sub in area.subWindowList() if sub.windowTitle().startswith("InFront")]
++        )
++        self.counters = self.counters[:1]
++        self.viewFront = FreeCADGui.getDocument(self.front.Name).ActiveView
++
++        def count(data, action):
++            if action.isOfType(coin.SoGLRenderAction.getClassTypeId()):
++                self.drawn["front"] += 1
++
++        counter = coin.SoCallback()
++        counter.setCallback(count, None)
++        self.viewFront.getSceneGraph().addChild(counter)
++        self.counters.append((self.viewFront, counter))
++        self.bringToFront(self.behind)
++        self.reset()
++        self.box.Shape = Part.makeBox(80, 10, 10)
++        self.behind.recompute()
++        self.front.Other.Shape = Part.makeCylinder(9, 10)
++        self.front.recompute()
++        self.pump(0.8)
++        self.assertGreaterEqual(self.drawn["behind"], 1)
++        self.assertGreaterEqual(self.drawn["front"], 1)
+-- 
+2.43.0
+

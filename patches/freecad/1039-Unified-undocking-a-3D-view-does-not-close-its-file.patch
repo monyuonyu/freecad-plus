@@ -1,0 +1,106 @@
+From 0788c14b6fae3c6241485d6496ef6542c0f6c562 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 15:56:36 +0900
+Subject: [PATCH 1039/1040] Unified: undocking a 3D view does not close its
+ file
+
+Taking a view out of the main window (undocked, full screen) shows a copy
+of it as a window of its own and closes the view in the main window. That
+close was taken for the user closing the last 3D view of the file, since
+only the views in the MDI area were counted: 300 ms later the file was
+closed under the window that had just been undocked, without a question
+and with what was not saved.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/FollowGui.py      | 19 +++++++++++++++++--
+ src/Mod/Unified/TestEditionGui.py | 22 ++++++++++++++++++++++
+ 2 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Unified/FollowGui.py b/src/Mod/Unified/FollowGui.py
+index 5e0ad736f..64ac6527f 100644
+--- a/src/Mod/Unified/FollowGui.py
++++ b/src/Mod/Unified/FollowGui.py
+@@ -137,6 +137,15 @@ def _3d_subwindows(doc_name):
+     return out
+ 
+ 
++def _3d_views(doc_name):
++    """How many 3D views the file has, also those outside the main window (undocked, full
++    screen)"""
++    try:
++        return len(Gui.getDocument(doc_name).mdiViewsOfType("Gui::View3DInventor"))
++    except Exception:
++        return 0
++
++
+ def _doc_of_subwindow(sub):
+     for d in App.listDocuments():
+         if sub in _3d_subwindows(d):
+@@ -180,7 +189,12 @@ class _CloseWatcher(QtCore.QObject):
+                     uid = App.getDocument(doc).Uid
+                 except Exception:
+                     doc = None
+-            if doc is not None and uid not in _closing and len(_3d_subwindows(doc)) == 1:
++            # The last 3D view: not the view that is taken out of the main window (undocked,
++            # full screen) -- a copy of it is shown as a window of its own and the view in the
++            # main window is closed. That counted as the last view, and the file was closed
++            # under the window that had just been undocked
++            if (doc is not None and uid not in _closing and len(_3d_subwindows(doc)) == 1
++                    and _3d_views(doc) <= 1):
+                 mdi = _mdi()
+                 others = [s for s in mdi.subWindowList() if s is not obj and _belongs(s, doc)]
+                 for s in others:
+@@ -211,7 +225,8 @@ def _close_if_viewless(doc_name, uid=None, tries=20):
+         return  # another file of the same name since
+     mdi = _mdi()
+     busy = QtWidgets.QApplication.activeModalWidget() is not None
+-    has_views = (mdi is not None and any(_belongs(s, doc_name) for s in mdi.subWindowList())) or _3d_subwindows(doc_name)
++    has_views = ((mdi is not None and any(_belongs(s, doc_name) for s in mdi.subWindowList()))
++                 or _3d_subwindows(doc_name) or _3d_views(doc_name))
+     if busy or has_views:
+         if tries > 0:
+             Later.later(300, lambda: _close_if_viewless(doc_name, uid, tries - 1 if not busy else tries))
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index ce936ddfd..e581b95b1 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -232,6 +232,12 @@ class WrapperOfLivingWidgetTest(unittest.TestCase):
+ 
+ 
+ 
++def FollowGui_subwindows(name):
++    import FollowGui
++
++    return FollowGui._3d_subwindows(name)
++
++
+ class FollowGuiTest(unittest.TestCase):
+     """Closing the last 3D view of a file closes the file: that file, and only when the user
+     closes the view"""
+@@ -265,6 +271,22 @@ class FollowGuiTest(unittest.TestCase):
+             if "FollowSame" in App.listDocuments():
+                 App.closeDocument("FollowSame")
+ 
++    def test_undocking_the_view_keeps_the_file(self):
++        # the view taken out of the main window is a copy; the view in the main window closes
++        doc = App.newDocument("FollowUndock")
++        try:
++            doc.addObject("App::FeaturePython", "Kept")
++            self.pump(100)
++            for mode in (1, 2, 0):  # undocked, full screen, docked again
++                Gui.runCommand("Std_ViewDockUndockFullscreen", mode)
++                self.pump(1200)
++                self.assertIn("FollowUndock", App.listDocuments(), mode)
++                self.assertEqual(len(Gui.getDocument("FollowUndock").mdiViewsOfType("Gui::View3DInventor")), 1)
++                self.assertEqual(len(FollowGui_subwindows("FollowUndock")), 1 if mode == 0 else 0)
++        finally:
++            if "FollowUndock" in App.listDocuments():
++                App.closeDocument("FollowUndock")
++
+     def test_closed_by_the_program_is_not_the_user_closing_a_view(self):
+         import FollowGui
+ 
+-- 
+2.43.0
+

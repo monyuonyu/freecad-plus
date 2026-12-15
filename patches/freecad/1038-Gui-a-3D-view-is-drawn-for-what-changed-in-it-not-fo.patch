@@ -1,0 +1,346 @@
+From 224530a3651c84eb4e93ebf3fe0558477cac402e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 15:16:18 +0900
+Subject: [PATCH 1038/1040] Gui: a 3D view is drawn for what changed in it, not
+ for a recompute or a view behind it
+
+Each recompute had every 3D view drawn once, also the views of the other
+documents and also when nothing had changed: the views are held while a
+work runs, and they were held with QWidget::setUpdatesEnabled() too, which
+asks for a drawing of the whole widget when updates are enabled again. The
+hold of the viewer is enough (a drawing that comes all the same is not done
+and is remembered), and it draws afterwards only what was asked for.
+
+A 3D view behind the tab in front was drawn with each change of its
+document although nothing of it can be seen, and Qt, which does not take
+the windows of the MDI area for opaque, drew the view in front again with
+it. Such a view is held now and draws once when it comes to the front.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/HoldViews.cpp           |  19 ++---
+ src/Gui/MainWindow.cpp          |  50 +++++++++++++
+ src/Gui/MainWindow.h            |   2 +
+ src/Gui/Quarter/QuarterWidget.h |   2 +
+ src/Mod/Part/TestPartGui.py     | 122 ++++++++++++++++++++++++++++++--
+ 5 files changed, 183 insertions(+), 12 deletions(-)
+
+diff --git a/src/Gui/HoldViews.cpp b/src/Gui/HoldViews.cpp
+index 8747430bf..abcf99d2e 100644
+--- a/src/Gui/HoldViews.cpp
++++ b/src/Gui/HoldViews.cpp
+@@ -22,10 +22,11 @@ void HoldViews::hold()
+         return;
+     }
+     for (auto w : mw->windows()) {
+-        auto view = qobject_cast<View3DInventor*>(w);
+-        if (view && w->updatesEnabled()) {
+-            // Both: no new drawing is asked for, and one asked for before is not done either
+-            w->setUpdatesEnabled(false);
++        // Held by the viewer alone. Qt's setUpdatesEnabled() must not be used for this: when
++        // updates are enabled again Qt asks for a drawing of the whole widget, whether anything
++        // changed or not -- each recompute had every 3D view drawn, also the views of the other
++        // documents
++        if (auto view = qobject_cast<View3DInventor*>(w)) {
+             view->getViewer()->holdRedraw(true);
+             views.emplace_back(w);
+         }
+@@ -36,7 +37,6 @@ void HoldViews::release()
+ {
+     for (auto& w : views) {
+         if (w) {
+-            w->setUpdatesEnabled(true);
+             static_cast<View3DInventor*>(w.data())->getViewer()->holdRedraw(false);
+         }
+     }
+@@ -49,11 +49,14 @@ long long HoldViews::drawNow()
+     timer.start();
+     for (auto& w : views) {
+         if (w) {
++            // only a view that was asked to draw, and that nobody else holds (a view behind
++            // the tab in front stays held)
+             auto viewer = static_cast<View3DInventor*>(w.data())->getViewer();
+-            w->setUpdatesEnabled(true);
++            const bool asked = viewer->redrawPending();
+             viewer->holdRedraw(false);
+-            w->repaint();
+-            w->setUpdatesEnabled(false);
++            if (asked && !viewer->redrawHeld()) {
++                w->repaint();
++            }
+             viewer->holdRedraw(true);
+         }
+     }
+diff --git a/src/Gui/MainWindow.cpp b/src/Gui/MainWindow.cpp
+index 3a9f0dabd..407873436 100644
+--- a/src/Gui/MainWindow.cpp
++++ b/src/Gui/MainWindow.cpp
+@@ -347,6 +347,8 @@ struct MainWindowP
+     QTimer realTimeTimer;
+     QMdiArea* mdiArea;
+     QPointer<MDIView> activeView;
++    // The 3D views behind the tab in front, whose drawing is held (see holdCoveredViews)
++    QList<QPointer<View3DInventor>> coveredViews;
+     QSignalMapper* windowMapper;
+     SplashScreen* splashscreen;
+     StatusBarObserver* status;
+@@ -669,6 +671,10 @@ MainWindow::~MainWindow()
+     // MainWindow slots after derived destruction has started.
+     if (d->mdiArea) {
+         disconnect(d->mdiArea, &QMdiArea::subWindowActivated, this, &MainWindow::onWindowActivated);
++        const auto subWindows = d->mdiArea->subWindowList();
++        for (QMdiSubWindow* sub : subWindows) {
++            disconnect(sub, &QMdiSubWindow::windowStateChanged, this, nullptr);
++        }
+     }
+     delete d->status;
+     delete d;
+@@ -1459,6 +1465,7 @@ void MainWindow::addWindow(MDIView* view)
+         QAction* action = menu->addAction(tr("Close All"));
+         connect(action, &QAction::triggered, d->mdiArea, &QMdiArea::closeAllSubWindows);
+         d->mdiArea->addSubWindow(child);
++        connect(child, &QMdiSubWindow::windowStateChanged, this, [this] { holdCoveredViews(); });
+     }
+ 
+     connect(view, &MDIView::message, this, &MainWindow::showMessage);
+@@ -1476,6 +1483,46 @@ void MainWindow::addWindow(MDIView* view)
+     else {
+         view->show();
+     }
++    holdCoveredViews();
++}
++
++/**
++ * A 3D view behind the tab in front is not drawn: nothing of it can be seen, and Qt, which
++ * does not take the windows of the MDI area for opaque, would draw the view in front once
++ * more with each drawing of a view behind it. What changes meanwhile is drawn once, when the
++ * view comes to the front.
++ */
++void MainWindow::holdCoveredViews()
++{
++    QList<View3DInventor*> covered;
++    QMdiSubWindow* front = d->mdiArea->currentSubWindow();
++    if (front && (d->mdiArea->viewMode() == QMdiArea::TabbedView || front->isMaximized())) {
++        const auto subWindows = d->mdiArea->subWindowList();
++        for (QMdiSubWindow* sub : subWindows) {
++            auto view = qobject_cast<View3DInventor*>(sub->widget());
++            if (view && sub != front) {
++                covered.push_back(view);
++            }
++        }
++    }
++
++    for (auto it = d->coveredViews.begin(); it != d->coveredViews.end();) {
++        if (it->isNull()) {
++            it = d->coveredViews.erase(it);
++        }
++        else if (!covered.contains(it->data())) {
++            (*it)->getViewer()->holdRedraw(false);
++            it = d->coveredViews.erase(it);
++        }
++        else {
++            covered.removeOne(it->data());
++            ++it;
++        }
++    }
++    for (View3DInventor* view : covered) {
++        view->getViewer()->holdRedraw(true);
++        d->coveredViews.push_back(view);
++    }
+ }
+ 
+ /**
+@@ -1528,6 +1575,7 @@ void MainWindow::removeWindow(Gui::MDIView* view, bool close)
+ 
+         assert(!d->mdiArea->subWindowList().contains(subwindow));
+     }
++    holdCoveredViews();
+ 
+     if (close) {
+         parent->deleteLater();
+@@ -1639,6 +1687,8 @@ void MainWindow::setActiveWindow(MDIView* view)
+ 
+ void MainWindow::onWindowActivated(QMdiSubWindow* mdi)
+ {
++    holdCoveredViews();
++
+     if (!mdi) {
+         setWindowTitle(QString());
+         setWindowModified(false);
+diff --git a/src/Gui/MainWindow.h b/src/Gui/MainWindow.h
+index 12fc37ca8..a6c2033df 100644
+--- a/src/Gui/MainWindow.h
++++ b/src/Gui/MainWindow.h
+@@ -390,6 +390,8 @@ private Q_SLOTS:
+      * Activates the associated tab to this widget.
+      */
+     void onWindowActivated(QMdiSubWindow*);
++    /// Holds the drawing of the 3D views behind the tab in front, and lets go of the others
++    void holdCoveredViews();
+     /**
+      * Close tab at position index.
+      */
+diff --git a/src/Gui/Quarter/QuarterWidget.h b/src/Gui/Quarter/QuarterWidget.h
+index 527952c92..6bdeedc55 100644
+--- a/src/Gui/Quarter/QuarterWidget.h
++++ b/src/Gui/Quarter/QuarterWidget.h
+@@ -199,6 +199,8 @@ public Q_SLOTS:
+    * catch up from time to time and must not pay for a drawing of the scene each time. */
+   void holdRedraw(bool on);
+   bool redrawHeld() const { return redrawHolders > 0; }
++  /// Whether a drawing was asked for while the view was held
++  bool redrawPending() const { return redrawAsked; }
+ 
+   /** What the frame drawn last cost the window, in milliseconds: from the start of its drawing
+    * until the event loop turned again, which is how long the window did not answer for it.
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 68d2cba45..cadf5d52c 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -574,21 +574,29 @@ class HeldViewKeepsItsPictureTestCases(unittest.TestCase):
+ 
+     def testWorkInsideAnotherDoesNotEndTheHold(self):
+         # A boolean operation inside a recompute: when it ends, the recompute goes on
++        before = self.picture()
+         outer = FreeCAD.Base.ProgressIndicator()
+         outer.start("Outer", 10)
+         try:
+-            self.assertFalse(self.view.updatesEnabled())
++            big = self.doc.addObject("Part::Feature", "Big")
++            big.Shape = Part.makeSphere(40)
++            big.ViewObject.ShapeColor = (1.0, 0.0, 0.0)
++            self.gl.update()
+             inner = FreeCAD.Base.ProgressIndicator()
+             inner.start("Inner", 5)
+             inner.next()
+             inner.stop()
+             del inner
+-            self.assertFalse(self.view.updatesEnabled())
++            self.pump()
++            self.assertEqual(self.picture(), before)
+             Part.makeBox(10, 10, 10).fuse(Part.makeCylinder(3, 20))
+-            self.assertFalse(self.view.updatesEnabled())
++            self.pump()
++            self.assertEqual(self.picture(), before)
+         finally:
+             outer.stop()
+-        self.assertTrue(self.view.updatesEnabled())
++        self.pump()
++        self.assertNotEqual(self.picture(), before)
++
+ 
+ class DrawnOnceWhenTheSceneGrowsTestCases(unittest.TestCase):
+     """A part added outside of what the scene took up is drawn once. The drawing itself moves
+@@ -1053,3 +1061,109 @@ class BackgroundPaintedOnceTestCases(unittest.TestCase):
+         self.assertGreater(colour.red(), 150, colour.name())
+         self.assertLess(colour.green(), 100, colour.name())
+         self.assertLess(colour.blue(), 100, colour.name())
++
++
++class ViewBehindATabIsNotDrawnTestCases(unittest.TestCase):
++    """A 3D view behind the tab in front is not drawn, and has no other view drawn.
++
++    Nothing of it can be seen, and yet each change of its document had it drawn -- and with it
++    the view in front, in which nothing had changed: Qt does not take the windows of the MDI
++    area for opaque. What changed is drawn once the view comes to the front."""
++
++    def setUp(self):
++        from pivy import coin
++
++        self.behind = FreeCAD.newDocument("BehindATab")
++        self.box = self.behind.addObject("Part::Feature", "Box")
++        self.box.Shape = Part.makeBox(10, 10, 10)
++        self.behind.recompute()
++        self.viewBehind = FreeCADGui.getDocument(self.behind.Name).ActiveView
++        self.pump(0.5)
++        self.front = FreeCAD.newDocument("InFront")
++        other = self.front.addObject("Part::Feature", "Other")
++        other.Shape = Part.makeCylinder(5, 10)
++        self.front.recompute()
++        self.viewFront = FreeCADGui.getDocument(self.front.Name).ActiveView
++        self.drawn = {"behind": 0, "front": 0}
++        self.counters = []
++        for name, view in (("behind", self.viewBehind), ("front", self.viewFront)):
++
++            def count(data, action, name=name):
++                if action.isOfType(coin.SoGLRenderAction.getClassTypeId()):
++                    self.drawn[name] += 1
++
++            counter = coin.SoCallback()
++            counter.setCallback(count, None)
++            view.getSceneGraph().addChild(counter)
++            self.counters.append((view, counter))
++        self.pump(1.0)
++
++    def tearDown(self):
++        for view, counter in self.counters:
++            view.getSceneGraph().removeChild(counter)
++        FreeCAD.closeDocument(self.front.Name)
++        FreeCAD.closeDocument(self.behind.Name)
++
++    @staticmethod
++    def pump(seconds):
++        import time
++
++        end = time.time() + seconds
++        while time.time() < end:
++            QtWidgets.QApplication.processEvents()
++            time.sleep(0.01)
++
++    def reset(self):
++        self.pump(0.5)
++        self.drawn["behind"] = self.drawn["front"] = 0
++
++    def bringToFront(self, document):
++        area = FreeCADGui.getMainWindow().findChild(QtWidgets.QMdiArea)
++        for sub in area.subWindowList():
++            if sub.windowTitle().startswith(document.Name):
++                area.setActiveSubWindow(sub)
++                return
++        self.fail("no window of " + document.Name)
++
++    def testChangeBehindDrawsNothing(self):
++        self.reset()
++        for size in (20, 30, 40):
++            self.box.Shape = Part.makeBox(size, 10, 10)
++            self.behind.recompute()
++            self.pump(0.4)
++        self.assertEqual(self.drawn, {"behind": 0, "front": 0})
++
++    def testDrawnWhenItComesToTheFront(self):
++        self.reset()
++        self.box.Shape = Part.makeBox(50, 10, 10)
++        self.behind.recompute()
++        self.pump(0.4)
++        self.bringToFront(self.behind)
++        self.pump(0.8)
++        self.assertGreaterEqual(self.drawn["behind"], 1)
++        # and the other view is the one behind now
++        self.reset()
++        self.front.Other.Shape = Part.makeCylinder(8, 10)
++        self.front.recompute()
++        self.pump(0.4)
++        self.assertEqual(self.drawn, {"behind": 0, "front": 0})
++        self.bringToFront(self.front)
++        self.pump(0.8)
++        self.assertGreaterEqual(self.drawn["front"], 1)
++
++    def testViewInFrontIsDrawnAsBefore(self):
++        self.reset()
++        self.front.Other.Shape = Part.makeCylinder(8, 10)
++        self.front.recompute()
++        self.pump(0.6)
++        self.assertGreaterEqual(self.drawn["front"], 1)
++        self.assertEqual(self.drawn["behind"], 0)
++
++    def testRecomputeOfNothingDrawsNothing(self):
++        # the views were held during each recompute, and letting go of them had them all drawn
++        self.reset()
++        for _ in range(3):
++            self.front.recompute()
++            self.behind.recompute()
++            self.pump(0.4)
++        self.assertEqual(self.drawn, {"behind": 0, "front": 0})
+-- 
+2.43.0
+

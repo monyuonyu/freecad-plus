@@ -220,6 +220,23 @@ def reopen():
     App.openDocument(os.path.join(OUT, "saved.FCStd"))
 
 
+_undocked = []
+
+
+def undock_view():
+    """The view becomes a window of its own (the file was closed with it until 0.10.29: only the
+    views inside the main window were counted, and the view inside it is closed for this)"""
+    _undocked[:] = [App.ActiveDocument.Name]
+    Gui.runCommand("Std_ViewDockUndockFullscreen", 1)
+
+
+def dock_view():
+    if _undocked and _undocked[0] not in App.listDocuments():
+        open_model()  # the steps after this one need the model
+        raise RuntimeError("undocking the view closed the file")
+    Gui.runCommand("Std_ViewDockUndockFullscreen", 0)
+
+
 def workbench_steps():
     names = sorted(n for n in Gui.listWorkbenches() if n not in ("NoneWorkbench",))
     return [("workbench " + n, (lambda n=n: Gui.activateWorkbench(n))) for n in names]
@@ -237,6 +254,8 @@ STEPS = [
     ("clear selection", Gui.Selection.clearSelection),
     ("wireframe", lambda: Gui.runCommand("Std_DrawStyle", 2)),
     ("as is", lambda: Gui.runCommand("Std_DrawStyle", 0)),
+    ("undock view", undock_view),
+    ("dock view again", dock_view),
     ("hide all", toggle_all),
     ("show all", toggle_all),
     ("move one", move_one),
