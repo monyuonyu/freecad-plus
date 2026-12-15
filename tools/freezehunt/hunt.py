@@ -111,6 +111,10 @@ def later(ms, function):
     _after.start(max(0, int((min(d[0] for d in _due) - time.monotonic()) * 1000) + 1))
 
 
+if os.environ.get("FH_SINGLESHOT") == "1":  # as up to 0.10.26: to compare how often it crashes
+    later = QtCore.QTimer.singleShot  # noqa: F811
+
+
 def doc():
     return App.ActiveDocument
 
