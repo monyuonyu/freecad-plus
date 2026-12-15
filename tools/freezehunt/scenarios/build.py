@@ -69,7 +69,7 @@ def leave():
     if Gui.Control.activeDialog():
         step("Esc", lambda: key(Qt.Key_Escape), settle=0.8)
     if Gui.Control.activeDialog():
-        step("終わる/やめる/閉じる", lambda: press_text("終わる", "やめる", "閉じる"), settle=1.0, expect=closed)
+        step("終わる/やめる/閉じる", lambda: press_text("やめる", "閉じる", "終わる"), settle=1.0, expect=closed)
 def bodies():
     return [o for o in App.ActiveDocument.Objects if o.isDerivedFrom("PartDesign::Body")]
 def copies():
@@ -87,12 +87,12 @@ def copies():
         step("✓ 終わる", lambda: press_text("✓ 終わる"), settle=1.5, expect=closed)
         if k % 5 == 0:
             step("元に戻す", lambda: key(Qt.Key_Z, Qt.ControlModifier), settle=1.5)
-            step("やり直す", lambda: key(Qt.Key_Y, Qt.ControlModifier), settle=1.5)
+            step("やり直す", lambda: press("Std_Redo"), settle=1.5)
             step("測る", lambda: press("Std_Measure"), settle=1.5, expect=opened)
             step("面をクリック", lambda: click((60, 40, 10)), settle=1.0)
             leave()
             step("検査", lambda: press_text("検査", "チェック"), settle=6.0)
-            leave()
+            step("検査の一覧を閉じる", close_check, settle=1.0)
         if k % 10 == 0:
             look("at%d" % k)
     look("copies")

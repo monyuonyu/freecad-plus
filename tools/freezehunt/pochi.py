@@ -242,6 +242,71 @@ def cut_off():
     return found
 
 
+def panel():
+    """The dock the panel of the tool in hand is in"""
+    return mw().findChild(QtWidgets.QDockWidget, "Tasks")
+
+
+def panel_words():
+    """What the open panel shows, for writing a scenario: (kind, name, words) of what is in sight"""
+    out = []
+    dock = panel()
+    for w in (dock.findChildren(QtWidgets.QWidget) if dock else []):
+        if not w.isVisible():
+            continue
+        kind = type(w).__name__
+        words = ""
+        if isinstance(w, (QtWidgets.QAbstractButton, QtWidgets.QLabel, QtWidgets.QGroupBox)):
+            words = (w.text() if hasattr(w, "text") else w.title()) or ""
+        elif isinstance(w, QtWidgets.QComboBox):
+            words = w.currentText() + " ▾ " + " / ".join(w.itemText(i) for i in range(min(w.count(), 12)))
+        elif isinstance(w, QtWidgets.QAbstractSpinBox):
+            words = w.text()
+        elif isinstance(w, QtWidgets.QLineEdit):
+            words = w.text() or ("(" + w.placeholderText() + ")")
+        elif isinstance(w, (QtWidgets.QListWidget, QtWidgets.QTreeWidget)):
+            words = "%d rows" % (w.count() if isinstance(w, QtWidgets.QListWidget) else w.topLevelItemCount())
+        else:
+            continue
+        out.append([kind, w.objectName(), words.replace("\n", " ")[:90]])
+    return out
+
+
+def set_number(name_or_index, text):
+    """A number field of the open panel typed over as a hand would: clicked, all selected, typed, Tab"""
+    boxes = [w for w in panel().findChildren(QtWidgets.QAbstractSpinBox) if w.isVisible() and w.isEnabled()]
+    box = boxes[name_or_index] if isinstance(name_or_index, int) else next(w for w in boxes if w.objectName() == name_or_index)
+    QtTest.QTest.mouseClick(box, Qt.LeftButton)
+    QtTest.QTest.keyClick(box, Qt.Key_A, Qt.ControlModifier)
+    QtTest.QTest.keyClicks(box, text)
+    QtTest.QTest.keyClick(box, Qt.Key_Tab)
+
+
+def choose(name_or_index, words):
+    """A row of a combo box of the open panel chosen by its words, with the keys: the list
+    opened by a click, Home, down to the row, Enter"""
+    boxes = [w for w in panel().findChildren(QtWidgets.QComboBox) if w.isVisible() and w.isEnabled()]
+    box = boxes[name_or_index] if isinstance(name_or_index, int) else next(w for w in boxes if w.objectName() == name_or_index)
+    i = next(i for i in range(box.count()) if words in box.itemText(i))
+    QtTest.QTest.mouseClick(box, Qt.LeftButton)
+    pump(0.4)
+    view = box.view()
+    QtTest.QTest.keyClick(view, Qt.Key_Home)
+    for _ in range(i):
+        QtTest.QTest.keyClick(view, Qt.Key_Down)
+    QtTest.QTest.keyClick(view, Qt.Key_Return)
+    pump(0.2)
+    if box.currentIndex() != i:
+        raise RuntimeError("the box says %s, not %s" % (box.currentText(), words))
+
+
+def close_check():
+    """The list of the check closed by its own button"""
+    dock = mw().findChild(QtWidgets.QDockWidget, "UnifiedDesignCheck")
+    if dock is not None and dock.isVisible():
+        press_text("閉じる", within=dock)
+
+
 def facts():
     doc = App.ActiveDocument
     f = {"objects": len(doc.Objects) if doc else 0}
@@ -364,10 +429,11 @@ def press(command):
 def press_text(*texts, within=None):
     """A button that says one of the texts (of a panel, the band, a dialog)"""
     root = within or mw()
-    for b in root.findChildren(QtWidgets.QAbstractButton):
-        if b.isVisible() and b.isEnabled() and any(t in b.text().replace("&", "") for t in texts):
-            QtTest.QTest.mouseClick(b, Qt.LeftButton)
-            return b.text()
+    for t in texts:  # the first of the texts that a button says
+        for b in root.findChildren(QtWidgets.QAbstractButton):
+            if b.isVisible() and b.isEnabled() and t in b.text().replace("&", ""):
+                QtTest.QTest.mouseClick(b, Qt.LeftButton)
+                return b.text()
     raise RuntimeError("no button says %s" % (texts,))
 
 
@@ -420,14 +486,14 @@ def key(k, modifier=Qt.NoModifier):
     QtTest.QTest.keyClick(w, k, modifier)
 
 
-def tree_click(label):
+def tree_click(label, modifier=Qt.NoModifier):
     for tree in mw().findChildren(QtWidgets.QTreeWidget):
         if not tree.isVisible():
             continue
         for item in tree.findItems(label, Qt.MatchExactly | Qt.MatchRecursive, 0):
             rect = tree.visualItemRect(item)
             tree.scrollToItem(item)
-            QtTest.QTest.mouseClick(tree.viewport(), Qt.LeftButton, Qt.NoModifier, tree.visualItemRect(item).center())
+            QtTest.QTest.mouseClick(tree.viewport(), Qt.LeftButton, modifier, tree.visualItemRect(item).center())
             return
     raise RuntimeError("the tree has no %s" % label)
 
