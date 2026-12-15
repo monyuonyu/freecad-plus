@@ -102,7 +102,10 @@ $out = & $FreeCADCmd -c "import FreeCAD; d = FreeCAD.openDocument(r'$fcstd'); pr
 $code = $LASTEXITCODE
 if ($code -eq 0 -and $out -match 'OPEN-OK 1 1000') { Write-Host '  OK  freecadcmd: openDocument(<日本語のパス>.FCStd)' }
 else { Write-Host "  NG  freecadcmd: openDocument(<日本語のパス>.FCStd) (exit code $code)"; Write-Host $out; $failed++ }
-$out = & $FreeCADCmd $fcstd -c "import FreeCAD; d = FreeCAD.ActiveDocument; print('ARG-OK', d is not None and len(d.Objects))" 2>&1 | Out-String
+# 引数のファイルは順に開かれる: FCStd を開いたあと、確かめる .py が走る（-c はファイルを渡すと効かない）
+$look = Join-Path $dir '開いたか.py'
+Set-Content -LiteralPath $look -Encoding utf8 -Value "import FreeCAD`nd = FreeCAD.ActiveDocument`nprint('ARG-OK', d is not None and len(d.Objects))"
+$out = & $FreeCADCmd $fcstd $look 2>&1 | Out-String
 $code = $LASTEXITCODE
 if ($code -eq 0 -and $out -match 'ARG-OK 1' -and $out -notmatch 'xception') { Write-Host '  OK  PowerShell: freecadcmd <日本語のパス>.FCStd' }
 else { Write-Host "  NG  PowerShell: freecadcmd <日本語のパス>.FCStd (exit code $code)"; Write-Host $out; $failed++ }
