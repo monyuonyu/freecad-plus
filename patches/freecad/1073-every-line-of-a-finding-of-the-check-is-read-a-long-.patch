@@ -1,0 +1,93 @@
+From 09af2363d9e9221fd0f33eb774a9bfef2a8e5ce0 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 23:02:22 +0900
+Subject: [PATCH 1073/1080] every line of a finding of the check is read: a
+ long one wraps, the rows are striped, no row of a tree is held to one line
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Stylesheets/unified-light.qss |  2 +-
+ src/Mod/Unified/DesignCheckGui.py     | 22 ++++++++++++++++++++++
+ src/Mod/Unified/TestDesignCheckGui.py | 13 +++++++++++++
+ 3 files changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/src/Gui/Stylesheets/unified-light.qss b/src/Gui/Stylesheets/unified-light.qss
+index a643db6c5..426fa2659 100644
+--- a/src/Gui/Stylesheets/unified-light.qss
++++ b/src/Gui/Stylesheets/unified-light.qss
+@@ -10,7 +10,7 @@ QToolBar QToolButton:pressed { background: #e4e4e4; }
+ QDockWidget::title { background: #f8f8f8; color: #616161; padding: 8px 12px; text-align: left; border-bottom: 1px solid #ececec; }
+ QDockWidget > QWidget { background: #f8f8f8; border-right: 1px solid #e5e5e5; }
+ QTreeView, QTreeWidget { background: #f8f8f8; border: none; outline: 0; color: #222222; }
+-QTreeView::item, QTreeWidget::item { height: 26px; border: none; padding-left: 2px; }
++QTreeView::item, QTreeWidget::item { min-height: 26px; border: none; padding-left: 2px; }
+ QTreeView::item:hover, QTreeWidget::item:hover { background: #ececec; }
+ QTreeView::item:selected, QTreeWidget::item:selected { background: #e1ecfc; color: #0b2e66; }
+ QTreeView::item:selected:!active, QTreeWidget::item:selected:!active { background: #e9eef6; }
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index bbf5ba80c..8aec72a14 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -358,6 +358,22 @@ def toggle_panel():
+         Gui.runCommand("Unified_DesignCheck")
+ 
+ 
++class WrappedRows(QtWidgets.QStyledItemDelegate):
++    """The rows of the findings as high as their words need in the width the column has"""
++
++    def sizeHint(self, option, index):
++        size = super().sizeHint(option, index)
++        tree = self.parent()
++        if index.column() != 1 or tree is None:
++            return size
++        width = max(80, tree.columnWidth(1) - 12)
++        text = index.data() or ""
++        flags = int(QtCore.Qt.TextWordWrap) | int(QtCore.Qt.AlignLeft)
++        need = option.fontMetrics.boundingRect(QtCore.QRect(0, 0, width, 100000), flags, text).height() + 10
++        size.setHeight(max(size.height(), need))
++        return size
++
++
+ class Panel:
+     """検査の結果の一覧（作業パネル）"""
+ 
+@@ -401,6 +417,12 @@ class Panel:
+         self.tree.setRootIsDecorated(False)
+         self.tree.setWordWrap(True)
+         self.tree.header().setStretchLastSection(True)
++        # every line of a finding is read: a long one goes on to the next line, the findings are
++        # told apart by their stripes (they were cut to one line with "…", 2026-12-15)
++        self.tree.setAlternatingRowColors(True)
++        self.tree.setTextElideMode(QtCore.Qt.ElideNone)
++        self.tree.setItemDelegate(WrappedRows(self.tree))
++        self.tree.header().sectionResized.connect(lambda *a: self.tree.doItemsLayout())
+         self.tree.itemSelectionChanged.connect(self.on_select)
+         lay.addWidget(self.tree)
+         hint = QtWidgets.QLabel(translate("DesignCheck", "Pick a line to select and show the parts it is about."))
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 3d8779ce6..084e87717 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -217,6 +217,19 @@ class RegionTest(unittest.TestCase):
+                 return k, i
+         return None, None
+ 
++    def test_every_line_of_a_finding_is_read(self):
++        """The findings were cut to one line and "…" with room at their right (2026-12-15)"""
++        p = self.panel
++        k, issue = self.row("interference")
++        item = p.tree.topLevelItem(k)
++        self.assertGreaterEqual(item.text(1).count("\n"), 1)
++        fm = p.tree.fontMetrics()
++        need = fm.boundingRect(
++            QtCore.QRect(0, 0, p.tree.columnWidth(1) - 12, 100000), int(QtCore.Qt.TextWordWrap), item.text(1)
++        ).height()
++        self.assertGreaterEqual(p.tree.visualItemRect(item).height(), need)
++        self.assertEqual(p.tree.textElideMode(), QtCore.Qt.ElideNone)
++
+     def test_this_region_only(self):
+         p = self.panel
+         k, issue = self.row("interference")
+-- 
+2.43.0
+

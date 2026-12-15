@@ -1,0 +1,176 @@
+From b949672e6d78b2683ee778b84af517bd1237dc9e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 22:08:37 +0900
+Subject: [PATCH 1066/1080] Unified: a sheet the user has gone to is not pushed
+ behind the model, and every line of the Python modules is checked for its
+ Japanese
+
+The 3D view is put in front of the sheet that opens with a file, for six seconds after
+the file is opened. A drawing made within that time ("Make Drawing" right after a new
+file) was pushed behind the model too. Not after a press of the mouse or a key since the
+file was opened, nor when the sheet was put in front on purpose.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/FollowGui.py         | 19 ++++++++--
+ src/Mod/Unified/TestTaskPanelsGui.py | 54 ++++++++++++++++++++++++++++
+ src/Mod/Unified/UnifiedChrome.py     |  5 +++
+ 3 files changed, 76 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Unified/FollowGui.py b/src/Mod/Unified/FollowGui.py
+index 64ac6527f..65b7ddecf 100644
+--- a/src/Mod/Unified/FollowGui.py
++++ b/src/Mod/Unified/FollowGui.py
+@@ -10,6 +10,8 @@
+ - a file opened shows its 3D view first, not the drawing
+ """
+ 
++import time
++
+ import Later
+ import FreeCAD as App
+ import FreeCADGui as Gui
+@@ -94,13 +96,15 @@ class _Follow:
+         name, uid = doc.Name, doc.Uid
+         # The drawing's page opens its view a little later: its 3D view in front once it has
+         # (this file's: another of the same name may have taken its place by then)
++        born = time.monotonic()
+         for ms in (300, 1200, 2500, 4000, 6000):
+-            Later.later(ms, lambda: show_3d_first(name, only_over_page=True, uid=uid))
++            Later.later(ms, lambda: show_3d_first(name, only_over_page=True, uid=uid, born=born))
+ 
+     def slotDeletedDocument(self, doc):
+         # closed by the program (App.closeDocument), its views closing with it: not the user
+         # closing its last 3D view, nothing to ask and nothing more to close
+         _closing.add(doc.Uid)
++        SHEET_WANTED.discard(doc.Uid)
+ 
+ 
+ def _mdi():
+@@ -163,9 +167,20 @@ def _is(doc_name, uid):
+         return False
+ 
+ 
+-def show_3d_first(doc_name, only_over_page=False, uid=None):
++# the time of the last press of the mouse or of a key (UnifiedChrome's filter of the events)
++LAST_INPUT = [0.0]
++# files whose sheet was put in front on purpose ("Make Drawing")
++SHEET_WANTED = set()
++
++
++def show_3d_first(doc_name, only_over_page=False, uid=None, born=None):
++    """born: when the file was opened. The 3D view is put in front of the sheet that opens
++    with a file, not of one the user has gone to since: a drawing made within six seconds of
++    a new file was pushed behind the model (found by pressing the buttons, 2026-12-15)"""
+     if not _is(doc_name, uid):
+         return
++    if born is not None and (LAST_INPUT[0] > born or uid in SHEET_WANTED):
++        return
+     subs = _3d_subwindows(doc_name)
+     mdi = _mdi()
+     if not subs or mdi is None:
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index d1824a9c0..b7e783e93 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -677,6 +677,60 @@ class SaidInThePanelTest(unittest.TestCase):
+             panel.form.deleteLater()
+ 
+ 
++class EveryLineIsInJapaneseTest(unittest.TestCase):
++    """Every line the Python modules of the unified workbench put on the window has its
++    Japanese ("there is English on it", "no English without a translation", 2026-12-15: lines
++    added the same day were shown untranslated). Looked at when the window is Japanese."""
++
++    ALIASES = ("tr", "T", "_tr")
++
++    def lines(self):
++        import ast
++        import glob
++        import os
++        import re
++
++        import UnifiedChrome
++
++        fixed_of = re.compile(
++            r'^(?:CTX|CONTEXT)\s*=\s*"([^"]+)"'
++            r'|def (?:tr|T|_tr)\(text\):\s*\n\s*return [\w.]*(?:translate|QT_TRANSLATE_NOOP)\("([^"]+)"'
++            r'|^(?:tr|T|_tr) = lambda text: [\w.]*(?:translate|QT_TRANSLATE_NOOP)\("([^"]+)"', re.M)
++        for path in sorted(glob.glob(os.path.join(os.path.dirname(UnifiedChrome.__file__), "*.py"))):
++            name = os.path.basename(path)
++            if name.startswith("Test"):
++                continue
++            with open(path, encoding="utf-8") as f:
++                source = f.read()
++            fixed = [x for m in fixed_of.finditer(source) for x in m.groups() if x]
++            for node in ast.walk(ast.parse(source)):
++                if not isinstance(node, ast.Call):
++                    continue
++                f = node.func
++                called = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
++                args = [a.value for a in node.args[:2] if isinstance(a, ast.Constant) and isinstance(a.value, str)]
++                if called in ("translate", "QT_TRANSLATE_NOOP") and len(node.args) >= 2 and len(args) == 2:
++                    yield name, node.lineno, [args[0]], args[1]
++                elif called in self.ALIASES and len(node.args) == 1 and len(args) == 1 and fixed:
++                    yield name, node.lineno, fixed, args[0]
++
++    def test_the_lines_of_the_python_modules(self):
++        import re
++
++        tr = QtCore.QCoreApplication.translate
++        if tr("Unified", "Drawing a sketch (the flat shape a solid is made from)").isascii():
++            self.skipTest("the window is not Japanese")
++        words = re.compile("[A-Za-z]{3,}")
++        clean = re.compile(r"<[^>]+>|\{[^}]*\}|%\d|%[sd]")
++        untold = []
++        for name, line, contexts, text in self.lines():
++            if len(words.findall(clean.sub(" ", text))) < 2:
++                continue  # a name, a unit, a key
++            if all(tr(context, text) == text for context in contexts):
++                untold.append("%s:%d %s" % (name, line, text[:70]))
++        self.assertEqual(untold, [])
++
++
+ class LaterTest(unittest.TestCase):
+     """What is run after some milliseconds is run by one timer that stays (Later.py): the timer
+     that QTimer.singleShot of PySide makes and deletes for each call is where a sweep crashed."""
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index db5192e0f..d7f9206e6 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -13,6 +13,7 @@
+ 
+ import Later
+ import os
++import time
+ 
+ import FreeCAD as App
+ import FreeCADGui as Gui
+@@ -20,6 +21,7 @@ import Part
+ from PySide import QtCore, QtGui, QtWidgets
+ 
+ import CommandSearchCore as core
++import FollowGui
+ import UnifiedFiles
+ 
+ translate = App.Qt.translate
+@@ -100,6 +102,7 @@ def _shapes_to_draw():
+ def show_page(page):
+     """The sheet in front: the drawing was made and the view of the model stayed in front, the
+     sheet a tab nobody had asked to look for (found by pressing the buttons, 2026-12-15)"""
++    FollowGui.SHEET_WANTED.add(page.Document.Uid)
+     mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
+     if mdi is None:
+         return
+@@ -675,6 +678,8 @@ RELEASE_FILTERS = []
+ class KeyFilter(QtCore.QObject):
+     def eventFilter(self, obj, event):
+         t = event.type()
++        if t == QtCore.QEvent.MouseButtonRelease or t == QtCore.QEvent.KeyPress:
++            FollowGui.LAST_INPUT[0] = time.monotonic()
+         if RELEASE_FILTERS and t == QtCore.QEvent.MouseButtonRelease:
+             for f in RELEASE_FILTERS:
+                 if f.eventFilter(obj, event):
+-- 
+2.43.0
+

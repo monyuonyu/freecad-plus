@@ -1,0 +1,85 @@
+From d219b0a436246a8324faa5c11caa57b8ab8451ff Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 22:38:30 +0900
+Subject: [PATCH 1071/1080] the tool strip fits the window whatever the font of
+ the machine: the words under the tools a little smaller when they would not
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/TestTaskPanelsGui.py | 14 +++++++++++++-
+ src/Mod/Unified/UnifiedChrome.py     | 26 +++++++++++++++++++++++---
+ 2 files changed, 36 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index c853b2b54..559be06c9 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -486,7 +486,19 @@ class OneRowAtTheTopTest(unittest.TestCase):
+     def test_the_tools_fit_in_a_window_of_a_small_notebook(self):
+         strip = Gui.getMainWindow().findChild(QtWidgets.QToolBar, "Unified Tools")
+         self.assertIsNotNone(strip)
+-        self.assertLessEqual(strip.sizeHint().width(), 1366)
++        mw = Gui.getMainWindow()
++        was = mw.size()
++        mw.showNormal()
++        mw.resize(1366, 768)
++        try:
++            wait(1200)
++            self.assertLessEqual(mw.width(), 1366)
++            self.assertLessEqual(strip.sizeHint().width(), mw.width())
++            hidden = [b for b in strip.findChildren(QtWidgets.QToolButton) if b.objectName() == "qt_toolbar_ext_button" and b.isVisible()]
++            self.assertEqual(hidden, [])
++        finally:
++            mw.resize(was)
++            wait(600)
+ 
+     def test_the_menu_has_no_row_and_its_keys_work(self):
+         mw = Gui.getMainWindow()
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 9f2e3e8fd..1cea5f32b 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -1024,10 +1024,29 @@ STRIP_STYLE = (
+ )
+ 
+ 
++STRIP_FITTED = [None]
++
++
+ def tighten_strip():
+-    strip = Gui.getMainWindow().findChild(QtWidgets.QToolBar, "Unified Tools")
+-    if strip is not None and strip.styleSheet() != STRIP_STYLE:
+-        strip.setStyleSheet(STRIP_STYLE)
++    """The tools of the strip all in the window: the words under them a little smaller when the
++    font of the machine is a wide one (the same strip was 1319 px on one machine and 1398 px on
++    another, 2026-12-15); what still does not fit is behind the arrow of Qt at the right"""
++    mw = Gui.getMainWindow()
++    strip = mw.findChild(QtWidgets.QToolBar, "Unified Tools")
++    if strip is None:
++        return
++    room = mw.width()
++    seen = (room, len(strip.actions()), QtWidgets.QApplication.font().toString())
++    if STRIP_FITTED[0] == seen and strip.styleSheet().startswith(STRIP_STYLE):
++        return
++    STRIP_FITTED[0] = seen
++    size = QtGui.QFontInfo(QtWidgets.QApplication.font()).pointSizeF()
++    for cut in (0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
++        style = STRIP_STYLE if not cut else STRIP_STYLE + " QToolButton { font-size: %.1fpt; }" % (size - cut)
++        if strip.styleSheet() != style:
++            strip.setStyleSheet(style)
++        if strip.sizeHint().width() <= room or size - cut <= 7.0:
++            break
+ 
+ 
+ def strip_tooltips():
+@@ -1479,6 +1498,7 @@ class StepBand(QtWidgets.QToolBar):
+             self.key = key
+             self.rebuild()
+         place_panel_column(key is not None)
++        tighten_strip()
+         if key and key[0] == "sketch":
+             # The sketch's own Close (shown again by the panel when it changes): the band has
+             # Done / Cancel with the sketch tools
+-- 
+2.43.0
+

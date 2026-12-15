@@ -1,0 +1,247 @@
+From ba20f19c027ccc3ebd3245eb099165bf97c4fc31 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 21:23:16 +0900
+Subject: [PATCH 1060/1080] DesignCheck: ignoring a finding or bringing it back
+ does not run the check again, and the contact check gives the window its turn
+ by the clock
+
+A model of 330 parts: 49 s (the window stopped for 11 s of them) each time
+one finding was ignored; now the result is told again from the model with
+nothing measured. The screws were all looked at in one go and twenty pairs
+of the contact check between two turns of the window.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py        | 73 +++++++++++++++++++++++++--
+ src/Mod/Unified/DesignCheckGui.py     | 20 ++++++--
+ src/Mod/Unified/TestDesignCheck.py    | 32 ++++++++++++
+ src/Mod/Unified/TestDesignCheckGui.py |  4 +-
+ 4 files changed, 122 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index dd1bcb648..1935d762e 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -2173,6 +2173,9 @@ def _screw_threads(doc, shapes, prep, opt):
+     out = []
+     unsure = opt.setdefault("screws_unsure", [])
+     for n in shapes:
++        # a generator: the window gets a turn for each part (all the parts in one go stopped it
++        # for 11 s of a model of 330 parts, 2026-12-15); what it returns is the list
++        yield None
+         obj = doc.getObject(n)
+         try:
+             target = obj.getLinkedObject(True)
+@@ -2270,7 +2273,15 @@ def iter_contact(doc, issues, opt, shapes):
+     if len(names) < 2:
+         report["ground"] = {"given": patterns, "parts": sorted(doc.getObject(n).Label for n in grounded)}
+         return
+-    prep = {n: _Prepared(shapes[n]) for n in names}
++    import time
++
++    prep = {}
++    turn = time.perf_counter()
++    for n in names:
++        prep[n] = _Prepared(shapes[n])
++        if time.perf_counter() - turn > 0.1:
++            yield Progress(0, 0, translate("DesignCheck", "Checking which parts touch ({0} of {1} pairs)").format(0, 0))
++            turn = time.perf_counter()
+     label = {n: doc.getObject(n).Label for n in names}
+     joined = _Joined(names)
+     # the parts of one item are one (a chair, the board: they are joined however they are drawn)
+@@ -2288,9 +2299,12 @@ def iter_contact(doc, issues, opt, shapes):
+         a, b = names[i], names[j]
+         if joined.find(a) == joined.find(b):
+             continue
+-        if measured % 20 == 0:
++        # the window gets its turn by the clock, not by the count: twenty pairs of large parts
++        # in a row stopped it for 8 s (a model of 330 parts, 2026-12-15)
++        if measured == 0 or time.perf_counter() - turn > 0.1:
+             yield Progress(k, len(pairs), translate("DesignCheck", "Checking which parts touch ({0} of {1} pairs)")
+                            .format(k, len(pairs)))  # fmt: skip
++            turn = time.perf_counter()
+         measured += 1
+         if _in_contact(prep[a], prep[b], tol):
+             joined.join(a, b)
+@@ -2389,7 +2403,15 @@ def iter_contact(doc, issues, opt, shapes):
+         issues.append(issue)
+     yield Progress(0, 0, translate("DesignCheck", "Checking that the screws are in a thread"))
+     opt["screws_unsure"] = []
+-    found_screws = _screw_threads(doc, shapes, prep, opt)
++    found_screws = []
++    steps = _screw_threads(doc, shapes, prep, opt)
++    while True:
++        try:
++            next(steps)
++        except StopIteration as done:
++            found_screws = done.value
++            break
++        yield Progress(0, 0, translate("DesignCheck", "Checking that the screws are in a thread"))
+     report["screws_unsure"] = opt.pop("screws_unsure")
+     for s in found_screws:
+         entry = {"screw": label[s["name"]], "name": s["name"], "d": round(s["d"], 3),
+@@ -4819,6 +4841,51 @@ def excluded_dict(issue, doc=None):
+     return d
+ 
+ 
++# where an exclusion is kept that is told again from the model alone, without measuring
++RETOLD = (IGNORE_PROP, PAIRS_PROP)
++
++
++def retold(doc, result):
++    """The result of a check as it is after a finding was ignored or brought back: the same
++    findings, each asked again whether the model excludes it. Nothing is measured. The check was
++    run again from the start for each one ("one is put right and all of it is checked again":
++    49 s of a model of 330 parts, with the window stopped for 11 s of them, 2026-12-15).
++    None when the result has exclusions that only a check can tell again (a region, a list of
++    pairs): then the check is run."""
++    everything = list(result) + list(result.excluded or ())
++    if any(i.excluded and i.excluded[0] not in RETOLD for i in everything):
++        return None
++    allowed = _pair_rule(doc)
++    # a pair allowed to overlap holds its two parts together in the contact check: a part that
++    # touches nothing, or an island, with one end of such a pair is told by the check
++    pairs = {(o.Name, other) for o in doc.Objects for other in (getattr(o, PAIRS_PROP, None) or [])}
++    told = []
++    for i in everything:
++        now = None
++        if i.rule in ("contact_floating", "contact_island"):
++            members = set(i.objects)
++            held = any((a in members) != (b in members) for a, b in pairs)
++            if held != bool(i.excluded and i.excluded[0] == PAIRS_PROP):
++                return None
++            now = i.excluded if held else None
++        elif i.rule in EXCLUDABLE_PAIR_RULES and len(i.objects) == 2:
++            now = allowed(*i.objects)
++        if now is None and _is_ignored(doc, i):
++            now = (IGNORE_PROP, None)
++        told.append(now)
++    for i, now in zip(everything, told):
++        i.excluded = now
++    kept = Issues(i for i in everything if not i.excluded)
++    for name in ("merged", "allowed", "one_items", "checks", "not_checked", "fix_left"):
++        setattr(kept, name, getattr(result, name))
++    kept.excluded = sorted((i for i in everything if i.excluded), key=lambda i: ORDER[i.severity])
++    kept.ignored = len(kept.excluded)
++    kept.hidden = hidden_totals(kept.excluded)
++    kept.contact = _contact_hidden(result.contact, kept.excluded)
++    kept.sort(key=lambda i: ORDER[i.severity])
++    return kept
++
++
+ def unignore(doc, issue):
+     """Bring an excluded issue back (「除外を戻す」): its rule taken off its objects
+     (DesignCheckIgnore), the pair taken off the parts' own lists (DesignCheckOverlapOK) or the
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index 2c3fb4993..bbf5ba80c 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -500,6 +500,20 @@ class Panel:
+         self._set_busy(True)
+         self._timer.start()
+ 
++    def again(self):
++        """The list after a finding was ignored or brought back: told again from the model,
++        nothing measured (DesignCheck.retold). The check itself only where that cannot tell it."""
++        new = None
++        if self._steps is None:
++            try:
++                new = DesignCheck.retold(self.doc, self.issues)
++            except Exception as e:
++                App.Console.PrintLog("Design check, told again: {}\n".format(e))
++        if new is None:
++            self.refresh()
++        else:
++            self._show(new)
++
+     def _step(self):
+         if self._steps is None:
+             return
+@@ -701,7 +715,7 @@ class Panel:
+         where = DesignCheck.unignore(self.doc, issue)
+         self.doc.commitTransaction()
+         marker.clear()
+-        self.refresh()
++        self.again()
+         if where:
+             self._report([translate("DesignCheck", "Exclusion taken back from {0}.").format(what)])
+ 
+@@ -710,7 +724,7 @@ class Panel:
+         n = DesignCheck.unignore_all(self.doc)
+         self.doc.commitTransaction()
+         marker.clear()
+-        self.refresh()
++        self.again()
+         self._report([translate("DesignCheck", "{0} exclusions taken back from the file.").format(n)])
+ 
+     def on_ai(self):
+@@ -806,7 +820,7 @@ class Panel:
+         DesignCheck.ignore(self.doc, issue)
+         self.doc.commitTransaction()
+         marker.clear()
+-        self.refresh()
++        self.again()
+ 
+     def getStandardButtons(self):
+         return QtWidgets.QDialogButtonBox.Close
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 4f2e9bd12..7e8dd80b6 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -590,6 +590,38 @@ class DesignCheckPairsTest(unittest.TestCase):
+         self.assertIn(["Bolt", "Wall"], pairs)
+         self.assertGreaterEqual(issues.ignored, 1)
+ 
++    def test_told_again_without_measuring_is_what_a_check_says(self):
++        # after "Ignore this one" and after "Restore exclusion" the panel tells the result again
++        # from the model (retold); it is what the check itself says
++        def told(result):
++            return (sorted((i.rule, tuple(sorted(i.objects))) for i in result),
++                    sorted((i.rule, tuple(sorted(i.objects)), i.excluded[0]) for i in result.excluded),
++                    result.ignored, (result.hidden or {}).get("overlaps"))
++
++        first = DesignCheck.run(self.doc)
++        issue = [i for i in first if i.rule == "interference" and sorted(i.objects) == ["Bolt", "Line"]][0]
++        DesignCheck.ignore(self.doc, issue)
++        again = DesignCheck.retold(self.doc, first)
++        self.assertEqual(told(again), told(DesignCheck.run(self.doc)))
++        self.assertNotIn(["Bolt", "Line"], [sorted(i.objects) for i in again if i.rule == "interference"])
++        DesignCheck.unignore(self.doc, [i for i in again.excluded if sorted(i.objects) == ["Bolt", "Line"]][0])
++        back = DesignCheck.retold(self.doc, again)
++        self.assertEqual(told(back), told(DesignCheck.run(self.doc)))
++        self.assertEqual(told(back), told(first))
++        # a rule ignored on an object
++        other = [i for i in back if i.rule != "interference"]
++        if other:
++            DesignCheck.ignore(self.doc, other[0])
++            self.assertEqual(told(DesignCheck.retold(self.doc, back)), told(DesignCheck.run(self.doc)))
++
++    def test_told_again_leaves_to_the_check_what_only_it_can_tell(self):
++        first = DesignCheck.run(self.doc)
++        DesignCheck.set_allowed_pairs(self.doc, [("Bolt", "Line")])
++        listed = DesignCheck.run(self.doc)
++        self.assertTrue(any(i.excluded[0] == DesignCheck.PAIRS_META for i in listed.excluded))
++        self.assertIsNone(DesignCheck.retold(self.doc, listed))
++        self.assertIsNotNone(DesignCheck.retold(self.doc, first))
++
+     def test_un_ignore_restores_the_issue(self):
+         # each way of excluding, taken back: the issue is active again
+         def active():
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index b5f3f6be2..d71be5a00 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -163,7 +163,9 @@ class PanelTest(unittest.TestCase):
+         self.assertFalse(p.ignore_btn.isEnabled())
+         self.assertFalse(p.fix_btn.isEnabled())
+         p.on_restore()
+-        self.assertTrue(wait_for(lambda: p._steps is None))
++        # told again from the model at once: the check is not run for it (it was, from the
++        # start, each time: 49 s of a model of 330 parts, 2026-12-15)
++        self.assertIsNone(p._steps)
+         self.assertEqual(self.excluded_rows(), [])
+         self.assertIn(["Base", "Post"], [sorted(i.objects) for i in p.issues if i.rule == "interference"])
+         self.assertEqual(self.post.DesignCheckOverlapOK, [])
+-- 
+2.43.0
+

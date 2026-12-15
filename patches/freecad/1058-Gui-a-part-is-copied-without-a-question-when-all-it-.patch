@@ -1,0 +1,109 @@
+From ce6d01aeac2f894d45728218ff1dfd8811813c53 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 21:23:16 +0900
+Subject: [PATCH 1058/1080] Gui: a part is copied without a question when all
+ it needs is inside it
+
+Ctrl+C on a body asked which of its own sketches, planes and features to
+"export". When every dependency is held by what is selected (its group,
+its origin), there is nothing to choose: all of it is copied.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/MainWindow.cpp | 64 +++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/src/Gui/MainWindow.cpp b/src/Gui/MainWindow.cpp
+index 5f7dca8af..2c7728882 100644
+--- a/src/Gui/MainWindow.cpp
++++ b/src/Gui/MainWindow.cpp
+@@ -69,8 +69,12 @@
+ #include <App/Application.h>
+ #include <App/Document.h>
+ #include <App/DocumentObject.h>
++#include <App/Datums.h>
+ #include <App/DocumentObjectGroup.h>
++#include <App/GeoFeatureGroupExtension.h>
++#include <App/GroupExtension.h>
+ #include <App/ImagePlane.h>
++#include <App/OriginGroupExtension.h>
+ #include <App/SafeMode.h>
+ #include <App/SingleWorkbench.h>
+ #include <Base/ConsoleObserver.h>
+@@ -2479,6 +2483,61 @@ static QLatin1String _MimeDocObjX("application/x-documentobject-x");
+ static QLatin1String _MimeDocObjFile("application/x-documentobject-file");
+ static QLatin1String _MimeDocObjXFile("application/x-documentobject-x-file");
+ 
++namespace
++{
++// What holds an object: the group it is in, the coordinate system whose plane or axis it is, the
++// part or body whose origin it is
++App::DocumentObject* ownerOf(App::DocumentObject* obj)
++{
++    if (auto* group = App::GeoFeatureGroupExtension::getGroupOfObject(obj)) {
++        return group;
++    }
++    if (auto* group = App::GroupExtension::getGroupOfObject(obj)) {
++        return group;
++    }
++    for (auto* parent : obj->getInList()) {
++        if (auto* lcs = dynamic_cast<App::LocalCoordinateSystem*>(parent)) {
++            const auto& features = lcs->OriginFeatures.getValues();
++            if (std::ranges::find(features, obj) != features.end()) {
++                return parent;
++            }
++        }
++        if (auto* ext = parent->getExtensionByType<App::OriginGroupExtension>(true)) {
++            if (ext->Origin.getValue() == obj) {
++                return parent;
++            }
++        }
++    }
++    return nullptr;
++}
++
++// True when all that the selection needs is inside what is selected (a body and its sketches,
++// features and origin): there is nothing to choose, so nothing is asked. Copying a part brought
++// up "The selected objects contain other dependencies. Select which objects to export." with a
++// list of the part's own sketches and planes (found by pressing Ctrl+C on a part, 2026-12-15).
++bool allHeldBySelection(
++    const std::vector<App::DocumentObject*>& all,
++    const std::vector<App::DocumentObject*>& sel
++)
++{
++    const std::set<App::DocumentObject*> chosen(sel.begin(), sel.end());
++    for (auto* obj : all) {
++        bool held = false;
++        int depth = 0;
++        for (auto* at = obj; at && depth < 64; at = ownerOf(at), ++depth) {
++            if (chosen.contains(at)) {
++                held = true;
++                break;
++            }
++        }
++        if (!held) {
++            return false;
++        }
++    }
++    return true;
++}
++}  // namespace
++
+ QMimeData* MainWindow::createMimeDataFromSelection() const
+ {
+     std::vector<App::DocumentObject*> sel;
+@@ -2493,7 +2552,10 @@ QMimeData* MainWindow::createMimeDataFromSelection() const
+     }
+ 
+     auto all = App::Document::getDependencyList(sel);
+-    if (all.size() > sel.size()) {
++    if (all.size() > sel.size() && allHeldBySelection(all, sel)) {
++        sel = all;
++    }
++    else if (all.size() > sel.size()) {
+         DlgObjectSelection dlg(sel, getMainWindow());
+         if (dlg.exec() != QDialog::Accepted) {
+             return nullptr;
+-- 
+2.43.0
+

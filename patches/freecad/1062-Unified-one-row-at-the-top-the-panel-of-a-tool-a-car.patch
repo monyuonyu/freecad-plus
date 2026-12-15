@@ -1,0 +1,683 @@
+From 6ea7eb4bee5af3c7c698bb0abe6b371e478f4880 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 21:23:17 +0900
+Subject: [PATCH 1062/1080] Unified: one row at the top, the panel of a tool a
+ card, Enter and Esc from the tree
+
+The tool strip gives its place to what can be done in the step that is
+worked on (the same row, as high, with Done and Cancel at its left), and
+the menu, undo, the search, the AI and the preferences are at the right of
+the row of the tabs: the menu bar has no row. The panel of a tool is a card
+as high as what is in it over the top right of the view. Enter confirms
+and Esc leaves a panel when the keys are in the tree.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/TestTaskPanelsGui.py | 234 +++++++++++++++++++
+ src/Mod/Unified/UnifiedChrome.py     | 324 +++++++++++++++++++++++----
+ 2 files changed, 520 insertions(+), 38 deletions(-)
+
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index b9d87224d..e5ec3eacc 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -337,6 +337,240 @@ class ZoomedInViewStaysTest(unittest.TestCase):
+         self.assertTrue(UnifiedChrome.model_in_view())
+ 
+ 
++class KeysInTheTreeTest(unittest.TestCase):
++    """Enter confirms and Esc leaves the panel of a tool when the keys are in the tree: a feature
++    picked in the tree, a tool pressed, and the keys the band names did nothing (found by
++    pressing the buttons, 2026-12-15)"""
++
++    setUp = ClosedIsEndedTest.setUp
++    tearDown = ClosedIsEndedTest.tearDown
++
++    def tree(self):
++        for tree in Gui.getMainWindow().findChildren(QtWidgets.QTreeWidget):
++            if tree.isVisible() and tree.metaObject().className() == "Gui::TreeWidget":
++                return tree
++        self.fail("the tree is not in sight: %s" % [
++            (t.metaObject().className(), t.isVisible()) for t in Gui.getMainWindow().findChildren(QtWidgets.QTreeWidget)])
++
++    def open_pad(self):
++        tree = self.tree()
++        tree.setFocus()
++        Gui.ActiveDocument.setEdit("Pad")
++        wait(1200)
++        tree.setFocus()
++        wait(100)
++        self.assertTrue(Gui.Control.activeDialog())
++        self.assertIs(QtWidgets.QApplication.focusWidget(), tree)
++        return tree
++
++    def key(self, widget, key):
++        for kind in (QtCore.QEvent.KeyPress, QtCore.QEvent.KeyRelease):
++            QtWidgets.QApplication.sendEvent(widget, QtGui.QKeyEvent(kind, key, QtCore.Qt.NoModifier))
++        wait(600)
++
++    def test_enter_confirms(self):
++        tree = self.open_pad()
++        self.key(tree, QtCore.Qt.Key_Return)
++        self.assertFalse(Gui.Control.activeDialog())
++        self.assertIsNone(Gui.ActiveDocument.getInEdit())
++
++    def test_esc_leaves(self):
++        tree = self.open_pad()
++        self.key(tree, QtCore.Qt.Key_Escape)
++        self.assertFalse(Gui.Control.activeDialog())
++        self.assertIsNone(Gui.ActiveDocument.getInEdit())
++
++    def test_a_name_being_typed_keeps_its_keys(self):
++        import UnifiedChrome
++
++        tree = self.open_pad()
++        found = tree.findItems(self.doc.Body.Label, QtCore.Qt.MatchExactly | QtCore.Qt.MatchRecursive, 0)
++        self.assertTrue(found, "the body is not in the tree")
++        item = found[0]
++        tree.setCurrentItem(item)
++        tree.editItem(item, 0)
++        wait(200)
++        editor = QtWidgets.QApplication.focusWidget()
++        event = QtGui.QKeyEvent(QtCore.QEvent.KeyPress, QtCore.Qt.Key_Return, QtCore.Qt.NoModifier)
++        self.assertFalse(UnifiedChrome.panel_key(editor, event))
++        self.assertFalse(UnifiedChrome.panel_key(tree, event))
++
++
++class CopyAPartTest(unittest.TestCase):
++    """A part is copied without a question: Ctrl+C on a part asked which of its own sketches and
++    planes to "export" (found by pressing the buttons, 2026-12-15)"""
++
++    setUp = ClosedIsEndedTest.setUp
++    tearDown = ClosedIsEndedTest.tearDown
++
++    def copy(self):
++        asked = []
++
++        def look():
++            dialog = QtWidgets.QApplication.activeModalWidget()
++            if dialog is not None:
++                asked.append(dialog.windowTitle())
++                dialog.reject()
++
++        timer = QtCore.QTimer()
++        timer.timeout.connect(look)
++        timer.start(100)
++        Gui.runCommand("Std_Copy")
++        wait(300)
++        timer.stop()
++        return asked
++
++    def test_a_part_is_copied_and_pasted_without_a_question(self):
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(self.doc.Name, "Body")
++        self.assertEqual(self.copy(), [])
++        before = len(self.doc.Objects)
++        Gui.runCommand("Std_Paste")
++        wait(500)
++        bodies = [o for o in self.doc.Objects if o.isDerivedFrom("PartDesign::Body")]
++        self.assertEqual(len(bodies), 2)
++        self.assertGreater(len(self.doc.Objects), before)
++        self.doc.recompute()
++        self.assertAlmostEqual(bodies[1].Shape.Volume, bodies[0].Shape.Volume, 3)
++
++    def test_what_is_outside_the_selection_is_still_asked_about(self):
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(self.doc.Name, "Pad")
++        self.assertEqual(len(self.copy()), 1)
++
++
++class OneRowAtTheTopTest(unittest.TestCase):
++    """The top of the window is one row: the tools, and while a step is worked on what can be
++    done in it, at the same place and as high. The menu has no row of its own. (2026-12-15: "a
++    row for one word", "what is the blue row for next to the one that is always there?")"""
++
++    setUp = ClosedIsEndedTest.setUp
++    tearDown = ClosedIsEndedTest.tearDown
++
++    def parts(self):
++        mw = Gui.getMainWindow()
++        return (mw.findChild(QtWidgets.QToolBar, "Unified Tools"), mw.findChild(QtWidgets.QToolBar, "UnifiedStepBand"))
++
++    def test_the_tools_give_their_place_to_the_step(self):
++        strip, band = self.parts()
++        self.assertGreater(strip.height(), 10)
++        self.assertFalse(band.isVisible())
++        high, top = strip.height(), strip.mapToGlobal(QtCore.QPoint(0, 0)).y()
++        view_top = Gui.getMainWindow().findChild(QtWidgets.QMdiArea).mapToGlobal(QtCore.QPoint(0, 0)).y()
++        Gui.ActiveDocument.setEdit("Pad")
++        wait(1500)
++        self.assertTrue(band.isVisible())
++        self.assertEqual(strip.height(), 0)
++        self.assertEqual(band.height(), high)
++        self.assertEqual(band.mapToGlobal(QtCore.QPoint(0, 0)).y(), top)
++        # the view did not move
++        self.assertEqual(Gui.getMainWindow().findChild(QtWidgets.QMdiArea).mapToGlobal(QtCore.QPoint(0, 0)).y(), view_top)
++        done = band.findChild(QtWidgets.QPushButton, "UnifiedStepDone")
++        cancel = band.findChild(QtWidgets.QPushButton, "UnifiedStepCancel")
++        self.assertTrue(done.isVisible() and cancel.isVisible())
++        done.click()
++        wait(800)
++        self.assertFalse(Gui.Control.activeDialog())
++        self.assertFalse(band.isVisible())
++        self.assertEqual(strip.height(), high)
++
++    def test_cancel_in_the_row_leaves_the_step(self):
++        strip, band = self.parts()
++        Gui.ActiveDocument.setEdit("Pad")
++        wait(1500)
++        band.findChild(QtWidgets.QPushButton, "UnifiedStepCancel").click()
++        wait(800)
++        self.assertFalse(Gui.Control.activeDialog())
++        self.assertGreater(strip.height(), 10)
++
++    def test_the_menu_has_no_row_and_its_keys_work(self):
++        mw = Gui.getMainWindow()
++        self.assertEqual(mw.menuBar().height(), 0)
++        self.assertTrue(mw.menuBar().isVisible())  # shown: the keys of what is in it work
++        holder = mw.findChild(QtWidgets.QWidget, "UnifiedTopRight")
++        mdi = mw.findChild(QtWidgets.QMdiArea)
++        self.assertIs(holder.parentWidget(), mdi)
++        self.assertTrue(holder.isVisible())
++        tabs = [b for b in mdi.findChildren(QtWidgets.QTabBar) if b.parent() is mdi][0]
++        self.assertLessEqual(tabs.x() + tabs.width(), holder.x())
++        self.assertEqual(holder.y(), tabs.y())
++        button = holder.findChild(QtWidgets.QToolButton, "UnifiedMenuButton")
++        button.click()
++        wait(300)
++        popup = QtWidgets.QApplication.activePopupWidget()
++        self.assertIsInstance(popup, QtWidgets.QMenu)
++        self.assertGreater(len(popup.actions()), 5)
++        popup.close()
++        wait(100)
++
++
++class PanelIsACardTest(unittest.TestCase):
++    """The panel of a tool is a card as high as what is in it, over the top right of the view:
++    it was a white column of the whole height that hid the model behind it (2026-12-15)"""
++
++    setUp = ClosedIsEndedTest.setUp
++    tearDown = ClosedIsEndedTest.tearDown
++
++    def test_the_card_is_as_high_as_what_is_in_it(self):
++        mw = Gui.getMainWindow()
++        mdi = mw.findChild(QtWidgets.QMdiArea)
++        wide = mdi.width()
++        Gui.ActiveDocument.setEdit("Pad")
++        wait(1500)
++        dock = mw.findChild(QtWidgets.QDockWidget, "Tasks")
++        self.assertTrue(dock.isVisible())
++        self.assertLess(dock.height(), 0.7 * mdi.height())
++        self.assertEqual(mdi.width(), wide)  # over the view: the view keeps its width
++        right = mdi.mapTo(mw, QtCore.QPoint(mdi.width(), 0)).x()
++        self.assertLessEqual(abs(dock.geometry().right() - right), 24)
++        # every field of it is in sight (nothing to scroll)
++        for box in dock.findChildren(QtWidgets.QAbstractSpinBox):
++            if box.isVisible():
++                self.assertTrue(dock.rect().contains(box.mapTo(dock, box.rect().center())))
++        Gui.ActiveDocument.resetEdit()
++        wait(800)
++        self.assertFalse(dock.isVisible())
++
++
++class SketchPanelTest(unittest.TestCase):
++    """The panel of a sketch says what a sketch is and what to do; the lists of constraints and
++    elements are a press away ("I do not understand it at all", 2026-12-15)"""
++
++    setUp = ClosedIsEndedTest.setUp
++    tearDown = ClosedIsEndedTest.tearDown
++
++    def lists(self, dock):
++        import TaskPanelsGui
++
++        return [w for w in dock.findChildren(QtWidgets.QWidget)
++                if w.metaObject().className() in TaskPanelsGui.SKETCH_LISTS]
++
++    def test_what_to_do_is_said_and_the_lists_are_folded(self):
++        import TaskPanelsGui
++
++        was = TaskPanelsGui.params().GetBool(TaskPanelsGui.SKETCH_LISTS_KEY, False)
++        TaskPanelsGui.params().SetBool(TaskPanelsGui.SKETCH_LISTS_KEY, False)
++        try:
++            Gui.ActiveDocument.setEdit("Sketch")
++            wait(2500)
++            dock = Gui.getMainWindow().findChild(QtWidgets.QDockWidget, "Tasks")
++            guide = dock.findChild(QtWidgets.QLabel, "UnifiedSketchGuide")
++            self.assertIsNotNone(guide)
++            self.assertTrue(guide.isVisible())
++            lists = self.lists(dock)
++            self.assertEqual(len(lists), 2)
++            self.assertFalse(any(w.isVisible() for w in lists))
++            button = dock.findChild(QtWidgets.QToolButton, "UnifiedSketchDetails")
++            button.click()
++            wait(300)
++            self.assertTrue(all(w.isVisible() for w in lists))
++            button.click()
++            wait(300)
++            self.assertFalse(any(w.isVisible() for w in lists))
++        finally:
++            TaskPanelsGui.params().SetBool(TaskPanelsGui.SKETCH_LISTS_KEY, was)
++
++
+ class LaterTest(unittest.TestCase):
+     """What is run after some milliseconds is run by one timer that stays (Later.py): the timer
+     that QTimer.singleShot of PySide makes and deletes for each call is where a sweep crashed."""
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 3361594f2..06560fb67 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -700,6 +700,8 @@ class KeyFilter(QtCore.QObject):
+                 target.setProperty("unifiedSelectPending", False)
+                 if hasattr(target, "selectAll") and event.text():
+                     target.selectAll()  # now, before the key: it replaces the whole number
++        if t == QtCore.QEvent.KeyPress and panel_key(obj, event):
++            return True
+         if t == QtCore.QEvent.ShortcutOverride and isinstance(obj, QtWidgets.QWidget) and _digit_while_sketching(event):
+             # While a sketch is drawn the digits are numbers (a size being typed), never the
+             # standard views "1"…"6" (engine field test 0.6.9: typing 1 or 3 turned the view)
+@@ -714,6 +716,60 @@ class KeyFilter(QtCore.QObject):
+         return False
+ 
+ 
++def panel_key(obj, event):
++    """Enter confirms the panel of a tool, and Esc leaves it, when the keys are in the tree or
++    on the view too. The band says "Enter / Esc", and they did nothing after a feature was
++    picked in the tree and a tool pressed: the keys were still in the tree (found by pressing
++    the buttons, 2026-12-15). A sketch keeps its own keys."""
++    key = event.key()
++    enter = key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter)
++    if not enter and key != QtCore.Qt.Key_Escape:
++        return False
++    if event.modifiers() & ~QtCore.Qt.KeypadModifier:
++        return False
++    app = QtWidgets.QApplication
++    if obj is not app.focusWidget() or app.activePopupWidget() or app.activeModalWidget():
++        return False
++    in_tree = isinstance(obj, QtWidgets.QAbstractItemView) \
++        and obj.state() != QtWidgets.QAbstractItemView.EditingState \
++        and obj.window() is Gui.getMainWindow()
++    in_view = isinstance(obj, (QtWidgets.QGraphicsView, QtWidgets.QMdiSubWindow))
++    if not (in_tree or (in_view and enter)):
++        return False  # Esc on the view is the tool's own
++    try:
++        if not Gui.Control.activeDialog():
++            return False
++        edited = Gui.ActiveDocument.getInEdit() if Gui.ActiveDocument else None
++        if edited is not None and edited.Object.isDerivedFrom("Sketcher::SketchObject"):
++            return False
++    except Exception:
++        return False
++    dock = Gui.getMainWindow().findChild(QtWidgets.QDockWidget, "Tasks")
++    if dock is None or (in_tree and dock.isAncestorOf(obj)):
++        return False
++    button = panel_button(enter)
++    if button is None or not button.isEnabled():
++        return False
++    QtCore.QTimer.singleShot(0, button.click)
++    return True
++
++
++def panel_button(done):
++    """The button of the open panel that ends the step (done) or leaves it: OK, or Cancel;
++    Close for a panel that has only that"""
++    dock = Gui.getMainWindow().findChild(QtWidgets.QDockWidget, "Tasks")
++    if dock is None:
++        return None
++    B = QtWidgets.QDialogButtonBox
++    for kinds in (((B.Ok,) if done else (B.Cancel,)), (B.Close,)):
++        for box in dock.findChildren(B):
++            for kind in kinds:
++                button = box.button(kind)
++                if button is not None and not button.isHidden() and box.isVisible():
++                    return button
++    return None
++
++
+ _key_filter = None
+ 
+ 
+@@ -775,15 +831,86 @@ def _tool_button(parent, command, text_too=False):
+     return b
+ 
+ 
++class TopRow(QtCore.QObject):
++    """The row of the tabs of the files carries what the row of "☰" carried: undo, redo, the search,
++    the AI, the preferences and "☰" are at its right end, and the menu bar takes no row of its own
++    (a row for one word, 2026-12-15). The menu bar stays shown with no height: the keys of what is
++    in its menus go on working."""
++
++    def __init__(self, mw, holder):
++        super().__init__(mw)
++        self.mw, self.holder = mw, holder
++        self.mdi = mw.findChild(QtWidgets.QMdiArea)
++        self._placing = False
++        mw.menuBar().setMaximumHeight(0)
++        holder.setParent(self.mdi)
++        self.mdi.installEventFilter(self)
++        self.tabs = None
++        self.place()
++        holder.show()
++
++    def tab_bar(self):
++        for bar in self.mdi.findChildren(QtWidgets.QTabBar):
++            if bar.parent() is self.mdi:
++                return bar
++        return None
++
++    def eventFilter(self, obj, event):
++        if not self._placing and event.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Show, QtCore.QEvent.Move,
++                                                    QtCore.QEvent.LayoutRequest, QtCore.QEvent.ChildAdded):
++            QtCore.QTimer.singleShot(0, self.place)
++        return False
++
++    def place(self):
++        if self._placing:
++            return
++        self._placing = True
++        try:
++            tabs = self.tab_bar()
++            if tabs is not self.tabs:
++                self.tabs = tabs
++                if tabs is not None:
++                    tabs.installEventFilter(self)
++            holder, mdi = self.holder, self.mdi
++            width = min(holder.sizeHint().width(), max(0, mdi.width() - 120))
++            shown = tabs is not None and tabs.isVisible()
++            height = tabs.height() if shown else holder.sizeHint().height()
++            top = tabs.y() if shown else 0
++            holder.setGeometry(mdi.width() - width, top, width, height)
++            holder.raise_()
++            if shown and tabs.x() + tabs.width() > mdi.width() - width:
++                # the tabs end where the buttons begin (many files: the arrows of the tabs come up)
++                tabs.resize(max(60, mdi.width() - width - tabs.x()), tabs.height())
++        finally:
++            self._placing = False
++
++
++def menu_button(parent):
++    """ "☰": the one menu of the menu bar, opened from a button (the menus are made again when the
++    workbench is set up, so the menu is looked up when the button is pressed)"""
++    b = QtWidgets.QToolButton(parent)
++    b.setObjectName("UnifiedMenuButton")
++    b.setAutoRaise(True)
++    b.setText("☰")
++    b.setToolTip(translate("Unified", "Menu: files, the window, the preferences and help"))
++
++    def open_menu():
++        for action in Gui.getMainWindow().menuBar().actions():
++            if action.menu():
++                action.menu().popup(b.mapToGlobal(QtCore.QPoint(0, b.height())))
++                return
++    b.clicked.connect(open_menu)
++    return b
++
++
+ def install_top():
+-    """Undo, redo, the search, the AI and the preferences at the right of "☰" """
++    """Undo, redo, the search, the AI, the preferences and "☰" at the right of the row of the tabs"""
+     import CommandSearchGui
+ 
+     mw = Gui.getMainWindow()
+-    bar = mw.menuBar()
+     if mw.findChild(QtWidgets.QWidget, "UnifiedTopRight"):
+         return
+-    holder = QtWidgets.QWidget(bar)
++    holder = QtWidgets.QWidget(mw)
+     holder.setObjectName("UnifiedTopRight")
+     lay = QtWidgets.QHBoxLayout(holder)
+     lay.setContentsMargins(4, 0, 6, 0)
+@@ -792,20 +919,19 @@ def install_top():
+         b = _tool_button(holder, command)
+         if b:
+             lay.addWidget(b)
+-    lay.addSpacing(12)
++    lay.addSpacing(8)
+     lay.addWidget(CommandSearchGui.SearchField(holder))
+-    lay.addSpacing(12)
++    lay.addSpacing(8)
+     for command, text in (("Unified_AIChat", True), ("Unified_Settings", False)):
+         b = _tool_button(holder, command, text)
+         if b:
+             lay.addWidget(b)
+-    corner = bar.cornerWidget(QtCore.Qt.TopRightCorner)
+-    if corner is not None and corner.layout() is not None:
+-        corner.layout().insertWidget(0, holder)
+-    else:
+-        bar.setCornerWidget(holder, QtCore.Qt.TopRightCorner)
+-    holder.show()
+-    bar.adjustSize()
++    lay.addWidget(menu_button(holder))
++    global top_row
++    top_row = TopRow(mw, holder)
++
++
++top_row = None
+ 
+ 
+ def strip_tooltips():
+@@ -958,9 +1084,12 @@ def clear_of_panel():
+         return
+     area = QtCore.QRect(sub.widget().mapToGlobal(QtCore.QPoint(0, 0)), sub.widget().size())
+     panel = QtCore.QRect(dock.mapToGlobal(QtCore.QPoint(0, 0)), dock.size())
+-    covered = area.intersected(panel).width()
++    over = area.intersected(panel)
++    covered = over.width()
+     if covered <= 0 or covered >= width:
+         return  # the panel is beside the view, not over it
++    if over.height() < area.height() * 0.6:
++        return  # a card in the corner: the model is in sight below it
+     cam = view.getCameraNode()
+     import math
+     from pivy import coin
+@@ -1029,34 +1158,102 @@ def hide_task_buttons():
+                 box.hide()
+ 
+ 
+-PANEL_COLUMN_WIDTH = 380
++PANEL_COLUMN_WIDTH = 360
++PANEL_CARD_MARGIN = 10
++PANEL_CARD_STYLE = (
++    "Gui--TaskView--TaskView { background: #fbfcfd; border: 1px solid #b9c0cb; border-radius: 8px; }"
++)
++NAVI = "User parameter:BaseApp/Preferences/NaviCube"
++
++
++def panel_content_height(dock):
++    """The height of what the open panel shows: its boxes (not the height of the scroll area
++    they are in) and its row of buttons"""
++    view = dock.widget()
++    best = 0
++    for panel in (view.children() if view is not None else ()):
++        if not isinstance(panel, QtWidgets.QWidget) or not panel.isVisibleTo(dock):
++            continue
++        height = 0
++        for child in panel.children():
++            if not isinstance(child, QtWidgets.QWidget) or not child.isVisibleTo(dock):
++                continue
++            if isinstance(child, QtWidgets.QScrollArea) and child.widget() is not None:
++                height += child.widget().sizeHint().height() + 2 * child.frameWidth()
++            else:
++                height += child.sizeHint().height()
++        best = max(best, height)
++    return best or dock.sizeHint().height()
++
++
++def shift_navi_cube(card_width, card_height=0, room=0):
++    """The navigation cube out of the way of the card while a panel is open, back in its corner
++    after: below a short card (where the eye looks for it, and not over the model), beside a long
++    one. A cube the user has put somewhere (Ctrl and a drag) is left where it is."""
++    grp = App.ParamGet(NAVI)
++    if grp.GetFloat("PlaceX", -1.0) >= 0 or grp.GetInt("CornerNaviCube", 1) != 1:
++        card_width = 0  # not in the top right corner
++    below = bool(card_width) and card_height + grp.GetInt("CubeSize", 132) + 80 < 0.7 * room
++    want = {"X": 0 if below else card_width, "Y": card_height if below and card_width else 0}
++    for axis, value in want.items():
++        shifted = grp.GetInt("UnifiedShift" + axis, 0)
++        if value != shifted:
++            grp.SetInt("Offset" + axis, grp.GetInt("Offset" + axis, 0) - shifted + value)
++            grp.SetInt("UnifiedShift" + axis, value)
++
++
++def panel_card_rect(dock):
++    """Where the card of the tool panel goes: the top right of the views, as wide as a panel
++    and as high as what is in it (at most the height of the views)"""
++    mw = Gui.getMainWindow()
++    mdi = mw.findChild(QtWidgets.QMdiArea)
++    if mdi is None:
++        return None
++    corner = mdi.mapTo(mw, QtCore.QPoint(0, 0))
++    tabs = mdi.findChild(QtWidgets.QTabBar)
++    top = PANEL_CARD_MARGIN + (tabs.height() if tabs is not None and tabs.isVisible() else 0)
++    room = mdi.height() - top - PANEL_CARD_MARGIN
++    width = min(PANEL_COLUMN_WIDTH, max(200, mdi.width() - 2 * PANEL_CARD_MARGIN))
++    height = max(60, min(panel_content_height(dock) + 10, room))
++    return QtCore.QRect(corner.x() + mdi.width() - width - PANEL_CARD_MARGIN, corner.y() + top, width, height)
+ 
+ 
+ def place_panel_column(open_now):
+-    """The tool panels (dock "Tasks") in a column at the right edge, beside the view and not over
+-    it, the full height; shown while a panel is open (feedback 2026-11-26: the panels laid over
+-    the view hid the model and came up in a different place each time)"""
++    """The tool panels (dock "Tasks") as a card over the top right of the view: where it always
++    is, as high as what is in it, the model in sight below and beside it. It was a column of
++    the full height beside the view (feedback 2026-11-26: the panels laid over the view came up
++    in a different place each time), mostly white: three lines of a measure took a fifth of the
++    window from the model (feedback 2026-12-15). The view keeps its width when a tool opens."""
+     mw = Gui.getMainWindow()
+     dock = mw.findChild(QtWidgets.QDockWidget, "Tasks")
+     if dock is None:
+         return
+-    if not dock.property("unifiedColumn"):
+-        dock.setProperty("unifiedColumn", True)
++    if not dock.property("unifiedCard"):
++        dock.setProperty("unifiedCard", True)
+         if dock.isFloating():
+             dock.setFloating(False)
+-        mw.addDockWidget(QtCore.Qt.RightDockWidgetArea, dock)
++        was_visible = dock.isVisible()
++        mw.removeDockWidget(dock)  # out of the layout of the window: a child laid over the views
++        dock.setParent(mw)
+         dock.setFeatures(QtWidgets.QDockWidget.NoDockWidgetFeatures)
+-        dock.setMinimumWidth(PANEL_COLUMN_WIDTH)
+         dock.setTitleBarWidget(QtWidgets.QWidget(dock))  # no title bar: the panel has its own
+-        try:
+-            mw.resizeDocks([dock], [PANEL_COLUMN_WIDTH], QtCore.Qt.Horizontal)
+-        except Exception:
+-            pass
+-    if open_now and not dock.isVisible():
+-        dock.show()
+-        dock.raise_()
+-    elif not open_now and dock.isVisible() and not Gui.Control.activeDialog():
++        dock.setMinimumSize(0, 0)
++        dock.setStyleSheet(PANEL_CARD_STYLE)
++        shift_navi_cube(0)  # one left by a run that did not end
++        dock.setVisible(was_visible and open_now)
++    if open_now:
++        rect = panel_card_rect(dock)
++        if rect is not None and dock.geometry() != rect:
++            dock.setGeometry(rect)
++        if not dock.isVisible():
++            dock.show()
++            dock.raise_()
++        mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
++        shift_navi_cube(dock.width() + PANEL_CARD_MARGIN, dock.height() + PANEL_CARD_MARGIN,
++                        mdi.height() if mdi is not None else 0)
++    elif dock.isVisible() and not Gui.Control.activeDialog():
+         dock.hide()
++        shift_navi_cube(0)
+ 
+ 
+ def dress_task_buttons():
+@@ -1117,10 +1314,10 @@ class StepBand(QtWidgets.QToolBar):
+         self.setFloatable(False)
+         self.setToolButtonStyle(QtCore.Qt.ToolButtonTextUnderIcon)
+         self.setIconSize(QtCore.QSize(20, 20))
+-        self.setStyleSheet(
+-            "#UnifiedStepBand { background: #eaf2ff; border-bottom: 2px solid #2f6fd0; spacing: 2px; }"
+-            " #UnifiedStepTitle { font-weight: bold; color: #1d4f91; padding: 0 10px; }"
+-        )
++        # the same row as the tool strip with what can be done now in it, not a second thing in
++        # a colour of its own: what says that a step is being worked on is its name and the
++        # blue "Done" at the left ("the bar could just change what is in it", 2026-12-15)
++        self.setStyleSheet("#UnifiedStepTitle { font-weight: bold; color: #1d4f91; padding: 0 10px; }")
+         self.toggleViewAction().setVisible(False)
+         mw.addToolBarBreak(QtCore.Qt.TopToolBarArea)
+         mw.addToolBar(QtCore.Qt.TopToolBarArea, self)
+@@ -1162,6 +1359,29 @@ class StepBand(QtWidgets.QToolBar):
+                     Gui.getMainWindow().addActions([a for a in bar.actions() if not a.isSeparator()])
+                     bar.hide()
+ 
++    def strip(self):
++        return Gui.getMainWindow().findChild(QtWidgets.QToolBar, "Unified Tools")
++
++    def showEvent(self, event):
++        """One row at the top: while a step is worked on, the band is where the tool strip is.
++        No tool is started in the middle of another, so the strip had nothing to say then, and
++        two rows were there to be told apart (2026-12-15). The band is as high as the strip:
++        the view does not move when one takes the place of the other. The strip is not hidden
++        (FreeCAD keeps what is hidden as the user's choice): it gets no height."""
++        strip = self.strip()
++        if strip is not None and strip.maximumHeight() > 0:
++            if strip.height() > 10:
++                self.setFixedHeight(strip.height())
++                self.setIconSize(strip.iconSize())
++            strip.setMaximumHeight(0)
++        super().showEvent(event)
++
++    def hideEvent(self, event):
++        strip = self.strip()
++        if strip is not None and strip.maximumHeight() == 0:
++            strip.setMaximumHeight(16777215)
++        super().hideEvent(event)
++
+     def empty(self):
+         """Everything out of the band, and ended. QToolBar.clear() only takes the actions out:
+         the labels and buttons put in with addWidget() stayed behind, hidden and with no parent
+@@ -1231,11 +1451,39 @@ class StepBand(QtWidgets.QToolBar):
+                 translate("Unified", "Working on “{}”").format(text) if text else translate("Unified", "A tool is open")
+             )
+             self.addWidget(title)
+-            hint = QtWidgets.QLabel(translate("Unified", "Done / Cancel at the bottom of the panel on the right "
+-                                                         "(Enter / Esc)"), self)
+-            hint.setObjectName("UnifiedStepHint")
+-            hint.setStyleSheet("#UnifiedStepHint { color: #4a6a99; padding: 0 8px; }")
+-            self.addWidget(hint)
++            # "Done" and "Cancel" where they are while a sketch is drawn: the same two buttons
++            # at the same place for every step. They press the buttons of the panel.
++            pair = []
++            for done_one, text, style in (
++                (True, translate("Unified", "✓ Done"),
++                 "QPushButton { background: #2f6fd0; color: white; padding: 4px 14px; border-radius: 5px; }"),
++                (False, translate("Unified", "✕ Cancel"), ""),
++            ):
++                button = QtWidgets.QPushButton(text, self)
++                button.setObjectName("UnifiedStepDone" if done_one else "UnifiedStepCancel")
++                if style:
++                    button.setStyleSheet(style)
++
++                def press(_checked=False, done_one=done_one):
++                    target = panel_button(done_one)
++                    if target is not None and target.isEnabled():
++                        target.click()
++
++                button.clicked.connect(press)
++                pair.append((done_one, self.addWidget(button)))
++
++            def only_what_the_panel_has():
++                try:
++                    has = {d: panel_button(d) for d in (True, False)}
++                    for done_one, action in pair:
++                        other = has[not done_one]
++                        # a panel with only "Close": one button, not two that do the same
++                        action.setVisible(has[done_one] is not None and not (not done_one and other is has[done_one]))
++                except RuntimeError:
++                    pass  # the band was built again in the meantime
++
++            only_what_the_panel_has()
++            Later.later(400, only_what_the_panel_has)
+             self.show()
+             return
+         done = QtWidgets.QPushButton(translate("Unified", "✓ Done"), self)
+-- 
+2.43.0
+

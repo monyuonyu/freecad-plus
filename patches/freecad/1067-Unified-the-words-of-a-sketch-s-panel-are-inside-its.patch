@@ -1,0 +1,180 @@
+From c668a9ce4a923a23421bc08f6c5ee25014b7088c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 22:16:12 +0900
+Subject: [PATCH 1067/1080] Unified: the words of a sketch's panel are inside
+ its card and only while nothing is drawn, no cube over the paper of a sketch
+
+The words went into the row of the box's name and pushed the whole panel out of the card
+at the right (the test saw that they were there and in sight, not where). They are shown
+while the sketch is empty: after that the card is small and the drawing is not under it.
+The navigation cube is out of sight while a sketch is drawn.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../translations/UnifiedWording_ja.ts         |  4 +++
+ src/Mod/Unified/TaskPanelsGui.py              | 22 ++++++++----
+ src/Mod/Unified/TestTaskPanelsGui.py          | 34 ++++++++++++++++++-
+ src/Mod/Unified/UnifiedChrome.py              | 27 +++++++++++++++
+ 4 files changed, 79 insertions(+), 8 deletions(-)
+
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index b7bd62ecb..d3e3cbe48 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -6043,6 +6043,10 @@ Do you want to overwrite it?</source>
+         <source>%1 pick point/edge</source>
+         <translation>%1 点か線を選ぶ</translation>
+     </message>
++    <message>
++        <source>%1 pick next point/edge, or empty space to finish</source>
++        <translation>%1 次の点か線を選ぶ（何もない所をクリックすると終わり）</translation>
++    </message>
+ </context>
+ <context>
+     <name>QWidget</name>
+diff --git a/src/Mod/Unified/TaskPanelsGui.py b/src/Mod/Unified/TaskPanelsGui.py
+index 755ed0b7b..649faf8d3 100644
+--- a/src/Mod/Unified/TaskPanelsGui.py
++++ b/src/Mod/Unified/TaskPanelsGui.py
+@@ -315,19 +315,17 @@ def sketch_panel(panel):
+     open_now = params().GetBool(SKETCH_LISTS_KEY, False)
+     button = box.findChild(QtWidgets.QToolButton, "UnifiedSketchDetails")
+     if button is None:
+-        lay = box.layout() if box.layout() is not None else None
+-        target = box
+-        # the box keeps its widgets in an inner widget ("proxy") with the layout
+-        for child in box.findChildren(QtWidgets.QWidget):
+-            if child.layout() is not None and child.parentWidget() is box and child.findChild(QtWidgets.QLabel):
+-                target, lay = child, child.layout()
+-                break
++        # the box keeps its widgets in an inner widget with the layout. (Not its header, which
++        # has a layout and a label too: the words went into the row of the name and pushed the
++        # whole panel out of the card at the right, 2026-12-15)
++        target, lay = _inner(box)
+         if lay is None:
+             return
+         guide = QtWidgets.QLabel(target)
+         guide.setObjectName("UnifiedSketchGuide")
+         guide.setWordWrap(True)
+         guide.setTextFormat(QtCore.Qt.RichText)
++        guide.setContentsMargins(8, 2, 8, 2)
+         guide.setText(translate(
+             "Unified",
+             "The flat shape drawn here is made a solid afterwards, with “Pad”.<br>"
+@@ -360,6 +358,16 @@ def sketch_panel(panel):
+             if w.text() != title:
+                 w.setText(title)
+             break
++    # what to do is said while nothing is drawn yet; after that the card is small again and
++    # the drawing is not under it (a rectangle given its size went under the card)
++    guide = box.findChild(QtWidgets.QLabel, "UnifiedSketchGuide")
++    if guide is not None:
++        try:
++            empty = Gui.ActiveDocument.getInEdit().Object.GeometryCount == 0
++        except Exception:
++            empty = True
++        if guide.isHidden() == empty:
++            guide.setVisible(empty)
+     button.setText(translate("Unified", "The lists of constraints and elements ▾") if open_now
+                    else translate("Unified", "The lists of constraints and elements ▸"))
+     for w in lists:
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index b7e783e93..2e8412341 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -556,7 +556,8 @@ class SketchPanelTest(unittest.TestCase):
+             dock = Gui.getMainWindow().findChild(QtWidgets.QDockWidget, "Tasks")
+             guide = dock.findChild(QtWidgets.QLabel, "UnifiedSketchGuide")
+             self.assertIsNotNone(guide)
+-            self.assertTrue(guide.isVisible())
++            # something is drawn already: the card is small, the drawing not under it
++            self.assertFalse(guide.isVisible())
+             lists = self.lists(dock)
+             self.assertEqual(len(lists), 2)
+             self.assertFalse(any(w.isVisible() for w in lists))
+@@ -731,6 +732,37 @@ class EveryLineIsInJapaneseTest(unittest.TestCase):
+         self.assertEqual(untold, [])
+ 
+ 
++class SketchPanelOfAnEmptySketchTest(unittest.TestCase):
++    setUp = ClosedIsEndedTest.setUp
++    tearDown = ClosedIsEndedTest.tearDown
++
++    def test_what_to_do_is_said_inside_the_card_and_the_cube_is_away(self):
++        body = self.doc.Body
++        sketch = body.newObject("Sketcher::SketchObject", "Empty")
++        sketch.AttachmentSupport = [(body.Origin.OriginFeatures[3], "")]
++        sketch.MapMode = "FlatFace"
++        self.doc.recompute()
++        viewer = Gui.ActiveDocument.ActiveView.getViewer()
++        cube = viewer.isEnabledNaviCube()
++        Gui.ActiveDocument.setEdit(sketch.Name)
++        wait(2500)
++        dock = Gui.getMainWindow().findChild(QtWidgets.QDockWidget, "Tasks")
++        guide = dock.findChild(QtWidgets.QLabel, "UnifiedSketchGuide")
++        self.assertIsNotNone(guide)
++        self.assertTrue(guide.isVisible())
++        # in the box, not in the row of its name: nothing of the panel reaches past the card
++        self.assertNotIn("TaskHeader", guide.parentWidget().metaObject().className())
++        right = dock.mapToGlobal(QtCore.QPoint(dock.width(), 0)).x()
++        for w in dock.findChildren(QtWidgets.QWidget):
++            if w.isVisible() and isinstance(w, (QtWidgets.QLabel, QtWidgets.QAbstractButton, QtWidgets.QComboBox)):
++                self.assertLessEqual(w.mapToGlobal(QtCore.QPoint(w.width(), 0)).x(), right + 2,
++                                     "%s reaches past the card" % (w.metaObject().className(),))
++        self.assertFalse(viewer.isEnabledNaviCube())
++        Gui.ActiveDocument.resetEdit()
++        wait(800)
++        self.assertEqual(viewer.isEnabledNaviCube(), cube)
++
++
+ class LaterTest(unittest.TestCase):
+     """What is run after some milliseconds is run by one timer that stays (Later.py): the timer
+     that QTimer.singleShot of PySide makes and deletes for each call is where a sweep crashed."""
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index d7f9206e6..45977da1f 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -792,6 +792,32 @@ def panel_key(obj, event):
+     return True
+ 
+ 
++_cube_hidden = []
++
++
++def cube_while_sketching(sketching):
++    """The navigation cube is out of sight while a sketch is drawn and back after: the view
++    looks straight at the sketch, and the cube with its ring lay over a fifth of the paper
++    where the lines are drawn (2026-12-15)"""
++    if sketching == bool(_cube_hidden):
++        return
++    if not sketching:
++        for viewer in _cube_hidden:
++            try:
++                viewer.setEnabledNaviCube(True)
++            except Exception:  # the view was closed
++                pass
++        del _cube_hidden[:]
++        return
++    try:
++        viewer = Gui.ActiveDocument.ActiveView.getViewer()
++        if viewer.isEnabledNaviCube():
++            viewer.setEnabledNaviCube(False)
++            _cube_hidden.append(viewer)
++    except Exception as e:
++        App.Console.PrintLog("Unified: the cube while sketching: {}\n".format(e))
++
++
+ def keys_to_view():
+     """The keys go back to the view when the step ends, unless they are somewhere that is in
+     sight and takes them (the tree, a field)"""
+@@ -1465,6 +1491,7 @@ class StepBand(QtWidgets.QToolBar):
+     def rebuild(self):
+         self.empty()
+         key = self.key
++        cube_while_sketching(key is not None and key[0] == "sketch")
+         if key is None:
+             self.undo_start = None
+             self.hide()
+-- 
+2.43.0
+

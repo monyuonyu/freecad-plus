@@ -1,0 +1,166 @@
+From 48e5ba71093be27b0abe52ddc3b34dba8aa0b2b6 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 23:11:42 +0900
+Subject: [PATCH 1075/1080] a tab that closes is not a change of the file: a
+ file saved a moment before was asked about when it was closed
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/FollowGui.py         | 39 ++++++++++++++++++
+ src/Mod/Unified/TestTaskPanelsGui.py | 60 ++++++++++++++++++++++++++++
+ 2 files changed, 99 insertions(+)
+
+diff --git a/src/Mod/Unified/FollowGui.py b/src/Mod/Unified/FollowGui.py
+index 65b7ddecf..e121836d6 100644
+--- a/src/Mod/Unified/FollowGui.py
++++ b/src/Mod/Unified/FollowGui.py
+@@ -191,12 +191,45 @@ def show_3d_first(doc_name, only_over_page=False, uid=None, born=None):
+     mdi.setActiveSubWindow(subs[0])
+ 
+ 
++def _saved_now(doc_name):
++    """True when the file has nothing unsaved"""
++    try:
++        return doc_name is not None and not Gui.getDocument(doc_name).Modified
++    except Exception:
++        return False
++
++
++def _is_sheet(sub):
++    """The tab of the sheet of a drawing (only these: a tab of another kind may hold what is
++    being typed, and that is a change)"""
++    try:
++        return "MDIViewPage" in sub.widget().metaObject().className()
++    except Exception:
++        return False
++
++
++def _keep_saved(doc_name, uid):
++    try:
++        if App.getDocument(doc_name).Uid == uid and Gui.getDocument(doc_name).Modified:
++            Gui.getDocument(doc_name).Modified = False
++    except Exception:
++        pass  # the file is gone
++
++
+ class _CloseWatcher(QtCore.QObject):
+     """Closing the last 3D view of a file: the file's other views close too, so that FreeCAD
+     asks whether to save it and closes it"""
+ 
+     def eventFilter(self, obj, event):
+         if event.type() == QtCore.QEvent.Close and isinstance(obj, QtWidgets.QMdiSubWindow):
++            if _is_sheet(obj):
++                # (see below: a tab that closes is not a change of the file)
++                for name in App.listDocuments():
++                    if _belongs(obj, name) and _saved_now(name):
++                        sheet_uid = App.getDocument(name).Uid
++                        Later.later(0, lambda name=name, sheet_uid=sheet_uid: _keep_saved(name, sheet_uid))
++                        break
++                return False
+             doc = _doc_of_subwindow(obj)
+             uid = None
+             if doc is not None:
+@@ -208,12 +241,18 @@ class _CloseWatcher(QtCore.QObject):
+             # full screen) -- a copy of it is shown as a window of its own and the view in the
+             # main window is closed. That counted as the last view, and the file was closed
+             # under the window that had just been undocked
++            # A tab that closes is not a change of the file: the sheet of a drawing sets itself
++            # hidden as its tab closes, and a file saved a moment before was asked about again
++            # ("save the changes?", found by pressing the buttons 2026-12-15)
++            saved = _saved_now(doc)
+             if (doc is not None and uid not in _closing and len(_3d_subwindows(doc)) == 1
+                     and _3d_views(doc) <= 1):
+                 mdi = _mdi()
+                 others = [s for s in mdi.subWindowList() if s is not obj and _belongs(s, doc)]
+                 for s in others:
+                     s.close()
++                if saved and all(_is_sheet(s) for s in others):
++                    _keep_saved(doc, uid)
+                 # Saved or not as the user answered: a file without any view left is closed
+                 # (Cancel keeps the view, and the file). This file: by its Uid, not the next
+                 # one of the same name (it was looked up by name 300 ms later, and a file made
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index 9e02d3c27..5a947eb3a 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -8,10 +8,12 @@
+ import collections
+ import gc
+ import unittest
++import os
+ 
+ import FreeCAD as App
+ import FreeCADGui as Gui
+ import Part
++import FollowGui
+ from PySide import QtCore, QtGui, QtWidgets
+ 
+ 
+@@ -396,6 +398,64 @@ class KeysInTheTreeTest(unittest.TestCase):
+         self.assertFalse(UnifiedChrome.panel_key(tree, event))
+ 
+ 
++class ATabThatClosesIsNotAChangeTest(unittest.TestCase):
++    """A file saved a moment before was asked about ("save the changes?") when it was closed: the
++    sheet of its drawing set itself hidden as its tab closed (found by pressing the buttons,
++    2026-12-15)"""
++
++    def setUp(self):
++        import tempfile
++
++        self.doc = App.newDocument("TabCloses")
++        self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++        wait(300)
++        Gui.Selection.clearSelection()
++        Gui.runCommand("Unified_NewDrawing")
++        wait(4000)
++        self.folder = tempfile.mkdtemp(prefix="図面のタブ（試験）")
++        self.doc.saveAs(os.path.join(self.folder, "箱と図面（試験）.FCStd"))
++        Gui.getDocument(self.doc.Name).Modified = False
++        self.name = self.doc.Name
++        self.asked = []
++        self.timer = QtCore.QTimer()
++        self.timer.timeout.connect(self.look)
++        self.timer.start(100)
++
++    def look(self):
++        dialog = QtWidgets.QApplication.activeModalWidget()
++        if dialog is not None:
++            self.asked.append(dialog.windowTitle())
++            dialog.reject()
++
++    def tearDown(self):
++        import shutil
++
++        self.timer.stop()
++        if self.name in App.listDocuments():
++            App.closeDocument(self.name)
++        shutil.rmtree(self.folder, ignore_errors=True)
++
++    def subs(self, sheet):
++        mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
++        return [s for s in mdi.subWindowList() if s.widget() is not None and FollowGui._belongs(s, self.name)
++                and FollowGui._is_sheet(s) == sheet]
++
++    def test_the_tab_of_the_sheet_closed(self):
++        self.assertEqual(len(self.subs(True)), 1)
++        self.subs(True)[0].close()
++        wait(600)
++        self.assertEqual(self.subs(True), [])
++        self.assertFalse(Gui.getDocument(self.name).Modified)
++
++    def test_the_file_closed_by_its_view_is_not_asked_about(self):
++        self.assertEqual(len(self.subs(False)), 1)
++        self.subs(False)[0].close()
++        wait(1500)
++        self.assertEqual(self.asked, [])
++        self.assertNotIn(self.name, App.listDocuments())
++
++
+ class CopyAPartTest(unittest.TestCase):
+     """A part is copied without a question: Ctrl+C on a part asked which of its own sketches and
+     planes to "export" (found by pressing the buttons, 2026-12-15)"""
+-- 
+2.43.0
+

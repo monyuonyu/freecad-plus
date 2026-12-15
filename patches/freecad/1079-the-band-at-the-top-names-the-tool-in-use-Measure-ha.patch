@@ -1,0 +1,153 @@
+From 202bb703d63893b300282ea316a5515446311dea Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 23:49:54 +0900
+Subject: [PATCH 1079/1080] the band at the top names the tool in use, Measure
+ has its Close and a line of how to use it there
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../Gui/Resources/translations/Unified_ja.ts  |  8 ++++
+ src/Mod/Unified/TestTaskPanelsGui.py          | 26 ++++++++++++
+ src/Mod/Unified/UnifiedChrome.py              | 42 ++++++++++++++++++-
+ 3 files changed, 75 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 331196960..75742552c 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1693,6 +1693,14 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+         <source>Turns in place</source>
+         <translation>その場で回す</translation>
+     </message>
++    <message>
++        <source>Using “{}”</source>
++        <translation>「{}」を使っています</translation>
++    </message>
++    <message>
++        <source>Click what to measure; hold Ctrl for the second and later picks</source>
++        <translation>測りたい面・辺・点をクリックします。2 つ目からは Ctrl を押しながらクリック</translation>
++    </message>
+ </context>
+ <context>
+     <name>Unified_SlideOnGround</name>
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index 3caf13253..9af7bfcee 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -590,6 +590,32 @@ class OneRowAtTheTopTest(unittest.TestCase):
+         self.assertFalse(Gui.Control.activeDialog())
+         self.assertGreater(strip.height(), 10)
+ 
++    def test_a_tool_that_works_on_nothing_yet_is_named_and_can_be_left(self):
++        """Measure: the band said "A tool is open" and had no button (found in a picture,
++        2026-12-15)"""
++        strip, band = self.parts()
++        Gui.Selection.clearSelection()
++        Gui.runCommand("Std_Measure")
++        wait(1500)
++        try:
++            self.assertTrue(Gui.Control.activeDialog())
++            heading = UnifiedChrome.panel_heading()
++            self.assertTrue(heading)
++            title = band.findChild(QtWidgets.QLabel, "UnifiedStepTitle")
++            self.assertIn(heading, title.text())
++            leave = band.findChild(QtWidgets.QPushButton, "UnifiedStepCancel")
++            self.assertTrue(leave.isVisible())
++            self.assertEqual(leave.text(), UnifiedChrome.panel_button(False).text().replace("&", ""))
++            self.assertIsNone(UnifiedChrome.panel_button(True))  # Enter does not throw a measure away
++            hint = band.findChild(QtWidgets.QLabel, "UnifiedStepHint")
++            self.assertTrue(hint.isVisible() and hint.text())
++            leave.click()
++            wait(800)
++            self.assertFalse(Gui.Control.activeDialog())
++        finally:
++            if Gui.Control.activeDialog():
++                Gui.Control.closeDialog()
++
+     def test_the_tools_fit_in_a_window_of_a_small_notebook(self):
+         strip = Gui.getMainWindow().findChild(QtWidgets.QToolBar, "Unified Tools")
+         self.assertIsNotNone(strip)
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 64431ad8c..482f80829 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -837,7 +837,8 @@ def panel_button(done):
+     if dock is None:
+         return None
+     B = QtWidgets.QDialogButtonBox
+-    for kinds in (((B.Ok,) if done else (B.Cancel,)), (B.Close,)):
++    # (Abort is the "Close" of Measure, which leaves and keeps nothing: never what Enter presses)
++    for kinds in (((B.Ok,) if done else (B.Cancel,)), ((B.Close,) if done else (B.Close, B.Abort))):
+         for box in dock.findChildren(B):
+             for kind in kinds:
+                 button = box.button(kind)
+@@ -1397,6 +1398,18 @@ def list_back():
+             pass  # the list was closed for good meanwhile
+ 
+ 
++def panel_heading():
++    """What the heading of the first box of the open panel says"""
++    dock = Gui.getMainWindow().findChild(QtWidgets.QDockWidget, "Tasks")
++    if dock is None:
++        return ""
++    for w in dock.findChildren(QtWidgets.QWidget):
++        if (w.metaObject().className() == "QSint::ActionLabel" and w.isVisible()
++                and "TaskHeader" in w.parentWidget().metaObject().className()):
++            return w.text().strip()
++    return ""
++
++
+ def place_panel_column(open_now):
+     """The tool panels (dock "Tasks") as a card over the top right of the view: where it always
+     is, as high as what is in it, the model in sight below and beside it. It was a column of
+@@ -1638,6 +1651,20 @@ class StepBand(QtWidgets.QToolBar):
+                 translate("Unified", "Working on “{}”").format(text) if text else translate("Unified", "A tool is open")
+             )
+             self.addWidget(title)
++            if not text:
++                # a tool that works on nothing yet (Measure, the shelf of parts, a screw): the
++                # band says which tool by the heading of its panel ("A tool is open" said
++                # nothing, found in a picture 2026-12-15). The panel is built after the band.
++                def name_the_tool():
++                    try:
++                        said = panel_heading()
++                        if said:
++                            title.setText(translate("Unified", "Using “{}”").format(said))
++                    except RuntimeError:
++                        pass  # the band was built again in the meantime
++
++                name_the_tool()
++                Later.later(400, name_the_tool)
+             # "Done" and "Cancel" where they are while a sketch is drawn: the same two buttons
+             # at the same place for every step. They press the buttons of the panel.
+             pair = []
+@@ -1659,6 +1686,12 @@ class StepBand(QtWidgets.QToolBar):
+                 button.clicked.connect(press)
+                 pair.append((done_one, self.addWidget(button)))
+ 
++            hint = QtWidgets.QLabel(self)
++            hint.setObjectName("UnifiedStepHint")
++            hint.setStyleSheet("QLabel { color: palette(dark); padding-left: 12px; }")
++            hint_action = self.addWidget(hint)
++            hint_action.setVisible(False)
++
+             def only_what_the_panel_has():
+                 try:
+                     has = {d: panel_button(d) for d in (True, False)}
+@@ -1666,6 +1699,13 @@ class StepBand(QtWidgets.QToolBar):
+                         other = has[not done_one]
+                         # a panel with only "Close": one button, not two that do the same
+                         action.setVisible(has[done_one] is not None and not (not done_one and other is has[done_one]))
++                        if not done_one and has[True] is None and has[False] is not None:
++                            # the one button of the panel that leaves it, in its own words
++                            # (Measure: "Close", and the band had no button at all)
++                            self.widgetForAction(action).setText(has[False].text().replace("&", ""))
++                            if not hint.text():
++                                hint.setText(translate("Unified", "Click what to measure; hold Ctrl for the second and later picks"))
++                                hint_action.setVisible(True)
+                 except RuntimeError:
+                     pass  # the band was built again in the meantime
+ 
+-- 
+2.43.0
+

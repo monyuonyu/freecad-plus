@@ -1,0 +1,175 @@
+From f9a6db70b94830ac6cdb115f59105ac9b1f8f98d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 21:23:17 +0900
+Subject: [PATCH 1061/1080] Unified: the panel of a sketch says what a sketch
+ is and what to do, its lists a press away
+
+"Sketch Edit" with two lists of numbered constraints and elements told a
+person who sees it for the first time nothing. The tool is "Draw a sketch".
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../translations/UnifiedWording_ja.ts         |  2 +-
+ .../Gui/Resources/translations/Unified_ja.ts  | 20 +++++
+ src/Mod/Unified/TaskPanelsGui.py              | 80 +++++++++++++++++++
+ src/Mod/Unified/Wording.py                    |  2 +-
+ 4 files changed, 102 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index fd57bbe91..51e3abf48 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -12244,7 +12244,7 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+     <name>CmdPartDesignNewSketch</name>
+     <message>
+         <source>New Sketch</source>
+-        <translation>新しいスケッチ</translation>
++        <translation>スケッチを描く</translation>
+     </message>
+     <message>
+         <source>Creates a new sketch</source>
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index ea09101a2..3e42a65b0 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1621,6 +1621,26 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+ </context>
+ <context>
+     <name>Unified</name>
++    <message>
++        <source>The flat shape drawn here is made a solid afterwards, with “Pad”.&lt;br&gt;&lt;b&gt;1.&lt;/b&gt; Draw the shape with the tools above&lt;br&gt;&lt;b&gt;2.&lt;/b&gt; Give the sizes with “Dimension”&lt;br&gt;&lt;b&gt;3.&lt;/b&gt; “✓ Done”&lt;br&gt;&lt;span style=&apos;color:#5a6572&apos;&gt;A line turns green when nothing of it can move any more. A sketch can be ended before that.&lt;/span&gt;</source>
++        <translation>ここで描いた平らな形を、あとで「押し出す」で立体にします。&lt;br&gt;&lt;b&gt;1.&lt;/b&gt; 上の道具で形を描く&lt;br&gt;&lt;b&gt;2.&lt;/b&gt; 「寸法」で大きさを決める&lt;br&gt;&lt;b&gt;3.&lt;/b&gt; 「✓ 終わる」&lt;br&gt;&lt;span style=&apos;color:#5a6572&apos;&gt;大きさと位置がすべて決まった線は緑になります。決まる前でも終われます。&lt;/span&gt;</translation>
++    </message>
++    <message>
++        <source>Drawing a sketch (the flat shape a solid is made from)</source>
++        <translation>スケッチを描く（立体のもとになる平らな形）</translation>
++    </message>
++    <message>
++        <source>The lists of constraints and elements ▾</source>
++        <translation>拘束と要素の一覧 ▾</translation>
++    </message>
++    <message>
++        <source>The lists of constraints and elements ▸</source>
++        <translation>拘束と要素の一覧 ▸</translation>
++    </message>
++    <message>
++        <source>Menu: files, the window, the preferences and help</source>
++        <translation>メニュー: ファイル・ウィンドウ・設定・ヘルプ</translation>
++    </message>
+     <message>
+         <source>Turns in place</source>
+         <translation>その場で回す</translation>
+diff --git a/src/Mod/Unified/TaskPanelsGui.py b/src/Mod/Unified/TaskPanelsGui.py
+index e51d85126..003448e82 100644
+--- a/src/Mod/Unified/TaskPanelsGui.py
++++ b/src/Mod/Unified/TaskPanelsGui.py
+@@ -289,6 +289,80 @@ def _words_for_list(box, edited):
+ # -- watching the panel
+ 
+ 
++# -- the panel of a sketch
++
++SKETCH_LISTS = ("SketcherGui::TaskSketcherConstraints", "SketcherGui::TaskSketcherElements")
++SKETCH_MESSAGES = "SketcherGui::TaskSketcherMessages"
++SKETCH_LISTS_KEY = "SketchLists"
++
++
++def sketch_panel(panel):
++    """The panel of a sketch says what to do, and the lists are under 「詳しく ▸」.
++    It was two lists of every constraint and every line by number ("1-Coincident",
++    "5-Horizontal", "1-Line") filling the panel: "I do not understand the menu at the right of
++    the sketch at all" (2026-12-15). The lists are for looking a constraint up, so they are one
++    press away; what is always there is the three steps and what the colours mean."""
++    boxes = panel.findChildren(QtWidgets.QWidget)
++    lists = [w for w in boxes if w.metaObject().className() in SKETCH_LISTS]
++    messages = [w for w in boxes if w.metaObject().className() == SKETCH_MESSAGES]
++    if not messages:
++        return
++    box = messages[0]
++    open_now = params().GetBool(SKETCH_LISTS_KEY, False)
++    button = box.findChild(QtWidgets.QToolButton, "UnifiedSketchDetails")
++    if button is None:
++        lay = box.layout() if box.layout() is not None else None
++        target = box
++        # the box keeps its widgets in an inner widget ("proxy") with the layout
++        for child in box.findChildren(QtWidgets.QWidget):
++            if child.layout() is not None and child.parentWidget() is box and child.findChild(QtWidgets.QLabel):
++                target, lay = child, child.layout()
++                break
++        if lay is None:
++            return
++        guide = QtWidgets.QLabel(target)
++        guide.setObjectName("UnifiedSketchGuide")
++        guide.setWordWrap(True)
++        guide.setTextFormat(QtCore.Qt.RichText)
++        guide.setText(translate(
++            "Unified",
++            "The flat shape drawn here is made a solid afterwards, with “Pad”.<br>"
++            "<b>1.</b> Draw the shape with the tools above<br>"
++            "<b>2.</b> Give the sizes with “Dimension”<br>"
++            "<b>3.</b> “✓ Done”<br>"
++            "<span style='color:#5a6572'>A line turns green when nothing of it can move any more. "
++            "A sketch can be ended before that.</span>"))
++        button = QtWidgets.QToolButton(target)
++        button.setObjectName("UnifiedSketchDetails")
++        button.setAutoRaise(True)
++        button.setCheckable(True)
++        button.setChecked(open_now)
++
++        def toggle(on):
++            params().SetBool(SKETCH_LISTS_KEY, on)
++            sketch_panel(panel)
++
++        button.toggled.connect(toggle)
++        for w in (guide, button):
++            if isinstance(lay, QtWidgets.QGridLayout):
++                lay.addWidget(w, lay.rowCount(), 0, 1, max(1, lay.columnCount()))
++            else:
++                lay.addWidget(w)
++    # the name of the box says what is done and what a sketch is ("Sketch Edit" told a person
++    # who sees it for the first time nothing)
++    title = translate("Unified", "Drawing a sketch (the flat shape a solid is made from)")
++    for w in box.findChildren(QtWidgets.QWidget):
++        if w.metaObject().className() == "QSint::ActionLabel" and "TaskHeader" in w.parentWidget().metaObject().className():
++            if w.text() != title:
++                w.setText(title)
++            break
++    button.setText(translate("Unified", "The lists of constraints and elements ▾") if open_now
++                   else translate("Unified", "The lists of constraints and elements ▸"))
++    for w in lists:
++        if w.isHidden() == open_now:
++            w.setVisible(open_now)
++
++
+ class Watcher(QtCore.QObject):
+     def __init__(self):
+         super().__init__(Gui.getMainWindow())
+@@ -329,6 +403,12 @@ class Watcher(QtCore.QObject):
+         panel = Gui.getMainWindow().findChild(QtWidgets.QWidget, "Tasks")
+         if panel is None:
+             return
++        if edited is not None and edited.isDerivedFrom("Sketcher::SketchObject"):
++            try:
++                sketch_panel(panel)
++            except Exception as err:
++                App.Console.PrintLog("Sketch panel: {}\n".format(err))
++            return
+         boxes = [
+             w for w in panel.findChildren(QtWidgets.QWidget)
+             if w.metaObject().className().startswith(("PartDesignGui::Task", "PartGui::Task"))
+diff --git a/src/Mod/Unified/Wording.py b/src/Mod/Unified/Wording.py
+index 6f4651e45..e98a95a91 100644
+--- a/src/Mod/Unified/Wording.py
++++ b/src/Mod/Unified/Wording.py
+@@ -13,7 +13,7 @@ TOOLS: command → (name, tooltip or None to keep the module's own tooltip)
+ 
+ TOOLS = {
+     # -- the tool strip (Workbench.cpp)
+-    "PartDesign_NewSketch": ("新しいスケッチ", "選んだ平らな面か床・正面・横に、新しいスケッチを描き始めます"),
++    "PartDesign_NewSketch": ("スケッチを描く", "選んだ平らな面か床・正面・横に、スケッチ（立体のもとになる平らな形）を描き始めます"),
+     "PartDesign_Pad": ("押し出す", "選んだスケッチの輪郭を押し出して、部品に足します"),
+     "PartDesign_Pocket": ("切り抜く", "選んだスケッチの輪郭の形に、部品を切り抜きます"),
+     "PartDesign_Revolution": ("回す", "選んだスケッチの輪郭を軸のまわりに回した形を、部品に足します"),
+-- 
+2.43.0
+

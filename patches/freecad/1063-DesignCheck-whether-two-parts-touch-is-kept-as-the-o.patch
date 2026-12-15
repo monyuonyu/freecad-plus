@@ -1,0 +1,103 @@
+From 84767f59bd221df8a3f33b7f3228734ff446f29b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 21:34:57 +0900
+Subject: [PATCH 1063/1080] DesignCheck: whether two parts touch is kept, as
+ the overlaps are
+
+A check after one part was moved measures the pairs of that part. A model
+of 330 parts checked again with nothing changed: 39 s, now 24 s.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py     | 17 +++++++++++++++-
+ src/Mod/Unified/TestDesignCheck.py | 32 ++++++++++++++++++++++++++++++
+ 2 files changed, 48 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 1935d762e..0b1eff1e6 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -802,6 +802,8 @@ _PAIR_CACHE = {}
+ # {pair key: number of screws in threaded holes}, beside _PAIR_CACHE (a pair measured again is not
+ # measured: its count is kept here)
+ _FIT_CACHE = {}
++# {(fingerprint, fingerprint, tolerance): whether the two shapes touch}, of the contact check
++_TOUCH_CACHE = {}
+ 
+ 
+ def _fingerprint(s):
+@@ -2295,6 +2297,7 @@ def iter_contact(doc, issues, opt, shapes):
+     pairs = [(i, j) for i, j in _near_pairs(boxes, boxes, tol) if i < j]
+     pairs.sort(key=lambda p: -_box_overlap(boxes[p[0]], boxes[p[1]], tol))
+     measured = 0
++    prints = {}
+     for k, (i, j) in enumerate(pairs):
+         a, b = names[i], names[j]
+         if joined.find(a) == joined.find(b):
+@@ -2306,7 +2309,19 @@ def iter_contact(doc, issues, opt, shapes):
+                            .format(k, len(pairs)))  # fmt: skip
+             turn = time.perf_counter()
+         measured += 1
+-        if _in_contact(prep[a], prep[b], tol):
++        # whether two shapes where they are touch is kept (as the overlaps are): a check after
++        # one part was moved measures the pairs of that part, not all of them again
++        for n in (a, b):
++            if n not in prints:
++                prints[n] = _fingerprint(shapes[n])
++        key = ((prints[a], prints[b]) if prints[a] <= prints[b] else (prints[b], prints[a])) + (tol,)
++        touch = _TOUCH_CACHE.get(key)
++        if touch is None:
++            touch = bool(_in_contact(prep[a], prep[b], tol))
++            if len(_TOUCH_CACHE) > 20000:
++                _TOUCH_CACHE.clear()
++            _TOUCH_CACHE[key] = touch
++        if touch:
+             joined.join(a, b)
+     report["measured_pairs"] = measured
+     clusters = sorted(joined.clusters(), key=lambda c: (-len(c), c[0]))
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 7e8dd80b6..3880f693c 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -1564,6 +1564,38 @@ class DesignCheckContactTest(unittest.TestCase):
+         # the whole check has it too
+         self.assertIn(["Head"], [i.objects for i in DesignCheck.run(self.doc) if i.rule == "contact_floating"])
+ 
++    def test_a_pair_measured_once_is_not_measured_again_where_it_is(self):
++        # a check after one part was moved measures the pairs of that part (the whole contact
++        # check was measured again each time: 30 s of a model of 330 parts, 2026-12-15)
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        box(self.doc, "Post", 10, 10, 10)
++        box(self.doc, "Head", 50, 50, 10.3)
++        self.doc.recompute()
++        DesignCheck._TOUCH_CACHE.clear()
++        calls = []
++        real = DesignCheck._in_contact
++
++        def counted(a, b, tol):
++            calls.append(1)
++            return real(a, b, tol)
++
++        DesignCheck._in_contact = counted
++        try:
++            first = self.contact()
++            measured = len(calls)
++            self.assertGreater(measured, 0)
++            again = self.contact()
++            self.assertEqual(len(calls), measured)
++            self.assertEqual([(i.rule, i.objects) for i in again], [(i.rule, i.objects) for i in first])
++            # the part put down on the base: it is measured, and it touches now
++            self.doc.Head.Placement.Base = App.Vector(50, 50, 10)
++            self.doc.recompute()
++            moved = self.contact()
++            self.assertGreater(len(calls), measured)
++            self.assertEqual([i.rule for i in moved], [])
++        finally:
++            DesignCheck._in_contact = real
++
+     def test_an_island_not_joined_to_the_ground(self):
+         box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
+         box(self.doc, "Post", 10, 10, 10)
+-- 
+2.43.0
+
