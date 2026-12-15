@@ -1,0 +1,175 @@
+From dbca8a807aeccda5db812ba583d55fbc6f518969 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 03:43:38 +0900
+Subject: [PATCH 1084/1085] the design check lets the window answer while it
+ goes through the parts
+
+Measured on a model of 321 parts, each time the check ran: 2.3 s without an answer before the
+first pair was looked at, and 0.8 s at the end. Whether a part has a solid was asked by making
+the list of its solids (three times for each part), and the box of each part was worked out
+again for the floor, for what stands on it and for the pairs. A solid is counted, each box is
+worked out once, and the window gets its turn by the clock in between.
+The longest stop of a check run again: 2.3 s to 0.5 s; the check itself 22.8 s to 19.6 s.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py     | 52 ++++++++++++++++++++++++++----
+ src/Mod/Unified/TestDesignCheck.py | 44 +++++++++++++++++++++++++
+ 2 files changed, 89 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 0b1eff1e6..08986cc30 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -400,6 +400,16 @@ def _dist(a, b):
+         return float("inf")
+ 
+ 
++def _has_solid(shape):
++    """Whether the shape has a solid in it, without making the list of its solids (shape.Solids
++    of each of 321 parts, three times in a check, was most of 2 s during which the window did
++    not answer, 2026-12-16)"""
++    try:
++        return shape.countElement("Solid") > 0
++    except Exception:
++        return bool(shape.Solids)
++
++
+ class _Prepared:
+     """A shape's solids, faces and round faces with their boxes, made once for all its pairs: a
+     check of a cart (STEP casters, hundreds of screws) spent 98 s measuring whole solids and 33 s
+@@ -1403,7 +1413,27 @@ class Progress:
+ def iter_interference(doc, issues, opt, shapes):
+     """check_interference の中身。部品の組を調べる前に Progress を yield する（画面を止めずに少しずつ進め、
+     何をしているかを見せ、途中で止められるように）"""
+-    shapes = {n: s for n, s in shapes.items() if s.Solids}   # 干渉と浮きは立体だけ
++    import time
++
++    # (the window gets its turn by the clock all through here: the solids, the boxes and the
++    # floor of 321 parts were worked out in one go, 2.1 s of each check)
++    turn = time.perf_counter()
++
++    def due():
++        nonlocal turn
++        if time.perf_counter() - turn > STEP_SECONDS:
++            turn = time.perf_counter()
++            return True
++        return False
++
++    waiting = Progress(0, 0, translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
++    solid = {}
++    for n, s in shapes.items():   # 干渉と浮きは立体だけ
++        if _has_solid(s):
++            solid[n] = s
++        if due():
++            yield waiting
++    shapes = solid
+     items = list(shapes.items())
+     need_touch = opt.get("floating", True) and len(shapes) >= 2
+     if opt.get("floating", True) and len(shapes) < 2:
+@@ -1414,8 +1444,14 @@ def iter_interference(doc, issues, opt, shapes):
+         opt.setdefault("not_checked", {})["floating"] = "not asked for (floating=False)"
+     # The lowest parts of the model stand on the floor (z = the lowest point of all the solids): a
+     # part resting there is held, not floating, though it touches no other part (N7)
+-    floor = min((s.BoundBox.ZMin for s in shapes.values()), default=0.0)
+-    touch = {n: s.BoundBox.ZMin <= floor + opt["touch_mm"] for n, s in shapes.items()}
++    # each box once: a shape works its box out again on each call
++    box = {}
++    for n, s in items:
++        box[n] = s.BoundBox
++        if due():
++            yield waiting
++    floor = min((b.ZMin for b in box.values()), default=0.0)
++    touch = {n: box[n].ZMin <= floor + opt["touch_mm"] for n in shapes}
+     prepared = {}
+ 
+     def prep(n):
+@@ -1426,7 +1462,7 @@ def iter_interference(doc, issues, opt, shapes):
+     # 外形の箱が（接していると見なす距離まで広げても）重ならない組は調べない。残りの数が進み具合の分母
+     # each box once: a shape works its box out again on each call (7140 pairs of 120 parts held the
+     # window 2.3 s here, 2026-12-12)
+-    boxes = [sh.BoundBox for _, sh in items]
++    boxes = [box[n] for n, _ in items]
+     grown = [_grown(bb, opt["touch_mm"]) for bb in boxes]
+     pairs = [(items[i], items[j]) for i in range(len(items)) for j in range(i + 1, len(items))
+              if boxes[i].intersect(grown[j])]
+@@ -2266,7 +2302,7 @@ def iter_contact(doc, issues, opt, shapes):
+     opt["contact_tolerance"] = tol
+     patterns = [p for p in (opt.get("ground") or []) if p and p.strip()]
+     spaces = sorted(n for n in shapes if is_reserved_space(doc.getObject(n)))
+-    shapes = {n: s for n, s in shapes.items() if s.Solids and n not in spaces}
++    shapes = {n: s for n, s in shapes.items() if n not in spaces and _has_solid(s)}
+     names = sorted(shapes)
+     report = {"tolerance": tol, "reserved_spaces": [doc.getObject(n).Label for n in spaces], "parts": len(names), "clusters": 0, "ground": None, "floating": [], "islands": [],
+               "screws": [], "screws_unsure": [], "hidden": {"floating": 0, "islands": 0, "screws": 0}}  # fmt: skip
+@@ -2333,8 +2369,10 @@ def iter_contact(doc, issues, opt, shapes):
+     if patterns:
+         report["ground"] = {"given": patterns, "parts": sorted(label[n] for n in grounded)}
+     else:
+-        floor = min(s.BoundBox.ZMin for s in shapes.values())
+-        on_floor = {n for n in names if shapes[n].BoundBox.ZMin <= floor + tol}
++        # (the boxes worked out once, with the parts: asked of each shape again they were 0.8 s
++        # of the window at the end of each check of 321 parts)
++        floor = min(prep[n].BoundBox.ZMin for n in names)
++        on_floor = {n for n in names if prep[n].BoundBox.ZMin <= floor + tol}
+         largest = clusters[0]
+         grounded = set(largest) | on_floor
+         report["ground"] = {"given": [], "largest": len(largest), "on_floor": sorted(label[n] for n in on_floor
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 3880f693c..2f105c494 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -1533,6 +1533,50 @@ class DesignCheckModesTest(unittest.TestCase):
+         self.assertIn("give the motion with --sweep", log)
+ 
+ 
++class DesignCheckWindowGetsItsTurnTest(unittest.TestCase):
++    """A check of 321 parts did not let the window answer for 2.3 s, each time it ran: the list of
++    the solids of every part was made (three times) to see whether it has one, and the box of
++    every part was worked out three times, all in one go (measured 2026-12-16)"""
++
++    def setUp(self):
++        self.doc = App.newDocument("dcturn")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def test_a_solid_is_seen_without_the_list_of_solids(self):
++        box = Part.makeBox(10, 10, 10)
++        self.assertTrue(DesignCheck._has_solid(box))
++        self.assertTrue(DesignCheck._has_solid(Part.makeCompound([box.Faces[0], Part.makeCompound([box])])))
++        self.assertFalse(DesignCheck._has_solid(box.Faces[0]))
++        self.assertFalse(DesignCheck._has_solid(box.Shells[0]))
++        self.assertFalse(DesignCheck._has_solid(Part.makeCompound([])))
++        self.assertFalse(DesignCheck._has_solid(Part.Shape()))
++
++    def test_the_parts_are_gone_through_a_few_at_a_time(self):
++        """With a model of many parts the check lets go before the first pair is looked at: once
++        for every STEP_SECONDS spent on the solids and the boxes"""
++        for i in range(60):
++            o = self.doc.addObject("Part::Feature", "P{}".format(i))
++            o.Shape = Part.makeBox(10, 10, 10, App.Vector(30 * i, 0, 0))
++        face = self.doc.addObject("Part::Feature", "Sheet")
++        face.Shape = Part.makeBox(5, 5, 5).Faces[0]
++        self.doc.recompute()
++        shapes = {}
++        for _ in DesignCheck.iter_parts(self.doc, shapes):
++            pass
++        step, DesignCheck.STEP_SECONDS = DesignCheck.STEP_SECONDS, 0.0
++        try:
++            opt = dict(DesignCheck.DEFAULTS)
++            turns = sum(1 for _ in DesignCheck.iter_interference(self.doc, [], opt, shapes))
++        finally:
++            DesignCheck.STEP_SECONDS = step
++        # the 60 solids and their 60 boxes, a turn after each (the sheet is no solid: no box)
++        self.assertGreaterEqual(turns, 120)
++        found = DesignCheck.run(self.doc)
++        self.assertFalse([i for i in found if i.rule == "interference"])
++
++
+ class DesignCheckContactTest(unittest.TestCase):
+     """--design-check contact: parts touching nothing, islands not joined to the ground, screws in no
+     thread (a trial 2026-12: a forgotten mating part, screw heads 0.3 mm above their seat)"""
+-- 
+2.43.0
+

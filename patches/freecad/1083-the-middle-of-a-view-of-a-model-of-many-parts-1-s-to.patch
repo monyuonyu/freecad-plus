@@ -1,0 +1,257 @@
+From 2d9ca14a870acef8ce8d6bae8ae55198ae107da8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 02:28:26 +0900
+Subject: [PATCH 1083/1085] the middle of a view of a model of many parts: 1 s
+ to 0.2 s
+
+Measured on the model of 90 000 faces: going through the vertices was 0.44 s of the 0.62 s
+when every face has its mesh (each face is then measured from its mesh, 0.14 s in all, and
+there is nothing to search for), and building an adaptor for each flat face and each of its
+edges was most of the rest. A shape whose faces all have a mesh is measured as before; of a
+flat face with straight edges only the corners are looked at.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/ShapeUtils.cpp | 171 +++++++++++++++++++---------
+ src/Mod/Unified/TestDrawingAuto.py  |   4 +
+ 2 files changed, 121 insertions(+), 54 deletions(-)
+
+diff --git a/src/Mod/TechDraw/App/ShapeUtils.cpp b/src/Mod/TechDraw/App/ShapeUtils.cpp
+index 7a0d0eaec..dfbcb0400 100644
+--- a/src/Mod/TechDraw/App/ShapeUtils.cpp
++++ b/src/Mod/TechDraw/App/ShapeUtils.cpp
+@@ -30,8 +30,6 @@
+ 
+ #include <Adaptor2d_Line2d.hxx>
+ #include <BRepAlgo_NormalProjection.hxx>
+-#include <BRepAdaptor_Curve.hxx>
+-#include <BRepAdaptor_Surface.hxx>
+ #include <BRepBndLib.hxx>
+ #include <BRepBuilderAPI_Copy.hxx>
+ #include <BRepBuilderAPI_MakeEdge.hxx>
+@@ -45,6 +43,21 @@
+ #include <BRep_Builder.hxx>
+ #include <BRep_Tool.hxx>
+ #include <Bnd_Box.hxx>
++#include <Geom_BSplineCurve.hxx>
++#include <Geom_BSplineSurface.hxx>
++#include <Geom_BezierCurve.hxx>
++#include <Geom_BezierSurface.hxx>
++#include <Geom_Conic.hxx>
++#include <Geom_ConicalSurface.hxx>
++#include <Geom_Curve.hxx>
++#include <Geom_CylindricalSurface.hxx>
++#include <Geom_Line.hxx>
++#include <Geom_Plane.hxx>
++#include <Geom_RectangularTrimmedSurface.hxx>
++#include <Geom_SphericalSurface.hxx>
++#include <Geom_Surface.hxx>
++#include <Geom_ToroidalSurface.hxx>
++#include <Geom_TrimmedCurve.hxx>
+ #include <HLRAlgo_Projector.hxx>
+ #include <HLRBRep.hxx>
+ #include <HLRBRep_Algo.hxx>
+@@ -169,57 +182,38 @@ gp_Ax2 ShapeUtils::legacyViewAxis1(const Base::Vector3d origin, const Base::Vect
+ namespace
+ {
+ 
+-//! true if the rough box BRepBndLib::Add() makes for this edge is never smaller than the edge: it
+-//! is worked out from the curve (or from its poles), not from points sampled along it
+-bool roughBoxHolds(const TopoDS_Edge& edge)
++//! the curve of an edge without the trims around it, or null (an edge drawn on a surface only)
++Handle(Geom_Curve) curveOf(const TopoDS_Edge& edge)
+ {
+-    if (!BRep_Tool::IsGeometric(edge)) {
+-        return true;  // BRepBndLib leaves these out, exactly or not
+-    }
+-    switch (BRepAdaptor_Curve(edge).GetType()) {
+-        case GeomAbs_Line:
+-        case GeomAbs_Circle:
+-        case GeomAbs_Ellipse:
+-        case GeomAbs_Hyperbola:
+-        case GeomAbs_Parabola:
+-        case GeomAbs_BezierCurve:
+-        case GeomAbs_BSplineCurve:
+-            return true;
+-        default:
+-            return false;
+-    }
++    TopLoc_Location where;
++    double first = 0.0;
++    double last = 0.0;
++    Handle(Geom_Curve) curve = BRep_Tool::Curve(edge, where, first, last);
++    while (!curve.IsNull() && curve->IsKind(STANDARD_TYPE(Geom_TrimmedCurve))) {
++        curve = Handle(Geom_TrimmedCurve)::DownCast(curve)->BasisCurve();
++    }
++    return curve;
+ }
+ 
+-//! the same for a face
+-bool roughBoxHolds(const TopoDS_Face& face)
++//! true if the rough box BRepBndLib::Add() makes of this curve is never smaller than the curve:
++//! it is worked out from the curve (or from its poles), not from points sampled along it
++bool roughBoxHolds(const Handle(Geom_Curve)& curve)
+ {
+-    if (BRep_Tool::Surface(face).IsNull()) {
+-        return false;
+-    }
+-    switch (BRepAdaptor_Surface(face, Standard_False).GetType()) {
+-        case GeomAbs_Plane: {
+-            // the box of a flat face is the box of its edges
+-            TopExp_Explorer edges(face, TopAbs_EDGE);
+-            if (!edges.More()) {
+-                return false;
+-            }
+-            for (; edges.More(); edges.Next()) {
+-                if (!roughBoxHolds(TopoDS::Edge(edges.Current()))) {
+-                    return false;
+-                }
+-            }
+-            return true;
+-        }
+-        case GeomAbs_Cylinder:
+-        case GeomAbs_Cone:
+-        case GeomAbs_Sphere:
+-        case GeomAbs_Torus:
+-        case GeomAbs_BezierSurface:
+-        case GeomAbs_BSplineSurface:
+-            return true;
+-        default:
+-            return false;
+-    }
++    return !curve.IsNull()
++        && (curve->IsKind(STANDARD_TYPE(Geom_Line)) || curve->IsKind(STANDARD_TYPE(Geom_Conic))
++            || curve->IsKind(STANDARD_TYPE(Geom_BezierCurve))
++            || curve->IsKind(STANDARD_TYPE(Geom_BSplineCurve)));
++}
++
++//! the same for a surface that is not flat
++bool roughBoxHolds(const Handle(Geom_Surface)& surface)
++{
++    return surface->IsKind(STANDARD_TYPE(Geom_CylindricalSurface))
++        || surface->IsKind(STANDARD_TYPE(Geom_ConicalSurface))
++        || surface->IsKind(STANDARD_TYPE(Geom_SphericalSurface))
++        || surface->IsKind(STANDARD_TYPE(Geom_ToroidalSurface))
++        || surface->IsKind(STANDARD_TYPE(Geom_BezierSurface))
++        || surface->IsKind(STANDARD_TYPE(Geom_BSplineSurface));
+ }
+ 
+ //! Adds to box what BRepBndLib::AddOptimal(shape, box, true, false) adds, without measuring every
+@@ -229,6 +223,21 @@ bool roughBoxHolds(const TopoDS_Face& face)
+ //! reaches as far out as the outermost vertices of the shape do, so only those are measured.
+ void addExactBox(const TopoDS_Shape& shape, Bnd_Box& box)
+ {
++    // The model as it is shown: every face has its mesh and is measured from it, which costs
++    // nothing.  There is nothing to search for (going through the vertices of 90 000 faces took
++    // three times as long as measuring them).
++    bool anyFace = false;
++    bool everyFaceMeshed = true;
++    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More() && everyFaceMeshed; it.Next()) {
++        TopLoc_Location where;
++        anyFace = true;
++        everyFaceMeshed = !BRep_Tool::Triangulation(TopoDS::Face(it.Current()), where).IsNull();
++    }
++    if (anyFace && everyFaceMeshed) {
++        BRepBndLib::AddOptimal(shape, box, true, false);
++        return;
++    }
++
+     constexpr double huge = std::numeric_limits<double>::max();
+     std::array<double, 3> low {huge, huge, huge};
+     std::array<double, 3> high {-huge, -huge, -huge};
+@@ -265,18 +274,72 @@ void addExactBox(const TopoDS_Shape& shape, Bnd_Box& box)
+             || xMax >= high[0] - slack || yMax >= high[1] - slack || zMax >= high[2] - slack;
+     };
+ 
+-    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
+-        const TopoDS_Face& face = TopoDS::Face(it.Current());
++    auto pointReachesOut = [&low, &high, slack](const gp_Pnt& point) {
++        return point.X() <= low[0] + slack || point.Y() <= low[1] + slack
++            || point.Z() <= low[2] + slack || point.X() >= high[0] - slack
++            || point.Y() >= high[1] - slack || point.Z() >= high[2] - slack;
++    };
++
++    // an edge: a straight one is as far out as its ends are, and nothing is worked out for it
++    enum class Reach { No, Yes, Unknown };
++    auto edgeReach = [&reachesOut, &pointReachesOut](const TopoDS_Edge& edge) {
++        if (!BRep_Tool::IsGeometric(edge)) {
++            return Reach::No;  // BRepBndLib leaves these out, exactly or not
++        }
++        const Handle(Geom_Curve) curve = curveOf(edge);
++        if (!roughBoxHolds(curve)) {
++            return Reach::Unknown;
++        }
++        if (curve->IsKind(STANDARD_TYPE(Geom_Line))) {
++            int ends = 0;
++            for (TopExp_Explorer it(edge, TopAbs_VERTEX); it.More(); it.Next()) {
++                ++ends;
++                if (pointReachesOut(BRep_Tool::Pnt(TopoDS::Vertex(it.Current())))) {
++                    return Reach::Yes;
++                }
++            }
++            return ends >= 2 ? Reach::No : Reach::Unknown;  // (a line with an end missing goes on)
++        }
++        return reachesOut(edge) ? Reach::Yes : Reach::No;
++    };
++
++    auto faceReachesOut = [&reachesOut, &edgeReach](const TopoDS_Face& face) {
+         TopLoc_Location where;
+         // a face that has a mesh is measured from it, which costs nothing
+-        const bool meshed = !BRep_Tool::Triangulation(face, where).IsNull();
+-        if (meshed || !roughBoxHolds(face) || reachesOut(face)) {
++        if (!BRep_Tool::Triangulation(face, where).IsNull()) {
++            return true;
++        }
++        Handle(Geom_Surface) surface = BRep_Tool::Surface(face, where);
++        while (!surface.IsNull() && surface->IsKind(STANDARD_TYPE(Geom_RectangularTrimmedSurface))) {
++            surface = Handle(Geom_RectangularTrimmedSurface)::DownCast(surface)->BasisSurface();
++        }
++        if (surface.IsNull()) {
++            return true;
++        }
++        if (surface->IsKind(STANDARD_TYPE(Geom_Plane))) {
++            // the box of a flat face is the box of its edges (four of five faces of a machine
++            // are flat ones with straight edges: only their corners are looked at)
++            bool anyEdge = false;
++            for (TopExp_Explorer it(face, TopAbs_EDGE); it.More(); it.Next()) {
++                anyEdge = true;
++                if (edgeReach(TopoDS::Edge(it.Current())) != Reach::No) {
++                    return true;
++                }
++            }
++            return !anyEdge;
++        }
++        return !roughBoxHolds(surface) || reachesOut(face);
++    };
++
++    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
++        const TopoDS_Face& face = TopoDS::Face(it.Current());
++        if (faceReachesOut(face)) {
+             BRepBndLib::AddOptimal(face, box, true, false);
+         }
+     }
+     for (TopExp_Explorer it(shape, TopAbs_EDGE, TopAbs_FACE); it.More(); it.Next()) {
+         const TopoDS_Edge& edge = TopoDS::Edge(it.Current());
+-        if (!roughBoxHolds(edge) || reachesOut(edge)) {
++        if (edgeReach(edge) != Reach::No) {
+             BRepBndLib::AddOptimal(edge, box, true, false);
+         }
+     }
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index d5262eec8..8eba914ac 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -721,6 +721,10 @@ class TestTheMiddleOfAModelOfManyFaces(unittest.TestCase):
+         shape = Part.Compound(outside + inside + loose).copy()
+         shape.tessellate(0.5)
+         self.same(shape, "meshed")
++        # and some of the parts with a mesh, the others without
++        some = Part.Compound(outside[::2]).copy()
++        some.tessellate(0.5)
++        self.same(Part.Compound([some, Part.Compound(outside[1::2] + inside + loose).copy()]), "some meshed")
+ 
+ 
+ class TestTemplateWhereTheLocaleIsNotInstalled(unittest.TestCase):
+-- 
+2.43.0
+

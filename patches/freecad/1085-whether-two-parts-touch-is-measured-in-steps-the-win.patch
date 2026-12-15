@@ -1,0 +1,266 @@
+From 3e8d1d36a89e812d227541233a479a55dd97ba12 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 04:02:58 +0900
+Subject: [PATCH 1085/1085] whether two parts touch is measured in steps, the
+ window having its turn among them
+
+A pair of large parts is hundreds of small measures (150 points asked whether they are inside
+a solid, 150 pairs of solids whose faces are compared): one such pair kept the window 3.6 s.
+The measures are steps of a generator and the check lets go among them; the round faces of
+the two parts of a pair are found one part at a time; the point of a solid is made once.
+On the model of 321 parts: the longest stop of a first check 3.7 s to 0.6 s (stops over 0.4 s:
+18 to 8), and none over 0.4 s in a check run again (5 before, the longest 2.3 s).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py     | 82 ++++++++++++++++++++++++++++--
+ src/Mod/Unified/TestDesignCheck.py | 53 +++++++++++++++++--
+ 2 files changed, 127 insertions(+), 8 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 08986cc30..f58f83d00 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -421,8 +421,17 @@ class _Prepared:
+         self.solids = shape.Solids or [shape]
+         self.boxes = [x.BoundBox for x in self.solids]
+         self._faces = {}
++        self._points = {}
+         self._round = None
+ 
++    def point(self, i):
++        """A point of solid i (its first vertex), or None: made once (the list of the vertices
++        of a large solid, asked twice for each pair, was a fifth of the time spent here)"""
++        if i not in self._points:
++            vertexes = self.solids[i].Vertexes
++            self._points[i] = vertexes[0].Point if vertexes else None
++        return self._points[i]
++
+     def faces(self, i):
+         if i not in self._faces:
+             self._faces[i] = [(f, f.BoundBox) for f in self.solids[i].Faces]
+@@ -465,6 +474,13 @@ def _touches(a, b, tol):
+     close, and of those only the faces whose boxes do, stopping at the first: distToShape between
+     two shapes of hundreds of solids took 100 s a pair (a cart of 496 solids ran for more than 23
+     minutes), and between whole solids of many faces a quarter of a second each"""
++    return _answer(_touches_steps(a, b, tol))
++
++
++def _touches_steps(a, b, tol):
++    """_touches, a pair of solids at a time: yields after each pair that does not touch and
++    returns the answer, so that a check can let the window have its turn in between (the 150
++    pairs of solids of two large parts were 1.1 s in one go, 2026-12-16)"""
+     a, b = _prepared(a), _prepared(b)
+     near = _near_pairs(a.boxes, b.boxes, tol)
+     # the pairs whose boxes overlap most are the likeliest to touch
+@@ -474,9 +490,31 @@ def _touches(a, b, tol):
+         for p, q in _near_pairs([box for _, box in fa], [box for _, box in fb], tol):
+             if _dist(fa[p][0], fb[q][0]) <= tol:
+                 return True
++        yield
+     return False
+ 
+ 
++def _answer(steps):
++    """The answer of a check written as steps (a generator that returns it), run to its end"""
++    while True:
++        try:
++            next(steps)
++        except StopIteration as done:
++            return done.value
++
++
++def _letting_go(steps, due, progress):
++    """Runs a check written as steps inside a check that yields its progress: `progress` is
++    yielded whenever due() says the window should have its turn. Returns the answer"""
++    while True:
++        try:
++            next(steps)
++        except StopIteration as done:
++            return done.value
++        if due():
++            yield progress
++
++
+ def _box_overlap(p, q, tol):
+     box = _grown(p, tol).intersected(q)
+     return box.XLength * box.YLength * box.ZLength if box.isValid() else 0.0
+@@ -1603,7 +1641,8 @@ def iter_interference(doc, issues, opt, shapes):
+             elif v > opt["interference_mm3"]:
+                 t = True
+             elif pair_touch:
+-                t = _touches(prep(na), prep(nb), opt["touch_mm"])
++                t = yield from _letting_go(_touches_steps(prep(na), prep(nb), opt["touch_mm"]), due,
++                                           Progress(k, len(pairs), message(k)))  # fmt: skip
+             _remember(k_ab, (v, center, t))
+             _MEASURED.pop(k_ab, None)
+         if v is None:
+@@ -1613,6 +1652,12 @@ def iter_interference(doc, issues, opt, shapes):
+                                 [na, nb], a.BoundBox.Center))  # fmt: skip
+             excluded(start, kept_in)
+             continue
++        if pair_touch and not t:
++            # (the round faces of a large part take 0.2 s to find: one part at a time)
++            for side in (prep(na), prep(nb)):
++                side.round_faces()
++                if due():
++                    yield Progress(k, len(pairs), message(k))
+         if pair_touch and not t and _fitted(prep(na), prep(nb)):
+             t = True  # a pin in a hole with a clearance fit is held by it, not floating
+         # (A shelf screw was let off by its volume alone, at most its thread's ring: a head 2 mm into
+@@ -2060,23 +2105,38 @@ def _box_gap(p, q):
+ def _inside(a, b, tol):
+     """A solid of a inside a solid of b, or of b in a, without their faces meeting (a pin sunk in a
+     block): touching. Only the solids whose boxes hold the other's are tried"""
++    return _answer(_inside_steps(a, b, tol))
++
++
++def _inside_steps(a, b, tol):
++    """_inside, a solid at a time (as _touches_steps: 150 solids of one part in the box of
++    another were 2 s in one go)"""
+     for pa, pb in ((a, b), (b, a)):
+         for i, box in enumerate(pa.boxes):
+             for j, other in enumerate(pb.boxes):
+-                if not _grown(other, tol).isInside(box) or not pa.solids[i].Vertexes:
++                if not _grown(other, tol).isInside(box):
++                    continue
++                point = pa.point(i)
++                if point is None:
+                     continue
+                 try:
+-                    if pb.solids[j].isInside(pa.solids[i].Vertexes[0].Point, tol, True):
++                    if pb.solids[j].isInside(point, tol, True):
+                         return True
+                 except Exception:
+                     pass
++                yield
+     return False
+ 
+ 
+ def _in_contact(a, b, tol):
+     """Whether the prepared shapes a and b come within tol of each other (faces first, stopping at
+     the first pair that does; then one inside the other)"""
+-    return _touches(a, b, tol) or _inside(a, b, tol)
++    return _answer(_in_contact_steps(a, b, tol))
++
++
++def _in_contact_steps(a, b, tol):
++    """_in_contact as steps (see _touches_steps)"""
++    return (yield from _touches_steps(a, b, tol)) or (yield from _inside_steps(a, b, tol))
+ 
+ 
+ def _gap(a, b, best=float("inf")):
+@@ -2315,6 +2375,14 @@ def iter_contact(doc, issues, opt, shapes):
+ 
+     prep = {}
+     turn = time.perf_counter()
++
++    def due():
++        nonlocal turn
++        if time.perf_counter() - turn > 0.1:
++            turn = time.perf_counter()
++            return True
++        return False
++
+     for n in names:
+         prep[n] = _Prepared(shapes[n])
+         if time.perf_counter() - turn > 0.1:
+@@ -2353,7 +2421,11 @@ def iter_contact(doc, issues, opt, shapes):
+         key = ((prints[a], prints[b]) if prints[a] <= prints[b] else (prints[b], prints[a])) + (tol,)
+         touch = _TOUCH_CACHE.get(key)
+         if touch is None:
+-            touch = bool(_in_contact(prep[a], prep[b], tol))
++            # (a pair of large parts is hundreds of small measures: the window has its turn
++            # among them too - one such pair was 3.6 s)
++            shown = Progress(k, len(pairs), translate("DesignCheck", "Checking which parts touch ({0} of {1} pairs)")
++                             .format(k, len(pairs)))  # fmt: skip
++            touch = bool((yield from _letting_go(_in_contact_steps(prep[a], prep[b], tol), due, shown)))
+             if len(_TOUCH_CACHE) > 20000:
+                 _TOUCH_CACHE.clear()
+             _TOUCH_CACHE[key] = touch
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 2f105c494..3eca702c6 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -1577,6 +1577,53 @@ class DesignCheckWindowGetsItsTurnTest(unittest.TestCase):
+         self.assertFalse([i for i in found if i.rule == "interference"])
+ 
+ 
++class DesignCheckContactInStepsTest(unittest.TestCase):
++    """Whether two parts touch is hundreds of small measures when the parts have many solids: one
++    such pair kept the window 3.6 s. They are made as steps, the check letting go among them"""
++
++    def balls(self, dx, dy):
++        return Part.makeCompound([Part.makeSphere(5, App.Vector(20 * i + dx, dy, 0)) for i in range(12)])
++
++    def test_the_steps_give_the_same_answer(self):
++        a = DesignCheck._Prepared(self.balls(0, 0))
++        apart = DesignCheck._Prepared(self.balls(8, 8))      # boxes overlap, 1.3 mm between the balls
++        touching = DesignCheck._Prepared(self.balls(7, 7))   # 0.1 mm into each other
++        steps = list(DesignCheck._touches_steps(a, apart, 0.5))
++        self.assertEqual(len(steps), 12)                     # a turn after each pair of balls
++        self.assertFalse(DesignCheck._touches(a, apart, 0.5))
++        self.assertTrue(DesignCheck._touches(a, touching, 0.5))
++        self.assertTrue(DesignCheck._answer(DesignCheck._touches_steps(a, touching, 0.5)))
++        self.assertEqual(DesignCheck._in_contact(a, apart, 0.5), False)
++        self.assertEqual(DesignCheck._in_contact(a, touching, 0.5), True)
++
++    def test_the_window_has_its_turn_among_them(self):
++        a = DesignCheck._Prepared(self.balls(0, 0))
++        apart = DesignCheck._Prepared(self.balls(8, 8))
++        run = DesignCheck._letting_go(DesignCheck._touches_steps(a, apart, 0.5), lambda: True, "turn")
++        turns = []
++        while True:
++            try:
++                turns.append(next(run))
++            except StopIteration as done:
++                answer = done.value
++                break
++        self.assertEqual(turns, ["turn"] * 12)
++        self.assertFalse(answer)
++        # nothing is yielded when it is not time
++        run = DesignCheck._letting_go(DesignCheck._touches_steps(a, apart, 0.5), lambda: False, "turn")
++        self.assertEqual(list(run), [])
++
++    def test_a_part_inside_another(self):
++        block = DesignCheck._Prepared(Part.makeBox(100, 100, 100))
++        sunk = DesignCheck._Prepared(Part.makeCompound(
++            [Part.makeBox(4, 4, 4, App.Vector(10 + 10 * i, 40, 40)) for i in range(5)]))
++        outside = DesignCheck._Prepared(Part.makeBox(4, 4, 4, App.Vector(300, 0, 0)))
++        self.assertTrue(DesignCheck._inside(block, sunk, 0.1))
++        self.assertTrue(DesignCheck._inside(sunk, block, 0.1))
++        self.assertFalse(DesignCheck._inside(block, outside, 0.1))
++        self.assertIn(sunk.point(0), [v.Point for v in sunk.solids[0].Vertexes])
++
++
+ class DesignCheckContactTest(unittest.TestCase):
+     """--design-check contact: parts touching nothing, islands not joined to the ground, screws in no
+     thread (a trial 2026-12: a forgotten mating part, screw heads 0.3 mm above their seat)"""
+@@ -1617,13 +1664,13 @@ class DesignCheckContactTest(unittest.TestCase):
+         self.doc.recompute()
+         DesignCheck._TOUCH_CACHE.clear()
+         calls = []
+-        real = DesignCheck._in_contact
++        real = DesignCheck._in_contact_steps
+ 
+         def counted(a, b, tol):
+             calls.append(1)
+             return real(a, b, tol)
+ 
+-        DesignCheck._in_contact = counted
++        DesignCheck._in_contact_steps = counted
+         try:
+             first = self.contact()
+             measured = len(calls)
+@@ -1638,7 +1685,7 @@ class DesignCheckContactTest(unittest.TestCase):
+             self.assertGreater(len(calls), measured)
+             self.assertEqual([i.rule for i in moved], [])
+         finally:
+-            DesignCheck._in_contact = real
++            DesignCheck._in_contact_steps = real
+ 
+     def test_an_island_not_joined_to_the_ground(self):
+         box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
+-- 
+2.43.0
+
