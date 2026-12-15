@@ -1,0 +1,137 @@
+From afc66bdde45f88b12139b604b5c96ea55fb78b24 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 12:50:54 +0900
+Subject: [PATCH 1034/1037] Gui: the gizmos of a tool are not a part of what
+ "fit all" fits
+
+The arrow that drags the length of a Pad (and the other gizmos) keeps its size on
+the screen, so it is as large in the model as the view is wide. It was counted
+into the bounding box of the scene: with a Pad in edit "fit all" did not come
+to rest in one go (a camera distance of 58.8 before the edit, then 88, 70.3,
+66.7, 65.9 ...), and the working environment, which fits the view when a tool
+opens, showed another view each of the first times a tool was opened. The gizmos
+are kept out of the box, as the axes of a sketch are: the view fitted with a tool
+open is the one fitted without it, and the arrow is still in sight.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Inventor/Draggers/Gizmo.cpp           |  9 ++-
+ .../PartDesignTests/TestTaskPanelsGui.py      | 65 +++++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignGui.py       |  1 +
+ 3 files changed, 74 insertions(+), 1 deletion(-)
+
+diff --git a/src/Gui/Inventor/Draggers/Gizmo.cpp b/src/Gui/Inventor/Draggers/Gizmo.cpp
+index 849a48796..e181debf9 100644
+--- a/src/Gui/Inventor/Draggers/Gizmo.cpp
++++ b/src/Gui/Inventor/Draggers/Gizmo.cpp
+@@ -42,6 +42,7 @@
+ #include <Document.h>
+ #include <Gui/Inventor/Draggers/GizmoStyleParameters.h>
+ #include <Gui/Inventor/So3DAnnotation.h>
++#include <Gui/Inventor/SoFCBoundingBox.h>
+ #include <Gui/Inventor/SoToggleSwitch.h>
+ #include <Gui/ViewProviderDragger.h>
+ #include <Gui/QuantitySpinBox.h>
+@@ -825,7 +826,13 @@ void GizmoContainer::attachViewer(Gui::View3DInventorViewer* viewer, Base::Place
+ 
+     viewer->getDocument()->setEditingTransform(mat);
+     So3DAnnotation* annotation = SO_GET_ANY_PART(this, "annotation", So3DAnnotation);
+-    viewer->setupEditingRoot(annotation, &mat);
++    // Out of the bounding box of the scene: the gizmos keep their size on the screen, so they
++    // are as large in the model as the view is wide. "Fit all" with a Pad in edit took them for
++    // a part of the model, and did not come to rest in one go (58.8, then 88, 70.3, 66.7 ... of
++    // camera distance; each time the tool was opened the view was another one)
++    auto* outOfBox = new SoSkipBoundingGroup;
++    outOfBox->addChild(annotation);
++    viewer->setupEditingRoot(outOfBox, &mat);
+ }
+ 
+ void GizmoContainer::setUpAutoScale(SoCamera* cameraIn)
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+index f2c804d9a..604ca96ae 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestTaskPanelsGui.py
+@@ -385,3 +385,68 @@ class TestDialogThatFailsToOpenGui(unittest.TestCase):
+                     Gui.Control.closeDialog()
+                 processEvents(300)
+             self.assertEqual(self.previews(), before)
++
++
++class TestFitAllWithPadInEditGui(unittest.TestCase):
++    """The arrow that drags the length of a Pad keeps its size on the screen, so it is as long in
++    the model as the view is wide. "Fit all" took it for a part of the model: with the Pad in
++    edit the view did not come to rest in one go (a camera distance of 88, then 70.3, 66.7,
++    65.9 ...), and every time the tool was opened the view was another one."""
++
++    def setUp(self):
++        self.doc = App.newDocument("FitAllWithPadInEdit")
++        Gui.getMainWindow().show()
++
++    def tearDown(self):
++        Gui.Control.closeDialog()
++        if Gui.ActiveDocument and Gui.ActiveDocument.getInEdit():
++            Gui.ActiveDocument.resetEdit()
++        # the panel that was closed is gone before the next test looks for a button by its name
++        # (it found the one of this panel, and pressing it crashed)
++        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
++        QtWidgets.QApplication.processEvents()
++        App.closeDocument(self.doc.Name)
++
++    def pump(self, ms):
++        loop = QtCore.QEventLoop()
++        QtCore.QTimer.singleShot(ms, loop.quit)
++        loop.exec()
++
++    def distance(self, view):
++        camera = view.getCameraNode()
++        return camera.height.getValue() if hasattr(camera, "height") else camera.focalDistance.getValue()
++
++    def testFitAllComesToRestInOneGo(self):
++        import Part
++        import Sketcher  # noqa: F401
++
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        sketch = body.newObject("Sketcher::SketchObject", "Sketch")
++        sketch.AttachmentSupport = [(body.Origin.OriginFeatures[3], "")]
++        sketch.MapMode = "FlatFace"
++        for a, b in (((0, 0), (40, 0)), ((40, 0), (40, 25)), ((40, 25), (0, 25)), ((0, 25), (0, 0))):
++            sketch.addGeometry(Part.LineSegment(App.Vector(a[0], a[1], 0), App.Vector(b[0], b[1], 0)))
++        self.doc.recompute()
++        pad = body.newObject("PartDesign::Pad", "Pad")
++        pad.Profile = sketch
++        pad.Length = 12
++        self.doc.recompute()
++        view = Gui.ActiveDocument.ActiveView
++        for kind in ("Orthographic", "Perspective"):
++            with self.subTest(camera=kind):
++                view.setCameraType(kind)
++                view.viewIsometric()
++                view.fitAll()
++                self.pump(400)
++                Gui.ActiveDocument.setEdit(pad.Name)
++                self.pump(800)
++                found = []
++                for _ in range(5):
++                    view.fitAll()
++                    self.pump(150)
++                    found.append(self.distance(view))
++                Gui.Control.closeDialog()
++                Gui.ActiveDocument.resetEdit()
++                self.pump(300)
++                for value in found[1:]:
++                    self.assertAlmostEqual(value, found[0], delta=found[0] * 0.002, msg=str(found))
+diff --git a/src/Mod/PartDesign/TestPartDesignGui.py b/src/Mod/PartDesign/TestPartDesignGui.py
+index fafbba4e3..07bac6db6 100644
+--- a/src/Mod/PartDesign/TestPartDesignGui.py
++++ b/src/Mod/PartDesign/TestPartDesignGui.py
+@@ -48,6 +48,7 @@ from PartDesignTests.TestTaskPanelsGui import TestDressUpDeleteKeyGui, TestDress
+ from PartDesignTests.TestTaskPanelsGui import TestPadShapeFaceButtonGui
+ from PartDesignTests.TestTaskPanelsGui import TestSprocketPanelGui
+ from PartDesignTests.TestTaskPanelsGui import TestDialogThatFailsToOpenGui
++from PartDesignTests.TestTaskPanelsGui import TestFitAllWithPadInEditGui
+ 
+ 
+ # timer runs this class in order to access modal dialog
+-- 
+2.43.0
+

@@ -1,0 +1,53 @@
+From 1177b809e1613f5bfc054ff3943dd2a28d100796 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 13:26:10 +0900
+Subject: [PATCH 1036/1037] Unified: Later says why the timer of PySide
+ crashed, now that it is known
+
+Read in basewrapper.cpp of PySide 6.11.2 and reproduced with PySide alone: destroy()
+frees the Python object of a QObject made in Python and then releases it once more
+when the wrapper of another, dead C++ object is still registered for its address.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/Later.py | 24 +++++++++++++++++-------
+ 1 file changed, 17 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Unified/Later.py b/src/Mod/Unified/Later.py
+index 7ef0f0106..e6ad30dfa 100644
+--- a/src/Mod/Unified/Later.py
++++ b/src/Mod/Unified/Later.py
+@@ -3,13 +3,23 @@
+ """A function run after some milliseconds, without a timer made and thrown away for it.
+ 
+ QTimer.singleShot(ms, function) of PySide makes, for any ms but 0, a QTimer of Python, hands it to
+-C++ and has it delete itself after it fired. A sweep of the commands of 0.10.23 crashed there
+-twice, in the pause after a command: QObject::event took the deferred delete of such a timer, the
+-destructor of its wrapper asked the binding manager for its Python object, and what came back was
+-an object already freed (SIGSEGV in Shiboken::BindingManager::releaseWrapper). 200,000 such timers
+-in a row did not crash, so what leaves the dead entry behind is not known; what is known is the
+-way that is walked. Here one timer lives as long as the application and a list says what is due
+-when: nothing is made and nothing is deleted for a call."""
++C++ and has it delete itself after it fired. Sweeps of the commands crashed there three times, in
++the pause after a command (SIGSEGV in Shiboken::BindingManager::releaseWrapper, called by
++Shiboken::Object::destroy, under the deferred delete of the timer).
++
++Why (PySide 6.11.2, read in basewrapper.cpp and reproduced with PySide alone, 2026-12-15): when
++C++ deletes an object made in Python, destroy() drops the reference C++ held, which frees the
++Python object and takes its entry out of the table pointer -> wrapper. It then asks whether a
++wrapper is registered for the address, and if so releases "the" wrapper: the one it has just
++freed. The table holds several wrappers for one address, so the answer is yes whenever the wrapper
++of another, dead C++ object still stands there: of anything C++ deleted without its wrapper being
++told (a layout item, a list item, ...), at an address malloc has handed out again. 200,000 timers
++in a row do not crash; one timer made at the address of such a wrapper does, the first time.
++
++Wrappers left behind cannot all be prevented (any add-on can leave one), and a timer made and
++deleted for each delay is what most often lands on one. Here one timer lives as long as the
++application and a list says what is due when: nothing is made and nothing is deleted for a
++call."""
+ 
+ import heapq
+ import itertools
+-- 
+2.43.0
+

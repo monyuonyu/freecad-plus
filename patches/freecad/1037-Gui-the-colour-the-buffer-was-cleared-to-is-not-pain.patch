@@ -1,0 +1,151 @@
+From 1f85c3aed92c301c370a90ae6a54c2acf3c4f0c1 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 15 Dec 2026 13:49:32 +0900
+Subject: [PATCH 1037/1037] Gui: the colour the buffer was cleared to is not
+ painted over the whole view again
+
+Each picture began with the buffer cleared to the colour of the background and, right
+after it, a quad of the same colour over the whole viewport (a way around an image
+plane that came out black after a change to the NaviCube: what the quad is for is the
+state of Coin being sent to OpenGL again, not its colour). Where OpenGL is drawn by
+the CPU the quad was 0.8 ms of the 20.5 ms of every picture of a full window. It is
+one pixel now.
+
+The pictures are the same pixel for pixel (llvmpipe; gradient and plain background,
+opaque and transparent shapes, an image plane), a full window is drawn in 19.9 ms,
+and two tests keep what the quad was for: a plain background of the colour set
+everywhere, and an image that is not black.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/View3DInventorViewer.cpp | 21 +++++++---
+ src/Mod/Part/TestPartGui.py      | 70 ++++++++++++++++++++++++++++++++
+ 2 files changed, 85 insertions(+), 6 deletions(-)
+
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index 6e2913bbe..bd66e09fa 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -455,7 +455,9 @@ void renderOverlaySolidColor(
+     const QColor& col,
+     int viewportWidth,
+     int viewportHeight,
+-    const View3DInventorViewer* viewer
++    const View3DInventorViewer* viewer,
++    float drawWidth,
++    float drawHeight
+ )
+ {
+     SoSeparator* root = create2DOverlayRoot(viewportWidth, viewportHeight);
+@@ -470,10 +472,12 @@ void renderOverlaySolidColor(
+     root->addChild(material);
+ 
+     auto* vertices = new SoVertexProperty;
+-    vertices->vertex.set1Value(0, SbVec3f(-0.5f * viewportWidth, -0.5f * viewportHeight, 0.0f));
+-    vertices->vertex.set1Value(1, SbVec3f(0.5f * viewportWidth, -0.5f * viewportHeight, 0.0f));
+-    vertices->vertex.set1Value(2, SbVec3f(0.5f * viewportWidth, 0.5f * viewportHeight, 0.0f));
+-    vertices->vertex.set1Value(3, SbVec3f(-0.5f * viewportWidth, 0.5f * viewportHeight, 0.0f));
++    const float baseX = -0.5f * static_cast<float>(viewportWidth);
++    const float baseY = -0.5f * static_cast<float>(viewportHeight);
++    vertices->vertex.set1Value(0, SbVec3f(baseX, baseY, 0.0f));
++    vertices->vertex.set1Value(1, SbVec3f(baseX + drawWidth, baseY, 0.0f));
++    vertices->vertex.set1Value(2, SbVec3f(baseX + drawWidth, baseY + drawHeight, 0.0f));
++    vertices->vertex.set1Value(3, SbVec3f(baseX, baseY + drawHeight, 0.0f));
+ 
+     auto* face = new SoFaceSet;
+     face->vertexProperty.setValue(vertices);
+@@ -5569,7 +5573,12 @@ void View3DInventorViewer::drawSingleBackground(const QColor& col)
+         return;
+     }
+ 
+-    renderOverlaySolidColor(col, viewportWidth, viewportHeight, this);
++    // The color is the one the buffer has just been cleared to, so nothing is to be seen of
++    // this: what it is there for is the state of Coin and of OpenGL being the same again when
++    // the scene starts. One pixel does that. The whole viewport painted over, where OpenGL is
++    // drawn by the CPU, was 0.8 ms of the 20.5 ms of every picture of a full window (measured
++    // 2026-12-15, llvmpipe, 1654 x 930).
++    renderOverlaySolidColor(col, viewportWidth, viewportHeight, this, 1.0F, 1.0F);
+ }
+ 
+ // ************************************************************************
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 17122369f..68d2cba45 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -983,3 +983,73 @@ class BackgroundDrawnByTheCpuTestCases(unittest.TestCase):
+         search.setSearchingAll(True)
+         search.apply(background)
+         self.assertEqual(search.getPaths().getLength(), 0)
++
++
++class BackgroundPaintedOnceTestCases(unittest.TestCase):
++    """The buffer is cleared to the colour of the background, and right after that the same
++    colour was painted over the whole viewport once more, as a way around an image that came
++    out black: 0.8 ms of every picture where OpenGL is drawn by the CPU. One pixel is painted
++    now. What is to be seen is the same: a plain background, and an image that is not black."""
++
++    def setUp(self):
++        self.view_param = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/View")
++        self.before = {
++            name: self.view_param.GetBool(name, default)
++            for name, default in (("Simple", False), ("Gradient", True), ("RadialGradient", False))
++        }
++        self.colour_before = self.view_param.GetUnsigned("BackgroundColor", 0)
++        self.view_param.SetBool("Simple", True)
++        self.view_param.SetBool("Gradient", False)
++        self.view_param.SetBool("RadialGradient", False)
++        self.view_param.SetUnsigned("BackgroundColor", 0x336699FF)
++        self.doc = FreeCAD.newDocument("BackgroundPaintedOnce")
++        self.view = FreeCADGui.ActiveDocument.ActiveView
++
++    def tearDown(self):
++        FreeCAD.closeDocument(self.doc.Name)
++        for name, value in self.before.items():
++            self.view_param.SetBool(name, value)
++        self.view_param.SetUnsigned("BackgroundColor", self.colour_before)
++
++    def picture(self):
++        from PySide import QtCore
++
++        for _ in range(5):
++            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 50)
++        self.view.redraw()
++        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 50)
++        return self.view.graphicsView().viewport().grab().toImage()
++
++    def testPlainBackgroundEverywhere(self):
++        image = self.picture()
++        w, h = image.width(), image.height()
++        self.assertGreater(min(w, h), 100)
++        for x, y in ((2, 2), (2, h - 3), (w // 2, h // 2), (w // 3, 2), (w // 3, h - 3)):
++            colour = image.pixelColor(x, y)
++            self.assertEqual(
++                (colour.red(), colour.green(), colour.blue()), (0x33, 0x66, 0x99), (x, y)
++            )
++
++    def testImageIsNotBlack(self):
++        import tempfile
++
++        from PySide import QtGui
++
++        folder = tempfile.mkdtemp()
++        path = os.path.join(folder, "red.png")
++        red = QtGui.QImage(64, 64, QtGui.QImage.Format_RGB32)
++        red.fill(QtGui.QColor(220, 30, 30))
++        self.assertTrue(red.save(path))
++        plane = self.doc.addObject("Image::ImagePlane", "Red")
++        plane.ImageFile = path
++        plane.XSize = 20
++        plane.YSize = 20
++        self.doc.recompute()
++        self.view.viewTop()
++        self.view.fitAll()
++        for _ in range(3):
++            image = self.picture()
++        colour = image.pixelColor(image.width() // 2, image.height() // 2)
++        self.assertGreater(colour.red(), 150, colour.name())
++        self.assertLess(colour.green(), 100, colour.name())
++        self.assertLess(colour.blue(), 100, colour.name())
+-- 
+2.43.0
+
