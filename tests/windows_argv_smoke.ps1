@@ -92,6 +92,21 @@ $code = $LASTEXITCODE
 if ($code -eq 0 -and $out -match 'SSL-OK') { Write-Host '  OK  freecadcmd: import ssl' }
 else { Write-Host "  NG  freecadcmd: import ssl (exit code $code)"; Write-Host $out; $failed++ }
 
+# 7. 日本語のパスの FCStd を保存して、開き直す（Python から・コマンド行の引数から）
+$fcstd = Join-Path $dir '部品 箱.FCStd'
+$out = & $FreeCADCmd -c "import FreeCAD; d = FreeCAD.newDocument('A'); d.addObject('Part::Box', 'Box'); d.recompute(); d.saveAs(r'$fcstd'); print('SAVE-OK')" 2>&1 | Out-String
+$code = $LASTEXITCODE
+if ($code -eq 0 -and $out -match 'SAVE-OK' -and (Test-Path -LiteralPath $fcstd)) { Write-Host '  OK  freecadcmd: saveAs(<日本語のパス>.FCStd)' }
+else { Write-Host "  NG  freecadcmd: saveAs(<日本語のパス>.FCStd) (exit code $code)"; Write-Host $out; $failed++ }
+$out = & $FreeCADCmd -c "import FreeCAD; d = FreeCAD.openDocument(r'$fcstd'); print('OPEN-OK', len(d.Objects), round(d.Objects[0].Shape.Volume))" 2>&1 | Out-String
+$code = $LASTEXITCODE
+if ($code -eq 0 -and $out -match 'OPEN-OK 1 1000') { Write-Host '  OK  freecadcmd: openDocument(<日本語のパス>.FCStd)' }
+else { Write-Host "  NG  freecadcmd: openDocument(<日本語のパス>.FCStd) (exit code $code)"; Write-Host $out; $failed++ }
+$out = & $FreeCADCmd $fcstd -c "import FreeCAD; d = FreeCAD.ActiveDocument; print('ARG-OK', d is not None and len(d.Objects))" 2>&1 | Out-String
+$code = $LASTEXITCODE
+if ($code -eq 0 -and $out -match 'ARG-OK 1' -and $out -notmatch 'xception') { Write-Host '  OK  PowerShell: freecadcmd <日本語のパス>.FCStd' }
+else { Write-Host "  NG  PowerShell: freecadcmd <日本語のパス>.FCStd (exit code $code)"; Write-Host $out; $failed++ }
+
 if ($failed -gt 0) { Write-Host "== $failed failed"; exit 1 }
 Write-Host '== all passed'
 exit 0
