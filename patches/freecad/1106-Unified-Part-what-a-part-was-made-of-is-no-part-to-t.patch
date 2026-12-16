@@ -1,0 +1,191 @@
+From 3f7fa712bcb35fabf9b25864ca314d8d0e423157 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 23:13:28 +0900
+Subject: [PATCH 1106/1116] Unified, Part: what a part was made of is no part
+ to the design check; a save after a recompute
+
+- The base of a cut, a fillet or a fusion stays shown in a document made by a script without a
+  window, and overlapped its own result in the check that runs at each save from the command line.
+- A recompute works out the place of each shape once more; its last digits differed and every shape
+  was written anew at the next save (330 parts: 4.8 s, now 0.7 s).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/PropertyTopoShape.cpp      |  9 ++++--
+ src/Mod/Part/parttests/TestSaveInThreads.py | 30 ++++++++++++++++++
+ src/Mod/Unified/DesignCheck.py              | 35 ++++++++++++++++++++-
+ src/Mod/Unified/TestDesignCheck.py          | 34 ++++++++++++++++++++
+ 4 files changed, 105 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/Part/App/PropertyTopoShape.cpp b/src/Mod/Part/App/PropertyTopoShape.cpp
+index 8bd76a565..254d239cf 100644
+--- a/src/Mod/Part/App/PropertyTopoShape.cpp
++++ b/src/Mod/Part/App/PropertyTopoShape.cpp
+@@ -23,6 +23,8 @@
+  ***************************************************************************/
+ 
+ 
++#include <algorithm>
++#include <cmath>
+ #include <future>
+ #include <mutex>
+ #include <optional>
+@@ -560,7 +562,8 @@ struct PropertyPartShape::Saved
+         }
+     }
+     /// The same shape at the same place: a document read has its place by numbers again, from the
+-    /// Placement of the object
++    /// Placement of the object. A recompute works it out once more and the last digits of it differ:
++    /// not another place (every shape of a large model was written anew after it, for seconds)
+     bool isOf(const TopoDS_Shape& other) const
+     {
+         if (!shape.IsPartner(other) || shape.Orientation() != other.Orientation()) {
+@@ -573,7 +576,9 @@ struct PropertyPartShape::Saved
+         const gp_Trsf b = other.Location().Transformation();
+         for (int row = 1; row <= 3; ++row) {
+             for (int column = 1; column <= 4; ++column) {
+-                if (a.Value(row, column) != b.Value(row, column)) {
++                const double x = a.Value(row, column);
++                const double y = b.Value(row, column);
++                if (std::abs(x - y) > 1e-14 * std::max({1.0, std::abs(x), std::abs(y)})) {
+                     return false;
+                 }
+             }
+diff --git a/src/Mod/Part/parttests/TestSaveInThreads.py b/src/Mod/Part/parttests/TestSaveInThreads.py
+index 3370f20a4..1f2e5b92a 100644
+--- a/src/Mod/Part/parttests/TestSaveInThreads.py
++++ b/src/Mod/Part/parttests/TestSaveInThreads.py
+@@ -160,6 +160,36 @@ class TestSaveInThreads(unittest.TestCase):
+         finally:
+             App.closeDocument(doc.Name)
+ 
++    def test_a_recompute_that_changes_nothing(self):
++        # the place is worked out once more then, and its last digits differ
++        for i in range(40):
++            f = self.doc.addObject("Part::Feature", "Turned%d" % i)
++            f.Shape = Part.makeBox(1 + i, 2, 3)
++            f.Placement = App.Placement(
++                App.Vector(101.7 * i, 33.3 / (i + 1), -7.1),
++                App.Rotation(App.Vector(1, i, 0.3), 17.77 * (i + 1)),
++            )
++        self.doc.recompute()
++        self.grp.SetInt("CompressionLevel", 9)
++        self.save(True)
++        self.grp.SetInt("CompressionLevel", 1)  # what is written anew is packed less
++        path = os.path.join(self.dir, "recomputed.FCStd")
++        shutil.copy(os.path.join(self.dir, "t1.FCStd"), path)
++        before = self.packed(path)
++        doc = App.openDocument(path)
++        try:
++            for obj in doc.Objects:
++                if obj.TypeId == "Part::Feature":
++                    obj.touch()
++            doc.recompute()
++            doc.Turned7.Placement.Base.x += 1e-6  # this one is at another place
++            doc.save()
++            after = self.packed(path)
++        finally:
++            App.closeDocument(doc.Name)
++        anew = [k for k in before if k.startswith("Turned") and k.endswith(".brp") and before[k] != after[k]]
++        self.assertEqual(anew, ["Turned7.Shape.brp"])
++
+     def read(self, path, threads):
+         """The shapes of the document as text, None for one that is empty"""
+         self.grp.SetBool("ReadInThreads", threads)
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 189692510..9a0b58e79 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -250,10 +250,43 @@ def forget_document(name):
+ 
+ 
+ 
++# What a feature was made of and stands in the place of: {type: the properties that name it}.
++# Not the tool of a cut (a screw that cuts its own hole is a part all the same) and not what a
++# Part::Common is made of (made to see where two parts overlap).
++_MADE_OF = {
++    "Part::Cut": ("Base",),
++    "Part::Fuse": ("Base", "Tool"),
++    "Part::MultiFuse": ("Shapes",),
++    "Part::Fillet": ("Base",),
++    "Part::Chamfer": ("Base",),
++    "Part::Compound": ("Links",),
++    "Part::Compound2": ("Links",),
++    "PartDesign::Body": ("BaseFeature",),
++}
++
++
++def _raw_material(doc):
++    """The names of the objects another shown one was made of. The window hides them as it makes
++    the feature; a script without a window leaves them shown, and the plate before the cut overlapped
++    the plate after it in every check (the check now runs at each save from the command line)"""
++    names = set()
++    for o in doc.Objects:
++        props = _MADE_OF.get(o.TypeId)
++        if not props or not _visible(o) or o.Shape.isNull():
++            continue  # (of one that could not be made, what it was to be made of is what is there)
++        for prop in props:
++            made_of = getattr(o, prop, None)
++            for m in made_of if isinstance(made_of, (list, tuple)) else (made_of,):
++                if m is not None and m.Document.Name == doc.Name:
++                    names.add(m.Name)
++    return names
++
++
+ def _part_candidates(doc):
+     """The objects parts() makes shapes of (without making them: cheap, for counting)"""
++    raw = _raw_material(doc)
+     for o in doc.Objects:
+-        if not _visible(o):
++        if o.Name in raw or not _visible(o):
+             continue
+         if o.isDerivedFrom("PartDesign::Body"):
+             pass
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index abde22cc1..fec9a00a1 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -1774,6 +1774,40 @@ class DesignCheckContactTest(unittest.TestCase):
+             self.contact(ground=["Nothing*"])
+         self.assertIn("--ground: no part matches 'Nothing*'", str(e.exception))
+ 
++    def test_what_a_part_was_made_of_is_no_part(self):
++        """Made by a script without a window, the plate before the cut stays shown"""
++        plate = self.doc.addObject("Part::Box", "Plate")
++        drill = self.doc.addObject("Part::Cylinder", "Drill")
++        drill.Placement.Base = App.Vector(5, 5, 0)
++        cut = self.doc.addObject("Part::Cut", "Cut")
++        cut.Base, cut.Tool = plate, drill
++        rounded = self.doc.addObject("Part::Fillet", "Rounded")
++        rounded.Base, rounded.Edges = cut, [(1, 0.5, 0.5)]
++        one, two = (self.doc.addObject("Part::Box", n) for n in ("One", "Two"))
++        one.Placement.Base.x, two.Placement.Base.x = 50, 55
++        fuse = self.doc.addObject("Part::MultiFuse", "Fuse")
++        fuse.Shapes = [one, two]
++        self.doc.recompute()
++        self.assertEqual(sorted(DesignCheck.parts(self.doc)), ["Drill", "Fuse", "Rounded"])
++        self.assertEqual(DesignCheck.count_parts(self.doc), 3)
++        self.assertEqual([i.objects for i in DesignCheck.run(self.doc) if i.rule == "interference"], [])
++        # a part in the way of the result is found as before
++        box(self.doc, "Other", 8, 0, 0)
++        self.doc.recompute()
++        self.assertIn(
++            {"Rounded", "Other"},
++            [set(i.objects) for i in DesignCheck.run(self.doc) if i.rule == "interference"],
++        )
++        # with the result hidden, what it was made of is shown for itself
++        rounded.Visibility = False
++        self.assertIn("Cut", DesignCheck.parts(self.doc))
++        # and where the result could not be made, it is what there is
++        rounded.Visibility = True
++        rounded.Edges = [(1, 500.0, 500.0)]
++        self.doc.recompute()
++        if rounded.Shape.isNull():
++            self.assertIn("Cut", DesignCheck.parts(self.doc))
++
+     def test_one_item_hidden_and_not_solid_are_not_parts(self):
+         box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
+         chair = self.doc.addObject("App::Part", "Chair")
+-- 
+2.43.0
+

@@ -1,0 +1,667 @@
+From 220a8ccb9fc7cb8d98eb603ab8a047a57add2d18 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 00:20:49 +0900
+Subject: [PATCH 1112/1116] Gui: the dependency graph does not hold up the work
+ while Graphviz draws it
+
+Every recompute, undo and redo waited for unflatten and dot in the main thread,
+also while the tab of the graph was hidden. The programs are now heard of when
+they end, several changes are drawn once, and a hidden graph is drawn when it is
+shown again. The graph no longer refers to a document that has been closed.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/GraphvizView.cpp | 411 +++++++++++++++++++++++----------------
+ src/Gui/GraphvizView.h   |  23 ++-
+ 2 files changed, 256 insertions(+), 178 deletions(-)
+
+diff --git a/src/Gui/GraphvizView.cpp b/src/Gui/GraphvizView.cpp
+index 716466742..1eb9d7b7a 100644
+--- a/src/Gui/GraphvizView.cpp
++++ b/src/Gui/GraphvizView.cpp
+@@ -22,19 +22,21 @@
+ 
+ 
+ #include <QApplication>
++#include <QEventLoop>
+ #include <QFile>
+ #include <QGraphicsScene>
+ #include <QGraphicsSvgItem>
+ #include <QGraphicsView>
+ #include <QMessageBox>
+ #include <QMouseEvent>
++#include <QPointer>
+ #include <QPrinter>
+ #include <QPrintDialog>
+ #include <QPrintPreviewDialog>
+ #include <QProcess>
+ #include <QSvgRenderer>
+ #include <QScrollBar>
+-#include <QThread>
++#include <QTimer>
+ 
+ #include <FCConfig.h>
+ 
+@@ -45,10 +47,10 @@
+ #include "GraphicsViewZoom.h"
+ #include "FileDialog.h"
+ #include "MainWindow.h"
++#include "WaitCursor.h"
+ 
+ 
+ using namespace Gui;
+-namespace sp = std::placeholders;
+ 
+ namespace Gui
+ {
+@@ -56,93 +58,131 @@ namespace Gui
+ /**
+  * @brief The GraphvizWorker class
+  *
+- * Implements a QThread class that does the actual conversion from dot to
+- * svg. All critical communication is done using queued signals.
++ * Turns a graph in the dot language into an SVG image by way of the programs of Graphviz.
+  *
++ * The programs are never waited for: for a document of some hundred objects they need seconds, and
++ * the graph is made anew after every recompute. The worker lives in the main thread and goes from
++ * one program to the next when it hears that the former has ended.
+  */
+ 
+-class GraphvizWorker: public QThread
++class GraphvizWorker: public QObject
+ {
+     Q_OBJECT
+ public:
+     explicit GraphvizWorker(QObject* parent = nullptr)
+-        : QThread(parent)
+-    {}
++        : QObject(parent)
++    {
++        // Queued, because start() may already report a program that cannot be started
++        connect(
++            &unflattenProc,
++            &QProcess::errorOccurred,
++            this,
++            [this](QProcess::ProcessError failure) {
++                // unflatten is optional, go on with the graph as it is
++                if (failure == QProcess::FailedToStart && stage == Stage::Unflatten) {
++                    startDot(str);
++                }
++            },
++            Qt::QueuedConnection
++        );
++        connect(&unflattenProc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [this] {
++            if (stage == Stage::Unflatten) {
++                const QByteArray flat = unflattenProc.readAllStandardOutput();
++                startDot(flat.isEmpty() ? str : flat);
++            }
++        });
++        connect(
++            &dotProc,
++            &QProcess::errorOccurred,
++            this,
++            [this](QProcess::ProcessError failure) {
++                if (failure == QProcess::FailedToStart && stage == Stage::Dot) {
++                    stage = Stage::Idle;
++                    Q_EMIT notFound();
++                }
++            },
++            Qt::QueuedConnection
++        );
++        connect(&dotProc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [this] {
++            if (stage == Stage::Dot) {
++                stage = Stage::Idle;
++                Q_EMIT svgFileRead(dotProc.readAllStandardOutput());
++            }
++        });
++    }
+ 
+     ~GraphvizWorker() override
+     {
+-        dotProc.moveToThread(this);
+-        unflattenProc.moveToThread(this);
++        // A program that still runs ends with its QProcess, and that must not be heard here any more
++        stage = Stage::Idle;
++        unflattenProc.disconnect(this);
++        dotProc.disconnect(this);
+     }
+ 
+-    void setData(const QByteArray& data)
++    void setPrograms(const QString& dotProgram, const QString& unflattenProgram)
+     {
+-        str = data;
++        dot = dotProgram;
++        unflatten = unflattenProgram;
+     }
+ 
+-    void startThread()
++    bool isRunning() const
+     {
+-        // This doesn't actually run a thread but calls the function
+-        // directly in the main thread.
+-        // This is needed because embedding a QProcess into a QThread
+-        // causes some problems with Qt5.
+-        run();
+-        // Can't use the finished() signal of QThread
+-        Q_EMIT emitFinished();
++        return stage != Stage::Idle;
+     }
+ 
+-    void run() override
++    void start(const QByteArray& data, const QStringList& arguments)
+     {
+-        QByteArray preprocessed = str;
++        str = data;
++        args = arguments;
+ 
+         ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
+             "User parameter:BaseApp/Preferences/DependencyGraph"
+         );
+-        if (hGrp->GetBool("Unflatten", true)) {
+-            // Write data to unflatten process
+-            unflattenProc.write(str);
+-            unflattenProc.closeWriteChannel();
+-            // no error handling: unflatten is optional
+-            unflattenProc.waitForFinished();
+-            QByteArray unflatPreproc = unflattenProc.readAll();
+-            if (!unflatPreproc.isEmpty()) {
+-                preprocessed = unflatPreproc;
+-            }
+-        }
+-        else {
+-            unflattenProc.closeWriteChannel();
+-            unflattenProc.waitForFinished();
+-        }
+-
+-        dotProc.write(preprocessed);
+-        dotProc.closeWriteChannel();
+-        if (!dotProc.waitForFinished()) {
+-            Q_EMIT error();
+-            quit();
++        if (!hGrp->GetBool("Unflatten", true)) {
++            startDot(str);
++            return;
+         }
+ 
+-        // Emit result; it will get queued for processing in the main thread
+-        Q_EMIT svgFileRead(dotProc.readAll());
++        stage = Stage::Unflatten;
++        run(unflattenProc, unflatten, {QStringLiteral("-c2 -l2")}, str);
+     }
+ 
+-    QProcess* dotProcess()
++Q_SIGNALS:
++    void svgFileRead(const QByteArray& data);
++    void notFound();
++
++private:
++    void startDot(const QByteArray& data)
+     {
+-        return &dotProc;
++        stage = Stage::Dot;
++        run(dotProc, dot, args, data);
+     }
+ 
+-    QProcess* unflattenProcess()
++    static void run(
++        QProcess& process,
++        const QString& program,
++        const QStringList& arguments,
++        const QByteArray& input
++    )
+     {
+-        return &unflattenProc;
++        process.setEnvironment(QProcess::systemEnvironment());
++        process.start(program, arguments);
++        process.write(input);
++        process.closeWriteChannel();
+     }
+ 
+-Q_SIGNALS:
+-    void svgFileRead(const QByteArray& data);
+-    void error();
+-    void emitFinished();
++    enum class Stage
++    {
++        Idle,
++        Unflatten,
++        Dot
++    };
+ 
+-private:
+     QProcess dotProc, unflattenProc;
+-    QByteArray str, flatStr;
++    QString dot, unflatten;
++    QStringList args;
++    QByteArray str;
++    Stage stage {Stage::Idle};
+ };
+ 
+ // Simple wrapper around QGraphicsView to make panning possible
+@@ -232,8 +272,7 @@ TYPESYSTEM_SOURCE_ABSTRACT(Gui::GraphvizView, Gui::MDIView)  // NOLINT
+ 
+ GraphvizView::GraphvizView(App::Document& _doc, QWidget* parent)
+     : MDIView(nullptr, parent)
+-    , doc(_doc)
+-    , nPending(0)
++    , doc(&_doc)
+ {
+     // Create scene
+     scene = new QGraphicsScene();
+@@ -259,23 +298,26 @@ GraphvizView::GraphvizView(App::Document& _doc, QWidget* parent)
+     // Set central widget to view
+     setCentralWidget(view);
+ 
+-    // Create worker thread
+-    thread = new GraphvizWorker(this);
+-    connect(thread, &GraphvizWorker::emitFinished, this, &GraphvizView::done);
+-    connect(thread, &GraphvizWorker::finished, this, &GraphvizView::done);
+-    connect(thread, &GraphvizWorker::error, this, &GraphvizView::error);
+-    connect(thread, &GraphvizWorker::svgFileRead, this, &GraphvizView::svgFileRead);
++    worker = new GraphvizWorker(this);
++    connect(worker, &GraphvizWorker::svgFileRead, this, &GraphvizView::svgFileRead);
++    connect(worker, &GraphvizWorker::notFound, this, &GraphvizView::askForGraphviz);
++
++    // Several changes in a row are drawn once
++    updateTimer = new QTimer(this);
++    updateTimer->setSingleShot(true);
++    updateTimer->setInterval(100);
++    connect(updateTimer, &QTimer::timeout, this, &GraphvizView::updateGraph);
+ 
+     // NOLINTBEGIN
+     //  Connect signal from document
+     recomputeConnection = _doc.signalRecomputed.connect(
+-        std::bind(&GraphvizView::updateSvgItem, this, sp::_1)
++        std::bind(&GraphvizView::scheduleUpdate, this)
+     );
+-    undoConnection = _doc.signalUndo.connect(std::bind(&GraphvizView::updateSvgItem, this, sp::_1));
+-    redoConnection = _doc.signalRedo.connect(std::bind(&GraphvizView::updateSvgItem, this, sp::_1));
++    undoConnection = _doc.signalUndo.connect(std::bind(&GraphvizView::scheduleUpdate, this));
++    redoConnection = _doc.signalRedo.connect(std::bind(&GraphvizView::scheduleUpdate, this));
+     // NOLINTEND
+ 
+-    updateSvgItem(_doc);
++    scheduleUpdate();
+ }
+ 
+ GraphvizView::~GraphvizView()
+@@ -284,133 +326,141 @@ GraphvizView::~GraphvizView()
+     delete view;
+ }
+ 
+-void GraphvizView::updateSvgItem(const App::Document& doc)
++void GraphvizView::scheduleUpdate()
++{
++    outdated = true;
++    // A graph that cannot be seen is drawn when it is shown again, see showEvent()
++    if (isVisible() && !worker->isRunning()) {
++        updateTimer->start();
++    }
++}
++
++void GraphvizView::showEvent(QShowEvent* event)
+ {
+-    nPending++;
++    MDIView::showEvent(event);
++    if (outdated) {
++        scheduleUpdate();
++    }
++}
+ 
+-    // Skip if thread is working now
+-    if (nPending > 1) {
++void GraphvizView::updateGraph()
++{
++    if (!outdated || worker->isRunning() || doc.expired()) {
+         return;
+     }
++    outdated = false;
+ 
+-    ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
+-        "User parameter:BaseApp/Preferences/Paths"
+-    );
+-    QProcess* dotProc = thread->dotProcess();
+-    QProcess* flatProc = thread->unflattenProcess();
+-    QStringList args, flatArgs;
++    QStringList args;
+     // TODO: Make -Granksep flag value variable depending on number of edges,
+     // the downside is that the value affects all subgraphs
+     args << QLatin1String("-Granksep=2") << QLatin1String("-Tsvg");
+     if (!App::GetApplication().isFineGrainedRecomputeEnabled()) {
+         args << QLatin1String("-Gsplines=ortho") << QLatin1String("-Goutputorder=edgesfirst");
+     }
+-    flatArgs << QLatin1String("-c2 -l2");
++
+     auto dot = QStringLiteral("dot");
+     auto unflatten = QStringLiteral("unflatten");
+-    auto path = QString::fromUtf8(hGrp->GetASCII("Graphviz").c_str());
+-    bool pathChanged = false;
+-    QDir dir;
++    QString path = newPath;
++    if (path.isEmpty()) {
++        ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
++            "User parameter:BaseApp/Preferences/Paths"
++        );
++        path = QString::fromUtf8(hGrp->GetASCII("Graphviz").c_str());
++    }
+     if (!path.isEmpty()) {
+-        dir = QDir(path);
+-        dot = dir.filePath(QStringLiteral("dot"));
+-        unflatten = dir.filePath(QStringLiteral("unflatten"));
+-    }
+-    dotProc->setEnvironment(QProcess::systemEnvironment());
+-    flatProc->setEnvironment(QProcess::systemEnvironment());
+-    do {
+-        flatProc->start(unflatten, flatArgs);
+-        bool value = flatProc->waitForStarted();
+-        Q_UNUSED(value);  // quieten code analyzer
+-        dotProc->start(dot, args);
+-        if (!dotProc->waitForStarted()) {
+-            int ret = QMessageBox::warning(
+-                Gui::getMainWindow(),
+-                tr("Graphviz not found"),
+-                QStringLiteral(
+-                    "<html><head/><body>%1 "
+-                    "<a href=\"https://www.freecad.org/wiki/Std_DependencyGraph\">%2"
+-                    "</a><p>%3</p></body></html>"
+-                )
+-                    .arg(
+-                        tr("Graphviz couldn't be found on your system."),
+-                        tr("Read more about it here."),
+-                        tr("Do you want to specify its installation path if it's already installed?")
+-                    ),
+-                QMessageBox::Yes,
+-                QMessageBox::No
+-            );
+-            if (ret == QMessageBox::No) {
+-                disconnectSignals();
+-                return;
+-            }
+-            path = QFileDialog::getExistingDirectory(
+-                Gui::getMainWindow(),
+-                tr("Graphviz installation path")
+-            );
+-            if (path.isEmpty()) {
+-                disconnectSignals();
+-                return;
+-            }
+-            else {
+-                dir = QDir(path);
+-                dot = dir.filePath(QStringLiteral("dot"));
+-                unflatten = dir.filePath(QStringLiteral("unflatten"));
+-                pathChanged = true;
+-            }
+-        }
+-        else {
+-            if (pathChanged) {
+-                hGrp->SetASCII("Graphviz", (const char*)path.toUtf8());
+-            }
+-            break;
+-        }
+-    } while (true);
++        const QDir dir(path);
++        dot = dir.filePath(dot);
++        unflatten = dir.filePath(unflatten);
++    }
++
++    view->viewport()->setCursor(Qt::BusyCursor);
++    worker->setPrograms(dot, unflatten);
++    worker->start(QByteArray::fromStdString(graphCode()), args);
++}
+ 
+-    // Create graph in dot format
++std::string GraphvizView::graphCode() const
++{
+     std::stringstream stream;
+-    doc.exportGraphviz(stream);
+-    graphCode = stream.str();
++    if (!doc.expired()) {
++        doc->exportGraphviz(stream);
++    }
++    return stream.str();
++}
+ 
+-    // Update worker thread, and start it
+-    thread->setData(QByteArray(graphCode.c_str(), graphCode.size()));
+-    thread->startThread();
++void GraphvizView::askForGraphviz()
++{
++    view->viewport()->unsetCursor();
++
++    // The graph may be closed while the questions are open
++    QPointer<GraphvizView> self(this);
++    int ret = QMessageBox::warning(
++        Gui::getMainWindow(),
++        tr("Graphviz not found"),
++        QStringLiteral(
++            "<html><head/><body>%1 "
++            "<a href=\"https://www.freecad.org/wiki/Std_DependencyGraph\">%2"
++            "</a><p>%3</p></body></html>"
++        )
++            .arg(
++                tr("Graphviz couldn't be found on your system."),
++                tr("Read more about it here."),
++                tr("Do you want to specify its installation path if it's already installed?")
++            ),
++        QMessageBox::Yes,
++        QMessageBox::No
++    );
++    QString path;
++    if (ret != QMessageBox::No) {
++        path = QFileDialog::getExistingDirectory(
++            Gui::getMainWindow(),
++            tr("Graphviz installation path")
++        );
++    }
++    if (!self) {
++        return;
++    }
++    if (path.isEmpty()) {
++        disconnectSignals();
++        return;
++    }
++
++    newPath = path;
++    scheduleUpdate();
+ }
+ 
+ void GraphvizView::svgFileRead(const QByteArray& data)
+ {
+-    // Update renderer with new SVG file, and give message if something went wrong
+-    if (!data.isEmpty() && renderer->load(data)) {
+-        svgItem->setSharedRenderer(renderer);
++    view->viewport()->unsetCursor();
++
++    if (!newPath.isEmpty()) {
++        // The program was found where the user said
++        ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
++            "User parameter:BaseApp/Preferences/Paths"
++        );
++        hGrp->SetASCII("Graphviz", newPath.toUtf8().constData());
++        newPath.clear();
+     }
+-    else {
++
++    // Update renderer with new SVG file, and give message if something went wrong
++    if (data.isEmpty() || !renderer->load(data)) {
++        disconnectSignals();
+         QMessageBox::warning(
+             getMainWindow(),
+             tr("Graphviz failed"),
+             tr("Graphviz failed to create an image file")
+         );
+-        disconnectSignals();
++        return;
+     }
+-}
+-
+-void GraphvizView::error()
+-{
+-    // If the worker fails for some reason, stop giving it more data later
+-    disconnectSignals();
+-}
+ 
+-void GraphvizView::done()
+-{
+-    nPending--;
+-    if (nPending > 0) {
+-        nPending = 0;
+-        updateSvgItem(doc);
+-        thread->startThread();
++    svgItem->setSharedRenderer(renderer);
++    if (outdated) {
++        scheduleUpdate();
+     }
+ }
+ 
+ void GraphvizView::disconnectSignals()
+ {
++    outdated = false;
+     recomputeConnection.disconnect();
+     undoConnection.disconnect();
+     redoConnection.disconnect();
+@@ -419,11 +469,34 @@ void GraphvizView::disconnectSignals()
+ #include <QObject>
+ #include <QGraphicsView>
+ 
++namespace
++{
++
++/// Waits until \a process has ended, with the windows still being drawn meanwhile
++bool runToEnd(QProcess& process)
++{
++    if (process.state() != QProcess::NotRunning) {
++        QEventLoop loop;
++        QObject::connect(
++            &process,
++            qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
++            &loop,
++            &QEventLoop::quit
++        );
++        Gui::WaitCursor wc;
++        loop.exec(QEventLoop::ExcludeUserInputEvents);
++    }
++    return process.exitStatus() == QProcess::NormalExit;
++}
++
++}  // namespace
++
+ QByteArray GraphvizView::exportGraph(const QString& format)
+ {
+     ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
+         "User parameter:BaseApp/Preferences/Paths"
+     );
++    const QByteArray code = QByteArray::fromStdString(graphCode());
+     QProcess dotProc, flatProc;
+     QStringList args, flatArgs;
+     args << QStringLiteral("-T%1").arg(format);
+@@ -458,20 +531,20 @@ QByteArray GraphvizView::exportGraph(const QString& format)
+         if (!flatProc.waitForStarted()) {
+             return {};
+         }
+-        flatProc.write(graphCode.c_str(), graphCode.size());
++        flatProc.write(code);
+         flatProc.closeWriteChannel();
+-        if (!flatProc.waitForFinished()) {
++        if (!runToEnd(flatProc)) {
+             return {};
+         }
+ 
+         dotProc.write(flatProc.readAll());
+     }
+     else {
+-        dotProc.write(graphCode.c_str(), graphCode.size());
++        dotProc.write(code);
+     }
+ 
+     dotProc.closeWriteChannel();
+-    if (!dotProc.waitForFinished()) {
++    if (!runToEnd(dotProc)) {
+         return {};
+     }
+ 
+@@ -525,9 +598,7 @@ bool GraphvizView::onMsg(const char* pMsg)
+             const auto& format = formatMap[selectedFilterIndex].second;
+             QByteArray buffer;
+             if (format == QStringLiteral("gv")) {
+-                std::stringstream str;
+-                doc.exportGraphviz(str);
+-                buffer = QByteArray::fromStdString(str.str());
++                buffer = QByteArray::fromStdString(graphCode());
+             }
+             else {
+                 buffer = exportGraph(format);
+@@ -567,11 +638,9 @@ bool GraphvizView::onHasMsg(const char* pMsg) const
+     else if (strcmp("SaveAs", pMsg) == 0) {
+         return true;
+     }
+-    else if (strcmp("Print", pMsg) == 0) {
+-        return true;
+-    }
+-    else if (strcmp("PrintPreview", pMsg) == 0) {
+-        return true;
++    else if (strcmp("Print", pMsg) == 0 || strcmp("PrintPreview", pMsg) == 0) {
++        // These take what is on the screen
++        return renderer->isValid();
+     }
+     else if (strcmp("PrintPdf", pMsg) == 0) {
+         return true;
+diff --git a/src/Gui/GraphvizView.h b/src/Gui/GraphvizView.h
+index 372e06731..2375edddf 100644
+--- a/src/Gui/GraphvizView.h
++++ b/src/Gui/GraphvizView.h
+@@ -24,12 +24,15 @@
+ 
+ #include <fastsignals/signal.h>
+ 
++#include <App/DocumentObserver.h>
++
+ #include "MDIView.h"
+ 
+ class QGraphicsScene;
+ class QGraphicsView;
+ class QSvgRenderer;
+ class QGraphicsSvgItem;
++class QTimer;
+ class GraphicsViewZoom;
+ 
+ namespace Gui
+@@ -65,22 +68,28 @@ public:
+ 
+ private Q_SLOTS:
+     void svgFileRead(const QByteArray& data);
+-    void error();
+-    void done();
++    void askForGraphviz();
++    void updateGraph();
++
++protected:
++    void showEvent(QShowEvent* event) override;
+ 
+ private:
+-    void updateSvgItem(const App::Document& doc);
++    /// Has the graph drawn again, once, when the document has come to rest and the graph can be seen
++    void scheduleUpdate();
++    std::string graphCode() const;
+     void disconnectSignals();
+ 
+-    const App::Document& doc;
+-    std::string graphCode;
++    App::DocumentWeakPtrT doc;
++    QString newPath;
++    bool outdated {false};
+     QGraphicsScene* scene;
+     QGraphicsView* view;
+     GraphicsViewZoom* zoomer;
+     QGraphicsSvgItem* svgItem;
+     QSvgRenderer* renderer;
+-    GraphvizWorker* thread;
+-    int nPending;
++    GraphvizWorker* worker;
++    QTimer* updateTimer;
+ 
+     using Connection = fastsignals::scoped_connection;
+     Connection recomputeConnection;
+-- 
+2.43.0
+

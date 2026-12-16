@@ -1,0 +1,82 @@
+From cac2c4e47a58cd1e7edb6986b5d17bec34eb9941 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 00:03:46 +0900
+Subject: [PATCH 1111/1116] ReverseEngineering: a plane fitted to a part takes
+ points as far apart as its size allows
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/BIM/ArchComponent.py                         | 9 ++++++++-
+ src/Mod/ReverseEngineering/Gui/Command.cpp           | 6 +++++-
+ src/Mod/ReverseEngineering/Gui/FitBSplineSurface.cpp | 4 +++-
+ 3 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/BIM/ArchComponent.py b/src/Mod/BIM/ArchComponent.py
+index 98f44e7d9..d00605a6e 100644
+--- a/src/Mod/BIM/ArchComponent.py
++++ b/src/Mod/BIM/ArchComponent.py
+@@ -2076,6 +2076,13 @@ class ArchSelectionObserver:
+         self.hide = hide
+         self.nextCommand = nextCommand
+ 
++    def _watched_name(self):
++        try:
++            return self.watched.Name
++        except ReferenceError:  # deleted, or closed with its document
++            self.stop()
++            return None
++
+     def stop(self):
+         """Stops waiting: this one, whichever is FreeCAD.ArchObserver by now (one whose place a
+         second command had taken went on, with an error at every click)"""
+@@ -2109,7 +2116,7 @@ class ArchSelectionObserver:
+             self.stop()
+             if self.nextCommand:
+                 FreeCADGui.runCommand(self.nextCommand)
+-        elif object == self.watched.Name:
++        elif object == self._watched_name():
+             if not element:
+                 FreeCAD.Console.PrintMessage(translate("Arch", "Closing Sketch edit"))
+                 if self.hide:
+diff --git a/src/Mod/ReverseEngineering/Gui/Command.cpp b/src/Mod/ReverseEngineering/Gui/Command.cpp
+index 3e871e8e5..5edff61ac 100644
+--- a/src/Mod/ReverseEngineering/Gui/Command.cpp
++++ b/src/Mod/ReverseEngineering/Gui/Command.cpp
+@@ -23,6 +23,7 @@
+ #include <QApplication>
+ #include <QMessageBox>
+ #include <limits>
++#include <algorithm>
+ #include <sstream>
+ 
+ #include <BRepBuilderAPI_MakePolygon.hxx>
+@@ -159,7 +160,10 @@ void CmdApproxPlane::activated(int)
+                 const Data::ComplexGeoData* data
+                     = static_cast<App::PropertyComplexGeoData*>(jt)->getComplexData();
+                 if (data) {
+-                    data->getPoints(aPoints, aNormals, 0.01f);
++                    // as far apart as the size allows: a hundredth of a millimetre on a part of
++                    // half a metre was billions of points, and the window never came back
++                    const double size = data->getBoundBox().CalcDiagonalLength();
++                    data->getPoints(aPoints, aNormals, std::max(0.01, size / 200));
+                     if (!aPoints.empty()) {
+                         break;
+                     }
+diff --git a/src/Mod/ReverseEngineering/Gui/FitBSplineSurface.cpp b/src/Mod/ReverseEngineering/Gui/FitBSplineSurface.cpp
+index 5f2f02704..112c6401e 100644
+--- a/src/Mod/ReverseEngineering/Gui/FitBSplineSurface.cpp
++++ b/src/Mod/ReverseEngineering/Gui/FitBSplineSurface.cpp
+@@ -113,7 +113,9 @@ void FitBSplineSurfaceWidget::onMakePlacementClicked()
+             const App::PropertyComplexGeoData* geom = geo->getPropertyOfGeometry();
+             if (geom) {
+                 std::vector<Base::Vector3d> points, normals;
+-                geom->getComplexData()->getPoints(points, normals, 0.001);
++                const auto data3d = geom->getComplexData();
++                const double size = data3d->getBoundBox().CalcDiagonalLength();
++                data3d->getPoints(points, normals, std::max(0.001, size / 200));
+ 
+                 std::vector<Base::Vector3f> data;
+                 std::transform(
+-- 
+2.43.0
+

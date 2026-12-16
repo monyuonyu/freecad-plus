@@ -1,0 +1,489 @@
+From 1f9dabe8d9af5950d299bad406c4a09ef4b13fcd Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 23:49:21 +0900
+Subject: [PATCH 1110/1116] BIM: the parts library and the tutorial are fetched
+ with the window free
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/BIM/ArchCommands.py             |   5 +-
+ src/Mod/BIM/BimFetch.py                 | 109 ++++++++++++++++++++++++
+ src/Mod/BIM/CMakeLists.txt              |   2 +
+ src/Mod/BIM/TestArchGui.py              |   1 +
+ src/Mod/BIM/bimcommands/BimLibrary.py   |  60 +++++++------
+ src/Mod/BIM/bimcommands/BimTutorial.py  |  28 +++---
+ src/Mod/BIM/bimtests/TestBimFetchGui.py |  82 ++++++++++++++++++
+ 7 files changed, 240 insertions(+), 47 deletions(-)
+ create mode 100644 src/Mod/BIM/BimFetch.py
+ create mode 100644 src/Mod/BIM/bimtests/TestBimFetchGui.py
+
+diff --git a/src/Mod/BIM/ArchCommands.py b/src/Mod/BIM/ArchCommands.py
+index 4d671e433..3e7505774 100644
+--- a/src/Mod/BIM/ArchCommands.py
++++ b/src/Mod/BIM/ArchCommands.py
+@@ -788,7 +788,7 @@ def download(url, force=False):
+     """download(url,force=False): downloads a file from the given URL and saves it in the
+     macro path. Returns the path to the saved file. If force is True, the file will be
+     downloaded again evn if it already exists."""
+-    from urllib.request import urlopen
++    import BimFetch
+     import os
+ 
+     name = url.split("/")[-1]
+@@ -798,8 +798,7 @@ def download(url, force=False):
+         return filepath
+     try:
+         FreeCAD.Console.PrintMessage("Downloading " + url + " …\n")
+-        response = urlopen(url)
+-        s = response.read()
++        s = BimFetch.fetch(url)
+         f = open(filepath, "wb")
+         f.write(s)
+         f.close()
+diff --git a/src/Mod/BIM/BimFetch.py b/src/Mod/BIM/BimFetch.py
+new file mode 100644
+index 000000000..bb067ae74
+--- /dev/null
++++ b/src/Mod/BIM/BimFetch.py
+@@ -0,0 +1,109 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""What BIM takes from the net, without the window standing still for as long as the net takes
++
++    data = BimFetch.fetch(url)      # the window is painted meanwhile (no clicks: a command is on)
++
++    @BimFetch.aside                 # the function goes on later; the window is free meanwhile
++    def load(self):
++        data = yield lambda: BimFetch.read(url)     # made in a thread, its result given back
++        self.show(data)                             # on the thread of the window again
++"""
++
++import functools
++import threading
++
++import FreeCAD
++
++SECONDS = 30  # without an answer for so long, it is given up
++
++
++def read(url, seconds=SECONDS):
++    """The bytes at the address, waited for here (so: in a thread)"""
++    from urllib.request import Request, urlopen
++
++    with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=seconds) as answer:
++        return answer.read()
++
++
++class _Work:
++    """A function running in a thread, and what came of it"""
++
++    def __init__(self, function):
++        self.result = self.error = None
++        self.thread = threading.Thread(target=self._run, args=(function,), daemon=True)
++        self.thread.start()
++
++    def _run(self, function):
++        try:
++            self.result = function()
++        except Exception as e:  # noqa: BLE001 - handed to the one who waits
++            self.error = e
++
++    def done(self):
++        return not self.thread.is_alive()
++
++
++def fetch(url, seconds=SECONDS):
++    """The bytes at the address. Raises what urlopen() raises."""
++    if not FreeCAD.GuiUp:
++        return read(url, seconds)
++    from PySide import QtCore, QtGui
++
++    work = _Work(lambda: read(url, seconds))
++    QtGui.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
++    try:
++        while not work.done():
++            QtGui.QApplication.processEvents(QtCore.QEventLoop.ExcludeUserInputEvents, 50)
++            work.thread.join(0.02)
++    finally:
++        QtGui.QApplication.restoreOverrideCursor()
++    if work.error is not None:
++        raise work.error
++    return work.result
++
++
++def aside(function):
++    """Each function that the generator yields is called in a thread; the generator goes on with
++    its result, or with its exception, on the thread of the window"""
++
++    @functools.wraps(function)
++    def start(*args, **kwargs):
++        steps = function(*args, **kwargs)
++        if not FreeCAD.GuiUp:
++            work = None
++            while True:
++                work = _next(steps, work)
++                if work is None:
++                    return
++                work.thread.join()
++        from PySide import QtCore, QtGui
++
++        state = [_next(steps, None)]
++        if state[0] is None:
++            return
++        timer = QtCore.QTimer(QtGui.QApplication.instance())
++
++        def look():
++            if state[0].done():
++                timer.stop()  # (a step may open a dialog, and its events come here again)
++                state[0] = _next(steps, state[0])
++                if state[0] is None:
++                    timer.deleteLater()
++                else:
++                    timer.start(50)
++
++        timer.timeout.connect(look)
++        timer.start(50)
++
++    return start
++
++
++def _next(steps, work):
++    try:
++        if work is None:
++            return _Work(next(steps))
++        if work.error is not None:
++            return _Work(steps.throw(work.error))
++        return _Work(steps.send(work.result))
++    except StopIteration:
++        return None
+diff --git a/src/Mod/BIM/CMakeLists.txt b/src/Mod/BIM/CMakeLists.txt
+index 4e672ce08..59d54b462 100644
+--- a/src/Mod/BIM/CMakeLists.txt
++++ b/src/Mod/BIM/CMakeLists.txt
+@@ -59,6 +59,7 @@ SET(Arch_SRCS
+     ArchTruss.py
+     ArchCurtainWall.py
+     ArchSketchObject.py
++    BimFetch.py
+     BimSelect.py
+     BimStatus.py
+     TestArch.py
+@@ -273,6 +274,7 @@ SET(bimtests_SRCS
+     bimtests/TestArchStairsGui.py
+     bimtests/TestArchReport.py
+     bimtests/TestArchReportGui.py
++    bimtests/TestBimFetchGui.py
+     bimtests/TestIfcExportImport2D.py
+     bimtests/TestBimIfcQuantitiesGui.py
+ )
+diff --git a/src/Mod/BIM/TestArchGui.py b/src/Mod/BIM/TestArchGui.py
+index c3d101e20..dcdf36ea7 100644
+--- a/src/Mod/BIM/TestArchGui.py
++++ b/src/Mod/BIM/TestArchGui.py
+@@ -31,6 +31,7 @@ from bimtests.TestBimTrimexGui import TestBimTrimexGui
+ from bimtests.TestBimReorderGui import TestBimReorderGui
+ from bimtests.TestArchStairsGui import TestArchStairsGui
+ from bimtests.TestArchReportGui import TestArchReportGui
++from bimtests.TestBimFetchGui import TestBimFetchGui
+ from bimtests.TestArchSiteGui import TestArchSiteGui
+ from bimtests.TestArchWallGui import TestArchWallGui
+ from bimtests.TestArchWindowGui import TestArchWindowGui
+diff --git a/src/Mod/BIM/bimcommands/BimLibrary.py b/src/Mod/BIM/bimcommands/BimLibrary.py
+index 07c214888..ccace6491 100644
+--- a/src/Mod/BIM/bimcommands/BimLibrary.py
++++ b/src/Mod/BIM/bimcommands/BimLibrary.py
+@@ -54,6 +54,7 @@ TEMPLIBPATH = os.path.join(FreeCAD.getUserAppDataDir(), "BIM", "OfflineLibrary")
+ THUMBNAILSPATH = os.path.join(TEMPLIBPATH, "__thumbcache__")
+ LIBRARYURL = "https://github.com/FreeCAD/FreeCAD-library/tree/master"
+ RAWURL = LIBRARYURL.replace("/tree", "/raw")
++APIURL = "https://api.github.com/repos/FreeCAD/FreeCAD-library/git/trees/master?recursive=1"
+ LIBINDEXFILE = "OfflineLibrary.py"
+ USE_API = True  # True to use github API instead of web fetching... Way faster
+ REFRESH_INTERVAL = 3600  # Min seconds between allowing a new API calls (3600 = one hour)
+@@ -602,24 +603,21 @@ class BIM_Library_TaskPanel:
+ 
+     def download(self, url):
+ 
+-        import urllib.request
++        import BimFetch
+ 
+         filepath = os.path.join(TEMPLIBPATH, url.split("/")[-1])
+         url = url.replace(" ", "%20")
+         if not os.path.exists(filepath):
+-            from PySide import QtCore, QtGui
+-
+-            QtGui.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+-            u = urllib.request.urlopen(url)
+-            if not u:
++            try:
++                b = BimFetch.fetch(url)
++            except Exception:
+                 FreeCAD.Console.PrintError(
+                     translate("BIM", "Error: Unable to download") + " " + url + "\n"
+                 )
+-            b = u.read()
++                raise
+             f = open(filepath, "wb")
+             f.write(b)
+             f.close()
+-            QtGui.QApplication.restoreOverrideCursor()
+         return filepath
+ 
+     def place(self, path):
+@@ -750,19 +748,16 @@ class BIM_Library_TaskPanel:
+                 FreeCAD.Vector(-self.shape.BoundBox.XLength / 2, self.shape.BoundBox.YLength / 2, 0)
+             )
+ 
+-    def getOnlineContentsAPI(self, url):
+-        """same as getOnlineContents but uses github API (faster)"""
++    def getOnlineContentsAPI(self, content):
++        """same as getOnlineContents but from what the github API answered (faster), None if
++        nothing came"""
+ 
+         import json
+-        import requests
+ 
+         result = {}
+         count = 0
+-        r = requests.get(
+-            "https://api.github.com/repos/FreeCAD/FreeCAD-library/git/trees/master?recursive=1"
+-        )
+-        if r.ok:
+-            j = json.loads(r.content)
++        if content:
++            j = json.loads(content)
+             if j["truncated"]:
+                 print(
+                     "WARNING: The fetched content exceeds maximum GitHub allowance and is truncated"
+@@ -836,18 +831,30 @@ class BIM_Library_TaskPanel:
+     def onRefresh(self):
+         """refreshes the tree"""
+ 
++        import BimFetch
+         from PySide import QtCore, QtGui
+ 
++        @BimFetch.aside
+         def writeOfflineLib():
+-            if USE_API:
+-                rootfiles = self.getOnlineContentsAPI(LIBRARYURL)
++            # the panel can be used, or closed, until the list comes
++            form = self.form
++            form.setCursor(QtCore.Qt.BusyCursor)
++            try:
++                content = yield lambda: BimFetch.read(APIURL)
++            except Exception:
++                content = None
++            if self.form is None:
++                return
++            form.unsetCursor()
++            rootfiles = self.getOnlineContentsAPI(content)
+             if rootfiles:
+                 templibfile = os.path.join(TEMPLIBPATH, LIBINDEXFILE)
+                 os.makedirs(TEMPLIBPATH, exist_ok=True)
+                 tf = open(templibfile, "w", encoding="utf8")
+                 tf.write("library=" + str(rootfiles) + "\n")
+                 tf.close()
+-                self.setOnlineModel()
++                if self.form.checkOnline.isChecked():
++                    self.setOnlineModel()
+ 
+         reply = PARAMS.GetBool("LibraryWarning", False)
+         if not reply:
+@@ -856,13 +863,7 @@ class BIM_Library_TaskPanel:
+             )
+         if reply:
+             PARAMS.SetBool("LibraryWarning", True)
+-            self.form.setEnabled(False)
+-            QtGui.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+-            self.form.repaint()
+-            QtGui.QApplication.processEvents()
+-            QtCore.QTimer.singleShot(1, writeOfflineLib)
+-            self.form.setEnabled(True)
+-            QtGui.QApplication.restoreOverrideCursor()
++            writeOfflineLib()
+         else:
+             self.setOnlineModel()
+ 
+@@ -921,7 +922,7 @@ class BIM_Library_TaskPanel:
+     def getThumbnail(self, filepath):
+         """returns a thumbnail image path for a given file path"""
+ 
+-        import urllib.request
++        import BimFetch
+         import urllib.parse
+         import zipfile
+         import io
+@@ -935,10 +936,7 @@ class BIM_Library_TaskPanel:
+         else:
+             if self.form.checkOnline.isChecked():
+                 # download file
+-                u = urllib.request.urlopen(urllib.parse.quote(filepath, safe=":/."))
+-                fdata = u.read()
+-                u.close()
+-                f = io.BytesIO(fdata)
++                f = io.BytesIO(BimFetch.fetch(urllib.parse.quote(filepath, safe=":/.")))
+             else:
+                 f = filepath
+             zfile = zipfile.ZipFile(f)
+diff --git a/src/Mod/BIM/bimcommands/BimTutorial.py b/src/Mod/BIM/bimcommands/BimTutorial.py
+index 980c1aa45..687ddd440 100644
+--- a/src/Mod/BIM/bimcommands/BimTutorial.py
++++ b/src/Mod/BIM/bimcommands/BimTutorial.py
+@@ -27,6 +27,8 @@ import os
+ import FreeCAD
+ import FreeCADGui
+ 
++import BimFetch
++
+ QT_TRANSLATE_NOOP = FreeCAD.Qt.QT_TRANSLATE_NOOP
+ translate = FreeCAD.Qt.translate
+ 
+@@ -91,10 +93,9 @@ class BIM_Tutorial:
+             # todo.ToDo.delay(self.load,None)
+             QtCore.QTimer.singleShot(1000, self.load)
+ 
++    @BimFetch.aside
+     def load(self, arg=None):
+         import re
+-        import sys
+-        from urllib.request import urlopen
+ 
+         # initial loading
+ 
+@@ -104,21 +105,21 @@ class BIM_Tutorial:
+         # load tutorial from wiki
+         offlineloc = os.path.join(FreeCAD.getUserAppDataDir(), "BIM", "Tutorial", "Tutorial.html")
+         try:
+-            u = urlopen(URL)
+-            html = u.read()
+-            if sys.version_info.major >= 3:
+-                html = html.decode("utf8")
++            html = yield lambda: BimFetch.read(URL)
++            html = html.decode("utf8")
++            if "infotext" not in html:
++                raise ValueError("not the tutorial")  # e.g. a page that asks for a browser
+             html = html.replace("\n", " ")
+             html = html.replace('href="/', 'href="https://wiki.freecad.org/')
+             html = re.sub('<div id="toc".*?</ul> </div>', "", html)  # remove table of contents
+-            u.close()
+-        except:
++        except Exception:
+             # unable to load tutorial. Look for offline version
++            html = ""
+             if os.path.exists(offlineloc):
+-                f = open(offlineloc)
++                f = open(offlineloc, encoding="utf-8")
+                 html = f.read()
+                 f.close()
+-            else:
++            if "infotext" not in html:
+                 FreeCAD.Console.PrintError(
+                     translate(
+                         "BIM",
+@@ -178,12 +179,13 @@ class BIM_Tutorial:
+                                 fullpath = "https://www.freecad.org/wiki" + path
+                             else:
+                                 fullpath = path
+-                            u = urlopen(fullpath)
+-                            imagedata = u.read()
++                            try:
++                                imagedata = yield lambda: BimFetch.read(fullpath)
++                            except Exception:
++                                continue  # the text can be followed without a picture
+                             f = open(storename, "wb")
+                             f.write(imagedata)
+                             f.close()
+-                            u.close()
+                         # descr = descr.replace(path,"file://"+storename.replace("\\","/"))
+                         # fix for windows - seems to work everywhere else too...
+                         descr = descr.replace(path, "file:///" + storename.replace("\\", "/"))
+diff --git a/src/Mod/BIM/bimtests/TestBimFetchGui.py b/src/Mod/BIM/bimtests/TestBimFetchGui.py
+new file mode 100644
+index 000000000..deaccb3da
+--- /dev/null
++++ b/src/Mod/BIM/bimtests/TestBimFetchGui.py
+@@ -0,0 +1,82 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""What is taken from the net leaves the window free (the list of the parts library kept it for 20 s
++on a slow line).  The net here is a server of this process that answers late."""
++
++import http.server
++import threading
++import time
++import unittest
++
++from PySide import QtCore, QtWidgets
++
++import BimFetch
++
++
++class Late(http.server.BaseHTTPRequestHandler):
++    def do_GET(self):
++        time.sleep(1.0)
++        if self.path == "/none":
++            self.send_error(404)
++            return
++        self.send_response(200)
++        self.end_headers()
++        self.wfile.write("部品".encode())
++
++    def log_message(self, *_):
++        pass
++
++
++class TestBimFetchGui(unittest.TestCase):
++    def setUp(self):
++        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Late)
++        threading.Thread(target=self.server.serve_forever, daemon=True).start()
++        self.url = "http://127.0.0.1:%d/" % self.server.server_port
++        self.last = time.perf_counter()
++        self.longest = 0.0
++        self.timer = QtCore.QTimer()
++        self.timer.timeout.connect(self.tick)
++        self.timer.start(10)
++
++    def tearDown(self):
++        self.timer.stop()
++        self.server.shutdown()
++        self.server.server_close()
++
++    def tick(self):
++        now = time.perf_counter()
++        self.longest = max(self.longest, now - self.last)
++        self.last = now
++
++    def wait(self, until, seconds=10):
++        end = time.perf_counter() + seconds
++        while not until() and time.perf_counter() < end:
++            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
++
++    def test_fetch(self):
++        self.tick()
++        self.longest = 0.0
++        self.assertEqual(BimFetch.fetch(self.url).decode(), "部品")
++        self.tick()
++        self.assertLess(self.longest, 0.6)
++        with self.assertRaises(OSError):
++            BimFetch.fetch(self.url + "none")
++
++    def test_aside(self):
++        seen = []
++        main = threading.current_thread()
++
++        @BimFetch.aside
++        def load():
++            seen.append((yield lambda: BimFetch.read(self.url)).decode())
++            try:
++                yield lambda: BimFetch.read(self.url + "none")
++            except OSError:
++                seen.append("none")
++            seen.append(threading.current_thread() is main)
++
++        begin = time.perf_counter()
++        load()
++        self.assertLess(time.perf_counter() - begin, 0.5)
++        self.assertEqual(seen, [])
++        self.wait(lambda: len(seen) == 3)
++        self.assertEqual(seen, ["部品", "none", True])
+-- 
+2.43.0
+

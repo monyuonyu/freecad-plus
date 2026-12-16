@@ -71,7 +71,8 @@ def tick():
         with open(BEAT, "w") as f:
             f.write("%.3f" % time.time())
     if state["ticks"] % 25 == 0:
-        w = QtWidgets.QApplication.activeModalWidget()
+        # (a menu a button opens at the pointer waits for a click as a dialog does)
+        w = QtWidgets.QApplication.activePopupWidget() or QtWidgets.QApplication.activeModalWidget()
         if w is not None:
             state["modals"].append("%s: %s" % (type(w).__name__, w.windowTitle()))
             w.close()

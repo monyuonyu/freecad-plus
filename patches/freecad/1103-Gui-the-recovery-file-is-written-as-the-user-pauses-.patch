@@ -1,0 +1,227 @@
+From cba19d141ef77231741d3cb2366717150f4cc157 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 22:09:57 +0900
+Subject: [PATCH 1103/1116] Gui: the recovery file is written as the user
+ pauses, not in the middle of a drag
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/AutoSaver.cpp       | 68 +++++++++++++++++++++++++++++++++----
+ src/Gui/AutoSaver.h         | 13 +++++++
+ src/Mod/Test/GuiDocument.py | 51 ++++++++++++++++++++++++++++
+ 3 files changed, 125 insertions(+), 7 deletions(-)
+
+diff --git a/src/Gui/AutoSaver.cpp b/src/Gui/AutoSaver.cpp
+index 16f2b5e6d..7f35ce6c1 100644
+--- a/src/Gui/AutoSaver.cpp
++++ b/src/Gui/AutoSaver.cpp
+@@ -20,8 +20,13 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <algorithm>
++#include <utility>
++
+ #include <QApplication>
+ #include <QTimer>
++#include <QEvent>
++#include <QGuiApplication>
+ #include <QThread>
+ 
+ #include <App/Application.h>
+@@ -71,6 +76,8 @@ bool isGuiDocumentStableForAutoSave(const App::Document* doc)
+ 
+ AutoSaver* AutoSaver::self = nullptr;
+ const int AutoSaveTimeout = 900000;
++const int PauseOfTheUser = 1500;
++const int LongestWait = 60000;
+ 
+ AutoSaver::AutoSaver(QObject* parent)
+     : QObject(parent)
+@@ -83,6 +90,8 @@ AutoSaver::AutoSaver(QObject* parent)
+     App::GetApplication().signalDeleteDocument.connect([this](const App::Document& doc) {
+         slotDeleteDocument(doc);
+     });
++    pause.setSingleShot(true);
++    connect(&pause, &QTimer::timeout, this, &AutoSaver::pauseCame);
+ }
+ 
+ AutoSaver::~AutoSaver() = default;
+@@ -214,17 +223,62 @@ void AutoSaver::timerEvent(QTimerEvent* event)
+     int id = event->timerId();
+     for (auto& it : saverMap) {
+         if (it.second->timerId == id) {
+-            try {
+-                saveDocument(it.first, *it.second);
+-                break;
+-            }
+-            catch (...) {
+-                Base::Console().error("Failed to auto-save document '{}'\n", it.first);
+-            }
++            saveInAPause(QString::fromStdString(it.first));
++            break;
+         }
+     }
+ }
+ 
++void AutoSaver::saveInAPause(const QString& documentName)
++{
++    const auto name = documentName.toStdString();
++    const auto it = saverMap.find(name);
++    if (it == saverMap.end() || !it->second->dirty) {
++        return;
++    }
++    if (due.empty()) {
++        dueSince.start();
++        qApp->installEventFilter(this);
++        pause.start(std::min(PauseOfTheUser, timeout / 4));
++    }
++    due.insert(name);
++}
++
++bool AutoSaver::eventFilter(QObject* watched, QEvent* event)
++{
++    switch (event->type()) {
++        case QEvent::KeyPress:
++        case QEvent::MouseButtonPress:
++        case QEvent::MouseButtonRelease:
++        case QEvent::MouseMove:
++        case QEvent::Wheel:
++        case QEvent::TouchUpdate:
++        case QEvent::InputMethod:
++            if (!due.empty() && dueSince.elapsed() < LongestWait) {
++                pause.start();
++            }
++            break;
++        default:
++            break;
++    }
++    return QObject::eventFilter(watched, event);
++}
++
++void AutoSaver::pauseCame()
++{
++    // (a button held still is a drag that goes on)
++    if (QGuiApplication::mouseButtons() != Qt::NoButton && dueSince.elapsed() < LongestWait) {
++        pause.start();
++        return;
++    }
++    qApp->removeEventFilter(this);
++    const auto names = std::move(due);
++    due.clear();
++    for (const auto& name : names) {
++        flushPendingSave(QString::fromStdString(name));
++    }
++}
++
+ // ----------------------------------------------------------------------------
+ 
+ AutoSaveProperty::AutoSaveProperty(const App::Document* doc)
+diff --git a/src/Gui/AutoSaver.h b/src/Gui/AutoSaver.h
+index 209116ea6..ac2a92305 100644
+--- a/src/Gui/AutoSaver.h
++++ b/src/Gui/AutoSaver.h
+@@ -23,9 +23,12 @@
+ 
+ #pragma once
+ 
++#include <QElapsedTimer>
+ #include <QObject>
++#include <QTimer>
+ 
+ #include <map>
++#include <set>
+ #include <string>
+ #include <fastsignals/signal.h>
+ 
+@@ -117,15 +120,25 @@ protected:
+     void slotCreateDocument(const App::Document& Doc);
+     void slotDeleteDocument(const App::Document& Doc);
+     void timerEvent(QTimerEvent* event) override;
++    bool eventFilter(QObject* watched, QEvent* event) override;
+     void saveDocument(const std::string&, AutoSaveProperty&);
+ 
+ public Q_SLOTS:
++    // A document whose time has come is written as the user pauses, not in the middle of a drag or
++    // of a word: the window does not answer while it is written (half a second and more for a
++    // large model).  After a minute without a pause it is written all the same.
++    void saveInAPause(const QString& documentName);
+     void flushPendingSave(const QString& documentName);
+ 
+ private:
+     int timeout; /*!< Timeout in milliseconds */
+     bool compressed;
+     std::map<std::string, AutoSaveProperty*> saverMap;
++
++    void pauseCame();
++    std::set<std::string> due;
++    QTimer pause;
++    QElapsedTimer dueSince;
+ };
+ 
+ }  // namespace Gui
+diff --git a/src/Mod/Test/GuiDocument.py b/src/Mod/Test/GuiDocument.py
+index 4053729ab..b4068dbbd 100644
+--- a/src/Mod/Test/GuiDocument.py
++++ b/src/Mod/Test/GuiDocument.py
+@@ -535,6 +535,57 @@ class TestGuiDocument(unittest.TestCase):
+         self.assertTrue(self._processEventsUntil(lambda: os.path.exists(self._recoveryArchive())))
+         self._assertRecoveryArchiveContains(expected_label="AutoSaveBurst7")
+ 
++    def _timeHasCome(self):
++        """As the timer of the document does it"""
++        self.assertTrue(
++            QtCore.QMetaObject.invokeMethod(
++                self._findAutoSaver(),
++                "saveInAPause",
++                QtCore.Qt.ConnectionType.DirectConnection,
++                QtCore.Q_ARG(str, self.doc.Name),
++            )
++        )
++
++    def testAutoSaverWaitsForAPauseOfTheUser(self):
++        obj = self.doc.addObject("App::FeaturePython", "AutoSavePauseObject")
++        obj.Label = "AutoSaveInAPause"
++        self._removeRecoveryArchive()
++        self._timeHasCome()
++        self.assertFalse(os.path.exists(self._recoveryArchive()))
++
++        # the user goes on moving the mouse: longer than a pause lasts
++        window = FreeCADGui.getMainWindow()
++        begin = time.monotonic()
++        while time.monotonic() - begin < 2.5:
++            where = QtCore.QPointF(10 + (time.monotonic() - begin), 10)
++            QtCore.QCoreApplication.sendEvent(
++                window,
++                QtGui.QMouseEvent(
++                    QtCore.QEvent.MouseMove,
++                    where,
++                    window.mapToGlobal(where),
++                    QtCore.Qt.NoButton,
++                    QtCore.Qt.NoButton,
++                    QtCore.Qt.NoModifier,
++                ),
++            )
++            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.ProcessEventsFlag.AllEvents, 50)
++            self.assertFalse(os.path.exists(self._recoveryArchive()))
++            time.sleep(0.02)
++
++        # ... and stops
++        self.assertTrue(
++            self._processEventsUntil(lambda: os.path.exists(self._recoveryArchive()), timeout=5.0)
++        )
++        self._assertRecoveryArchiveContains(expected_label="AutoSaveInAPause")
++
++    def testAutoSaverForgetsADocumentClosedBeforeThePause(self):
++        self.doc.addObject("App::FeaturePython", "AutoSaveClosedObject")
++        self._timeHasCome()
++        FreeCAD.closeDocument(self.doc.Name)
++        self.doc = None
++        self._processEventsUntil(lambda: False, timeout=2.0)
++
+     def testSaveDispatchesToFocusedMacroEditor(self):
+         with tempfile.TemporaryDirectory() as temp_dir:
+ 
+-- 
+2.43.0
+

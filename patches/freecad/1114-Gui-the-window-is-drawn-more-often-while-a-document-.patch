@@ -1,0 +1,156 @@
+From f68fe87cb562282872a6944ab6a148aafc749bce Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 00:43:52 +0900
+Subject: [PATCH 1114/1116] Gui: the window is drawn more often while a
+ document is opened
+
+While a file is read ahead by another thread, and while the view providers put
+the faces and edges of the parts together, the window stood still for up to 1.7 s.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Base/Reader.cpp     |  6 ++++--
+ src/Gui/Document.cpp    | 38 +++++++++++++++++++++++++++++++++++---
+ src/Gui/Document.h      |  2 ++
+ src/Gui/ProgressBar.cpp |  5 +++--
+ 4 files changed, 44 insertions(+), 7 deletions(-)
+
+diff --git a/src/Base/Reader.cpp b/src/Base/Reader.cpp
+index a4d083201..c53095c36 100644
+--- a/src/Base/Reader.cpp
++++ b/src/Base/Reader.cpp
+@@ -22,8 +22,10 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
+-#include <algorithm>
+-#include <condition_variable>
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <functional>
+ #include <map>
+ #include <mutex>
+ #include <optional>
+diff --git a/src/Gui/Document.cpp b/src/Gui/Document.cpp
+index ed7d6d3a6..49ac4276b 100644
+--- a/src/Gui/Document.cpp
++++ b/src/Gui/Document.cpp
+@@ -20,6 +20,7 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <algorithm>
+ #include <tuple>
+ #include <memory>
+ #include <list>
+@@ -35,6 +36,8 @@
+ #include <QApplication>
+ #include <QCheckBox>
+ #include <QDateTime>
++#include <QElapsedTimer>
++#include <QEventLoop>
+ #include <QFileInfo>
+ #include <QDir>
+ #include <QMessageBox>
+@@ -64,6 +67,7 @@
+ #include "Command.h"
+ #include "Control.h"
+ #include "FileDialog.h"
++#include "HoldViews.h"
+ #include "MainWindow.h"
+ #include "MDIView.h"
+ #include "NotificationArea.h"
+@@ -161,6 +165,8 @@ struct DocumentP
+     ConnectionBlock connectChangeDocumentBlocker;
+     bool workedAhead = true;  // workAhead() of the view providers done for this restore
+     std::vector<ViewProviderDocumentObject*> workedAheadFor;
++    QElapsedTimer caughtUp;  // since the window was last drawn during this restore
++    qint64 catchUpEvery = 100;
+ 
+     static ViewProviderDocumentObject* throwIfCastFails(ViewProvider* p)
+     {
+@@ -2172,11 +2178,36 @@ void Document::workAhead()
+     d->workedAheadFor.insert(d->workedAheadFor.end(), taken.begin(), taken.end());
+ }
+ 
++void Document::catchUp()
++{
++    // putting the faces and edges of some hundred parts together takes seconds too: the window
++    // is drawn in between, as it is while their meshes are made. What the user does waits.
++    if (d->caughtUp.isValid() && d->caughtUp.elapsed() < d->catchUpEvery) {
++        return;
++    }
++    QElapsedTimer took;
++    took.start();
++    if (d->caughtUp.isValid()) {
++        HoldViews views;
++        views.hold();
++        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
++    }
++    // not more than a fifth of the time goes into it, if it can be
++    d->catchUpEvery = std::clamp<qint64>(took.elapsed() * 5, 100, 400);
++    d->caughtUp.start();
++}
++
+ void Document::slotFinishRestoreObject(const App::DocumentObject& obj)
+ {
+-    if (!d->workedAhead && obj.getDocument() == d->_pcDocument) {
+-        d->workedAhead = true;
+-        workAhead();
++    if (obj.getDocument() == d->_pcDocument) {
++        if (!d->workedAhead) {
++            d->workedAhead = true;
++            workAhead();
++            d->caughtUp.start();
++        }
++        else if (obj.getDocument()->testStatus(App::Document::Restoring)) {
++            catchUp();
++        }
+     }
+     auto vpd = freecad_cast<ViewProviderDocumentObject*>(getViewProvider(&obj));
+     if (vpd) {
+@@ -2200,6 +2231,7 @@ void Document::slotFinishRestoreDocument(const App::Document& doc)
+     }
+     d->workedAheadFor.clear();
+     d->workedAhead = true;
++    d->caughtUp.invalidate();
+     App::DocumentObject* act = doc.getActiveObject();
+     if (act) {
+         ViewProvider* viewProvider = getViewProvider(act);
+diff --git a/src/Gui/Document.h b/src/Gui/Document.h
+index 83f79430f..c9bfd1747 100644
+--- a/src/Gui/Document.h
++++ b/src/Gui/Document.h
+@@ -100,6 +100,8 @@ protected:
+     void slotFinishRestoreObject(const App::DocumentObject& obj);
+     /// The view providers' work ahead (meshes) on all the cores, once the document has been read
+     void workAhead();
++    /// Draws the window while a document is being restored, if it has not been for a while
++    void catchUp();
+     void slotRecomputed(const App::Document&);
+     void slotSkipRecompute(const App::Document& doc, const std::vector<App::DocumentObject*>& objs);
+     void slotTouchedObject(const App::DocumentObject&);
+diff --git a/src/Gui/ProgressBar.cpp b/src/Gui/ProgressBar.cpp
+index ee6107f8d..ab6c14746 100644
+--- a/src/Gui/ProgressBar.cpp
++++ b/src/Gui/ProgressBar.cpp
+@@ -62,12 +62,13 @@ struct SequencerBarPrivate
+     // 3D view together with the rest of the window again)
+     bool textShown {false};
+     // The window catches up at most this often (ms). It grows with what the catching up costs,
+-    // so that the catching up never takes more than a tenth of the work's time
++    // so that the catching up takes about a tenth of the work's time, but never so seldom that
++    // the window seems to stand still
+     int updateEvery {100};
+ 
+     void caughtUp(qint64 took)
+     {
+-        updateEvery = static_cast<int>(std::clamp<qint64>(took * 10, 100, 1000));
++        updateEvery = static_cast<int>(std::clamp<qint64>(took * 10, 100, 400));
+     }
+     // The 3D views drawn once at the end, not each time the window catches up during the work:
+     // a large model redrawn 50 times during a recompute made it a third slower (35 s -> 23 s)
+-- 
+2.43.0
+

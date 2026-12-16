@@ -1,0 +1,352 @@
+From db0bcacfea7a71a18106c5352b6301fcc833e8b6 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 22:58:30 +0900
+Subject: [PATCH 1105/1116] App, Mesh, Import: what is in a group of a group is
+ exported, and once
+
+A group chosen together with what is in it (Ctrl+A in the tree) wrote each part twice, and what is
+in an App::Part a second time without the placement of the part.  A group in a group gave the inner
+group instead of the object in it, so that its parts were missing from STL and the like.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/GroupExtension.cpp         | 50 +++++++++++++++++++++++++++++-
+ src/App/GroupExtension.h           |  7 +++++
+ src/Mod/Import/App/ExportOCAF2.cpp | 12 ++++++-
+ src/Mod/Import/TestImportGui.py    | 46 +++++++++++++++++++++++++++
+ src/Mod/Mesh/App/AppMeshPy.cpp     |  3 +-
+ src/Mod/Mesh/App/Exporter.cpp      |  5 +++
+ src/Mod/Mesh/App/Exporter.h        |  4 +++
+ src/Mod/Mesh/App/MeshTestsApp.py   | 37 ++++++++++++++++++++++
+ src/Mod/Test/Document.py           | 10 ++++++
+ 9 files changed, 171 insertions(+), 3 deletions(-)
+
+diff --git a/src/App/GroupExtension.cpp b/src/App/GroupExtension.cpp
+index 54af5f667..36a20c682 100644
+--- a/src/App/GroupExtension.cpp
++++ b/src/App/GroupExtension.cpp
+@@ -30,6 +30,8 @@
+ #include "GeoFeatureGroupExtension.h"
+ #include "GroupExtensionPy.h"
+ 
++#include <algorithm>
++#include <set>
+ #include <string>
+ 
+ 
+@@ -338,6 +340,49 @@ int GroupExtension::countObjectsOfType(const Base::Type& typeId) const
+     return type;
+ }
+ 
++std::vector<DocumentObject*> GroupExtension::withoutThoseHeldBy(
++    const std::vector<DocumentObject*>& chosen,
++    bool hiddenToo)
++{
++    const std::set<DocumentObject*> all(chosen.begin(), chosen.end());
++    std::set<DocumentObject*> taken;
++    std::vector<DocumentObject*> res;
++    for (auto obj : chosen) {
++        if (!taken.insert(obj).second) {
++            continue;
++        }
++        bool held = false;
++        std::set<DocumentObject*> seen;
++        std::vector<DocumentObject*> climb {obj};
++        while (!held && !climb.empty()) {
++            auto child = climb.back();
++            climb.pop_back();
++            // (one that is hidden is left out by its group: chosen by itself it is meant)
++            if (!seen.insert(child).second || (!hiddenToo && !child->Visibility.getValue())) {
++                continue;
++            }
++            const std::string name = std::string(child->getNameInDocument()) + '.';
++            for (auto group :
++                 {getGroupOfObject(child), GeoFeatureGroupExtension::getGroupOfObject(child)}) {
++                if (!group) {
++                    continue;
++                }
++                // a body does not give what it is made of, a part does
++                const auto subs = group->getSubObjects();
++                if (std::find(subs.begin(), subs.end(), name) == subs.end()) {
++                    continue;
++                }
++                held = held || all.count(group) > 0;
++                climb.push_back(group);
++            }
++        }
++        if (!held) {
++            res.push_back(obj);
++        }
++    }
++    return res;
++}
++
+ DocumentObject* GroupExtension::getGroupOfObject(const DocumentObject* obj)
+ {
+     // note that we return here only Groups, but nothing derived from it, e.g. no GeoFeatureGroups.
+@@ -486,7 +531,10 @@ bool GroupExtension::extensionGetSubObject(DocumentObject*& ret,
+     if (!ret) {
+         return false;
+     }
+-    return ret->getSubObject(dot + 1, pyObj, mat, true, depth + 1);
++    // (the pointer used to be returned as the bool of this function: for a group in a group, the
++    // inner group was given instead of the object in it)
++    ret = ret->getSubObject(dot + 1, pyObj, mat, true, depth + 1);
++    return true;
+ }
+ 
+ bool GroupExtension::extensionGetSubObjects(std::vector<std::string>& ret, int) const
+diff --git a/src/App/GroupExtension.h b/src/App/GroupExtension.h
+index 8992df25f..6fc3526f5 100644
+--- a/src/App/GroupExtension.h
++++ b/src/App/GroupExtension.h
+@@ -118,6 +118,13 @@ public:
+      * functions
+      */
+     static DocumentObject* getGroupOfObject(const DocumentObject* obj);
++    /** The \a chosen objects without those that a group or part chosen as well gives already:
++     * written to a file one by one, what is in a group would be there twice (and what is in a
++     * part a second time without the placement of the part). With \a hiddenToo the groups are
++     * taken to give their hidden objects as well.
++     */
++    static std::vector<DocumentObject*>
++    withoutThoseHeldBy(const std::vector<DocumentObject*>& chosen, bool hiddenToo);
+     //@}
+ 
+     PyObject* getExtensionPyObject() override;
+diff --git a/src/Mod/Import/App/ExportOCAF2.cpp b/src/Mod/Import/App/ExportOCAF2.cpp
+index 30d0dcf7b..ee6863796 100644
+--- a/src/Mod/Import/App/ExportOCAF2.cpp
++++ b/src/Mod/Import/App/ExportOCAF2.cpp
+@@ -46,6 +46,7 @@
+ #include <App/Document.h>
+ #include <App/DocumentObject.h>
+ #include <App/GeoFeatureGroupExtension.h>
++#include <App/GroupExtension.h>
+ #include <App/Link.h>
+ #include <Base/Console.h>
+ #include <Base/Parameter.h>
+@@ -342,8 +343,9 @@ void ExportOCAF2::setupObject(
+     }
+ }
+ 
+-void ExportOCAF2::exportObjects(std::vector<App::DocumentObject*>& objs, const char* name)
++void ExportOCAF2::exportObjects(std::vector<App::DocumentObject*>& chosen, const char* name)
+ {
++    const auto objs = App::GroupExtension::withoutThoseHeldBy(chosen, options.exportHidden);
+     if (objs.empty()) {
+         return;
+     }
+@@ -565,6 +567,14 @@ TDF_Label ExportOCAF2::exportObject(
+             FC_WARN("Cannot find object " << obj->getFullName() << '.' << subobj);
+             continue;
+         }
++        // a part lists what is in its groups next to the groups: it comes with the group
++        if (auto group = App::GroupExtension::getGroupOfObject(sobj);
++            group && group != obj && obj->hasExtension(App::GeoFeatureGroupExtension::getExtensionClassTypeId())
++            && (options.exportHidden || sobj->Visibility.getValue())
++            && std::find(subs.begin(), subs.end(), std::string(group->getNameInDocument()) + '.')
++                != subs.end()) {
++            continue;
++        }
+         int vis = -1;
+         if (parentGrp) {
+             if (!groupLinks.empty()
+diff --git a/src/Mod/Import/TestImportGui.py b/src/Mod/Import/TestImportGui.py
+index 79d166d4e..f345d9c11 100644
+--- a/src/Mod/Import/TestImportGui.py
++++ b/src/Mod/Import/TestImportGui.py
+@@ -22,6 +22,7 @@
+ # **************************************************************************
+ 
+ import os
++import shutil
+ import tempfile
+ import unittest
+ import FreeCAD as App
+@@ -170,6 +171,51 @@ class StepPlacementTest(unittest.TestCase):
+                 self.assertSameBounds(bounds, expected)
+ 
+ 
++class StepGroupsTest(unittest.TestCase):
++    """What is in a group chosen as well, or in a group of a part, is in the file once"""
++
++    def setUp(self):
++        self.doc = App.newDocument("StepGroups")
++        self.dir = tempfile.mkdtemp()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def solids(self, *objs):
++        import Import
++        import Part
++
++        fileName = os.path.join(self.dir, "out.step")
++        Import.export(list(objs), fileName)
++        shape = Part.Shape()
++        shape.read(fileName)
++        return len(shape.Solids), round(shape.BoundBox.ZMax)
++
++    def testOnce(self):
++        doc = self.doc
++        a, b, c = (doc.addObject("Part::Box", name) for name in "ABC")
++        b.Placement.Base.x = 50
++        c.Placement.Base.x = 90
++        group = doc.addObject("App::DocumentObjectGroup", "Group")
++        inner = doc.addObject("App::DocumentObjectGroup", "InnerGroup")
++        group.addObject(inner)
++        group.addObject(a)
++        inner.addObject(b)
++        part = doc.addObject("App::Part", "Part")
++        part.Placement.Base.z = 500
++        folder = doc.addObject("App::DocumentObjectGroup", "Folder")
++        part.addObject(folder)
++        folder.addObject(c)
++        doc.recompute()
++        self.assertEqual(self.solids(group), (2, 10))
++        self.assertEqual(self.solids(group, inner, a, b), (2, 10))
++        self.assertEqual(self.solids(b, a, inner, group), (2, 10))
++        self.assertEqual(self.solids(a, b), (2, 10))
++        self.assertEqual(self.solids(part, a), (2, 510))
++        self.assertEqual(self.solids(c, folder, part, a), (2, 510))
++
++
+ class DxfColoursTest(unittest.TestCase):
+     """Lines of colour 4 (cyan) on a layer of colour 7 opened in the colour of the layer: the
+     layer painted its objects (a Jw_cad drawing opened grey; survey 2026-12)"""
+diff --git a/src/Mod/Mesh/App/AppMeshPy.cpp b/src/Mod/Mesh/App/AppMeshPy.cpp
+index 797319bed..f5dc53430 100644
+--- a/src/Mod/Mesh/App/AppMeshPy.cpp
++++ b/src/Mod/Mesh/App/AppMeshPy.cpp
+@@ -30,6 +30,7 @@
+ #include <App/Application.h>
+ #include <App/Document.h>
+ #include <App/DocumentObjectPy.h>
++#include <App/GroupExtension.h>
+ #include <App/WorkAside.h>
+ #include <Base/Exception.h>
+ #include <Base/FileInfo.h>
+@@ -301,7 +302,7 @@ private:
+         // written aside, the window answering meanwhile (a few hundred parts held it for tens of
+         // seconds on a laptop)
+         std::vector<Exporter::Piece> pieces;
+-        for (auto it : objectList) {
++        for (auto it : App::GroupExtension::withoutThoseHeldBy(objectList, false)) {
+             exporter->gather(it, pieces);
+         }
+         bool stopped = false;
+diff --git a/src/Mod/Mesh/App/Exporter.cpp b/src/Mod/Mesh/App/Exporter.cpp
+index 652fab6df..0a0761916 100644
+--- a/src/Mod/Mesh/App/Exporter.cpp
++++ b/src/Mod/Mesh/App/Exporter.cpp
+@@ -105,6 +105,11 @@ void Exporter::gather(App::DocumentObject* obj, std::vector<Piece>& pieces)
+         Base::Matrix4D matrix;
+         auto sobj = obj->getSubObject(sub.c_str(), nullptr, &matrix);
+         auto linked = sobj->getLinkedObject(true, &matrix, false);
++        std::array<double, 16> where {};
++        matrix.getMatrix(where.data());
++        if (!placed.emplace(sobj, where).second) {
++            continue;
++        }
+         auto it = gathered.find(linked);
+         if (it == gathered.end()) {
+             Piece piece;
+diff --git a/src/Mod/Mesh/App/Exporter.h b/src/Mod/Mesh/App/Exporter.h
+index 8ba76ec20..6eeab1c4a 100644
+--- a/src/Mod/Mesh/App/Exporter.h
++++ b/src/Mod/Mesh/App/Exporter.h
+@@ -24,9 +24,11 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <map>
+ #include <memory>
+ #include <ostream>
++#include <set>
+ #include <vector>
+ 
+ #include <App/WorkAside.h>
+@@ -102,6 +104,8 @@ protected:
+     std::map<const App::DocumentObject*, std::vector<std::string>> subObjectNameCache;
+     /// one shape or mesh per object, however often it is placed
+     std::map<const App::DocumentObject*, Piece> gathered;
++    /// what is written already, and where: chosen together with its group an object is written once
++    std::set<std::pair<const App::DocumentObject*, std::array<double, 16>>> placed;
+ };
+ 
+ /// Creates a single mesh, in a file, from one or more objects
+diff --git a/src/Mod/Mesh/App/MeshTestsApp.py b/src/Mod/Mesh/App/MeshTestsApp.py
+index 76a409fe9..5b0684e35 100644
+--- a/src/Mod/Mesh/App/MeshTestsApp.py
++++ b/src/Mod/Mesh/App/MeshTestsApp.py
+@@ -777,6 +777,43 @@ class MeshExportCases(unittest.TestCase):
+         Mesh.export([self.objs[1]], name)
+         self.assertEqual(Mesh.Mesh(name).CountFacets, self.count(self.objs[1].Shape))
+ 
++    def testGroupsInGroupsAndWhatIsInThem(self):
++        """What is in a group of a group is written, and once, whatever is chosen with it"""
++        doc = self.doc
++        group = doc.addObject("App::DocumentObjectGroup", "Outer")
++        inner = doc.addObject("App::DocumentObjectGroup", "InnerGroup")
++        cubes = [doc.addObject("Part::Box", "Cube%d" % i) for i in range(4)]
++        for i, cube in enumerate(cubes):
++            cube.Placement.Base.x = 100 + 20 * i
++        group.addObject(cubes[0])
++        group.addObject(inner)
++        inner.addObject(cubes[1])
++        hidden = cubes[2]
++        inner.addObject(hidden)
++        hidden.Visibility = False
++        part = doc.addObject("App::Part", "Placed")
++        part.Placement.Base.z = 500
++        folder = doc.addObject("App::DocumentObjectGroup", "Folder")
++        part.addObject(folder)
++        folder.addObject(cubes[3])
++        doc.recompute()
++        name = os.path.join(self.dir, "groups.stl")
++
++        def written(*objs):
++            Mesh.export(list(objs), name)
++            mesh = Mesh.Mesh(name)
++            self.assertEqual(mesh.CountFacets % 12, 0)
++            return mesh.CountFacets // 12, round(mesh.BoundBox.XMax), round(mesh.BoundBox.ZMin)
++
++        self.assertEqual(written(group), (2, 130, 0))
++        self.assertEqual(written(group, inner, *cubes[:2]), (2, 130, 0))
++        self.assertEqual(written(*cubes[:2], inner, group), (2, 130, 0))
++        # hidden, it is not given by its group: chosen by itself it is meant
++        self.assertEqual(written(group, hidden), (3, 150, 0))
++        # in its part at its place, and not a second time without the placement of the part
++        self.assertEqual(written(part), (1, 170, 500))
++        self.assertEqual(written(part, folder, cubes[3]), (1, 170, 500))
++
+     def testNothingToWrite(self):
+         name = os.path.join(self.dir, "none.stl")
+         with self.assertRaises(TypeError):
+diff --git a/src/Mod/Test/Document.py b/src/Mod/Test/Document.py
+index 90bc29b33..b995836c8 100644
+--- a/src/Mod/Test/Document.py
++++ b/src/Mod/Test/Document.py
+@@ -1671,6 +1671,16 @@ class DocumentGroupCases(unittest.TestCase):
+     def setUp(self):
+         self.Doc = FreeCAD.newDocument("GroupTests")
+ 
++    def testSubObjectOfAGroupInAGroup(self):
++        outer = self.Doc.addObject("App::DocumentObjectGroup", "Outer")
++        inner = self.Doc.addObject("App::DocumentObjectGroup", "Inner")
++        obj = self.Doc.addObject("App::FeatureTest", "Object")
++        outer.addObject(inner)
++        inner.addObject(obj)
++        self.assertEqual(outer.getSubObject("Inner.", retType=1), inner)
++        self.assertEqual(outer.getSubObject("Inner.Object.", retType=1), obj)
++        self.assertIsNone(outer.getSubObject("Inner.Nothing.", retType=1))
++
+     def testGroup(self):
+         # Add an object to the group
+         L2 = self.Doc.addObject("App::FeatureTest", "Label_2")
+-- 
+2.43.0
+

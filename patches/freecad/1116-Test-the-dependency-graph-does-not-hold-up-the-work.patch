@@ -1,0 +1,87 @@
+From 36856dfb08827b77100c6a9b84aa2e345758a352 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 00:53:56 +0900
+Subject: [PATCH 1116/1116] Test: the dependency graph does not hold up the
+ work
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Test/GuiDocument.py | 65 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 65 insertions(+)
+
+diff --git a/src/Mod/Test/GuiDocument.py b/src/Mod/Test/GuiDocument.py
+index b4068dbbd..c0ba7477c 100644
+--- a/src/Mod/Test/GuiDocument.py
++++ b/src/Mod/Test/GuiDocument.py
+@@ -659,3 +659,68 @@ class TestGuiDocument(unittest.TestCase):
+             # Std_Save must reach the focused macro editor, not the active document,
+             # the macro is written and the document is left untouched
+             self.assertEqual(doc_mtime_after, doc_mtime_before)
++
++    @unittest.skipIf(os.name == "nt", "the stand-in for Graphviz is a shell script")
++    def testDependencyGraphDoesNotHoldUpTheWork(self):
++        """The graph comes when Graphviz is done; a recompute does not wait for it"""
++        svg = (
++            '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="50">'
++            '<rect width="9" height="9"/></svg>'
++        )
++        paths = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Paths")
++        before = paths.GetString("Graphviz", "")
++        self.addCleanup(
++            lambda: paths.SetString("Graphviz", before) if before else paths.RemString("Graphviz")
++        )
++        with tempfile.TemporaryDirectory() as folder:
++            count = os.path.join(folder, "count")
++            for name, text in (
++                ("unflatten", "#!/bin/sh\ncat\n"),
++                (
++                    "dot",
++                    "#!/bin/sh\ncat > /dev/null\nsleep 1\necho x >> '%s'\n"
++                    "n=$(wc -l < '%s')\necho '%s' | sed \"s/WIDE/${n}00/\"\n"
++                    % (count, count, svg.replace("%d", "WIDE")),
++                ),
++            ):
++                with open(os.path.join(folder, name), "w", encoding="utf-8") as program:
++                    program.write(text)
++                os.chmod(os.path.join(folder, name), 0o755)
++            paths.SetString("Graphviz", folder)
++
++            main_window = FreeCADGui.getMainWindow()
++            known = set(main_window.findChildren(QtWidgets.QGraphicsView))
++            started = time.monotonic()
++            FreeCADGui.runCommand("Std_DependencyGraph")
++            self.assertLess(time.monotonic() - started, 0.9)
++            (view,) = set(main_window.findChildren(QtWidgets.QGraphicsView)) - known
++
++            def width():
++                return view.scene().items()[0].boundingRect().width()
++
++            def waitFor(wanted):
++                until = time.monotonic() + 15
++                while width() != wanted and time.monotonic() < until:
++                    QtWidgets.QApplication.processEvents()
++                    time.sleep(0.01)
++                self.assertEqual(width(), wanted)
++
++            waitFor(100)
++            started = time.monotonic()
++            for index in range(3):
++                self.doc.addObject("App::FeaturePython", "Node")
++                self.doc.recompute()
++            self.assertLess(time.monotonic() - started, 0.9)
++            # three changes in a row are drawn once
++            waitFor(200)
++            QtWidgets.QApplication.processEvents()
++            time.sleep(0.2)
++            QtWidgets.QApplication.processEvents()
++            with open(count, encoding="utf-8") as drawn:
++                self.assertEqual(len(drawn.readlines()), 2)
++
++            window = view
++            while window.parent() and not window.inherits("Gui::MDIView"):
++                window = window.parent()
++            window.close()
++            QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+-- 
+2.43.0
+

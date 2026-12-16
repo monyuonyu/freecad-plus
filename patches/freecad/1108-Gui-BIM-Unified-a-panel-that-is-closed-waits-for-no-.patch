@@ -1,0 +1,182 @@
+From c5cef703b530813b16f7a971444e4446063c1d48 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 23:36:58 +0900
+Subject: [PATCH 1108/1116] Gui, BIM, Unified: a panel that is closed waits for
+ no click any more
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/TaskView/TaskDialogPython.cpp |  7 ++++
+ src/Mod/BIM/ArchCommands.py           |  7 ++++
+ src/Mod/BIM/ArchComponent.py          | 14 ++++---
+ src/Mod/Unified/TestTaskPanelsGui.py  | 56 +++++++++++++++++++++++++++
+ src/Mod/Unified/UnifiedCommands.py    |  2 +
+ 5 files changed, 81 insertions(+), 5 deletions(-)
+
+diff --git a/src/Gui/TaskView/TaskDialogPython.cpp b/src/Gui/TaskView/TaskDialogPython.cpp
+index 01fe2ac7b..42f4243d1 100644
+--- a/src/Gui/TaskView/TaskDialogPython.cpp
++++ b/src/Gui/TaskView/TaskDialogPython.cpp
+@@ -36,6 +36,7 @@
+ #include <Gui/UiLoader.h>
+ #include <Gui/PythonWrapper.h>
+ #include <Gui/DocumentPy.h>
++#include <Gui/Selection/SelectionObserverPython.h>
+ 
+ #include "TaskDialogPython.h"
+ #include "TaskView.h"
+@@ -732,6 +733,12 @@ TaskDialogPython::~TaskDialogPython()
+     Content.clear();
+ 
+     Base::PyGILStateLocker lock;
++    // A panel that waits for a selection takes itself off as it is cancelled or accepted. Closed
++    // any other way (its document closed, another command closed it) it went on waiting, without
++    // its form, for as long as the program ran.
++    if (!this->dlg.isNone()) {
++        SelectionObserverPython::removeObserver(this->dlg);
++    }
+     clearForm();
+ 
+     // Assigning None to 'dlg' may destroy some of the stored widgets.
+diff --git a/src/Mod/BIM/ArchCommands.py b/src/Mod/BIM/ArchCommands.py
+index bcfefa66f..4d671e433 100644
+--- a/src/Mod/BIM/ArchCommands.py
++++ b/src/Mod/BIM/ArchCommands.py
+@@ -1093,6 +1093,13 @@ def survey(callback=False):
+             FreeCADGui.Selection.addObserver(FreeCAD.SurveyObserver)
+             FreeCAD.SurveyDialog = SurveyTaskPanel()
+             FreeCADGui.Control.showDialog(FreeCAD.SurveyDialog)
++    elif getattr(getattr(FreeCAD, "SurveyDialog", None), "form", None) is None:
++        # its panel was closed by something else than its button
++        if hasattr(FreeCAD, "SurveyObserver"):
++            FreeCADGui.Selection.removeObserver(FreeCAD.SurveyObserver)
++            del FreeCAD.SurveyObserver
++        if hasattr(FreeCAD, "SurveyDialog"):
++            del FreeCAD.SurveyDialog
+     else:
+         sel = FreeCADGui.Selection.getSelectionEx()
+         if hasattr(FreeCAD, "SurveyObserver"):
+diff --git a/src/Mod/BIM/ArchComponent.py b/src/Mod/BIM/ArchComponent.py
+index 014ba8fe7..98f44e7d9 100644
+--- a/src/Mod/BIM/ArchComponent.py
++++ b/src/Mod/BIM/ArchComponent.py
+@@ -2076,6 +2076,13 @@ class ArchSelectionObserver:
+         self.hide = hide
+         self.nextCommand = nextCommand
+ 
++    def stop(self):
++        """Stops waiting: this one, whichever is FreeCAD.ArchObserver by now (one whose place a
++        second command had taken went on, with an error at every click)"""
++        FreeCADGui.Selection.removeObserver(self)
++        if getattr(FreeCAD, "ArchObserver", None) is self:
++            del FreeCAD.ArchObserver
++
+     def addSelection(self, document, object, element, position):
+         """Method called when a selection is made on the Gui.
+ 
+@@ -2099,10 +2106,9 @@ class ArchSelectionObserver:
+         """
+ 
+         if not self.watched:
+-            FreeCADGui.Selection.removeObserver(FreeCAD.ArchObserver)
++            self.stop()
+             if self.nextCommand:
+                 FreeCADGui.runCommand(self.nextCommand)
+-            del FreeCAD.ArchObserver
+         elif object == self.watched.Name:
+             if not element:
+                 FreeCAD.Console.PrintMessage(translate("Arch", "Closing Sketch edit"))
+@@ -2112,9 +2118,7 @@ class ArchSelectionObserver:
+                         self.origin.ViewObject.Selectable = True
+                     self.watched.ViewObject.hide()
+                 FreeCADGui.activateWorkbench("BIMWorkbench")
+-                if hasattr(FreeCAD, "ArchObserver"):
+-                    FreeCADGui.Selection.removeObserver(FreeCAD.ArchObserver)
+-                    del FreeCAD.ArchObserver
++                self.stop()
+                 if self.nextCommand:
+                     FreeCADGui.Selection.clearSelection()
+                     FreeCADGui.Selection.addSelection(self.watched)
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index 97686f27a..cef08a433 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -280,6 +280,62 @@ class ClosedIsEndedTest(unittest.TestCase):
+         self.assertLessEqual(once, 1)
+ 
+ 
++class AClosedPanelWaitsForNothingTest(unittest.TestCase):
++    """A panel that waits for a click (an observer of the selection) and is closed by something
++    else than its buttons: each one left behind opened the next at every click on a face, until the
++    window answered no more"""
++
++    def setUp(self):
++        self.doc = App.newDocument("WaitsForNothing")
++        self.box = self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++        wait(100)
++
++    def tearDown(self):
++        Gui.Control.closeDialog()
++        App.closeDocument(self.doc.Name)
++
++    def test_any_panel(self):
++        class Panel:
++            def __init__(self):
++                self.form = QtWidgets.QLabel("click")
++                self.seen = 0
++                Gui.Selection.addObserver(self)
++
++            def addSelection(self, *_):
++                self.seen += 1
++
++        panel = Panel()
++        Gui.Control.showDialog(panel)
++        Gui.Selection.addSelection(self.box, "Face1")
++        self.assertEqual(panel.seen, 1)
++        Gui.Control.closeDialog()
++        wait(100)
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(self.box, "Face2")
++        self.assertEqual(panel.seen, 1)
++
++    def test_the_hole_that_asks_for_a_face(self):
++        import UnifiedCommands
++
++        for _ in range(3):
++            Gui.Selection.clearSelection()
++            UnifiedCommands.HoleCommand().Activated()
++            self.assertTrue(Gui.Control.activeDialog())
++            Gui.Control.closeDialog()
++            wait(100)
++        asked = []
++        original = UnifiedCommands._PickFacePanel._picked
++        UnifiedCommands._PickFacePanel._picked = lambda panel: asked.append(panel)
++        try:
++            Gui.Selection.addSelection(self.box, "Face1")
++            wait(200)
++        finally:
++            UnifiedCommands._PickFacePanel._picked = original
++        self.assertEqual(asked, [])
++        self.assertFalse(Gui.Control.activeDialog())
++
++
+ class ZoomedInViewStaysTest(unittest.TestCase):
+     """A tool opened on a part picked in a close view leaves the view where the user put it:
+     the view went out to the whole model each time (2026-12-15)"""
+diff --git a/src/Mod/Unified/UnifiedCommands.py b/src/Mod/Unified/UnifiedCommands.py
+index df0d94302..b17b86f9b 100644
+--- a/src/Mod/Unified/UnifiedCommands.py
++++ b/src/Mod/Unified/UnifiedCommands.py
+@@ -118,6 +118,8 @@ class _PickFacePanel:
+             QtCore.QTimer.singleShot(0, self._picked)
+ 
+     def _picked(self):
++        if self.form is None:
++            return  # closed in the meantime, by a command or with its document
+         self._close()
+         FreeCADGui.runCommand("Unified_Hole")
+ 
+-- 
+2.43.0
+
