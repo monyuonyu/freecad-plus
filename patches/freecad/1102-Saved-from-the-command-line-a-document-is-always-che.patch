@@ -1,0 +1,451 @@
+From 2dcaced3bbbd9ddef492972ee3996dbaf62c499e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 19:28:19 +0900
+Subject: [PATCH 1102/1102] Saved from the command line, a document is always
+ checked, by every rule
+
+Scripts saved and forgot the check.  It ran for the overlaps alone, not for more
+than 400 parts, and with --hidden or --gui-script not at all since the check of
+the window became a button.  The report no longer tells how to turn it off, and
+a save with it off says that the file was not checked.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/Application.cpp            |   2 +-
+ src/App/ProgramHelp.cpp            |   9 +-
+ src/Mod/Unified/CheckOnSave.py     | 155 +++++++++++++++++++++--------
+ src/Mod/Unified/CliWriters.py      |  11 +-
+ src/Mod/Unified/TestDesignCheck.py |  65 +++++++++---
+ 5 files changed, 173 insertions(+), 69 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 3218cb060..dee61a4b5 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2657,7 +2657,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("sweep-linear", boost::program_options::value<std::string>(), "Move parts along a direction and check them at each step (implies --design-check sweep): \"Idler:+X:0:4[:steps]\" (the parts: labels or names, * and ?, several with commas; the direction +X, -Y, Z or dx,dy,dz; from and to in mm; 20 steps by default, and both ends). At each position the overlaps of the moving parts and what touches nothing; the clean ranges are said (\"sweep\" of the JSON: at, clean). The same in a --sweep file: {\"moving\": [\"Idler\"], \"direction\": [1, 0, 0], \"from\": 0, \"to\": 4, \"steps\": 20}")
+     ("sweep-video", boost::program_options::value<std::string>(), "With --sweep or --sweep-linear: draw the motion, one picture a step, the overlaps red as --highlight-interference: out.mp4 (ffmpeg; a GIF when there is none), out.gif, or a folder for the PNG frames")
+     ("sweep-video-only", "With --sweep-video: the video only, quickly (a model of 200 parts took 4 minutes for 24 pictures): no overlap measured, nothing red, no clean ranges; the JSON says the positions only. --size and --view set the picture")
+-    ("no-check-on-save", "Do not check the overlaps of the parts when a document is saved (on by default: one line a pair on stderr)")
++    ("no-check-on-save", "For saves in bulk only: do not run the design check when a script or a command saves a document (it always runs otherwise, the result on stderr; each save then says NOT checked)")
+     ("interference", "Report overlapping solids of the visible objects (the solids only; --design-check interference is the check of the parts: their names, where they overlap, the pairs kept in the file, the parts not checked)")
+     ("interference-report", boost::program_options::value<std::string>(), "Like --interference and also write the pairs as JSON to this file");
+     boost::program_options::options_description unified_parts("Maker's parts, placing, mass (freecad-plus)");
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index 329ea5c56..b52344064 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -385,7 +385,8 @@ const OptionText optionTexts[] = {
+      "--sweep-video で、動画だけを速く作る（重なりを測らず赤も付けない。きれいな範囲も出さない。"
+      "JSON は位置だけ）。絵の大きさと向きは --size と --view"},
+     {"no-check-on-save", "design-check",
+-     "文書を保存するときに部品の重なりを調べない（既定では調べ、1 組 1 行を標準エラーに）"},
++     "大量に保存するときだけ: スクリプトやコマンドが文書を保存しても設計の検査をしない（付けなければ必ず"
++     "検査し、結果を標準エラーに出す。付けると、保存のたびに「NOT checked」と出る）"},
+     {"interference", "design-check",
+      "見えている物の立体の重なりを出す（立体だけ。部品の検査は --design-check interference: "
+      "名前・重なる場所・ファイルに記録した組・調べなかった部品）"},
+@@ -1019,7 +1020,7 @@ const Topic topicList[] = {
+   DesignCheck.run(doc) / fix_all(doc)       the whole design check / fix what it can
+   DesignCheck.contact_check(doc, ground=["F1_*"])  parts touching nothing, islands, screws
+   DesignCheck.sweep(doc, moving, axis, ...)  overlaps while parts turn (sweep_joint for a joint)
+-  CheckOnSave.set_enabled(False)            no check when this script saves (on by default)
++  doc.saveAs("a.FCStd")                     also runs the whole design check, always: its result is on stderr (design-check: ...)
+   PartViews.render(doc, "a.png", view="iso", section=..., region=...)   a picture
+   PartViews.render_many(doc, "views.json")  several pictures
+   PartViews.export_svg / export_pptx / project   2D views with hidden lines removed
+@@ -1051,7 +1052,7 @@ const Topic topicList[] = {
+   DesignCheck.run(doc) / fix_all(doc)       設計の検査のすべて / 直せるものを直す
+   DesignCheck.contact_check(doc, ground=["F1_*"])  触れていない部品・島・ねじ
+   DesignCheck.sweep(doc, moving, axis, ...)  部品を回しながら重なり（ジョイントは sweep_joint）
+-  CheckOnSave.set_enabled(False)            このスクリプトの保存では調べない（既定は調べる）
++  doc.saveAs("a.FCStd")                     設計の検査のすべてが必ず走り、結果が標準エラーに出る（design-check: の行）
+   PartViews.render(doc, "a.png", view="iso", section=..., region=...)   絵
+   PartViews.render_many(doc, "views.json")  絵を何枚も
+   PartViews.export_svg / export_pptx / project   隠れ線を消した 2D の図
+@@ -1281,6 +1282,7 @@ const char* usageJa = R"~(使い方: @P@ [オプション] [ファイル ...] [-
+ 
+ const char* flowsEn = R"~(Common flows (--help examples has more):
+   Output: --design-check writes JSON (no --json needed). --step-info, --mass, --place and --fit-check write text, --json makes it JSON. The progress goes to stderr (--quiet: none).
++  Saving a .FCStd from a script or a command always runs the whole design check. Its result is on stderr, the lines that begin with design-check: — read them after every save and correct what they say.
+   @P@ script.py -- a b                  run a script, sys.argv == ['script.py', 'a', 'b']
+   @P@ part.step -o part.stl             convert a file
+   @P@ model.FCStd --render a.png --view iso,front          pictures, no screen needed
+@@ -1290,6 +1292,7 @@ const char* flowsEn = R"~(Common flows (--help examples has more):
+ 
+ const char* flowsJa = R"~(よくある使い方（--help examples にもっと）:
+   出力の形: --design-check は JSON（--json は不要）。--step-info・--mass・--place・--fit-check は文で、--json で JSON。進行は標準エラーに（--quiet で消す）。
++  スクリプトやコマンドで .FCStd を保存すると、設計の検査が必ず走る。結果は標準エラーの design-check: で始まる行に出る。保存のたびに読んで、指摘を直す。
+   @P@ script.py -- a b                  スクリプトを実行（sys.argv に a, b）
+   @P@ part.step -o part.stl             形式を変える
+   @P@ model.FCStd --render a.png --view iso,front          絵（画面は要らない）
+diff --git a/src/Mod/Unified/CheckOnSave.py b/src/Mod/Unified/CheckOnSave.py
+index bf82f2a59..69e396bb7 100644
+--- a/src/Mod/Unified/CheckOnSave.py
++++ b/src/Mod/Unified/CheckOnSave.py
+@@ -1,19 +1,26 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+-"""The overlaps of the parts checked every time a FreeCAD document is saved (GUI and scripts).
++"""The design check every time a script or a command saves a FreeCAD document.
+ 
+ A model built by a script was saved, rendered and exported without the interference check: 16
+ overlaps were found only when asked (request 2026-11-30, "保存したら必ずデザインチェックが走るように").
+-The save itself is never stopped: the result is only said.
+-  - With the GUI: the design check of the status bar runs; overlaps found are said in the
+-    notification area and the report view.
+-  - Without (FreeCADCmd, freecadcmd scripts): checked at once; on standard error one line for the
+-    count and one per pair:  design-check: 2 overlaps in model.FCStd / design-check:   A x B 12.5 mm3 at (x, y, z)
++Scripts are mostly written by an AI that reads the help, and it forgot the check all the same: what
++is saved from the command line is checked always and by every rule (request 2026-12-16), not the
++overlaps alone.  The save itself is never stopped: the result is only said.
++  - Where nobody is at the window (FreeCADCmd, freecadcmd scripts, FreeCAD --hidden,
++    --gui-script): checked at once, the result on standard error:
++    design-check: 2 overlaps in model.FCStd (the whole check: 3 errors, 1 warnings, 0 notes)
++    design-check:   A x B 12.5 mm3 at (x, y, z)
++    design-check:   error: ...
++  - In the window of the user it runs when its button is pressed (or after each change and save
++    with the preference Automatic).
+ Pairs overlapping on purpose: DesignCheck.set_allowed_pairs(doc, ...) (kept in the file) or the
+-parts' own lists (DesignCheck.allow_overlap); what they exclude is said in one line. Off:
+---no-check-on-save on the command line, CheckOnSave.set_enabled(False) in a script (this run only), or the preference
+-BaseApp/Preferences/Mod/Unified/DesignCheck/CheckOnSave = false. The first report of a run says so.
++parts' own lists (DesignCheck.allow_overlap); what they exclude is said in one line. A run that has
++it off (--no-check-on-save, CheckOnSave.set_enabled(False), or the preference
++BaseApp/Preferences/Mod/Unified/DesignCheck/CheckOnSave = false) says at each save that the file
++was NOT checked.
+ """
+ 
++import os
+ import sys
+ 
+ import FreeCAD as App
+@@ -21,15 +28,27 @@ import FreeCAD as App
+ PARAM = "User parameter:BaseApp/Preferences/Mod/Unified/DesignCheck"
+ 
+ 
+-_off_here = False   # set_enabled(False): for this run only
++MOST_LINES = 40  # of the overlaps in the report of a save
++
++_off_here = False  # set_enabled(False): for this run only
+ _hint_said = False
++_silent = False  # a copy written by a conversion: not a design being saved
+ 
+ 
+ def enabled():
+     """On unless turned off: the preference, --no-check-on-save, or set_enabled(False)"""
+-    if _off_here or App.ConfigGet("NoCheckOnSave") == "1":
+-        return False
+-    return App.ParamGet(PARAM).GetBool("CheckOnSave", True)
++    return why_off() is None
++
++
++def why_off():
++    """What turned the check on save off, or None"""
++    if _off_here:
++        return "CheckOnSave.set_enabled(False)"
++    if App.ConfigGet("NoCheckOnSave") == "1":
++        return "--no-check-on-save"
++    if not App.ParamGet(PARAM).GetBool("CheckOnSave", True):
++        return "the preference CheckOnSave"
++    return None
+ 
+ 
+ def set_enabled(on=True):
+@@ -38,17 +57,68 @@ def set_enabled(on=True):
+     _off_here = not on
+ 
+ 
+-HINT = ("design-check: (checked because the file was saved; off: --no-check-on-save, or in a script "
+-        "CheckOnSave.set_enabled(False))")
++class silent:
++    """with CheckOnSave.silent(): a file written that is no design being saved (a conversion):
++    neither checked nor said"""
++
++    def __enter__(self):
++        global _silent
++        self.was, _silent = _silent, True
++
++    def __exit__(self, *args):
++        global _silent
++        _silent = self.was
++
++
++def unattended():
++    """Whether a script or a command is at work, nobody at a window"""
++    if not App.GuiUp or App.ConfigGet("StartHidden") == "1" or os.environ.get("FREECAD_GUI_SCRIPT_JOB"):
++        return True
++    try:
++        import FreeCADGui as Gui
++        from PySide import QtGui
++
++        return QtGui.QGuiApplication.platformName() == "offscreen" or not Gui.getMainWindow().isVisible()
++    except Exception:
++        return False
++
++
++HINT = ("design-check: (correct these, or allow what is meant to overlap with DesignCheck.allow_overlap_in; "
++        "where each is and the move that corrects it: FreeCADCmd %s --design-check)")
++
++
++def whole_check(doc):
++    """Every rule of the design check, as the dict of DesignCheck.interference_report with the
++    other issues ("others") and the counts ("summary")"""
++    import DesignCheck
++
++    issues = DesignCheck.run(doc)
++    labels = lambda i: [getattr(doc.getObject(n), "Label", n) for n in i.objects]  # noqa: E731
++    overlaps = []
++    for i in issues:
++        if i.rule in ("interference", "interference_unchecked"):
++            a, b = labels(i)[:2]
++            overlaps.append({"a": a, "b": b, "volume": i.volume, "center": i.location,
++                             "allowed_volume": round(i.allowed_volume or 0.0, 3)})  # fmt: skip
++    return {"count": sum(1 for f in overlaps if f["volume"] is not None), "interferences": overlaps,
++            "skipped": DesignCheck.skipped_parts(doc),
++            "ignored": [DesignCheck.excluded_dict(i, doc) for i in issues.excluded],
++            "hidden": issues.hidden, "allowed": list(issues.allowed),
++            "others": [i for i in issues if i.rule not in ("interference", "interference_unchecked")],
++            "summary": DesignCheck.summary(issues)}  # fmt: skip
+ 
+ 
+ def report_lines(doc, filename, rep):
+     """The lines said on standard error after a save"""
+-    import os
++    import DesignCheck
+ 
+     name = os.path.basename(filename or doc.FileName or doc.Name)
+     lines = ["design-check: %d overlap%s in %s" % (rep["count"], "" if rep["count"] == 1 else "s", name)]
+-    for f in rep["interferences"]:
++    counts = rep.get("summary")
++    if counts is not None:
++        lines[0] += " (the whole check: %d errors, %d warnings, %d notes)" % (
++            counts[DesignCheck.ERROR], counts[DesignCheck.WARNING], counts[DesignCheck.INFO])  # fmt: skip
++    for f in rep["interferences"][:MOST_LINES]:
+         if f["volume"] is None:
+             lines.append("design-check:   %s x %s could not be measured" % (f["a"], f["b"]))
+             continue
+@@ -57,6 +127,10 @@ def report_lines(doc, filename, rep):
+         lines.append("design-check:   %s x %s %.1f mm3%s" % (f["a"], f["b"], f["volume"], at))
+         if f.get("allowed_volume"):
+             lines[-1] += " (besides %.1f mm3 allowed: a thread, a region)" % f["allowed_volume"]
++    more = len(rep["interferences"]) - MOST_LINES
++    if more > 0:
++        lines.append("design-check:   ... and %d more overlaps" % more)
++    lines += ["design-check:   " + l for l in DesignCheck.issue_lines(rep.get("others") or [], doc)]
+     for s in rep["skipped"]:
+         lines.append("design-check:   not checked: %s (%s)" % (s["label"], s["why"]))
+     excluded = rep.get("ignored") or []
+@@ -65,8 +139,6 @@ def report_lines(doc, filename, rep):
+                      "checks them)" % (len(excluded), ", ".join(sorted({" x ".join(i["objects"]) for i in excluded}))))
+     hidden = rep.get("hidden") or {}
+     if hidden.get("overlaps"):  # what they hide, by count and volume: "0 overlaps" alone reassured
+-        import DesignCheck
+-
+         lines.append("design-check:   " + DesignCheck.hidden_text(hidden))
+         if hidden.get("pairwide"):
+             lines.append("design-check:   " + DesignCheck.translate("DesignCheck", DesignCheck.SCOPED_HINT))
+@@ -75,35 +147,30 @@ def report_lines(doc, filename, rep):
+         lines.append("design-check:   thread engagement of %d screws allowed (%s mm)" % (
+             len(threads), ", ".join(sorted({"%.1f" % a["length"] for a in threads}))))
+     global _hint_said
+-    if not _hint_said:  # how to turn it off, once a run
++    wrong = rep["count"] or (counts and (counts[DesignCheck.ERROR] or counts[DesignCheck.WARNING]))
++    if wrong and not _hint_said:  # what to do about it, once a run
+         _hint_said = True
+-        lines.append(HINT)
++        lines.append(HINT % name)
+     return lines
+ 
+ 
+ def check_now(doc, filename=None, stream=None):
+-    """Check the saved document at once and say it (the way of a script). Returns the report"""
+-    import DesignCheck
+-
++    """Check the saved document at once by every rule and say it (the way of a script). Returns
++    the report"""
+     # only for a change not yet recomputed: an object that failed stays touched, and recomputing
+     # it again said its error a second time (a sketch's conflicting constraints, trial report
+     # 2026-12-05)
+     if any("Touched" in o.State and "Invalid" not in o.State for o in doc.Objects):
+         doc.recompute()
+     out = stream or sys.stderr
+-    # as many parts as the automatic check of the window takes: a script saving 800 parts waited
+-    # more than 20 minutes on their pairs. Said, never skipped silently
+-    limit = App.ParamGet(PARAM).GetInt("AutoMaxParts", 400)
+-    many = DesignCheck.count_parts(doc)
+-    if many > limit:
+-        import os
+-
+-        name = os.path.basename(filename or doc.FileName or doc.Name)
+-        out.write("design-check: %s not checked on save: %d parts, more than %d (FreeCAD %s --design-check "
+-                  "checks them; the limit: AutoMaxParts)\n" % (name, many, limit, name))
++    import DesignCheck
++
++    count = DesignCheck.count_parts(doc)
++    if count > 100:  # the first check of a large model takes a minute: it is at work, not stuck
++        out.write("design-check: checking the %d parts of %s...\n"
++                  % (count, os.path.basename(filename or doc.FileName or doc.Name)))  # fmt: skip
+         out.flush()
+-        return {"count": 0, "interferences": [], "skipped": [], "not_checked": many}
+-    rep = DesignCheck.interference_report(doc)
++    rep = whole_check(doc)
+     for line in report_lines(doc, filename, rep):
+         out.write(line + "\n")
+     out.flush()
+@@ -114,18 +181,24 @@ class _Observer:
+     busy = False
+ 
+     def slotFinishSaveDocument(self, doc, filename):
+-        if self.busy or not enabled():
++        if self.busy or _silent:
+             return
++        off = why_off()
+         self.busy = True
+         try:
+-            if App.GuiUp:
++            if unattended():
++                if off is None:
++                    check_now(doc, filename)
++                else:  # never a save that looks checked and is not
++                    sys.stderr.write("design-check: %s saved, NOT checked (off by %s)\n"
++                                     % (os.path.basename(filename or doc.Name), off))  # fmt: skip
++                    sys.stderr.flush()
++            elif off is None:
+                 import DesignCheckGui
+ 
+                 DesignCheckGui.indicator.check_after_save(doc)
+-            else:
+-                check_now(doc, filename)
+         except Exception as e:  # the save is never undone by the check
+-            App.Console.PrintWarning("design-check after saving: %s\n" % e)
++            App.Console.PrintWarning("design-check after saving: NOT checked: %s\n" % e)
+         finally:
+             self.busy = False
+ 
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index bf277baf8..f2a229b8e 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -125,15 +125,10 @@ def _save_copy(doc, path):
+     try:
+         import CheckOnSave
+     except ImportError:
+-        CheckOnSave = None
+-    was = CheckOnSave._off_here if CheckOnSave is not None else None
+-    if CheckOnSave is not None:
+-        CheckOnSave.set_enabled(False)
+-    try:
+         doc.saveCopy(path)
+-    finally:
+-        if CheckOnSave is not None:
+-            CheckOnSave._off_here = was
++        return
++    with CheckOnSave.silent():
++        doc.saveCopy(path)
+ 
+ 
+ def save_fcstd(doc, path):
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 21221230b..abde22cc1 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -507,9 +507,11 @@ class DesignCheckOnSaveTest(unittest.TestCase):
+         rep = CheckOnSave.check_now(self.doc, "model.FCStd", out)
+         self.assertEqual(rep["count"], 2)
+         lines = out.getvalue().splitlines()
+-        self.assertEqual(lines[0], "design-check: 2 overlaps in model.FCStd")
++        self.assertTrue(lines[0].startswith("design-check: 2 overlaps in model.FCStd (the whole check: "), lines)
+         self.assertTrue(any("Pin" in l and "at (50.0, 50.0, 4.6)" in l for l in lines), lines)
+-        self.assertTrue(any("--no-check-on-save" in l for l in lines), lines)  # how to turn it off
++        # how to correct it is said, not how to be rid of the check
++        self.assertTrue(any("model.FCStd --design-check" in l for l in lines), lines)
++        self.assertFalse(any("--no-check-on-save" in l for l in lines), lines)
+         CheckOnSave.set_enabled(False)
+         self.assertFalse(CheckOnSave.enabled())
+         CheckOnSave.set_enabled(True)
+@@ -517,37 +519,68 @@ class DesignCheckOnSaveTest(unittest.TestCase):
+         self.assertTrue(CheckOnSave.enabled())
+ 
+ 
+-class DesignCheckOnSaveManyTest(unittest.TestCase):
+-    """Saving many parts from a script: said not checked (the pairs of 800 parts took 20 minutes)"""
++class DesignCheckOnSaveAlwaysTest(unittest.TestCase):
++    """What a script saves is checked by every rule, whatever it has of parts, and a save that is
++    not checked says so (an AI writing the scripts forgot the check, request 2026-12-16)"""
+ 
+     def setUp(self):
+-        self.doc = App.newDocument("onsavemany")
+-        for i in range(12):
+-            _feat(self.doc, "Box%d" % i, Part.makeBox(5, 5, 5))  # all in one place
+-        self.doc.recompute()
++        self.doc = App.newDocument("onsavealways")
++        self.tmp = tempfile.mkdtemp()
+         self.grp = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Unified/DesignCheck")
+         self.had = self.grp.GetInt("AutoMaxParts", -1)
+-        self.grp.SetInt("AutoMaxParts", 10)
+ 
+     def tearDown(self):
++        import CheckOnSave
++
++        CheckOnSave.set_enabled(True)
+         if self.had == -1:
+             self.grp.RemInt("AutoMaxParts")
+         else:
+             self.grp.SetInt("AutoMaxParts", self.had)
+         App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
+ 
+-    def test_said_not_checked(self):
++    def saved(self):
++        import contextlib
+         import io
+ 
+         import CheckOnSave
+ 
++        attended = CheckOnSave.unattended
++        CheckOnSave.unattended = lambda: True  # (the same test in the window)
+         out = io.StringIO()
+-        rep = CheckOnSave.check_now(self.doc, "many.FCStd", out)
+-        self.assertEqual(rep["not_checked"], 12)
+-        self.assertIn("many.FCStd not checked on save: 12 parts, more than 10", out.getvalue())
+-        self.grp.SetInt("AutoMaxParts", 400)
+-        rep = CheckOnSave.check_now(self.doc, "many.FCStd", io.StringIO())
+-        self.assertGreater(rep["count"], 0)
++        try:
++            with contextlib.redirect_stderr(out):
++                self.doc.saveAs(os.path.join(self.tmp, "保存.FCStd"))
++        finally:
++            CheckOnSave.unattended = attended
++        return out.getvalue()
++
++    def test_every_rule(self):
++        _feat(self.doc, "Two", Part.makeCompound([Part.makeBox(5, 5, 5), Part.makeBox(5, 5, 5, App.Vector(50, 0, 0))]))
++        broken = self.doc.addObject("Part::Fillet", "Broken")  # of nothing: the step fails
++        self.doc.recompute()
++        self.assertFalse(broken.isValid())
++        text = self.saved()
++        self.assertIn("design-check: 0 overlaps in 保存.FCStd (the whole check: ", text)
++        self.assertIn("Broken", text)
++
++    def test_many_parts(self):
++        for i in range(12):
++            _feat(self.doc, "Box%d" % i, Part.makeBox(5, 5, 5, App.Vector(4 * i, 0, 0)))
++        self.doc.recompute()
++        self.grp.SetInt("AutoMaxParts", 10)  # the limit of the window's automatic check
++        self.assertIn("design-check: 11 overlaps in ", self.saved())
++
++    def test_off_is_said(self):
++        import CheckOnSave
++
++        _feat(self.doc, "Box", Part.makeBox(5, 5, 5))
++        CheckOnSave.set_enabled(False)
++        text = self.saved()
++        self.assertIn("NOT checked (off by CheckOnSave.set_enabled(False))", text)
++        with CheckOnSave.silent():  # a conversion
++            self.assertEqual(self.saved(), "")
+ 
+ 
+ class DesignCheckPairsTest(unittest.TestCase):
+-- 
+2.43.0
+
