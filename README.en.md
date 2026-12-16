@@ -4,16 +4,22 @@
 
 # freecad-plus
 
-Formerly freecad-ja-unified (renamed on 2026-12-08 to match the KiCad build [kicad-plus](https://github.com/monyuonyu/kicad-plus)).
+An unofficial build of [FreeCAD](https://www.freecad.org/) with a single screen where you don't get lost, usable in plain Japanese.
+The aim being worked on: **large assemblies that stay responsive on a laptop without a GPU**.
 
-An unofficial, modified build of [FreeCAD](https://www.freecad.org/) ([source](https://github.com/FreeCAD/FreeCAD)), not affiliated with the FreeCAD project. The FreeCAD name and logo belong to the FreeCAD project. Please report problems here, not upstream.
+- **One screen.** No workbench switching; the next actions appear next to what you picked
+- **It does not hang.** Every button of every workbench is pressed on an assembly of 330 parts (90,000 faces), and what holds up the window gets fixed
+- **It finds mistakes.** A "design check" for overlapping and floating parts; on the command line it always runs in full when a document is saved
+- **It works without a screen.** Conversion, images, drawing PDFs and checks in one command; reads DWG and Jw_cad
 
-Release tags keep the `ja-unified-0.9.x` form: the update check of installed copies (`--check-update`) looks only for tags of that form, so changing them would stop new versions from reaching current users.
+![Click a face and the next actions appear next to it](docs/images/08_face_actions.png)
 
-FreeCAD turned into a single screen where you don't get lost, and made usable in Japanese.
-Workbench switching is gone, the next actions appear right where you picked something,
-and the UI wording is plain Japanese throughout. It also adds a "design check" that finds mistakes and an AI chat that looks at the model and fixes it.
-Bugs that show up when using FreeCAD from the command line or from scripts are fixed as well. Everything is kept as patches on top of upstream FreeCAD (not submitted upstream).
+**→ [Download](#download) (Windows, Linux)**  What changed in each version is listed in the [Japanese README](README.md#01042-の変更).
+
+Not affiliated with the FreeCAD project; the FreeCAD name and logo belong to it. Please report problems here, not upstream. The build is kept as
+patches on top of FreeCAD ([source](https://github.com/FreeCAD/FreeCAD)), and some of the fixes have been [sent back upstream](README.md#本家に返した修正).
+
+Formerly freecad-ja-unified (renamed on 2026-12-08 to match the KiCad build [kicad-plus](https://github.com/monyuonyu/kicad-plus)). Release tags are `ja-unified-0.9.x` up to 0.9.19 and `v0.x` from 0.9.20 on; an installed 0.9.18 or older needs one manual update to 0.9.19 or later.
 
 The application's UI is in Japanese. In this page, Japanese labels you need to find on screen are given in quotes next to their English meaning.
 
@@ -36,6 +42,11 @@ Each version was tried on the same tasks with the screen only: 0.6.9: 2 of 6 (a 
 
 ## Main features
 
+Speed (measured with an assembly of 330 parts and 90,000 faces on a 4-thread laptop)
+- Opens in about 8 s, saves within 1 s, a drawing can be worked on after 0.5 s (its lines are computed in the background)
+- The window keeps responding while opening, exporting, checking and computing drawing lines; a long export can be cancelled
+- When memory is about to run out, it says so before and during loading and asks whether to go on (on the command line too)
+
 Screen
 - One working screen without workbenches; the next actions next to what is picked (type a number, Enter)
 - Magnet snapping, Excel-like aligning, push/pull faces with an arrow, automatic measuring of two picks
@@ -48,10 +59,9 @@ Command line (no screen)
 - `--export-svg` / `--export-pptx` (2D with hidden lines removed), `--export-drawings out.pdf` (drawing pages as PDF; `--line-width 0.25`, `--check-layout` for what is out of the frame or on the title block)
 - `--export-web model.html` (a 3D view to turn in a browser, one HTML, offline and on phones; `--web-simplify fasteners` for lighter bolts)
 - `--gui-script work.py -- args` (a script that needs the GUI, without a screen, with its output and errors)
+- Saving a `.FCStd` always runs the whole design check; results go to standard error on `design-check:` lines (so a script written by an AI cannot forget it)
 - `--interference` (about 1 s for 300 parts), `--design-check` (the design check as JSON; `--ignore-pairs` leaves out pairs that touch on purpose, `--sweep` checks parts turned through their motion)
 - DWG (AutoCAD) read and write up to R2018, Jw_cad drawings (JWW)
-
-![Click a face and the next actions appear next to it](docs/images/08_face_actions.png)
 
 - Based on: FreeCAD main `b48098efa` (2026-09-26, version string 26.3.0dev)
 - Bundled OndselSolver: `4be80eef`
@@ -65,8 +75,8 @@ Command line (no screen)
 
 The builds are not signed, so Windows shows a SmartScreen warning ("More info" → "Run anyway").
 
-Settings, macros and window layout are stored in a separate place from upstream FreeCAD (`FreeCAD-ja-unified`). The Windows installer also
-installs to a separate location (`FreeCAD-ja-unified 26.3`). Up to 0.3.1 they were shared with upstream (running both side by side mixed up the settings).
+Settings, macros and window layout are stored in a separate place from upstream FreeCAD (`freecad-plus`; `FreeCAD-ja-unified` up to 0.9.15). The Windows installer also
+installs to a separate location (`freecad-plus 26.3`). Up to 0.3.1 they were shared with upstream (running both side by side mixed up the settings).
 
 Uninstalling removes the program, shortcuts, file associations and registry entries (verified on Windows).
 Your own settings are kept by default, as with upstream (so they carry over if you reinstall). To remove them, choose
@@ -76,13 +86,13 @@ Your own settings are kept by default, as with upstream (so they carry over if y
 
 ### First start
 
-Just pick the language, units and look (light/dark). You can change them later under "編集 → 設定" (Edit → Preferences).
+Just pick the language, units, mouse style and look (light/dark). You can change them later under "☰ → 設定" (Preferences).
 
 ![The first-start screen](docs/images/01_first_start.png)
 
 ### New part → click where to draw
 
-The start screen only has "新しい部品" (New part) and "ファイルを開く" (Open file). Pressing New part immediately asks where to draw.
+The start screen has four choices: "新しい部品" (New part), "新しい組立" (New assembly), "図面を描く" (Make a drawing) and "ファイルを開く" (Open file). Pressing New part immediately asks where to draw.
 Unlike upstream, there is no dialog where you select a face and press OK: you click a plane in the 3D view, or a flat face of a part, once.
 
 ![The start screen](docs/images/02_start.png)
@@ -91,7 +101,7 @@ Unlike upstream, there is no dialog where you select a face and press OK: you cl
 
 ### Only sketch tools while sketching
 
-While you are drawing a sketch, the toolbar switches to the sketch tools and switches back when you finish.
+The bar at the top is a single row whose contents follow what you are doing. In a sketch it holds the sketch tools with "終わる" (Finish) and "やめる" (Cancel), and it changes back afterwards.
 Points snap to the grid, so even freehand mouse drawing gives round dimensions. The number of degrees of freedom left is shown in Japanese.
 
 ![Editing a sketch](docs/images/04_sketch.png)
@@ -151,7 +161,8 @@ coordinates. An attached part keeps its attachment with a new offset, or is deta
 
 Like DRC in PCB CAD, it lists the mistakes in the whole model: failed features, interference between parts, conflicting sketch constraints,
 floating parts, drawing dimensions that have lost their geometry, and so on. Selecting a row zooms to the part and puts a red marker at the spot.
-The status bar always shows the result ("検査: エラー 2・警告 2", i.e. "Check: 2 errors, 2 warnings").
+It runs when you press "検査" (Check) at the bottom right, never by itself on a heavy model. The result stays there ("検査: エラー 2・警告 2", i.e. "Check: 2 errors, 2 warnings"),
+marked "変更あり" (changed) once the model is modified.
 
 ![Design check](docs/images/09_design_check.png)
 
@@ -159,6 +170,12 @@ Issues with an obvious fix (redundant or conflicting constraints, floating parts
 Below is the result after pressing "直せるものを全部直す" (Fix everything that can be fixed). A single Undo reverts all of it.
 
 ![After fixing](docs/images/10_design_fixed.png)
+
+### Drawings
+
+Pick a part and press "図面を描く" (Make a drawing): you get a drawing with three views, dimensions and a title block (JIS, third angle). An assembly with many parts gets its outline in three views.
+
+![A drawing](docs/images/19_drawing.png)
 
 ### Ask AI
 
@@ -179,10 +196,10 @@ Messages containing constraint numbers or edge numbers are translated as well.
 
 ### NaviCube
 
-The orientation cube at the top right normally shows just the cube. Hovering the mouse over it reveals the arrows and other controls,
-and clicking near an edge or corner of a face turns the view to that edge or corner (easier to hit). Tooltips tell you what will happen.
+Click a face, edge or corner to look from there; drag to turn. Hovering shows the Home, Flip and menu buttons.
+Drag the four-way arrow at its lower left to move the cube anywhere you like.
 
-![NaviCube before and after](docs/images/14_navicube.png)
+![The navigation cube](docs/images/14_navicube.png)
 
 ## Differences from upstream (summary)
 
@@ -191,7 +208,7 @@ and clicking near an edge or corner of a face turns the view to that edge or cor
 | Workbenches | Switch between Part / PartDesign / Sketcher / Draft / TechDraw / Assembly … | No switching. Sketch, solids, drawings and assemblies on one screen |
 | 2D drafting | Two systems: Sketcher and Draft | Sketcher only (sketch tools shown only while sketching) |
 | Drawings and assemblies | Each in its own workbench | Under the "図面" (Drawing) and "アセンブリ" (Assembly) menus, with descriptions |
-| First step | Many choices on the start screen | Only "New part" and "Open". New part goes straight to choosing the sketch plane |
+| First step | Many choices on the start screen | "New part", "New assembly", "Drawing" and "Open". New part goes straight to choosing the sketch plane |
 | Choosing the sketch plane | Select a face in a dialog and press OK | Click a face or datum plane in the 3D view once |
 | Actions after selecting | Hunt for them in the toolbar | Suggestions next to the selection (face → Sketch/Pad/Pocket/Thickness, edge → Fillet/Chamfer, sketch → Pad/Revolve/Edit, part → Move/Hide) |
 | Toolbar | Icons only. Even at 1600 px wide some are hidden behind "»" | Main tools have names under their icons (Pad, Pocket, Fillet, …). The sketch tools fit in one row too |
@@ -203,11 +220,11 @@ and clicking near an edge or corner of a face turns the view to that edge or cor
 | Drawing projection views | Appear at the bottom-left of the page until the file is reopened (an upstream bug). First-angle projection by default | Appear at the center of the page. Third-angle projection (JIS) by default |
 | Modifying an imported solid (STEP etc.) | A dialog saying an active body is required | Sketch, fillet and pad work directly (it is turned into a part automatically) |
 | Export with nothing selected | Stops with "Please select an object" | Exports the visible parts |
-| Finding mistakes | "Check geometry" only checks whether the one selected shape is broken | "設計の検査" (Design check, similar to DRC in PCB CAD): lists failed features, split parts, interference between parts, conflicting sketch constraints, extremely short edges, floating parts and drawing dimensions that lost their geometry. Selecting a row selects and zooms to the part, with a red marker at the spot. Things done "on purpose" are recorded in the document as ignored. Fixable issues (redundant or conflicting constraints, floating parts, overlapping parts, empty projection views) are fixed with the "Fix" button (one Undo reverts it). The status bar always shows the result (number of errors and warnings). Also from the command line: `FreeCADCmd -c "import DesignCheck; DesignCheck.main('a.FCStd')"` |
+| Finding mistakes | "Check geometry" only checks whether the one selected shape is broken | "設計の検査" (Design check, similar to DRC in PCB CAD): lists failed features, split parts, interference between parts, conflicting sketch constraints, extremely short edges, floating parts and drawing dimensions that lost their geometry. Selecting a row selects and zooms to the part, with a red marker at the spot. Things done "on purpose" are recorded in the document as ignored. Fixable issues (redundant or conflicting constraints, floating parts, overlapping parts, empty projection views) are fixed with the "Fix" button (one Undo reverts it). It runs when you press the button, and the result (number of errors and warnings) stays at the bottom right. Also from the command line: `FreeCADCmd -c "import DesignCheck; DesignCheck.main('a.FCStd')"` |
 | Ask AI | None | In the "AI" panel on the right, the AI (Claude) looks at the model, changes it, and verifies with the check and the view. "Ask AI" is offered among the suggestions when you select a face or edge, and in the design check list. By default the code the AI runs is shown every time and runs only after you approve it (each run is one Undo step; there is also a switch to skip confirmation). Requires your own Anthropic API key (see below) |
 | Menus | "Macro" and developer tools sit in the top menus | One fewer top-level menu; advanced items of View and Tools moved to submenus |
 | Initial spacing of a linear pattern | Always 100 mm (with small parts the copies end up off-screen) | Twice the size of the shape being patterned |
-| Mouse navigation | Choose from 7 styles | One style by default (right-drag to rotate, middle-drag to pan, wheel to zoom). No screen to choose a style |
+| Mouse navigation | Choose from 7 styles | One style by default (right-drag to rotate, middle-drag to pan, wheel to zoom). It can be changed at the first start and in the preferences |
 | Task panel | Always takes up space | Only shown while a tool is in use. When done, the view is adjusted so the model is visible |
 | Context menu | Many items | Only what modeling needs (the rest stays in the top menus) |
 | Preferences | Includes pages you don't use, such as BIM and Addons | Only the pages you use |
