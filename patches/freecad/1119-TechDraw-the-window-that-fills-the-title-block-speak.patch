@@ -1,0 +1,1367 @@
+From de9081dbe0f4f64fdb2614d9eca1ad4ff2fb629d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 02:16:56 +0900
+Subject: [PATCH 1119/1121] TechDraw: the window that fills the title block
+ speaks the language, keeps the way of dates and writes into its own fields
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Its words were translated but marked with QT_TRANSLATE_NOOP only, so they were shown in English.
+Closed by the sign of its frame, the fields it had gathered stayed for the next one, which then
+wrote into other fields. A date of the form 2026年12月17日 became 17/12/2026, and the kind of the
+drawing was overwritten by the name of the document. The window now says what each field is for.
+
+The same mistake in the messages of TechDraw's selection, Assembly (partially loaded documents,
+broken links, rigid groups), Draft, BIM and Fem is corrected. Tests for this and for a pattern
+begun with a sheet in front.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Assembly/CommandCreateJoint.py        |   3 +-
+ src/Mod/Assembly/CommandInsertLink.py         |   4 +-
+ src/Mod/Assembly/JointObject.py               |   2 +-
+ src/Mod/BIM/ArchBuildingPart.py               |   2 +-
+ src/Mod/Draft/draftobjects/ellipse.py         |   6 +-
+ .../Draft/draftviewproviders/view_wpproxy.py  |   4 +-
+ .../Fem/femviewprovider/view_post_table.py    |   2 +-
+ .../TechDraw/CSVdata/FillTemplateFields.csv   |   1 -
+ .../CommandFillTemplateFields.py              |  38 +-
+ src/Mod/TechDraw/TechDrawTools/TDToolsUtil.py |  48 +-
+ .../TechDrawTools/TaskFillTemplateFields.py   | 717 ++++++------------
+ .../translations/UnifiedWording_ja.ts         |  94 +++
+ src/Mod/Unified/TestTaskPanelsGui.py          | 135 ++++
+ 13 files changed, 494 insertions(+), 562 deletions(-)
+
+diff --git a/src/Mod/Assembly/CommandCreateJoint.py b/src/Mod/Assembly/CommandCreateJoint.py
+index 283f9f4fa..58b7e21d5 100644
+--- a/src/Mod/Assembly/CommandCreateJoint.py
++++ b/src/Mod/Assembly/CommandCreateJoint.py
+@@ -408,10 +408,11 @@ def createJointRigidGroupJoint(objs):
+ 
+     if len(objs) < 2:
+         App.Console.PrintWarning(
+-            QT_TRANSLATE_NOOP(
++            App.Qt.translate(
+                 "Assembly_CreateJointRigidGroup",
+                 "Select at least 2 components to create a rigid group",
+             )
++            + "\n"
+         )
+         return None
+ 
+diff --git a/src/Mod/Assembly/CommandInsertLink.py b/src/Mod/Assembly/CommandInsertLink.py
+index c85d87514..b65fdfe69 100644
+--- a/src/Mod/Assembly/CommandInsertLink.py
++++ b/src/Mod/Assembly/CommandInsertLink.py
+@@ -223,7 +223,7 @@ class TaskAssemblyInsertLink(QtCore.QObject):
+             icon = QIcon.fromTheme("add", QIcon(":/icons/Document.svg"))
+             if doc.Partial:
+                 itemName = (
+-                    itemName + " (" + QT_TRANSLATE_NOOP("Assembly_Insert", "Partially loaded") + ")"
++                    itemName + " (" + App.Qt.translate("Assembly_Insert", "Partially loaded") + ")"
+                 )
+                 icon = self.createDisabledIcon(icon)
+             docItem.setText(0, itemName)
+@@ -667,7 +667,7 @@ class TaskAssemblyInsertLink(QtCore.QObject):
+                     doc = self.doc_item_map.get(item)
+                     if doc and doc.Partial:
+                         menu = QtWidgets.QMenu()
+-                        load_action_text = QT_TRANSLATE_NOOP(
++                        load_action_text = App.Qt.translate(
+                             "Assembly_Insert", "Fully load document"
+                         )
+                         load_action = menu.addAction(load_action_text)
+diff --git a/src/Mod/Assembly/JointObject.py b/src/Mod/Assembly/JointObject.py
+index 69663999a..eda9f2778 100644
+--- a/src/Mod/Assembly/JointObject.py
++++ b/src/Mod/Assembly/JointObject.py
+@@ -900,7 +900,7 @@ class Joint:
+             solveIfAllowed(self.getAssembly(joint))
+ 
+     def execute(self, joint):
+-        errStr = joint.Label + ": " + QT_TRANSLATE_NOOP("Assembly", "Broken link in: ")
++        errStr = joint.Label + ": " + translate("Assembly", "Broken link in: ")
+         if (
+             hasattr(joint, "Reference1")
+             and joint.Reference1 is not None
+diff --git a/src/Mod/BIM/ArchBuildingPart.py b/src/Mod/BIM/ArchBuildingPart.py
+index 79262d32f..1d0f0ac9c 100644
+--- a/src/Mod/BIM/ArchBuildingPart.py
++++ b/src/Mod/BIM/ArchBuildingPart.py
+@@ -1231,7 +1231,7 @@ class ViewProviderBuildingPart:
+ 
+             n = FreeCADGui.ActiveDocument.ActiveView.getCameraNode()
+             FreeCAD.Console.PrintMessage(
+-                QT_TRANSLATE_NOOP("Draft", "Writing camera position") + "\n"
++                translate("Draft", "Writing camera position") + "\n"
+             )
+             cdata = list(n.position.getValue().getValue())
+             cdata.extend(list(n.orientation.getValue().getValue()))
+diff --git a/src/Mod/Draft/draftobjects/ellipse.py b/src/Mod/Draft/draftobjects/ellipse.py
+index 23ba8fd20..d890878c6 100644
+--- a/src/Mod/Draft/draftobjects/ellipse.py
++++ b/src/Mod/Draft/draftobjects/ellipse.py
+@@ -82,8 +82,10 @@ class Ellipse(DraftObject):
+ 
+         plm = obj.Placement
+         if obj.MajorRadius.Value < obj.MinorRadius.Value:
+-            _err = "Error: Major radius is smaller than the minor radius"
+-            App.Console.PrintMessage(QT_TRANSLATE_NOOP("Draft", _err))
++            App.Console.PrintMessage(
++                App.Qt.translate("Draft", "Error: Major radius is smaller than the minor radius")
++                + "\n"
++            )
+             return
+         if obj.MajorRadius.Value and obj.MinorRadius.Value:
+             ell = Part.Ellipse(App.Vector(0, 0, 0), obj.MajorRadius.Value, obj.MinorRadius.Value)
+diff --git a/src/Mod/Draft/draftviewproviders/view_wpproxy.py b/src/Mod/Draft/draftviewproviders/view_wpproxy.py
+index 573c49705..6576790ee 100644
+--- a/src/Mod/Draft/draftviewproviders/view_wpproxy.py
++++ b/src/Mod/Draft/draftviewproviders/view_wpproxy.py
+@@ -108,7 +108,7 @@ class ViewProviderWorkingPlaneProxy:
+     def writeCamera(self):
+         if hasattr(self, "Object"):
+             n = Gui.ActiveDocument.ActiveView.getCameraNode()
+-            App.Console.PrintMessage(QT_TRANSLATE_NOOP("Draft", "Writing camera position") + "\n")
++            App.Console.PrintMessage(translate("Draft", "Writing camera position") + "\n")
+             cdata = list(n.position.getValue().getValue())
+             cdata.extend(list(n.orientation.getValue().getValue()))
+             cdata.append(n.nearDistance.getValue())
+@@ -126,7 +126,7 @@ class ViewProviderWorkingPlaneProxy:
+     def writeState(self):
+         if hasattr(self, "Object"):
+             App.Console.PrintMessage(
+-                QT_TRANSLATE_NOOP("Draft", "Writing objects shown/hidden state") + "\n"
++                translate("Draft", "Writing objects shown/hidden state") + "\n"
+             )
+             vis = {}
+             for o in App.ActiveDocument.Objects:
+diff --git a/src/Mod/Fem/femviewprovider/view_post_table.py b/src/Mod/Fem/femviewprovider/view_post_table.py
+index 7ca28fa11..b66e0c0c0 100644
+--- a/src/Mod/Fem/femviewprovider/view_post_table.py
++++ b/src/Mod/Fem/femviewprovider/view_post_table.py
+@@ -207,7 +207,7 @@ class VPPostTableFieldData(view_base_fempostextractors.VPPostExtractor):
+         return EditViewWidget(self.Object, post_dialog)
+ 
+     def get_preview(self):
+-        name = QT_TRANSLATE_NOOP("FEM", "default")
++        name = FreeCAD.Qt.translate("FEM", "default")
+         if self.ViewObject.Name:
+             name = self.ViewObject.Name
+         return (QtGui.QPixmap(), name)
+diff --git a/src/Mod/TechDraw/CSVdata/FillTemplateFields.csv b/src/Mod/TechDraw/CSVdata/FillTemplateFields.csv
+index 0135a9bfb..6a8e32b8d 100644
+--- a/src/Mod/TechDraw/CSVdata/FillTemplateFields.csv
++++ b/src/Mod/TechDraw/CSVdata/FillTemplateFields.csv
+@@ -8,4 +8,3 @@ CreatedByChkLst,ScaleChkLst,LabelChkLst,CommentChkLst,CompanyChkLst,LicenseChkLs
+ "creator",,"fc-title",,,,,"checkdate"
+ ,,"titleline-1",,,,,"date_of_issue"
+ ,,"freecad",,,,,
+-,,"document_type",,,,,
+diff --git a/src/Mod/TechDraw/TechDrawTools/CommandFillTemplateFields.py b/src/Mod/TechDraw/TechDrawTools/CommandFillTemplateFields.py
+index 428aedacd..bf6bfecc8 100644
+--- a/src/Mod/TechDraw/TechDrawTools/CommandFillTemplateFields.py
++++ b/src/Mod/TechDraw/TechDrawTools/CommandFillTemplateFields.py
+@@ -32,8 +32,6 @@ from PySide.QtCore import QT_TRANSLATE_NOOP
+ 
+ import FreeCAD as App
+ import FreeCADGui as Gui
+-import csv
+-import os.path
+ 
+ import TechDrawTools
+ 
+@@ -62,40 +60,12 @@ class CommandFillTemplateFields:
+     def IsActive(self):
+         """Return True when the command should be active
+         or False when it should be disabled (greyed)."""
+-        if App.ActiveDocument:
+-            objs = App.ActiveDocument.findObjects(Type="TechDraw::DrawPage")
+-            if not objs:
+-                return False
+-
+-            for obj in objs:
+-                file_path = (
+-                    App.getResourceDir()
+-                    + "Mod/TechDraw/CSVdata/FillTemplateFields.csv"
+-                )
+-                if os.path.exists(file_path):
+-                    listofkeys = [
+-                        "CreatedByChkLst",
+-                        "ScaleChkLst",
+-                        "LabelChkLst",
+-                        "CommentChkLst",
+-                        "CompanyChkLst",
+-                        "LicenseChkLst",
+-                        "CreatedDateChkLst",
+-                        "LastModifiedDateChkLst",
+-                    ]
+-                    with open(file_path, encoding="utf-8", newline="") as fp:
+-                        reader = csv.DictReader(fp)
+-                        page = obj
+-                        texts = page.Template.EditableTexts
+-                        if (
+-                            texts
+-                            and os.path.exists(file_path)
+-                            and listofkeys == reader.fieldnames
+-                            and obj.Views != []
+-                        ):
+-                            return True
++        if not App.ActiveDocument:
+             return False
++        from TechDrawTools.TaskFillTemplateFields import canFill
+ 
++        pages = App.ActiveDocument.findObjects(Type="TechDraw::DrawPage")
++        return any(canFill(page) for page in pages)
+ 
+ 
+ #
+diff --git a/src/Mod/TechDraw/TechDrawTools/TDToolsUtil.py b/src/Mod/TechDraw/TechDrawTools/TDToolsUtil.py
+index 5b7046990..4c6710a73 100644
+--- a/src/Mod/TechDraw/TechDrawTools/TDToolsUtil.py
++++ b/src/Mod/TechDraw/TechDrawTools/TDToolsUtil.py
+@@ -25,10 +25,11 @@
+ import FreeCAD as App
+ import FreeCADGui as Gui
+ import Part
+-from PySide.QtCore import QT_TRANSLATE_NOOP
+ from PySide import QtGui
+ from PySide.QtGui import QMessageBox
+ 
++translate = App.Qt.translate
++
+ def havePage():
+     objs = App.ActiveDocument.Objects
+     for o in objs:
+@@ -47,7 +48,7 @@ def displayMessage(title,message):
+     '''
+     displayMessage('Title','Messagetext')
+     '''
+-    msgBox = QtGui.QMessageBox()
++    msgBox = QtGui.QMessageBox(Gui.getMainWindow())
+     msgBox.setText(message)
+     msgBox.setWindowTitle(title)
+     msgBox.exec_()
+@@ -60,7 +61,8 @@ def getSelView(nSel=0):
+     Return selected view, otherwise return False
+     '''
+     if not Gui.Selection.getSelection():
+-        displayMessage('TechDraw_Utils','No view selected')
++        displayMessage(translate('TechDraw_Utils','Drawing'),
++                        translate('TechDraw_Utils','No view selected'))
+     else:
+         view = Gui.Selection.getSelection()[nSel]
+         return view
+@@ -77,8 +79,8 @@ def getSelVertexes(nVertex=1, nSel=0):
+     else:
+         return False
+     if not Gui.Selection.getSelectionEx():
+-        displayMessage('TechDraw_Utils',
+-                        QT_TRANSLATE_NOOP('TechDraw_Utils','No vertex selected'))
++        displayMessage(translate('TechDraw_Utils','Drawing'),
++                        translate('TechDraw_Utils','No vertex selected'))
+         return False
+     objectList = Gui.Selection.getSelectionEx()[nSel].SubElementNames
+ 
+@@ -88,10 +90,8 @@ def getSelVertexes(nVertex=1, nSel=0):
+             vertexes.append(view.getVertexBySelection(objectString))
+ 
+     if (len(vertexes) < nVertex):
+-        displayMessage('TechDraw_Utils',
+-                        QT_TRANSLATE_NOOP('TechDraw_Utils','Select at least ')+
+-                        str(nVertex)+
+-                        QT_TRANSLATE_NOOP('TechDraw_Utils',' vertexes'))
++        displayMessage(translate('TechDraw_Utils','Drawing'),
++                        translate('TechDraw_Utils','Select at least {} vertices').format(nVertex))
+         return False
+     else:
+         return vertexes
+@@ -108,8 +108,8 @@ def getSelEdges(nEdge=1, nSel=0):
+     else:
+         return False
+     if not Gui.Selection.getSelectionEx():
+-        displayMessage('TechDraw_Utils',
+-                        QT_TRANSLATE_NOOP('TechDraw_Utils','No edge selected'))
++        displayMessage(translate('TechDraw_Utils','Drawing'),
++                        translate('TechDraw_Utils','No edge selected'))
+         return False
+     objectList = Gui.Selection.getSelectionEx()[nSel].SubElementNames
+ 
+@@ -119,10 +119,8 @@ def getSelEdges(nEdge=1, nSel=0):
+             edges.append(view.getEdgeBySelection(objectString))
+ 
+     if (len(edges) < nEdge):
+-        displayMessage('TechDraw_Utils',
+-                        QT_TRANSLATE_NOOP('TechDraw_Utils','Select at least ')+
+-                        str(nEdge)+
+-                        QT_TRANSLATE_NOOP('TechDraw_Utils',' edges'))
++        displayMessage(translate('TechDraw_Utils','Drawing'),
++                        translate('TechDraw_Utils','Select at least {} edges').format(nEdge))
+         return False
+     else:
+         return edges
+@@ -172,8 +170,8 @@ def getSelVertexNames(nVertex=1, nSel=0):
+         return False
+         
+     if not Gui.Selection.getSelectionEx():
+-        displayMessage('TechDraw_Utils',
+-                        QT_TRANSLATE_NOOP('TechDraw_Utils','No vertex selected'))
++        displayMessage(translate('TechDraw_Utils','Drawing'),
++                        translate('TechDraw_Utils','No vertex selected'))
+         return False
+     objectList = Gui.Selection.getSelectionEx()[nSel].SubElementNames
+ 
+@@ -183,10 +181,8 @@ def getSelVertexNames(nVertex=1, nSel=0):
+             vertexNames.append(objectString)
+ 
+     if (len(vertexNames) < nVertex):
+-        displayMessage('TechDraw_Utils',
+-                        QT_TRANSLATE_NOOP('TechDraw_Utils','Select at least ')+
+-                        str(nVertex)+
+-                        QT_TRANSLATE_NOOP('TechDraw_Utils',' vertexes'))
++        displayMessage(translate('TechDraw_Utils','Drawing'),
++                        translate('TechDraw_Utils','Select at least {} vertices').format(nVertex))
+         return False
+ 
+     return vertexNames
+@@ -204,8 +200,8 @@ def getSelEdgeNames(nEdge=1, nSel=0):
+         return False
+         
+     if not Gui.Selection.getSelectionEx():
+-        displayMessage('TechDraw_Utils',
+-                        QT_TRANSLATE_NOOP('TechDraw_Utils','No edge selected'))
++        displayMessage(translate('TechDraw_Utils','Drawing'),
++                        translate('TechDraw_Utils','No edge selected'))
+         return False
+     objectList = Gui.Selection.getSelectionEx()[nSel].SubElementNames
+ 
+@@ -215,10 +211,8 @@ def getSelEdgeNames(nEdge=1, nSel=0):
+             edgeNames.append(objectString)
+ 
+     if (len(edgeNames) < nEdge):
+-        displayMessage('TechDraw_Utils',
+-                        QT_TRANSLATE_NOOP('TechDraw_Utils','Select at least ')+
+-                        str(nEdge)+
+-                        QT_TRANSLATE_NOOP('TechDraw_Utils',' edges'))
++        displayMessage(translate('TechDraw_Utils','Drawing'),
++                        translate('TechDraw_Utils','Select at least {} edges').format(nEdge))
+         return False
+     else:
+         return edgeNames
+diff --git a/src/Mod/TechDraw/TechDrawTools/TaskFillTemplateFields.py b/src/Mod/TechDraw/TechDrawTools/TaskFillTemplateFields.py
+index 25721af72..7e650bca2 100644
+--- a/src/Mod/TechDraw/TechDrawTools/TaskFillTemplateFields.py
++++ b/src/Mod/TechDraw/TechDrawTools/TaskFillTemplateFields.py
+@@ -28,26 +28,18 @@ __url__ = "https://www.freecad.org"
+ __version__ = "00.02"
+ __date__ = "2023/12/07"
+ 
+-from PySide.QtCore import QT_TRANSLATE_NOOP
+-from PySide import QtCore, QtGui
+-from PySide.QtGui import QLineEdit, QCheckBox
+-import FreeCAD as App
+-import FreeCADGui as Gui
+-import datetime
+-from datetime import date
+ import csv
+-from fractions import Fraction
++import datetime
+ import os.path
++import re
++
++import FreeCAD as App
++import FreeCADGui as Gui
+ import TechDraw
++from PySide import QtCore, QtGui
++
++translate = App.Qt.translate
+ 
+-CreatedByChkLst = []
+-ScaleChkLst = []
+-LabelChkLst = []
+-CommentChkLst = []
+-CompanyChkLst = []
+-LicenseChkLst = []
+-CreatedDateChkLst = []
+-LastModifiedDateChkLst = []
+ listofkeys = [
+     "CreatedByChkLst",
+     "ScaleChkLst",
+@@ -59,491 +51,236 @@ listofkeys = [
+     "LastModifiedDateChkLst",
+ ]
+ 
+-"""Run the following code when the command is activated (button press)."""
+ file_path = App.getResourceDir() + "Mod/TechDraw/CSVdata/FillTemplateFields.csv"
+ 
+-if os.path.exists(file_path):
++_known_fields = None
++
++
++def knownFields():
++    """{what the document knows: the names template fields for it go by}, read once; empty when
++    the file that lists them is not there or is not what is expected."""
++    global _known_fields
++    if _known_fields is not None:
++        return _known_fields
++    _known_fields = {}
++    if not os.path.exists(file_path):
++        App.Console.PrintError(
++            file_path
++            + translate(
++                "Techdraw_FillTemplateFields", " file has not been found therefore exiting"
++            )
++            + "\n"
++        )
++        return _known_fields
+     with open(file_path, encoding="utf-8", newline="") as fp:
+         reader = csv.DictReader(fp)
+-        if listofkeys == reader.fieldnames:
+-            for row in reader:
+-                CreatedByChkLst.append(row["CreatedByChkLst"])
+-                ScaleChkLst.append(row["ScaleChkLst"])
+-                LabelChkLst.append(row["LabelChkLst"])
+-                CommentChkLst.append(row["CommentChkLst"])
+-                CompanyChkLst.append(row["CompanyChkLst"])
+-                LicenseChkLst.append(row["LicenseChkLst"])
+-                CreatedDateChkLst.append(row["CreatedDateChkLst"])
+-                LastModifiedDateChkLst.append(row["LastModifiedDateChkLst"])
+-        else:
+-            errorMsg = QtCore.QT_TRANSLATE_NOOP(
+-                "Techdraw_FillTemplateFields",
+-                " file does not contain the correct field names therefore exiting",
++        if reader.fieldnames != listofkeys:
++            App.Console.PrintError(
++                file_path
++                + translate(
++                    "Techdraw_FillTemplateFields",
++                    " file does not contain the correct field names therefore exiting",
++                )
++                + "\n"
+             )
+-            App.Console.PrintError(file_path + errorMsg + "\n")
+-else:
+-    errorMsg = QtCore.QT_TRANSLATE_NOOP(
+-        "Techdraw_FillTemplateFields",
+-        " file has not been found therefore exiting",
++            return _known_fields
++        names = {key: set() for key in listofkeys}
++        for row in reader:
++            for key in listofkeys:
++                if row[key]:
++                    names[key].add(row[key].strip(' "'))
++    _known_fields = names
++    return _known_fields
++
++
++def scaleView(page):
++    """The first view of the page with a scale: its scale is the one of the title block."""
++    for view in page.Views:
++        if hasattr(view, "Scale"):
++            return view
++    return None
++
++
++def canFill(page):
++    """Whether there is something to fill in on the page."""
++    return bool(page.Template and page.Views and getattr(page.Template, "EditableTexts", None))
++
++
++def dateText(stamp, present):
++    """A date of the document in the way the field has it: the order and the signs of what is
++    there now (2026-12-17, 2026/12/17, 2026年12月17日) or of its placeholder (YYYY-MM-DD,
++    MM/DD/YYYY); day/month/year otherwise."""
++    try:
++        # kept in UTC: the day is the one here
++        day = datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
++        day = day.replace(tzinfo=datetime.timezone.utc).astimezone()
++    except ValueError:
++        App.Console.PrintLog("DateTime format not recognised: " + stamp + "\n")
++        day = datetime.datetime.today()
++    present = present.strip()
++    year_first = re.fullmatch(
++        r"(?:\d{4}|YYYY)(\D)(?:\d{1,2}|MM)(\D)(?:\d{1,2}|DD)(\D?)", present
+     )
+-    App.Console.PrintError(file_path + errorMsg + "\n")
++    if year_first:
++        first, second, last = year_first.groups()
++        # 2026-01-05, but 2026年1月5日
++        digits = "{}" if last else "{:02}"
++        return "".join(
++            (str(day.year), first, digits.format(day.month), second, digits.format(day.day), last)
++        )
++    if present == "MM/DD/YYYY":
++        return "{0}/{1}/{2}".format(day.month, day.day, day.year)
++    return "{0}/{1}/{2}".format(day.day, day.month, day.year)
++
+ 
+-keyLst = []
++def proposals(page):
++    """[(field, what it is for, its present text, the text the document has for it)], in the order
++    of the template."""
++    doc = page.Document
++    known = knownFields()
++    if not known:
++        return []
++    view = scaleView(page)
++
++    def scale():
++        numerator, denominator = TechDraw.nearestFraction(view.Scale)
++        return "{0} : {1}".format(numerator, denominator)
++
++    def say(text):
++        return translate("TechDraw_FillTemplateFields", text)
++
++    sources = [
++        ("CreatedByChkLst", say("Created by"), lambda present: doc.CreatedBy),
++        ("ScaleChkLst", say("Scale"), (lambda present: scale()) if view else None),
++        ("LabelChkLst", say("Title"), lambda present: doc.Label),
++        ("CommentChkLst", say("Comment"), lambda present: doc.Comment),
++        ("CompanyChkLst", say("Company"), lambda present: doc.Company),
++        ("LicenseChkLst", say("License"), lambda present: doc.License),
++        (
++            "LastModifiedDateChkLst",
++            say("Last modified"),
++            lambda present: dateText(doc.LastModifiedDate, present),
++        ),
++        (
++            "CreatedDateChkLst",
++            say("Date created"),
++            lambda present: dateText(doc.CreationDate, present),
++        ),
++    ]
++    found = []
++    for field, present in page.Template.EditableTexts.items():
++        for names, meaning, text in sources:
++            if text and str(field).lower() in known[names]:
++                found.append((field, meaning, present, text(present)))
++                break
++    return found
++
++
++class FillDialog(QtGui.QDialog):
++    """The fields of one page, what is in them now and what would go in."""
++
++    def __init__(self, page, rows, parent=None):
++        super().__init__(parent)
++        self.page = page
++        self.rows = []  # (field, check box, line edit)
++        self.setObjectName("TechDrawFillTemplateFields")
++        self.setWindowTitle(
++            translate("TechDraw_FillTemplateFields", "Fill the template fields of {}").format(
++                page.Label
++            )
++        )
++        grid = QtGui.QGridLayout(self)
++        arrow = QtGui.QPixmap(":/icons/button_right").scaled(
++            24, 24, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation
++        )
++        for number, (field, meaning, present, text) in enumerate(rows):
++            grid.addWidget(QtGui.QLabel(meaning), number, 0)
++            grid.addWidget(QtGui.QLabel(present), number, 1)
++            check = QtGui.QCheckBox(translate("TechDraw_FillTemplateFields", "Update"))
++            check.setObjectName(field)
++            check.setChecked(True)
++            check.toggled.connect(self.checksChanged)
++            grid.addWidget(check, number, 2)
++            sign = QtGui.QLabel()
++            sign.setPixmap(arrow)
++            grid.addWidget(sign, number, 3)
++            edit = QtGui.QLineEdit(text)
++            edit.setMinimumWidth(
++                min(600, max(240, edit.fontMetrics().horizontalAdvance(text) + 24))
++            )
++            grid.addWidget(edit, number, 4)
++            self.rows.append((field, check, edit))
++        grid.setHorizontalSpacing(12)
++        grid.setColumnStretch(4, 1)
++
++        self.all = None
++        if len(rows) > 1:
++            self.all = QtGui.QCheckBox(translate("TechDraw_FillTemplateFields", "Update All"))
++            self.all.setChecked(True)
++            self.all.clicked.connect(self.allClicked)
++            grid.addWidget(self.all, len(rows), 2)
++
++        self.buttons = QtGui.QDialogButtonBox(
++            QtGui.QDialogButtonBox.Ok | QtGui.QDialogButtonBox.Cancel, self
++        )
++        self.buttons.accepted.connect(self.accept)
++        self.buttons.rejected.connect(self.reject)
++        grid.addWidget(self.buttons, len(rows) + 1, 0, 1, 5)
++
++    def allClicked(self, on):
++        for _field, check, _edit in self.rows:
++            check.setChecked(on)
++
++    def checksChanged(self, _on):
++        checked = [check.isChecked() for _field, check, _edit in self.rows]
++        self.buttons.button(QtGui.QDialogButtonBox.Ok).setEnabled(any(checked))
++        if self.all:
++            self.all.setChecked(all(checked))
++
++    def accept(self):
++        texts = self.page.Template.EditableTexts
++        for field, check, edit in self.rows:
++            if check.isChecked():
++                texts[field] = edit.text()
++        doc = self.page.Document
++        doc.openTransaction(translate("Techdraw_FillTemplateFields", "Fill template fields"))
++        self.page.Template.EditableTexts = texts
++        doc.commitTransaction()
++        super().accept()
+ 
+ 
+ class TaskFillTemplateFields:
++    """Run when the command is activated (button press)."""
++
+     def __init__(self):
+-        objs = App.ActiveDocument.findObjects(Type="TechDraw::DrawPage")
+-
+-        for obj in objs:
+-            if (
+-                os.path.exists(file_path)
+-                and listofkeys == reader.fieldnames
+-            ):
+-                self.page = obj
+-                if obj.Views == []:
+-                    msgBox = QtGui.QMessageBox()
+-                    msgTitle = QtCore.QT_TRANSLATE_NOOP(
++        if not knownFields():
++            return
++        window = Gui.getMainWindow()
++        for page in App.ActiveDocument.findObjects(Type="TechDraw::DrawPage"):
++            if not page.Views:
++                QtGui.QMessageBox.information(
++                    window,
++                    translate("Techdraw_FillTemplateFields", "View or projection group missing"),
++                    translate(
+                         "Techdraw_FillTemplateFields",
+-                        "View or projection group missing",
+-                    )
+-                    msg = QtCore.QT_TRANSLATE_NOOP(
+-                        "Techdraw_FillTemplateFields",
+-                        "There must be a view or projection group to"
+-                        " establish data for the scale field in " + self.page.Label,
+-                    )
+-                    msgBox.setText(msg)
+-                    msgBox.setWindowTitle(msgTitle)
+-                    msgBox.setWindowFlag(QtCore.Qt.WindowStaysOnTopHint, True)
+-                    msgBox.exec_()
+-                    break
+-
+-                projgrp_view = None
+-                for pageObj in obj.Views:
+-                    if hasattr(pageObj, "Scale"):
+-                        # use the scale from the first DVP or DPG encountered to fill the template's
+-                        # Scale editable text.
+-                        projgrp_view = pageObj
+-                        break
+-
+-                self.texts = self.page.Template.EditableTexts
+-
+-                self.dialog = None
+-                self.s1 = None
+-
+-                self.dialog = QtGui.QDialog()
+-                self.dialog.resize(1050, 400)
+-                self.dialog.setWindowTitle(
+-                    QtCore.QT_TRANSLATE_NOOP(
+-                        "TechDraw_FillTemplateFields", "Fill Template Fields In "
+-                    )
+-                    + self.page.Label
+-                )
+-                self.dialog.move(400, 200)
+-                self.la = QtGui.QGridLayout(self.dialog)
+-                updateCb = QtCore.QT_TRANSLATE_NOOP(
+-                    "TechDraw_FillTemplateFields", "Update"
++                        "There must be a view or projection group to establish data for the "
++                        "scale field in {}",
++                    ).format(page.Label),
+                 )
+-                icon_name = "button_right"
+-                svg = ":/icons/" + icon_name
+-                pix = QtGui.QPixmap(svg)
+-                self.checkBoxList = []
+-                self.lineTextList = []
+-                dialogRow = 0
+-                longestText = 0
+-                for key, value in self.texts.items():
+-                    App.Console.PrintLog("{0} = {1} | ".format(key, value))
+-                    if str(key).lower() in CreatedByChkLst:
+-                        t1 = QtGui.QLabel(value)
+-                        self.la.addWidget(t1, dialogRow, 0)
+-                        self.cb1 = QtGui.QCheckBox(updateCb)
+-                        self.cb1.setObjectName(key)
+-                        if hasattr(self.cb1, "setCheckState"):
+-                            self.cb1.setCheckState(QtCore.Qt.Checked)
+-                        else:
+-                            self.cb1.setChecked(QtCore.Qt.Checked)
+-                        self.la.addWidget(self.cb1, dialogRow, 1)
+-                        u1 = QtGui.QLabel("")
+-                        u1.setPixmap(pix.scaled(32, 32))
+-                        self.la.addWidget(u1, dialogRow, 2)
+-                        self.s1 = QtGui.QLineEdit()
+-                        self.s1.setText(App.ActiveDocument.CreatedBy)
+-                        self.la.addWidget(self.s1, dialogRow, 3)
+-                        self.cb1.setObjectName(key)
+-                        keyLst.append(self.cb1.objectName())
+-                        self.checkBoxList.append(self.cb1)
+-                        self.lineTextList.append(self.s1)
+-                        self.cb1.clicked.connect(self.on_cb1_clicked)
+-                        longestText = max(
+-                            longestText, len(App.ActiveDocument.CreatedBy)
+-                        )
+-                        dialogRow += 1
+-                    if str(key).lower() in ScaleChkLst and projgrp_view:
+-                        t2 = QtGui.QLabel(value)
+-                        self.la.addWidget(t2, dialogRow, 0)
+-                        self.cb2 = QtGui.QCheckBox(updateCb)
+-                        self.cb2.setObjectName(key)
+-                        if hasattr(self.cb2, "setCheckState"):
+-                            self.cb2.setCheckState(QtCore.Qt.Checked)
+-                        else:
+-                            self.cb2.setChecked(QtCore.Qt.Checked)
+-                        self.la.addWidget(self.cb2, dialogRow, 1)
+-                        u2 = QtGui.QLabel("")
+-                        u2.setPixmap(pix.scaled(32, 32))
+-                        self.la.addWidget(u2, dialogRow, 2)
+-                        self.s2 = QtGui.QLineEdit()
+-                        self.la.addWidget(self.s2, dialogRow, 3)
+-                        self.cb2.setObjectName(key)
+-                        keyLst.append(self.cb2.objectName())
+-                        self.checkBoxList.append(self.cb2)
+-                        self.lineTextList.append(self.s2)
+-                        self.cb2.clicked.connect(self.on_cb2_clicked)
+-                        fracScale = TechDraw.nearestFraction(projgrp_view.Scale)
+-                        self.s2.setText(
+-                                str(fracScale[0])
+-                                + " : "
+-                                + str(fracScale[1]))
+-                        dialogRow += 1
+-                    if str(key).lower() in LabelChkLst:
+-                        t3 = QtGui.QLabel(value)
+-                        self.la.addWidget(t3, dialogRow, 0)
+-                        self.cb3 = QtGui.QCheckBox(updateCb)
+-                        self.cb3.setObjectName(key)
+-                        if hasattr(self.cb3, "setCheckState"):
+-                            self.cb3.setCheckState(QtCore.Qt.Checked)
+-                        else:
+-                            self.cb3.setChecked(QtCore.Qt.Checked)
+-                        self.la.addWidget(self.cb3, dialogRow, 1)
+-                        u3 = QtGui.QLabel("")
+-                        u3.setPixmap(pix.scaled(32, 32))
+-                        self.la.addWidget(u3, dialogRow, 2)
+-                        self.s3 = QtGui.QLineEdit()
+-                        self.la.addWidget(self.s3, dialogRow, 3)
+-                        self.s3.setText(App.ActiveDocument.Label)
+-                        self.cb3.setObjectName(key)
+-                        keyLst.append(self.cb3.objectName())
+-                        self.checkBoxList.append(self.cb3)
+-                        self.lineTextList.append(self.s3)
+-                        self.cb3.clicked.connect(self.on_cb3_clicked)
+-                        longestText = max(longestText, len(App.ActiveDocument.Label))
+-                        dialogRow += 1
+-                    if str(key).lower() in CommentChkLst:
+-                        t4 = QtGui.QLabel(value)
+-                        self.la.addWidget(t4, dialogRow, 0)
+-                        self.cb4 = QtGui.QCheckBox(updateCb)
+-                        self.cb4.setObjectName(key)
+-                        if hasattr(self.cb4, "setCheckState"):
+-                            self.cb4.setCheckState(QtCore.Qt.Checked)
+-                        else:
+-                            self.cb4.setChecked(QtCore.Qt.Checked)
+-                        self.la.addWidget(self.cb4, dialogRow, 1)
+-                        u4 = QtGui.QLabel("")
+-                        u4.setPixmap(pix.scaled(32, 32))
+-                        self.la.addWidget(u4, dialogRow, 2)
+-                        self.s4 = QtGui.QLineEdit()
+-                        self.la.addWidget(self.s4, dialogRow, 3)
+-                        self.s4.setText(App.ActiveDocument.Comment)
+-                        self.cb4.setObjectName(key)
+-                        keyLst.append(self.cb4.objectName())
+-                        self.checkBoxList.append(self.cb4)
+-                        self.lineTextList.append(self.s4)
+-                        self.cb4.clicked.connect(self.on_cb4_clicked)
+-                        longestText = max(longestText, len(App.ActiveDocument.Comment))
+-                        dialogRow += 1
+-                    if str(key).lower() in CompanyChkLst:
+-                        t5 = QtGui.QLabel(value)
+-                        self.la.addWidget(t5, dialogRow, 0)
+-                        self.cb5 = QtGui.QCheckBox(updateCb)
+-                        self.cb5.setObjectName(key)
+-                        if hasattr(self.cb5, "setCheckState"):
+-                            self.cb5.setCheckState(QtCore.Qt.Checked)
+-                        else:
+-                            self.cb5.setChecked(QtCore.Qt.Checked)
+-                        self.la.addWidget(self.cb5, dialogRow, 1)
+-                        u5 = QtGui.QLabel("")
+-                        u5.setPixmap(pix.scaled(32, 32))
+-                        self.la.addWidget(u5, dialogRow, 2)
+-                        self.s5 = QtGui.QLineEdit()
+-                        self.la.addWidget(self.s5, dialogRow, 3)
+-                        self.s5.setText(App.ActiveDocument.Company)
+-                        self.cb5.setObjectName(key)
+-                        keyLst.append(self.cb5.objectName())
+-                        self.checkBoxList.append(self.cb5)
+-                        self.lineTextList.append(self.s5)
+-                        self.cb5.clicked.connect(self.on_cb5_clicked)
+-                        longestText = max(longestText, len(App.ActiveDocument.Company))
+-                        dialogRow += 1
+-                    if str(key).lower() in LicenseChkLst:
+-                        t6 = QtGui.QLabel(value)
+-                        self.la.addWidget(t6, dialogRow, 0)
+-                        self.cb6 = QtGui.QCheckBox(updateCb)
+-                        self.cb6.setObjectName(key)
+-                        if hasattr(self.cb6, "setCheckState"):
+-                            self.cb6.setCheckState(QtCore.Qt.Checked)
+-                        else:
+-                            self.cb6.setChecked(QtCore.Qt.Checked)
+-                        self.la.addWidget(self.cb6, dialogRow, 1)
+-                        u6 = QtGui.QLabel("")
+-                        u6.setPixmap(pix.scaled(32, 32))
+-                        self.la.addWidget(u6, dialogRow, 2)
+-                        self.s6 = QtGui.QLineEdit()
+-                        self.la.addWidget(self.s6, dialogRow, 3)
+-                        self.s6.setText(App.ActiveDocument.License)
+-                        self.cb6.setObjectName(key)
+-                        keyLst.append(self.cb6.objectName())
+-                        self.checkBoxList.append(self.cb6)
+-                        self.lineTextList.append(self.s6)
+-                        self.cb6.clicked.connect(self.on_cb6_clicked)
+-                        longestText = max(longestText, len(App.ActiveDocument.License))
+-                        dialogRow += 1
+-                    if str(key).lower() in LastModifiedDateChkLst:
+-                        t7 = QtGui.QLabel(value)
+-                        self.la.addWidget(t7, dialogRow, 0)
+-                        self.cb7 = QtGui.QCheckBox(updateCb)
+-                        self.cb7.setObjectName(key)
+-                        if hasattr(self.cb7, "setCheckState"):
+-                            self.cb7.setCheckState(QtCore.Qt.Checked)
+-                        else:
+-                            self.cb7.setChecked(QtCore.Qt.Checked)
+-                        self.la.addWidget(self.cb7, dialogRow, 1)
+-                        u7 = QtGui.QLabel("")
+-                        u7.setPixmap(pix.scaled(32, 32))
+-                        self.la.addWidget(u7, dialogRow, 2)
+-                        self.s7 = QtGui.QLineEdit()
+-                        self.la.addWidget(self.s7, dialogRow, 3)
+-                        self.cb7.setObjectName(key)
+-                        keyLst.append(self.cb7.objectName())
+-                        self.checkBoxList.append(self.cb7)
+-                        self.lineTextList.append(self.s7)
+-                        self.cb7.clicked.connect(self.on_cb7_clicked)
+-                        dialogRow += 1
+-                        try:
+-                            dt = datetime.datetime.strptime(
+-                                App.ActiveDocument.LastModifiedDate,
+-                                "%Y-%m-%dT%H:%M:%SZ",
+-                            )
+-                            if value == "MM/DD/YYYY":
+-                                self.s7.setText(
+-                                    "{0}/{1}/{2}".format(dt.month, dt.day, dt.year)
+-                                )
+-                            elif value == "YYYY-MM-DD":
+-                                self.s7.setText(
+-                                    "{0}-{1}-{2}".format(dt.year, dt.month, dt.day)
+-                                )
+-                            else:
+-                                self.s7.setText(
+-                                    "{0}/{1}/{2}".format(dt.day, dt.month, dt.year)
+-                                )
+-                        except ValueError:
+-                            App.Console.PrintLog(
+-                                "DateTime format not recognised: "
+-                                + App.ActiveDocument.LastModifiedDate
+-                                + "\n"
+-                            )
+-                            self.s7.setText(
+-                                "{0}/{1}/{2}".format(
+-                                    date.today().day,
+-                                    date.today().month,
+-                                    date.today().year,
+-                                )
+-                            )
+-                    if str(key).lower() in CreatedDateChkLst:
+-                        t8 = QtGui.QLabel(value)
+-                        self.la.addWidget(t8, dialogRow, 0)
+-                        self.cb8 = QtGui.QCheckBox(updateCb)
+-                        self.cb8.setObjectName(key)
+-                        if hasattr(self.cb8, "setCheckState"):
+-                            self.cb8.setCheckState(QtCore.Qt.Checked)
+-                        else:
+-                            self.cb8.setChecked(QtCore.Qt.Checked)
+-                        self.la.addWidget(self.cb8, dialogRow, 1)
+-                        u8 = QtGui.QLabel("")
+-                        u8.setPixmap(pix.scaled(32, 32))
+-                        self.la.addWidget(u8, dialogRow, 2)
+-                        self.s8 = QtGui.QLineEdit()
+-                        self.la.addWidget(self.s8, dialogRow, 3)
+-                        self.cb8.setObjectName(key)
+-                        keyLst.append(self.cb8.objectName())
+-                        self.checkBoxList.append(self.cb8)
+-                        self.lineTextList.append(self.s8)
+-                        self.cb8.clicked.connect(self.on_cb8_clicked)
+-                        dialogRow += 1
+-                        try:
+-                            dt = datetime.datetime.strptime(
+-                                App.ActiveDocument.CreationDate, "%Y-%m-%dT%H:%M:%SZ"
+-                            )
+-                            if value == "MM/DD/YYYY":
+-                                self.s8.setText(
+-                                    "{0}/{1}/{2}".format(dt.month, dt.day, dt.year)
+-                                )
+-                            elif value == "YYYY-MM-DD":
+-                                self.s8.setText(
+-                                    "{0}-{1}-{2}".format(dt.year, dt.month, dt.day)
+-                                )
+-                            else:
+-                                self.s8.setText(
+-                                    "{0}/{1}/{2}".format(dt.day, dt.month, dt.year)
+-                                )
+-                        except ValueError:
+-                            App.Console.PrintLog(
+-                                "DateTime format not recognised: "
+-                                + App.ActiveDocument.LastModifiedDate
+-                                + "\n"
+-                            )
+-                            self.s8.setText(
+-                                "{0}/{1}/{2}".format(
+-                                    date.today().day,
+-                                    date.today().month,
+-                                    date.today().year,
+-                                )
+-                            )
+-                App.Console.PrintLog("\n")
+-                if len(keyLst) > 1:
+-                    self.cbAll = QtGui.QCheckBox(
+-                        QtCore.QT_TRANSLATE_NOOP(
+-                            "TechDraw_FillTemplateFields",
+-                            "Update All",
+-                        )
+-                    )
+-                    if hasattr(self.cbAll, "setCheckState"):
+-                        self.cbAll.setCheckState(QtCore.Qt.Checked)
+-                    else:
+-                        self.cbAll.setChecked(QtCore.Qt.Checked)
+-                    self.la.addWidget(self.cbAll, dialogRow, 1)
+-                    self.cbAll.clicked.connect(self.on_cbAll_clicked)
+-
+-                if len(keyLst) > 0:
+-                    self.okbox = QtGui.QDialogButtonBox(self.dialog)
+-                    self.okbox.setOrientation(QtCore.Qt.Horizontal)
+-
+-                    self.okbox.setStandardButtons(
+-                        QtGui.QDialogButtonBox.Cancel | QtGui.QDialogButtonBox.Ok
+-                    )
+-                    self.la.addWidget(self.okbox)
+-                    QtCore.QObject.connect(
+-                        self.okbox, QtCore.SIGNAL("accepted()"), self.proceed
+-                    )
+-                    QtCore.QObject.connect(
+-                        self.okbox, QtCore.SIGNAL("rejected()"), self.close
+-                    )
+-                    self.okbox.button(QtGui.QDialogButtonBox.Ok).setText("&OK")
+-                    self.okbox.button(QtGui.QDialogButtonBox.Cancel).setText("&Cancel")
+-                    self.button = self.okbox.button(QtGui.QDialogButtonBox.Ok)
+-                    self.button.setEnabled(True)
+-                    self.dialog.resize(600 + longestText, dialogRow * 50 + 75)
+-                    self.dialog.move(400, 200 * (400 / (dialogRow * 50 + 75)))
+-                    self.dialog.setWindowFlag(QtCore.Qt.WindowStaysOnTopHint, True)
+-                    QtCore.QMetaObject.connectSlotsByName(self.dialog)
+-                    self.dialog.show()
+-                    self.dialog.exec_()
+-
+-                # App.setActiveTransaction("Fill template fields")
+-                else:
+-                    msgBox = QtGui.QMessageBox()
+-                    msgTitle = QtCore.QT_TRANSLATE_NOOP(
+-                        "Techdraw_FillTemplateFields",
+-                        "Corresponding template fields missing",
+-                    )
+-                    msg = QtCore.QT_TRANSLATE_NOOP(
++                continue
++            rows = proposals(page) if canFill(page) else []
++            if not rows:
++                QtGui.QMessageBox.information(
++                    window,
++                    translate(
++                        "Techdraw_FillTemplateFields", "Corresponding template fields missing"
++                    ),
++                    translate(
+                         "Techdraw_FillTemplateFields",
+-                        "There were no corresponding fields found in "
+-                        + self.page.Label,
+-                    )
+-                    msgBox.setWindowFlag(QtCore.Qt.WindowStaysOnTopHint, True)
+-                    msgBox.setText(msg)
+-                    msgBox.setWindowTitle(msgTitle)
+-                    msgBox.move(400, 450)
+-                    msgBox.exec_()
+-
+-    def on_cbAll_clicked(self):
+-        if self.cbAll.isChecked():
+-            for cbEach in self.checkBoxList:
+-                if hasattr(cbEach, "setCheckState"):
+-                    cbEach.setCheckState(QtCore.Qt.Checked)
+-                else:
+-                    cbEach.setChecked(QtCore.Qt.Checked)
+-            self.button.setEnabled(True)
+-        else:
+-            for cbEach in self.checkBoxList:
+-                if hasattr(cbEach, "setCheckState"):
+-                    cbEach.setCheckState(QtCore.Qt.Unchecked)
+-                else:
+-                    cbEach.setChecked(QtCore.Qt.Unchecked)
+-            self.button.setEnabled(False)
+-
+-    def on_cb1_clicked(self):
+-        if self.cb1.isChecked():
+-            self.button.setEnabled(True)
+-        else:
+-            self.chkEachChkBox()
+-
+-    def on_cb2_clicked(self):
+-        if self.cb2.isChecked():
+-            self.button.setEnabled(True)
+-        else:
+-            self.chkEachChkBox()
+-
+-    def on_cb3_clicked(self):
+-        if self.cb3.isChecked():
+-            self.button.setEnabled(True)
+-        else:
+-            self.chkEachChkBox()
+-
+-    def on_cb4_clicked(self):
+-        if self.cb4.isChecked():
+-            self.button.setEnabled(True)
+-        else:
+-            self.chkEachChkBox()
+-
+-    def on_cb5_clicked(self):
+-        if self.cb5.isChecked():
+-            self.button.setEnabled(True)
+-        else:
+-            self.chkEachChkBox()
+-
+-    def on_cb6_clicked(self):
+-        if self.cb6.isChecked():
+-            self.button.setEnabled(True)
+-        else:
+-            self.chkEachChkBox()
+-
+-    def on_cb7_clicked(self):
+-        if self.cb7.isChecked():
+-            self.button.setEnabled(True)
+-        else:
+-            self.chkEachChkBox()
+-
+-    def on_cb8_clicked(self):
+-        if self.cb8.isChecked():
+-            self.button.setEnabled(True)
+-        else:
+-            self.chkEachChkBox()
+-
+-    def chkEachChkBox(self):
+-        boolFnd = False
+-        for cbEach in self.checkBoxList:
+-            if cbEach.isChecked():
+-                boolFnd = True
+-        if boolFnd:
+-            self.button.setEnabled(True)
+-        else:
+-            self.button.setEnabled(False)
+-
+-    def proceed(self):
+-        transactionName = QtCore.QT_TRANSLATE_NOOP(
+-            "Techdraw_FillTemplateFields", "Fill template fields"
+-        )
+-        App.ActiveDocument.openTransaction(transactionName)
+-        i = 0
+-        for cb in self.checkBoxList:
+-            if cb.isChecked():
+-                self.texts[keyLst[i]] = self.lineTextList[i].text()
+-            i += 1
+-        self.page.Template.EditableTexts = self.texts
+-        App.ActiveDocument.commitTransaction()
+-        self.close()
+-
+-    def close(self):
+-        self.dialog.hide()
+-        keyLst.clear()
+-        return True
++                        "There were no corresponding fields found in {}",
++                    ).format(page.Label),
++                )
++                continue
++            dialog = FillDialog(page, rows, window)
++            dialog.exec()
++            dialog.deleteLater()
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 18b32724f..3888becf6 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -8176,6 +8176,30 @@ for ProjectionGroups</source>
+ </context>
+ <context>
+     <name>TechDraw_Utils</name>
++    <message>
++        <source>Drawing</source>
++        <translation>図面</translation>
++    </message>
++    <message>
++        <source>No view selected</source>
++        <translation>図が選ばれていません</translation>
++    </message>
++    <message>
++        <source>No vertex selected</source>
++        <translation>点が選ばれていません</translation>
++    </message>
++    <message>
++        <source>No edge selected</source>
++        <translation>線が選ばれていません</translation>
++    </message>
++    <message>
++        <source>Select at least {} vertices</source>
++        <translation>点を {} つ以上選んでください</translation>
++    </message>
++    <message>
++        <source>Select at least {} edges</source>
++        <translation>線を {} 本以上選んでください</translation>
++    </message>
+     <message>
+         <source> edges</source>
+         <translation> 辺</translation>
+@@ -10482,6 +10506,26 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+ </context>
+ <context>
+     <name>Techdraw_FillTemplateFields</name>
++    <message>
++        <source>Fill template fields</source>
++        <translation>表題欄に文書の情報を入れる</translation>
++    </message>
++    <message>
++        <source>View or projection group missing</source>
++        <translation>図がありません</translation>
++    </message>
++    <message>
++        <source>There must be a view or projection group to establish data for the scale field in {}</source>
++        <translation>「{}」に図が 1 つもないので、尺度が分かりません。先に図を置いてください</translation>
++    </message>
++    <message>
++        <source>Corresponding template fields missing</source>
++        <translation>入れられる欄がありません</translation>
++    </message>
++    <message>
++        <source>There were no corresponding fields found in {}</source>
++        <translation>「{}」のテンプレートに、文書の情報を入れられる欄が見つかりません</translation>
++    </message>
+     <message>
+         <source>View or projection group missing</source>
+         <translation>ビューまたは三面図が見つかりません。</translation>
+@@ -13690,4 +13734,54 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>止める</translation>
+     </message>
+ </context>
++<context>
++    <name>TechDraw_FillTemplateFields</name>
++    <message>
++        <source>Fill the template fields of {}</source>
++        <translation>{} の表題欄に文書の情報を入れる</translation>
++    </message>
++    <message>
++        <source>Update All</source>
++        <translation>すべて更新</translation>
++    </message>
++    <message>
++        <source>Created by</source>
++        <translation>作成者</translation>
++    </message>
++    <message>
++        <source>Scale</source>
++        <translation>尺度</translation>
++    </message>
++    <message>
++        <source>Title</source>
++        <translation>表題</translation>
++    </message>
++    <message>
++        <source>Comment</source>
++        <translation>コメント</translation>
++    </message>
++    <message>
++        <source>Company</source>
++        <translation>会社</translation>
++    </message>
++    <message>
++        <source>License</source>
++        <translation>ライセンス</translation>
++    </message>
++    <message>
++        <source>Last modified</source>
++        <translation>最後に変えた日</translation>
++    </message>
++    <message>
++        <source>Date created</source>
++        <translation>作成日</translation>
++    </message>
++</context>
++<context>
++    <name>Draft</name>
++    <message>
++        <source>Error: Major radius is smaller than the minor radius</source>
++        <translation>長い方の半径が、短い方の半径より小さくなっています</translation>
++    </message>
++</context>
+ </TS>
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index cef08a433..edf44790c 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -1145,6 +1145,141 @@ class ADrawingOfManyPartsTest(unittest.TestCase):
+         self.assertTrue(UnifiedChrome.model_in_view())
+ 
+ 
++class AFeatureWithASheetInFrontTest(unittest.TestCase):
++    """A feature begun with the sheet of a drawing in front: the panel of a pattern took the sheet
++    for a 3D view, and that was the end of the program (found by pressing every button with a
++    drawing in front, 2026-12-17)"""
++
++    def setUp(self):
++        self.workbench = Gui.activeWorkbench().name()
++        Gui.activateWorkbench("UnifiedWorkbench")
++        self.doc = App.newDocument("SheetInFront")
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        self.box = body.newObject("PartDesign::AdditiveBox", "Box")
++        self.doc.recompute()
++        Gui.ActiveDocument.ActiveView.setActiveObject("pdbody", body)
++        wait(500)
++
++    def tearDown(self):
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        if Gui.ActiveDocument and Gui.ActiveDocument.getInEdit():
++            Gui.ActiveDocument.resetEdit()
++        App.closeDocument("SheetInFront")
++        Gui.activateWorkbench(self.workbench)
++
++    def test_a_pattern_is_begun(self):
++        page = self.doc.addObject("TechDraw::DrawPage", "Page")
++        template = self.doc.addObject("TechDraw::DrawSVGTemplate", "Template")
++        page.Template = template
++        page.ViewObject.doubleClicked()
++        wait(500)
++        mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
++        kind = lambda: mdi.activeSubWindow().widget().metaObject().className()
++        self.assertEqual(kind(), "TechDrawGui::MDIViewPage")
++        pattern = self.doc.Body.newObject("PartDesign::LinearPattern", "Pattern")
++        pattern.Originals = [self.box]
++        pattern.Direction = (self.doc.Body.Origin.OriginFeatures[0], [""])
++        self.doc.recompute()
++        self.assertTrue(Gui.ActiveDocument.setEdit("Pattern"))
++        wait(500)
++        self.assertTrue(Gui.Control.activeDialog())
++        self.assertEqual(kind(), "Gui::View3DInventor")
++
++
++class FieldsOfTheSheetTest(unittest.TestCase):
++    """The window that puts what the document knows into the title block: it was in English though
++    its words were translated, and after it was closed by the sign of its frame the next one wrote
++    into other fields (found by pressing every button with a drawing in front, 2026-12-17)"""
++
++    def setUp(self):
++        self.workbench = Gui.activeWorkbench().name()
++        Gui.activateWorkbench("UnifiedWorkbench")
++        self.doc = App.newDocument("FieldsOfTheSheet")
++        self.doc.Label = "ブラケット（試験）"
++        self.doc.CreatedBy = "試験 太郎"
++        box = self.doc.addObject("Part::Box", "Box")
++        page = self.doc.addObject("TechDraw::DrawPage", "Page")
++        template = self.doc.addObject("TechDraw::DrawSVGTemplate", "Template")
++        template.Template = os.path.join(
++            App.getHomePath(), "Mod", "Unified", "A4_Landscape_JIS_ja.svg"
++        )
++        page.Template = template
++        view = self.doc.addObject("TechDraw::DrawViewPart", "View")
++        page.addView(view)
++        view.Source = [box]
++        self.doc.recompute()
++        wait(800)
++        self.page = page
++
++    def tearDown(self):
++        App.closeDocument("FieldsOfTheSheet")
++        Gui.activateWorkbench(self.workbench)
++
++    def opened(self, act):
++        """The command with act done on its window; what the window said."""
++        seen = []
++
++        def look():
++            window = QtWidgets.QApplication.activeModalWidget()
++            if window is None:
++                return
++            texts = [window.windowTitle()]
++            for kind in (QtWidgets.QLabel, QtWidgets.QAbstractButton):
++                texts += [w.text() for w in window.findChildren(kind)]
++            seen.extend(t for t in texts if t)
++            act(window)
++
++        timer = QtCore.QTimer()
++        timer.setSingleShot(True)
++        timer.timeout.connect(look)
++        timer.start(600)
++        Gui.runCommand("TechDraw_FillTemplateFields")
++        wait(100)
++        return seen
++
++    def test_the_fields_are_filled(self):
++        self.doc.CreatedBy = "試験 花子"
++        before = dict(self.page.Template.EditableTexts)
++        self.opened(lambda window: window.reject())
++        self.assertEqual(dict(self.page.Template.EditableTexts), before)
++
++        def press(window):
++            window.buttons.button(QtWidgets.QDialogButtonBox.Ok).click()
++
++        seen = self.opened(press)
++        self.assertTrue(seen)
++        if Gui.getLocale() == "Japanese":
++            english = [t for t in seen if t.isascii() and any(c.isalpha() for c in t)
++                       and t not in before.values() and t.replace("&", "") != "OK"]
++            self.assertEqual(english, [])
++        after = dict(self.page.Template.EditableTexts)
++        changed = {k for k in after if after[k] != before[k]}
++        self.assertTrue(changed)
++        self.assertIn("ブラケット（試験）", after.values())
++        self.assertIn("試験 花子", after.values())
++        self.assertEqual(after["document_type"], before["document_type"])
++        dates = [v for v in before.values() if "年" in v]
++        for date in dates:
++            self.assertIn(date, after.values())
++        self.doc.undo()
++        self.assertEqual(dict(self.page.Template.EditableTexts), before)
++
++    def test_a_date_stays_in_its_way_of_writing(self):
++        from TechDrawTools.TaskFillTemplateFields import dateText
++
++        stamp = "2026-01-05T03:00:00Z"
++        for present, expected in (
++            ("2025-12-31", "2026-01-05"),
++            ("YYYY-MM-DD", "2026-01-05"),
++            ("2025/12/31", "2026/01/05"),
++            ("2025年12月31日", "2026年1月5日"),
++            ("MM/DD/YYYY", "1/5/2026"),
++            ("", "5/1/2026"),
++        ):
++            self.assertEqual(dateText(stamp, present), expected, present)
++
++
+ class LaterTest(unittest.TestCase):
+     """What is run after some milliseconds is run by one timer that stays (Later.py): the timer
+     that QTimer.singleShot of PySide makes and deletes for each call is where a sweep crashed."""
+-- 
+2.43.0
+

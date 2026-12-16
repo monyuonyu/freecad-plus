@@ -14,7 +14,7 @@
 
 ![点击一个面，旁边就会出现下一步操作](docs/images/08_face_actions.png)
 
-**→ [下载](#下载)（Windows、Linux）**　各版本的变化见[日文 README](README.md#01042-の変更)。
+**→ [下载](#下载)（Windows、Linux）**　各版本的变化见[日文 README](README.md#01043-の変更)。
 
 与 FreeCAD 项目无关。FreeCAD 的名称和标志归 FreeCAD 项目所有。问题请报告到本仓库，而不是上游。改动以 FreeCAD 上游
 （[源代码](https://github.com/FreeCAD/FreeCAD)）的补丁形式保存，其中一部分修复[已提交给上游](README.md#本家に返した修正)。
