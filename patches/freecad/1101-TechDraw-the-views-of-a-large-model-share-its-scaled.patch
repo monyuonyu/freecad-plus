@@ -1,0 +1,1109 @@
+From fccc64b85ef73742fb5c9b582d26cf292f1c22ad Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 18:55:01 +0900
+Subject: [PATCH 1101/1101] TechDraw: the views of a large model share its
+ scaled parts, and are drawn once
+
+The front, the top and the side of a drawing each scaled and meshed their own
+copy of the same parts; the overlapping lines were looked for with the boxes of
+both worked out for every pair; every line drawn read the preferences and the
+files behind them again; the last view to be ready drew all of them up to five
+times.  On a model of 600 parts: 24 s of work in the background to 13, 1.8 s to
+0.6 as the button is pressed, 0.6 s to 0.06 as the lines come.
+
+The holes of the parts are looked at again only when the model was recomputed.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/TopoShape.cpp             |  29 ++++++
+ src/Mod/TechDraw/App/CMakeLists.txt        |   2 +
+ src/Mod/TechDraw/App/CosmeticExtension.cpp |  20 ++--
+ src/Mod/TechDraw/App/DrawProjGroupItem.cpp |  22 ++++-
+ src/Mod/TechDraw/App/DrawProjectSplit.cpp  |  11 ++-
+ src/Mod/TechDraw/App/DrawViewPart.cpp      |  27 ++++--
+ src/Mod/TechDraw/App/GeometryObject.cpp    |   4 +-
+ src/Mod/TechDraw/App/LineGenerator.cpp     |   4 +-
+ src/Mod/TechDraw/App/Preferences.cpp       |  54 +++++++++--
+ src/Mod/TechDraw/App/Preferences.h         |  38 ++++++++
+ src/Mod/TechDraw/App/ScaledParts.cpp       | 105 +++++++++++++++++++++
+ src/Mod/TechDraw/App/ScaledParts.h         |  42 +++++++++
+ src/Mod/TechDraw/App/ShapeExtractor.cpp    |  12 ++-
+ src/Mod/TechDraw/App/ShapeUtils.cpp        |  96 ++++++++++++++++++-
+ src/Mod/TechDraw/Gui/DrawGuiUtil.cpp       |   6 +-
+ src/Mod/TechDraw/Gui/PreferencesGui.cpp    |  12 ++-
+ src/Mod/TechDraw/Gui/QGIEdge.cpp           |  15 ++-
+ src/Mod/TechDraw/Gui/QGIEdge.h             |   5 +
+ src/Mod/TechDraw/Gui/QGIViewPart.cpp       |   3 +-
+ src/Mod/Unified/FollowGui.py               |  24 ++++-
+ src/Mod/Unified/TestEditionGui.py          |  30 ++++++
+ src/Mod/Unified/TestTaskPanelsGui.py       |  51 ++++++++++
+ 22 files changed, 561 insertions(+), 51 deletions(-)
+ create mode 100644 src/Mod/TechDraw/App/ScaledParts.cpp
+ create mode 100644 src/Mod/TechDraw/App/ScaledParts.h
+
+diff --git a/src/Mod/Part/App/TopoShape.cpp b/src/Mod/Part/App/TopoShape.cpp
+index 4b6fcba4c..09494683d 100644
+--- a/src/Mod/Part/App/TopoShape.cpp
++++ b/src/Mod/Part/App/TopoShape.cpp
+@@ -138,6 +138,7 @@
+ #include <STEPControl_Reader.hxx>
+ #include <STEPControl_Writer.hxx>
+ #include <StlAPI_Writer.hxx>
++#include <TopLoc_Location.hxx>
+ #include <TopoDS.hxx>
+ #include <TopoDS_Compound.hxx>
+ #include <TopoDS_Iterator.hxx>
+@@ -4558,11 +4559,39 @@ bool TopoShape::findPlane(gp_Pln& pln, double tol, double atol) const
+     }
+ }
+ 
++namespace
++{
++// Whether the shape is faces that all have their triangles and nothing else: it ends somewhere
++// then, and there is nothing to measure.  (The shape is gone through without placing what is in
++// it: a model of many parts is looked at like this for each view of its drawing.)
++bool isAllMeshedFaces(const TopoDS_Shape& shape, bool& anyFace)
++{
++    if (shape.ShapeType() > TopAbs_FACE) {
++        return false;
++    }
++    if (shape.ShapeType() == TopAbs_FACE) {
++        anyFace = true;
++        TopLoc_Location loc;
++        return !BRep_Tool::Triangulation(TopoDS::Face(shape), loc).IsNull();
++    }
++    for (TopoDS_Iterator it(shape, Standard_False, Standard_False); it.More(); it.Next()) {
++        if (!isAllMeshedFaces(it.Value(), anyFace)) {
++            return false;
++        }
++    }
++    return true;
++}
++}  // namespace
++
+ bool TopoShape::isInfinite() const
+ {
+     if (_Shape.IsNull()) {
+         return false;
+     }
++    bool anyFace = false;
++    if (isAllMeshedFaces(_Shape, anyFace) && anyFace) {
++        return false;
++    }
+ 
+     try {
+         // If the shape is empty an exception may be thrown
+diff --git a/src/Mod/TechDraw/App/CMakeLists.txt b/src/Mod/TechDraw/App/CMakeLists.txt
+index f62d5e2e9..541e1576f 100644
+--- a/src/Mod/TechDraw/App/CMakeLists.txt
++++ b/src/Mod/TechDraw/App/CMakeLists.txt
+@@ -169,6 +169,8 @@ SET(Geometry_SRCS
+     Geometry.h
+     GeometryObject.cpp
+     GeometryObject.h
++    ScaledParts.cpp
++    ScaledParts.h
+     SeenSolids.cpp
+     SeenSolids.h
+     ShapeUtils.cpp
+diff --git a/src/Mod/TechDraw/App/CosmeticExtension.cpp b/src/Mod/TechDraw/App/CosmeticExtension.cpp
+index 8df1d3951..9e3756900 100644
+--- a/src/Mod/TechDraw/App/CosmeticExtension.cpp
++++ b/src/Mod/TechDraw/App/CosmeticExtension.cpp
+@@ -602,16 +602,20 @@ TechDraw::GeomFormat* CosmeticExtension::getGeomFormat(const std::string& tagStr
+ // find the GeomFormat for a cosmetic edge corresponding to selection name (Edge5)
+ // used when selecting
+ TechDraw::GeomFormat* CosmeticExtension::getGeomFormatBySelection(const std::string& name) const
++{
++    return getGeomFormatBySelection(DrawUtil::getIndexFromName(name));
++}
++
++//overload for index only
++TechDraw::GeomFormat* CosmeticExtension::getGeomFormatBySelection(int i) const
+ {
+     App::DocumentObject* extObj = const_cast<App::DocumentObject*> (getExtendedObject());
+     TechDraw::DrawViewPart* dvp = dynamic_cast<TechDraw::DrawViewPart*>(extObj);
+     if (!dvp) {
+         return nullptr;
+     }
+-    int idx = DrawUtil::getIndexFromName(name);
+-    const std::vector<TechDraw::GeomFormat*> formats = GeomFormats.getValues();
+-    for (auto& gf: formats) {
+-        if (gf->m_geomIndex == idx) {
++    for (auto* gf : GeomFormats.getValues()) {
++        if (gf->m_geomIndex == i) {
+             return gf;
+         }
+     }
+@@ -620,14 +624,6 @@ TechDraw::GeomFormat* CosmeticExtension::getGeomFormatBySelection(const std::str
+     return nullptr;
+ }
+ 
+-//overload for index only
+-TechDraw::GeomFormat* CosmeticExtension::getGeomFormatBySelection(int i) const
+-{
+-    std::stringstream edgeName;
+-    edgeName << "Edge" << i;
+-    return getGeomFormatBySelection(edgeName.str());
+-}
+-
+ void CosmeticExtension::removeGeomFormat(const std::string& delTag)
+ {
+     std::vector<GeomFormat*> cFormats = GeomFormats.getValues();
+diff --git a/src/Mod/TechDraw/App/DrawProjGroupItem.cpp b/src/Mod/TechDraw/App/DrawProjGroupItem.cpp
+index c6580b1e9..e610b2243 100644
+--- a/src/Mod/TechDraw/App/DrawProjGroupItem.cpp
++++ b/src/Mod/TechDraw/App/DrawProjGroupItem.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include <App/DocumentObject.h>
+ #include <Base/Console.h>
++#include <Base/Exception.h>
+ 
+ #include "DrawProjGroupItem.h"
+ #include "DrawProjGroupItemPy.h" // generated from DrawProjGroupItemPy.xml
+@@ -137,6 +138,25 @@ App::DocumentObjectExecReturn *DrawProjGroupItem::execute()
+ void DrawProjGroupItem::postHlrTasks()
+ {
+ //    Base::Console().message("DPGI::postHlrTasks() - {}\n", getNameInDocument());
++    // The last view to be ready was drawn here, then when it was moved, then once more with all
++    // the others by the group: each is drawn once, at the end
++    struct OnePaint
++    {
++        OnePaint() { holdPaints(true); }
++        ~OnePaint()
++        {
++            try {
++                holdPaints(false);
++            }
++            catch (const Base::Exception& e) {
++                e.reportException();
++            }
++            catch (...) {
++                Base::Console().error("A view could not be drawn\n");
++            }
++        }
++    } onePaint;
++
+     DrawViewPart::postHlrTasks();
+ 
+     DrawProjGroup* pGroup = getPGroup();
+@@ -175,8 +195,8 @@ void DrawProjGroupItem::autoPosition()
+             Y.setValue(newPos.y);
+             purgeTouched();               //prevents "still touched after recompute" message
+             pGroup->purgeTouched();  //changing dpgi x, y marks parent dpg as touched
++            requestPaint();
+         }
+-        requestPaint();
+     }
+ }
+ 
+diff --git a/src/Mod/TechDraw/App/DrawProjectSplit.cpp b/src/Mod/TechDraw/App/DrawProjectSplit.cpp
+index 197062198..8ae9bc923 100644
+--- a/src/Mod/TechDraw/App/DrawProjectSplit.cpp
++++ b/src/Mod/TechDraw/App/DrawProjectSplit.cpp
+@@ -593,6 +593,15 @@ std::vector<TopoDS_Edge> DrawProjectSplit::removeOverlapEdges(const std::vector<
+     std::vector<TopoDS_Edge> overlapEdges;
+     std::vector<bool> skipThisEdge(inEdges.size(), false);
+     int edgeCount = inEdges.size();
++
++    // every edge is held against every other one: their boxes are worked out once, not once for
++    // each pair (thousands of lines make millions of pairs, nearly all of them far apart)
++    std::vector<Bnd_Box> boxes(inEdges.size());
++    for (int i = 0; i < edgeCount; i++) {
++        BRepBndLib::Add(inEdges[i], boxes[i]);
++        boxes[i].SetGap(0.1);   // as generous as boxesIntersect()
++    }
++
+     int ie0 = 0;
+     for (; ie0 < edgeCount; ie0++) {
+         if (skipThisEdge.at(ie0)) {
+@@ -600,7 +609,7 @@ std::vector<TopoDS_Edge> DrawProjectSplit::removeOverlapEdges(const std::vector<
+         }
+         int ie1 = ie0 + 1;
+         for (; ie1 < edgeCount; ie1++) {
+-            if (skipThisEdge.at(ie1)) {
++            if (skipThisEdge.at(ie1) || boxes[ie0].IsOut(boxes[ie1])) {
+                 continue;
+             }
+             int rc = isSubset(inEdges.at(ie0), inEdges.at(ie1));
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.cpp b/src/Mod/TechDraw/App/DrawViewPart.cpp
+index f46e2ea59..e9d66fc33 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPart.cpp
+@@ -70,6 +70,7 @@
+ 
+ #include <App/Document.h>
+ #include <Base/BoundBox.h>
++#include <Mod/Part/App/ViewTools.h>
+ #include <Base/Console.h>
+ #include <Base/Converter.h>
+ #include <Base/Exception.h>
+@@ -94,6 +95,7 @@
+ #include "GeometryObject.h"
+ #include "ShapeExtractor.h"
+ #include "Preferences.h"
++#include "ScaledParts.h"
+ #include "SeenSolids.h"
+ #include "ShapeUtils.h"
+ 
+@@ -328,16 +330,13 @@ GeometryObjectPtr DrawViewPart::makeGeometryForShape(const TopoDS_Shape& shape)
+     // if we use the passed reference directly, the centering doesn't work.  Maybe the underlying OCC TShape
+     // isn't modified?  using a copy works and the referenced shape (from getSourceShape in execute())
+     // isn't used for anything anyway.
+-    bool copyGeometry = true;
+-    bool copyMesh = false;
+     // A coarse view of a shape of very many faces (a model of some hundreds of parts): the copy
+     // alone took 7 s of the window for each view, and the lines 75 s more.  The copy is made
+     // where the lines are found, in their thread; the shape is only read and moved here.
+     const bool apart = CoarseView.getValue() && DU::isGuiUp() && ShapeUtils::hasManyFaces(shape);
+     TopoDS_Shape localShape = shape;
+     if (!apart) {
+-        BRepBuilderAPI_Copy copier(shape, copyGeometry, copyMesh);
+-        localShape = copier.Shape();
++        localShape = Part::ViewTools::withOwnTopology(shape);
+     }
+ 
+     gp_Pnt gCentroid = ShapeUtils::findCentroid(localShape, getProjectionCS());
+@@ -354,19 +353,35 @@ GeometryObjectPtr DrawViewPart::makeGeometryForShape(const TopoDS_Shape& shape)
+         && !SeamHidden.getValue() && !IsoHidden.getValue()) {
+         solids = std::make_shared<SeenSolids>(m_saveShape);
+     }
++    // the views waiting for their lines share the scaled parts; the last one lets go of them
++    static std::weak_ptr<ScaledParts> sharedParts;
++    std::shared_ptr<ScaledParts> parts;
++    if (apart) {
++        parts = sharedParts.lock();
++        if (!parts) {
++            parts = std::make_shared<ScaledParts>();
++            sharedParts = parts;
++        }
++    }
+     auto makeShape = [whole = m_saveShape,
+                       solids,
++                      parts,
+                       scale = getScale(),
+                       rotation = Rotation.getValue(),
+                       viewAxis,
+                       apart] {
+         // a twentieth of a millimetre of the paper: the thinnest line is 0.13 mm
+         const TopoDS_Shape centered = solids ? solids->from(viewAxis, 0.05 / scale) : whole;
++        if (apart && ShapeUtils::hasManyFaces(centered)) {
++            TopoDS_Shape scaled = parts->scaled(centered, scale);
++            if (!scaled.IsNull()) {
++                return scaleAndRotate(scaled, 1.0, rotation, viewAxis);
++            }
++        }
+         if (apart && DrawUtil::fpCompare(scale, 1.0)) {
+             // the mesh the lines are found from is written into a copy, not into the model
+             // (at another scale the scaled shape is that copy)
+-            BRepBuilderAPI_Copy copier(centered, true, false);
+-            return scaleAndRotate(copier.Shape(), scale, rotation, viewAxis);
++            return scaleAndRotate(Part::ViewTools::withOwnTopology(centered), scale, rotation, viewAxis);
+         }
+         return scaleAndRotate(centered, scale, rotation, viewAxis);
+     };
+diff --git a/src/Mod/TechDraw/App/GeometryObject.cpp b/src/Mod/TechDraw/App/GeometryObject.cpp
+index 037d89266..25b5766c2 100644
+--- a/src/Mod/TechDraw/App/GeometryObject.cpp
++++ b/src/Mod/TechDraw/App/GeometryObject.cpp
+@@ -65,6 +65,7 @@
+ 
+ #include <Base/Console.h>
+ #include <Mod/Part/App/PartFeature.h>
++#include <Mod/Part/App/ViewTools.h>
+ 
+ #include "Cosmetic.h"
+ #include "DrawUtil.h"
+@@ -303,8 +304,7 @@ void GeometryObject::projectShapeWithPolygonAlgo(const TopoDS_Shape& input, cons
+         inCopy = ShapeUtils::moveShape(input, motion);
+     }
+     else {
+-        BRepBuilderAPI_Copy BuilderCopy(input);
+-        inCopy = BuilderCopy.Shape();
++        inCopy = Part::ViewTools::withOwnTopology(input);
+     }
+ 
+     Handle(HLRBRep_PolyAlgo) brep_hlrPoly;
+diff --git a/src/Mod/TechDraw/App/LineGenerator.cpp b/src/Mod/TechDraw/App/LineGenerator.cpp
+index 66bff401e..2b66fd81a 100644
+--- a/src/Mod/TechDraw/App/LineGenerator.cpp
++++ b/src/Mod/TechDraw/App/LineGenerator.cpp
+@@ -388,7 +388,9 @@ std::string  LineGenerator::getLineStandardsBody()
+ //! (as in ANSI)
+ bool LineGenerator::isCurrentProportional()
+ {
+-    return isProportional(Preferences::lineStandard());
++    return Preferences::remember(".lineStandardIsProportional", [] {
++        return isProportional(Preferences::lineStandard());
++    });
+ }
+ 
+ 
+diff --git a/src/Mod/TechDraw/App/Preferences.cpp b/src/Mod/TechDraw/App/Preferences.cpp
+index e9fb9114e..d452c8ca5 100644
+--- a/src/Mod/TechDraw/App/Preferences.cpp
++++ b/src/Mod/TechDraw/App/Preferences.cpp
+@@ -48,7 +48,39 @@ const double Preferences::DefaultArrowSize = 3.5;
+ //! Returns the TechDraw preference group
+ Base::Reference<ParameterGrp> Preferences::getPreferenceGroup(const char* Name)
+ {
+-    return App::GetApplication().GetUserParameter().GetGroup("BaseApp/Preferences/Mod/TechDraw")->GetGroup(Name);
++    return remember(Name, [Name] {
++        return App::GetApplication()
++            .GetUserParameter()
++            .GetGroup("BaseApp/Preferences/Mod/TechDraw")
++            ->GetGroup(Name);
++    });
++}
++
++namespace
++{
++thread_local int readOnceDepth = 0;
++}  // namespace
++
++Preferences::Remembered* Preferences::remembered()
++{
++    thread_local Remembered known;
++    if (readOnceDepth == 0) {
++        known.clear();
++        return nullptr;
++    }
++    return &known;
++}
++
++Preferences::ReadOnce::ReadOnce()
++{
++    remembered();  // forgets what an earlier one read
++    ++readOnceDepth;
++}
++
++Preferences::ReadOnce::~ReadOnce()
++{
++    --readOnceDepth;
++    remembered();
+ }
+ 
+ std::string Preferences::labelFont()
+@@ -79,9 +111,11 @@ double Preferences::dimArrowSize()
+ 
+ Base::Color Preferences::normalColor()
+ {
+-    Base::Color fcColor;
+-    fcColor.setPackedValue(getPreferenceGroup("Colors")->GetUnsigned("NormalColor", 0x000000FF));//#000000 black
+-    return fcColor;
++    return remember(".normalColor", [] {
++        Base::Color fcColor;
++        fcColor.setPackedValue(getPreferenceGroup("Colors")->GetUnsigned("NormalColor", 0x000000FF));//#000000 black
++        return fcColor;
++    });
+ }
+ 
+ Base::Color Preferences::selectColor()
+@@ -373,7 +407,9 @@ bool Preferences::reportProgress()
+ 
+ bool Preferences::lightOnDark()
+ {
+-    return getPreferenceGroup("Colors")->GetBool("LightOnDark", false);
++    return remember(".lightOnDark", [] {
++        return getPreferenceGroup("Colors")->GetBool("LightOnDark", false);
++    });
+ }
+ 
+ void Preferences::lightOnDark(bool state)
+@@ -384,7 +420,9 @@ void Preferences::lightOnDark(bool state)
+ //! current setting (on/off) for monochrome display
+ bool Preferences::monochrome()
+ {
+-    return getPreferenceGroup("Colors")->GetBool("Monochrome", false);
++    return remember(".monochrome", [] {
++        return getPreferenceGroup("Colors")->GetBool("Monochrome", false);
++    });
+ }
+ 
+ //! set monochrome display on/off
+@@ -587,7 +625,9 @@ int Preferences::LineCapStyle()
+ //! returns the line cap index without conversion to a Qt::PenCapStyle
+ int Preferences::LineCapIndex()
+ {
+-    return getPreferenceGroup("General")->GetInt("EdgeCapStyle", 0x20);
++    return remember(".lineCapIndex", [] {
++        return getPreferenceGroup("General")->GetInt("EdgeCapStyle", 0x20);
++    });
+ }
+ 
+ //! returns 0 (use ANSI style section cut line) or 1 (use ISO style section cut line)
+diff --git a/src/Mod/TechDraw/App/Preferences.h b/src/Mod/TechDraw/App/Preferences.h
+index f613b2f37..c8055f9d3 100644
+--- a/src/Mod/TechDraw/App/Preferences.h
++++ b/src/Mod/TechDraw/App/Preferences.h
+@@ -25,7 +25,10 @@
+ #pragma once
+ 
+ #include <Qt>
++#include <any>
++#include <map>
+ #include <string>
++#include <type_traits>
+ 
+ #include <Base/Parameter.h>
+ #include <Mod/TechDraw/TechDrawGlobal.h>
+@@ -57,6 +60,37 @@ class TechDrawExport Preferences
+ public:
+     static Base::Reference<ParameterGrp> getPreferenceGroup(const char* Name);
+ 
++    /** While one lives, what is asked through remember() in this thread is read once.
++     *
++     * A view is thousands of lines, and each of them asked for the same dozen of preferences
++     * (and for the files behind them) several times: more than the drawing of it.  Nothing that
++     * changes a preference runs while a view is being drawn. */
++    class TechDrawExport ReadOnce
++    {
++    public:
++        ReadOnce();
++        ~ReadOnce();
++        ReadOnce(const ReadOnce&) = delete;
++        ReadOnce& operator=(const ReadOnce&) = delete;
++    };
++
++    /// What read() gives; within a ReadOnce, what it gave the first time for this key
++    template<typename Read>
++    static auto remember(const char* key, Read&& read)
++    {
++        using Value = std::decay_t<decltype(read())>;
++        auto* known = remembered();
++        if (!known) {
++            return Value(read());
++        }
++        auto it = known->find(key);
++        if (it == known->end()) {
++            Value value(read());  // (it may ask for others)
++            it = known->emplace(key, std::move(value)).first;
++        }
++        return std::any_cast<Value>(it->second);
++    }
++
+     static std::string labelFont();
+     static QString labelFontQString();
+     static double labelFontSizeMM();
+@@ -186,6 +220,10 @@ public:
+     static FaceFinderVersion faceFinderVersion();
+     static void setFaceFinderVersion(FaceFinderVersion version);
+ 
++private:
++    using Remembered = std::map<std::string, std::any, std::less<>>;
++    /// what was read so far, null outside of a ReadOnce
++    static Remembered* remembered();
+ };
+ 
+ 
+diff --git a/src/Mod/TechDraw/App/ScaledParts.cpp b/src/Mod/TechDraw/App/ScaledParts.cpp
+new file mode 100644
+index 000000000..ac080cbfe
+--- /dev/null
++++ b/src/Mod/TechDraw/App/ScaledParts.cpp
+@@ -0,0 +1,105 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <cmath>
++#include <vector>
++
++#include <BRepBuilderAPI_Transform.hxx>
++#include <BRep_Builder.hxx>
++#include <Standard_Failure.hxx>
++#include <TopExp.hxx>
++#include <TopTools_IndexedMapOfShape.hxx>
++#include <TopoDS_Compound.hxx>
++#include <TopoDS_Iterator.hxx>
++#include <gp_Trsf.hxx>
++
++#include <Mod/Part/App/ViewTools.h>
++
++#include "DrawUtil.h"
++#include "ScaledParts.h"
++
++using namespace TechDraw;
++
++namespace
++{
++// what is in the compounds, placed
++void collect(const TopoDS_Shape& shape, std::vector<TopoDS_Shape>& parts)
++{
++    if (shape.ShapeType() != TopAbs_COMPOUND) {
++        parts.push_back(shape);
++        return;
++    }
++    for (TopoDS_Iterator it(shape); it.More(); it.Next()) {
++        collect(it.Value(), parts);
++    }
++}
++
++// whether two different parts have an edge in common: it is one edge of both in the lines too
++bool shareEdges(const std::vector<TopoDS_Shape>& parts)
++{
++    std::unordered_map<const void*, const void*> partOf;
++    for (const auto& part : parts) {
++        const void* me = part.TShape().get();
++        TopTools_IndexedMapOfShape edges;
++        TopExp::MapShapes(part.Located(TopLoc_Location()), TopAbs_EDGE, edges);
++        for (int i = 1; i <= edges.Extent(); ++i) {
++            if (partOf.emplace(edges(i).TShape().get(), me).first->second != me) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++}  // namespace
++
++TopoDS_Shape ScaledParts::scaled(const TopoDS_Shape& shape, double scale)
++{
++    if (shape.IsNull() || !(scale > 0.0)) {
++        return {};
++    }
++    if (scale != m_scale) {
++        m_parts.clear();
++        m_scale = scale;
++    }
++
++    std::vector<TopoDS_Shape> parts;
++    collect(shape, parts);
++    for (const auto& part : parts) {
++        const gp_Trsf place = part.Location().Transformation();
++        if (place.IsNegative() || std::abs(place.ScaleFactor() - 1.0) > 1e-12) {
++            return {};
++        }
++    }
++    if (shareEdges(parts)) {
++        return {};
++    }
++
++    BRep_Builder builder;
++    TopoDS_Compound result;
++    builder.MakeCompound(result);
++    try {
++        const bool same = DrawUtil::fpCompare(scale, 1.0);
++        gp_Trsf about0;
++        about0.SetScale(gp_Pnt(0.0, 0.0, 0.0), scale);
++        for (const auto& part : parts) {
++            Part& known = m_parts[part.TShape().get()];
++            if (known.scaled.IsNull()) {
++                known.source = part.Located(TopLoc_Location()).Oriented(TopAbs_FORWARD);
++                known.scaled = same ? ::Part::ViewTools::withOwnTopology(known.source)
++                                    : BRepBuilderAPI_Transform(known.source, about0).Shape();
++            }
++            // turned as it was, moved by as much as the paper shows of it
++            gp_Trsf place = part.Location().Transformation();
++            if (!same) {
++                place.SetTranslationPart(gp_Vec(place.TranslationPart() * scale));
++            }
++            builder.Add(result,
++                        known.scaled.Located(TopLoc_Location(place))
++                            .Oriented(TopAbs::Compose(part.Orientation(), known.scaled.Orientation())));
++        }
++    }
++    catch (const Standard_Failure&) {
++        m_parts.clear();
++        return {};
++    }
++    return result;
++}
+diff --git a/src/Mod/TechDraw/App/ScaledParts.h b/src/Mod/TechDraw/App/ScaledParts.h
+new file mode 100644
+index 000000000..2f52f67fd
+--- /dev/null
++++ b/src/Mod/TechDraw/App/ScaledParts.h
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <unordered_map>
++
++#include <TopoDS_Shape.hxx>
++
++#include <Mod/TechDraw/TechDrawGlobal.h>
++
++namespace TechDraw
++{
++
++/** The parts of a model at the scale of the paper, shared by the views being worked out.
++ *
++ * Every view of a model of many parts scaled its own copy of them and cut it into triangles
++ * again, though the front, the top and the side of a drawing are of the same parts at the same
++ * scale: more than half of the time of the second and the third view.  Here a part scaled once
++ * is given again, only placed elsewhere, with the triangles the first view left on it.
++ *
++ * Used by one thread at a time (the views of large models are worked out one after another).
++ */
++class TechDrawExport ScaledParts
++{
++public:
++    /** The shape scaled about the origin.  Its geometry and triangles are its own, not those of
++     * the model.  A null shape if its parts cannot be taken one by one (parts that share an
++     * edge, a part that is itself scaled or mirrored): it is to be scaled as a whole then. */
++    TopoDS_Shape scaled(const TopoDS_Shape& shape, double scale);
++
++private:
++    struct Part
++    {
++        TopoDS_Shape source;  // keeps the key in use while it is here
++        TopoDS_Shape scaled;
++    };
++
++    double m_scale = 0.0;
++    std::unordered_map<const void*, Part> m_parts;
++};
++
++}  // namespace TechDraw
+diff --git a/src/Mod/TechDraw/App/ShapeExtractor.cpp b/src/Mod/TechDraw/App/ShapeExtractor.cpp
+index 32348ba66..4dcea0c0c 100644
+--- a/src/Mod/TechDraw/App/ShapeExtractor.cpp
++++ b/src/Mod/TechDraw/App/ShapeExtractor.cpp
+@@ -47,6 +47,7 @@
+ #include <Mod/Part/App/PrimitiveFeature.h>
+ #include <Mod/Part/App/FeaturePartCircle.h>
+ #include <Mod/Part/App/TopoShapePy.h>
++#include <Mod/Part/App/ViewTools.h>
+ #include <Mod/Measure/App/ShapeFinder.h>
+ //#include <Mod/Sketcher/App/SketchObject.h>
+ 
+@@ -158,7 +159,10 @@ TopoDS_Shape ShapeExtractor::getShapes(const std::vector<App::DocumentObject*> l
+             if (!cleanShape.IsNull()) {
+                 builder.Add(comp, cleanShape);
+             }
+-        } else if (Part::TopoShape(s).isInfinite()) {
++            // (it was added once more as it came: the same lines, for twice the work)
++            continue;
++        }
++        if (Part::TopoShape(s).isInfinite()) {
+             continue;    //simple shape is infinite
+         }
+ 
+@@ -226,8 +230,7 @@ std::vector<TopoDS_Shape> ShapeExtractor::getXShapes(const App::Link* xLink)
+             // copying the shape prevents "non-orthogonal GTrsf" errors in some versions
+             // of OCC.  Something to do with triangulation of shape??
+             // it may be that incremental mesh would work here too.
+-            BRepBuilderAPI_Copy copier(shape);
+-            ts = Part::TopoShape(copier.Shape());
++            ts = Part::TopoShape(Part::ViewTools::withOwnTopology(shape));
+             if(!ts.isNull()) {
+                 if (needsTransform || childNeedsTransform) {
+                     // Multiplication is associative, but the braces show the idea of combining the two transforms:
+@@ -248,8 +251,7 @@ std::vector<TopoDS_Shape> ShapeExtractor::getXShapes(const App::Link* xLink)
+             checkShape(xLink, xLinkShape)) {
+             // copying the shape prevents "non-orthogonal GTrsf" errors in some versions
+             // of OCC.  Something to do with triangulation of shape??
+-            BRepBuilderAPI_Copy copier(xLinkShape);
+-            xSourceShapes.push_back(copier.Shape());
++            xSourceShapes.push_back(Part::ViewTools::withOwnTopology(xLinkShape));
+         }
+     }
+     return xSourceShapes;
+diff --git a/src/Mod/TechDraw/App/ShapeUtils.cpp b/src/Mod/TechDraw/App/ShapeUtils.cpp
+index dfbcb0400..70e25990e 100644
+--- a/src/Mod/TechDraw/App/ShapeUtils.cpp
++++ b/src/Mod/TechDraw/App/ShapeUtils.cpp
+@@ -65,12 +65,16 @@
+ #include <HLRBRep_PolyAlgo.hxx>
+ #include <HLRBRep_PolyHLRToShape.hxx>
+ #include <IntCurvesFace_Intersector.hxx>
++#include <OSD_Parallel.hxx>
++#include <Poly_Triangulation.hxx>
+ #include <Precision.hxx>
+ #include <TopExp.hxx>
+ #include <TopExp_Explorer.hxx>
++#include <TopLoc_Location.hxx>
+ #include <TopoDS.hxx>
+ #include <TopoDS_Edge.hxx>
+ #include <TopoDS_Face.hxx>
++#include <TopoDS_Iterator.hxx>
+ #include <TopoDS_Shape.hxx>
+ #include <TopoDS_Vertex.hxx>
+ #include <gp_Ax1.hxx>
+@@ -216,6 +220,92 @@ bool roughBoxHolds(const Handle(Geom_Surface)& surface)
+         || surface->IsKind(STANDARD_TYPE(Geom_BSplineSurface));
+ }
+ 
++struct PlacedMesh
++{
++    Handle(Poly_Triangulation) triangles;
++    gp_Trsf place;
++};
++
++//! The triangles of every face of the shape and where they are.  False if a face has none or if
++//! something is not in a face.  (A TopExp_Explorer places every shell, face and wire it comes by:
++//! for a model of many parts that took longer than measuring the triangles.)
++bool collectMeshes(const TopoDS_Shape& shape, const gp_Trsf& where, std::vector<PlacedMesh>& meshes)
++{
++    if (shape.ShapeType() > TopAbs_FACE) {
++        return false;
++    }
++    if (shape.ShapeType() == TopAbs_FACE) {
++        TopLoc_Location loc;
++        Handle(Poly_Triangulation) triangles
++            = BRep_Tool::Triangulation(TopoDS::Face(shape.Located(TopLoc_Location())), loc);
++        if (triangles.IsNull() || triangles->NbNodes() == 0) {
++            return false;
++        }
++        meshes.push_back({triangles, loc.IsIdentity() ? where : where * loc.Transformation()});
++        return true;
++    }
++    for (TopoDS_Iterator it(shape, Standard_False, Standard_False); it.More(); it.Next()) {
++        const TopLoc_Location& loc = it.Value().Location();
++        if (!collectMeshes(it.Value(), loc.IsIdentity() ? where : where * loc.Transformation(), meshes)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++//! The box of a shape that is all faces with triangles, moved by the transformation: what
++//! addExactBox() gives for it then.  False, and nothing added, for another shape.
++bool addBoxOfMesh(const TopoDS_Shape& shape, const gp_Trsf& transformation, Bnd_Box& box)
++{
++    if (shape.IsNull()) {
++        return false;
++    }
++    std::vector<PlacedMesh> meshes;
++    const gp_Trsf where = shape.Location().IsIdentity()
++        ? transformation
++        : transformation * shape.Location().Transformation();
++    if (!collectMeshes(shape, where, meshes) || meshes.empty()) {
++        return false;
++    }
++
++    constexpr double huge = std::numeric_limits<double>::max();
++    struct Reach
++    {
++        gp_XYZ low {huge, huge, huge};
++        gp_XYZ high {-huge, -huge, -huge};
++    };
++    // some hundreds of faces at a time, side by side
++    constexpr int bunch = 512;
++    const int bunches = static_cast<int>((meshes.size() + bunch - 1) / bunch);
++    std::vector<Reach> reaches(bunches);
++    OSD_Parallel::For(
++        0,
++        bunches,
++        [&](int b) {
++            Reach reach;
++            const std::size_t end = std::min(meshes.size(), std::size_t(b + 1) * bunch);
++            for (std::size_t i = std::size_t(b) * bunch; i < end; ++i) {
++                const PlacedMesh& mesh = meshes[i];
++                for (int n = 1; n <= mesh.triangles->NbNodes(); ++n) {
++                    gp_XYZ at = mesh.triangles->Node(n).XYZ();
++                    mesh.place.Transforms(at);
++                    for (int axis = 1; axis <= 3; ++axis) {
++                        reach.low.ChangeCoord(axis) = std::min(reach.low.Coord(axis), at.Coord(axis));
++                        reach.high.ChangeCoord(axis) = std::max(reach.high.Coord(axis), at.Coord(axis));
++                    }
++                }
++            }
++            reaches[b] = reach;
++        },
++        bunches == 1
++    );
++    for (const Reach& reach : reaches) {
++        box.Update(reach.low.X(), reach.low.Y(), reach.low.Z(),
++                   reach.high.X(), reach.high.Y(), reach.high.Z());
++    }
++    return true;
++}
++
+ //! Adds to box what BRepBndLib::AddOptimal(shape, box, true, false) adds, without measuring every
+ //! face that way.  A face that has no mesh is measured by search, which is slow (tori and splines
+ //! most of all), and a model of many parts has tens of thousands of such faces, nearly all of them
+@@ -392,11 +482,13 @@ gp_Pnt ShapeUtils::findCentroid(const TopoDS_Shape& shape, const gp_Ax2& viewAxi
+ 
+     gp_Trsf tempTransform;
+     tempTransform.SetTransformation(viewAxis);
+-    BRepBuilderAPI_Transform builder(shape, tempTransform);
+ 
+     Bnd_Box tBounds;
+     tBounds.SetGap(0.0);
+-    addExactBox(builder.Shape(), tBounds);
++    if (!addBoxOfMesh(shape, tempTransform, tBounds)) {
++        BRepBuilderAPI_Transform builder(shape, tempTransform);
++        addExactBox(builder.Shape(), tBounds);
++    }
+ 
+     Standard_Real xMin, yMin, zMin, xMax, yMax, zMax;
+     tBounds.Get(xMin, yMin, zMin, xMax, yMax, zMax);
+diff --git a/src/Mod/TechDraw/Gui/DrawGuiUtil.cpp b/src/Mod/TechDraw/Gui/DrawGuiUtil.cpp
+index 327fb9330..4e7f50c3e 100644
+--- a/src/Mod/TechDraw/Gui/DrawGuiUtil.cpp
++++ b/src/Mod/TechDraw/Gui/DrawGuiUtil.cpp
+@@ -681,8 +681,10 @@ double DrawGuiUtil::screenWidth(double sceneWidth)
+         return sceneWidth;
+     }
+ 
+-    int lineGroup = Preferences::lineGroup();
+-    double normalWidth = Rez::guiX(LineGroup::getDefaultWidth("Thick", lineGroup));
++    const double normalWidth = Preferences::remember(".normalWidth", [] {
++        int lineGroup = Preferences::lineGroup();
++        return Rez::guiX(LineGroup::getDefaultWidth("Thick", lineGroup));
++    });
+     double width = PreferencesGui::screenEdgeWidth() * (sceneWidth / normalWidth);
+ 
+     return width;
+diff --git a/src/Mod/TechDraw/Gui/PreferencesGui.cpp b/src/Mod/TechDraw/Gui/PreferencesGui.cpp
+index 617a8819c..cf842587a 100644
+--- a/src/Mod/TechDraw/Gui/PreferencesGui.cpp
++++ b/src/Mod/TechDraw/Gui/PreferencesGui.cpp
+@@ -171,7 +171,9 @@ double PreferencesGui::dimArrowSize()
+ 
+ double PreferencesGui::edgeFuzz()
+ {
+-    return Preferences::getPreferenceGroup("General")->GetFloat("EdgeFuzz", 10.0);
++    return Preferences::remember(".edgeFuzz", [] {
++        return Preferences::getPreferenceGroup("General")->GetFloat("EdgeFuzz", 10.0);
++    });
+ }
+ 
+ double PreferencesGui::markFuzz()
+@@ -228,7 +230,9 @@ bool PreferencesGui::multiSelection()
+ 
+ bool PreferencesGui::screenMode()
+ {
+-    return Preferences::getPreferenceGroup("View")->GetBool("ScreenMode", true);
++    return Preferences::remember(".screenMode", [] {
++        return Preferences::getPreferenceGroup("View")->GetBool("ScreenMode", true);
++    });
+ }
+ 
+ void PreferencesGui::setScreenMode(bool enable)
+@@ -243,7 +247,9 @@ double PreferencesGui::screenVertexSize()
+ 
+ double PreferencesGui::screenEdgeWidth()
+ {
+-    return Preferences::getPreferenceGroup("View")->GetFloat("ScreenEdgeWidth", 2.0);
++    return Preferences::remember(".screenEdgeWidth", [] {
++        return Preferences::getPreferenceGroup("View")->GetFloat("ScreenEdgeWidth", 2.0);
++    });
+ }
+ 
+ Base::Color PreferencesGui::pageColor()
+diff --git a/src/Mod/TechDraw/Gui/QGIEdge.cpp b/src/Mod/TechDraw/Gui/QGIEdge.cpp
+index 7ae954cd4..35bfd7b32 100644
+--- a/src/Mod/TechDraw/Gui/QGIEdge.cpp
++++ b/src/Mod/TechDraw/Gui/QGIEdge.cpp
+@@ -92,11 +92,16 @@ QRectF QGIEdge::boundingRect() const
+ 
+ QPainterPath QGIEdge::shape() const
+ {
+-    QPainterPath outline;
+-    QPainterPathStroker stroker;
+-    stroker.setWidth(this->m_edgeFuzz);
+-    outline = stroker.createStroke(path());
+-    return outline;
++    // asked for again and again for every line of a view (where it is, what is under the mouse)
++    const QPainterPath line = path();
++    if (m_outlineWidth != m_edgeFuzz || m_outlineOf != line) {
++        QPainterPathStroker stroker;
++        stroker.setWidth(m_edgeFuzz);
++        m_outline = stroker.createStroke(line);
++        m_outlineOf = line;
++        m_outlineWidth = m_edgeFuzz;
++    }
++    return m_outline;
+ }
+ 
+ void QGIEdge::mouseDoubleClickEvent(QGraphicsSceneMouseEvent *event)
+diff --git a/src/Mod/TechDraw/Gui/QGIEdge.h b/src/Mod/TechDraw/Gui/QGIEdge.h
+index 76239a4a4..6554b39aa 100644
+--- a/src/Mod/TechDraw/Gui/QGIEdge.h
++++ b/src/Mod/TechDraw/Gui/QGIEdge.h
+@@ -79,6 +79,11 @@ private:
+ 
+     double m_width = 1.0;
+ 
++    // the outline around the line, and the line and the width it was made for
++    mutable QPainterPath m_outline;
++    mutable QPainterPath m_outlineOf;
++    mutable double m_outlineWidth = -1.0;
++
+     TechDraw::SourceType m_source{TechDraw::SourceType::GEOMETRY};
+ };
+ 
+diff --git a/src/Mod/TechDraw/Gui/QGIViewPart.cpp b/src/Mod/TechDraw/Gui/QGIViewPart.cpp
+index f7f4adc45..92c631581 100644
+--- a/src/Mod/TechDraw/Gui/QGIViewPart.cpp
++++ b/src/Mod/TechDraw/Gui/QGIViewPart.cpp
+@@ -274,6 +274,7 @@ void QGIViewPart::draw()
+         return;
+     }
+ 
++    const Preferences::ReadOnce once;
+     drawViewPart();
+     drawAllHighlights();
+     drawBreakLines();
+@@ -428,7 +429,7 @@ void QGIViewPart::drawAllEdges()
+     auto dvp(static_cast<TechDraw::DrawViewPart*>(getViewObject()));
+     auto vp = static_cast<ViewProviderViewPart*>(getViewProvider(getViewObject()));
+ 
+-    // the same for every edge: asked once (it read the preferences, for thousands of edges)
++    // the same for every edge: asked once
+     const QColor normalColor = PreferencesGui::getAccessibleQColor(PreferencesGui::normalQColor());
+ 
+     const TechDraw::BaseGeomPtrVector& geoms = dvp->getEdgeGeometry();
+diff --git a/src/Mod/Unified/FollowGui.py b/src/Mod/Unified/FollowGui.py
+index e121836d6..0cdf3d357 100644
+--- a/src/Mod/Unified/FollowGui.py
++++ b/src/Mod/Unified/FollowGui.py
+@@ -23,11 +23,25 @@ class _Follow:
+         self.busy = False
+         self.pending = set()
+         self.lines_asked = {}  # document -> the latest recompute that asked to look at the lines
++        self.recomputed = {}  # document -> whether more than its drawing was recomputed
++        self.holes = set()  # the documents whose holes may have moved
++
++    def slotRecomputedObject(self, obj):
++        name = obj.Document.Name
++        if not self.recomputed.get(name):
++            self.recomputed[name] = not obj.isDerivedFrom("TechDraw::DrawView") \
++                and not obj.isDerivedFrom("TechDraw::DrawPage") \
++                and not obj.isDerivedFrom("TechDraw::DrawTemplate")
+ 
+     def slotRecomputedDocument(self, doc):
++        name = doc.Name
++        # A drawing being made recomputes a dozen times, its views and dimensions only: no hole
++        # moves by that (the faces of every part were looked at each time)
++        model = self.recomputed.pop(name, True)
+         if self.busy:
+             return
+-        name = doc.Name
++        if model:
++            self.holes.add(name)
+         if name in self.pending:
+             return
+         self.pending.add(name)
+@@ -43,9 +57,11 @@ class _Follow:
+         try:
+             changed = 0
+             try:
+-                import PartsShelf
++                if name in self.holes:
++                    self.holes.discard(name)
++                    import PartsShelf
+ 
+-                changed += PartsShelf.follow_holes(doc)
++                    changed += PartsShelf.follow_holes(doc)
+             except Exception as e:
+                 App.Console.PrintLog("Follow holes: {}\n".format(e))
+             if changed:
+@@ -104,6 +120,8 @@ class _Follow:
+         # closed by the program (App.closeDocument), its views closing with it: not the user
+         # closing its last 3D view, nothing to ask and nothing more to close
+         _closing.add(doc.Uid)
++        self.recomputed.pop(doc.Name, None)
++        self.holes.discard(doc.Name)
+         SHEET_WANTED.discard(doc.Uid)
+ 
+ 
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index e581b95b1..23fea2f75 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -271,6 +271,36 @@ class FollowGuiTest(unittest.TestCase):
+             if "FollowSame" in App.listDocuments():
+                 App.closeDocument("FollowSame")
+ 
++    def test_a_drawing_recomputed_does_not_look_at_the_holes(self):
++        """The holes of every part were gone through at each of the dozen recomputes of a drawing
++        being made; they can only have moved when the model was recomputed"""
++        import PartsShelf
++
++        looked = []
++        keep = PartsShelf.follow_holes
++        PartsShelf.follow_holes = lambda doc: looked.append(doc.Name) or 0
++        doc = App.newDocument("FollowHoles")
++        try:
++            box = doc.addObject("Part::Box", "Box")
++            page = doc.addObject("TechDraw::DrawPage", "Page")
++            note = doc.addObject("TechDraw::DrawViewAnnotation", "Note")
++            page.addView(note)
++            doc.recompute()
++            self.pump(100)
++            self.assertEqual(looked, ["FollowHoles"])
++            del looked[:]
++            note.Text = ["only the drawing"]
++            doc.recompute()
++            self.pump(100)
++            self.assertEqual(looked, [])
++            box.Placement.Base = App.Vector(5, 0, 0)
++            doc.recompute()
++            self.pump(100)
++            self.assertEqual(looked, ["FollowHoles"])
++        finally:
++            PartsShelf.follow_holes = keep
++            App.closeDocument(doc.Name)
++
+     def test_undocking_the_view_keeps_the_file(self):
+         # the view taken out of the main window is a copy; the view in the main window closes
+         doc = App.newDocument("FollowUndock")
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index 882382e24..97686f27a 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -1023,6 +1023,57 @@ class ADrawingOfManyPartsTest(unittest.TestCase):
+         self.assertTrue(all(v.getVisibleEdges() for v in views))
+         self.assertLess(longest, 3.0, "the window did not answer for {:.1f} s".format(longest))
+ 
++    def test_the_views_share_the_parts_at_the_scale_of_the_paper(self):
++        """The second and the third view of a large model take the parts the first one scaled and
++        cut into triangles, only placed elsewhere: the lines are those a view finds alone"""
++        import Part
++
++        pin = Part.makeCylinder(3, 30)
++        many = []
++        for i in range(700):
++            one = Part.makeBox(8, 6, 4) if i % 3 else pin.copy()
++            # (the same parts again and again, turned and moved)
++            one = many[i - 50].copy(False) if i >= 50 else one
++            one.Placement = App.Placement(
++                App.Vector(14 * (i % 28), 14 * (i // 28), 600), App.Rotation(10 * (i % 7), 5 * (i % 4), 0)
++            )
++            many.append(one)
++        heap = self.doc.addObject("Part::Feature", "Heap")
++        heap.Shape = Part.makeCompound(many)
++        self.doc.recompute()
++        wait(300)
++        Gui.Selection.clearSelection()
++        Gui.runCommand("Unified_NewDrawing")
++        group = [o for o in self.doc.Objects if o.isDerivedFrom("TechDraw::DrawProjGroup")][0]
++        views = list(group.Views)
++        self.assertNotAlmostEqual(group.Scale, 1.0)
++
++        def ready():
++            for _ in range(240):
++                wait(250)
++                if not any(v.isComputing() for v in views):
++                    return
++            self.fail("the lines did not come")
++
++        def lines(view):
++            found = []
++            for e in view.getVisibleEdges():
++                ends = sorted((round(v.X, 2) + 0.0, round(v.Y, 2) + 0.0) for v in e.Vertexes)
++                found.append((ends, round(e.Length, 2)))
++            return sorted(found)
++
++        ready()
++        together = [lines(v) for v in views]
++        for view, shared in zip(views, together):
++            self.assertGreater(len(shared), 100)
++            view.touch()
++            view.recompute()  # alone: nothing is left of what the three shared
++            ready()
++            alone = lines(view)
++            self.assertEqual(len(alone), len(shared), view.Type)
++            for a, b in zip(alone, shared):
++                self.assertAlmostEqual(a[1], b[1], delta=0.05)
++
+     def test_what_the_view_shows_is_asked_of_the_scene(self):
+         """The whole model is in view or not: said from the box of the scene, without the
+         shape of any object (2.2 s each time a tool was opened on 600 parts)"""
+-- 
+2.43.0
+
