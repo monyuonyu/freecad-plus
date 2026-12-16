@@ -1,0 +1,2655 @@
+From 318864fcbf6b82c33e474dbad39d71056e3eefc8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 11:47:59 +0900
+Subject: [PATCH 1093/1096] A long work is stopped, or asked about, before the
+ memory runs out
+
+On a laptop with little memory a large document filled it and the whole
+machine swapped; nothing could be stopped any more then. The free memory
+is looked at before a document is opened (what it is thought to take) and
+at the steps of reading, recomputing, shape operations and the search for
+overlaps. Below a tenth of the memory (512 to 1536 MB) a window asks
+whether to go on; without one it is asked at a terminal, and a script is
+stopped by an error (--low-memory stop|ask|continue, --memory-reserve).
+A document stopped half read is closed, so that it is not saved over the
+file. FreeCAD.MemoryState() and SetMemoryReserve() for scripts.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                       |  22 +
+ src/App/ApplicationPy.cpp                     |  33 ++
+ src/App/ApplicationPy.h                       |   2 +
+ src/App/CMakeLists.txt                        |   2 +
+ src/App/Document.cpp                          |  25 +
+ src/App/FreeCAD.module.pyi                    |  17 +
+ src/App/LowMemory.cpp                         | 321 +++++++++++
+ src/App/LowMemory.h                           |  35 ++
+ src/App/ProgramHelp.cpp                       |   5 +
+ src/Base/CMakeLists.txt                       |   2 +
+ src/Base/MemoryGuard.cpp                      | 506 ++++++++++++++++++
+ src/Base/MemoryGuard.h                        |  89 +++
+ src/Base/Reader.cpp                           |   5 +
+ src/Gui/Application.cpp                       |   3 +
+ src/Gui/CMakeLists.txt                        |   2 +
+ src/Gui/Language/fallback_ja.tsv              | 104 +++-
+ src/Gui/LowMemoryGui.cpp                      | 123 +++++
+ src/Gui/LowMemoryGui.h                        |  16 +
+ src/Mod/Part/App/ProgressIndicator.cpp        |   4 +-
+ src/Mod/Part/App/ViewTools.cpp                |  12 +
+ src/Mod/Unified/CMakeLists.txt                |   4 +
+ src/Mod/Unified/DesignCheckGui.py             |  13 +-
+ .../translations/UnifiedWording_ja.ts         |  47 ++
+ src/Mod/Unified/TestLowMemory.py              | 121 +++++
+ src/Mod/Unified/TestLowMemoryGui.py           | 145 +++++
+ 25 files changed, 1641 insertions(+), 17 deletions(-)
+ create mode 100644 src/App/LowMemory.cpp
+ create mode 100644 src/App/LowMemory.h
+ create mode 100644 src/Base/MemoryGuard.cpp
+ create mode 100644 src/Base/MemoryGuard.h
+ create mode 100644 src/Gui/LowMemoryGui.cpp
+ create mode 100644 src/Gui/LowMemoryGui.h
+ create mode 100644 src/Mod/Unified/TestLowMemory.py
+ create mode 100644 src/Mod/Unified/TestLowMemoryGui.py
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index f20644bac..3218cb060 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -96,6 +96,7 @@
+ #include <Base/CrashReporter/CrashReportPy.h>
+ #include <Base/Interpreter.h>
+ #include <Base/MatrixPy.h>
++#include <Base/MemoryGuard.h>
+ #include <Base/NumericFormatting.h>
+ #include <Base/QuantityPy.h>
+ #include <Base/ParameterPy.h>
+@@ -146,6 +147,7 @@
+ #include "LinkBaseExtensionPy.h"
+ #include "VarSet.h"
+ #include "MaterialObject.h"
++#include "LowMemory.h"
+ #include "MeasureManagerPy.h"
+ #include "Origin.h"
+ #include "Datums.h"
+@@ -1276,6 +1278,11 @@ Document* Application::openDocumentPrivate(const char * FileName,
+     }
+     // if the project file itself is corrupt then
+     // close the document
++    catch (const Base::LowMemoryException&) {
++        // half of it read: not to be saved over the file
++        closeDocument(newDoc->getName());
++        throw;
++    }
+     catch (const Base::FileException&) {
+         closeDocument(newDoc->getName());
+         throw;
+@@ -2072,6 +2079,7 @@ bool userParamModified = false;
+ 
+ void Application::destruct()
+ {
++    LowMemory::stop();
+     // saving system parameter
+     if (_pcSysParamMngr->IgnoreSave()) {
+         Base::Console().warning("Discard system parameter\n");
+@@ -2573,6 +2581,8 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("disable-addon", boost::program_options::value< std::vector<std::string> >()->composing(),"Disable a given addon.")
+     ("single-instance", "Allow to run a single instance of the application")
+     ("safe-mode", "Force enable safe mode")
++    ("low-memory", boost::program_options::value<std::string>(), "When the memory runs low in the middle of a work: stop (an error; the default without a terminal), ask (the default at a terminal) or continue")
++    ("memory-reserve", boost::program_options::value<int>(), "Free memory in MB below which it is low (default: a tenth of the memory, 512 to 1536)")
+     ("pass", boost::program_options::value< std::vector<std::string> >()->multitoken(), "Ignores the following arguments and pass them through to be used by a script (same as '--')")
+     ;
+ 
+@@ -3262,6 +3272,17 @@ void Application::initConfig(int argc, char ** argv)
+         mConfig["SafeMode"] = "1";
+     }
+ 
++    if (vm.contains("low-memory")) {
++        const auto mode = vm["low-memory"].as<std::string>();
++        if (mode != "stop" && mode != "ask" && mode != "continue") {
++            throw Base::UnknownProgramOption("--low-memory is stop, ask or continue, not " + mode);
++        }
++        mConfig["LowMemory"] = mode;
++    }
++    if (vm.contains("memory-reserve")) {
++        mConfig["MemoryReserve"] = std::to_string(vm["memory-reserve"].as<int>());
++    }
++
+     // extract home paths
+     _appDirs = std::make_unique<ApplicationDirectories>(mConfig);
+ 
+@@ -4404,6 +4425,7 @@ void Application::processCmdLineFiles()
+ 
+ void Application::runApplication()
+ {
++    LowMemory::start(true);
+     // process all files given through command line interface
+     processCmdLineFiles();
+ 
+diff --git a/src/App/ApplicationPy.cpp b/src/App/ApplicationPy.cpp
+index ef28ad2ea..2d4a70aa1 100644
+--- a/src/App/ApplicationPy.cpp
++++ b/src/App/ApplicationPy.cpp
+@@ -32,6 +32,7 @@
+ #include <Base/Exception.h>
+ #include <Base/FileInfo.h>
+ #include <Base/Interpreter.h>
++#include <Base/MemoryGuard.h>
+ #include <Base/Parameter.h>
+ #include <Base/PyWrapParseTupleAndKeywords.h>
+ #include <Base/Sequencer.h>
+@@ -476,6 +477,37 @@ PyObject* ApplicationPy::sConfigSet(PyObject* /*self*/, PyObject* args)
+     return Py_None;
+ }
+ 
++PyObject* ApplicationPy::sMemoryState(PyObject* /*self*/, PyObject* args)
++{
++    if (!PyArg_ParseTuple(args, "")) {
++        return nullptr;
++    }
++    const Base::MemoryState state = Base::MemoryGuard::state();
++    return Py_BuildValue(
++        "{s:K,s:K,s:K,s:K,s:O}",
++        "total",
++        static_cast<unsigned long long>(state.total),
++        "available",
++        static_cast<unsigned long long>(state.available),
++        "used",
++        static_cast<unsigned long long>(state.ours),
++        "reserve",
++        static_cast<unsigned long long>(Base::MemoryGuard::reserve()),
++        "low",
++        Base::MemoryGuard::isLow() ? Py_True : Py_False
++    );
++}
++
++PyObject* ApplicationPy::sSetMemoryReserve(PyObject* /*self*/, PyObject* args)
++{
++    long long megabytes = -1;
++    if (!PyArg_ParseTuple(args, "|L", &megabytes)) {
++        return nullptr;
++    }
++    Base::MemoryGuard::setReserve(megabytes < 0 ? -1 : megabytes * 1024 * 1024);
++    Py_Return;
++}
++
+ PyObject* ApplicationPy::sVersion(PyObject* /*self*/, PyObject* args)
+ {
+     if (!PyArg_ParseTuple(args, "")) {
+@@ -1110,6 +1142,7 @@ PyObject* ApplicationPy::sCheckAbort(PyObject* /*self*/, PyObject* args)
+     PY_TRY
+     {
+         Base::Sequencer().checkAbort();
++        Base::MemoryGuard::check();
+         Py_Return;
+     }
+     PY_CATCH
+diff --git a/src/App/ApplicationPy.h b/src/App/ApplicationPy.h
+index 29c9240eb..6e5bf916f 100644
+--- a/src/App/ApplicationPy.h
++++ b/src/App/ApplicationPy.h
+@@ -40,6 +40,8 @@ public:
+     static PyObject* sParamGet               (PyObject *self, PyObject *args);
+     static PyObject* sSaveParameter          (PyObject *self, PyObject *args);
+     static PyObject* sVersion                (PyObject *self, PyObject *args);
++    static PyObject* sMemoryState            (PyObject *self, PyObject *args);
++    static PyObject* sSetMemoryReserve       (PyObject *self, PyObject *args);
+     static PyObject* sConfigGet              (PyObject *self, PyObject *args);
+     static PyObject* sConfigSet              (PyObject *self, PyObject *args);
+     static PyObject* sConfigDump             (PyObject *self, PyObject *args);
+diff --git a/src/App/CMakeLists.txt b/src/App/CMakeLists.txt
+index 00be14f7c..da325b917 100644
+--- a/src/App/CMakeLists.txt
++++ b/src/App/CMakeLists.txt
+@@ -335,6 +335,7 @@ SET(FreeCADApp_CPP_SRCS
+     ElementNamingUtils.cpp
+     ProgramInformation.cpp
+     SafeMode.cpp
++    LowMemory.cpp
+     ProgramHelp.cpp
+     Services.cpp
+     StringHasher.cpp
+@@ -362,6 +363,7 @@ SET(FreeCADApp_HPP_SRCS
+     MeasureManager.h
+     Metadata.h
+     ElementNamingUtils.h
++    LowMemory.h
+     ProgramHelp.h
+     ProgramInformation.h
+     Services.h
+diff --git a/src/App/Document.cpp b/src/App/Document.cpp
+index afb017070..01a9cff06 100644
+--- a/src/App/Document.cpp
++++ b/src/App/Document.cpp
+@@ -66,6 +66,7 @@
+ #include <Base/Tools.h>
+ #include <Base/XMLTools.h>
+ #include <Base/Uuid.h>
++#include <Base/MemoryGuard.h>
+ #include <Base/Sequencer.h>
+ #include <Base/Stream.h>
+ #include <Base/UnitsApi.h>
+@@ -81,6 +82,7 @@
+ #include "GeoFeature.h"
+ #include "License.h"
+ #include "Link.h"
++#include "LowMemory.h"
+ #include "MergeDocuments.h"
+ #include "StringHasher.h"
+ #include "Transactions.h"
+@@ -2301,6 +2303,11 @@ void Document::restore(const char* filename,
+         );
+     }
+ 
++    Base::MemoryGuard::checkBefore(
++        LowMemory::neededToOpen(fi.filePath()),
++        fi.fileName()
++    );
++
+     GetApplication().signalStartRestoreDocument(*this);
+     setStatus(Document::Restoring, true);
+ 
+@@ -3052,6 +3059,8 @@ int Document::recompute(const std::vector<DocumentObject*>& objs,
+ 
+     tracker.checkpoint("pre-recompute & topo sort");
+ 
++    std::string stoppedForMemory;
++
+     try {
+         std::set<DocumentObject*> filter;
+         size_t idx = 0;
+@@ -3068,6 +3077,7 @@ int Document::recompute(const std::vector<DocumentObject*>& objs,
+                 if (!obj->isAttachedToDocument() || filter.find(obj) != filter.end()) {
+                     continue;
+                 }
++                Base::MemoryGuard::check();
+                 // ask the object if it should be recomputed
+                 bool doRecompute = false;
+                 if (obj->mustRecompute()) {
+@@ -3144,6 +3154,10 @@ int Document::recompute(const std::vector<DocumentObject*>& objs,
+             }
+         }
+     }
++    catch (const Base::LowMemoryException& e) {
++        // Said where it is asked for; a script is not to go on with a model half computed
++        stoppedForMemory = e.what();
++    }
+     catch (Base::Exception& e) {
+         e.reportException();
+     }
+@@ -3225,6 +3239,14 @@ int Document::recompute(const std::vector<DocumentObject*>& objs,
+             }
+         }
+     }
++    if (!stoppedForMemory.empty()) {
++        if (hasError) {
++            *hasError = true;
++        }
++        if (LowMemory::inConsole()) {
++            throw Base::LowMemoryException(stoppedForMemory);
++        }
++    }
+     return objectCount;
+ }
+ 
+@@ -3427,6 +3449,9 @@ int Document::_recomputeFeature(DocumentObject* Feat) // NOLINT
+             }
+         }
+     }
++    catch (const Base::LowMemoryException&) {
++        throw;
++    }
+     catch (Base::AbortException& e) {
+         e.reportException();
+         FC_LOG("Failed to recompute " << Feat->getFullName() << ": " << e.what());
+diff --git a/src/App/FreeCAD.module.pyi b/src/App/FreeCAD.module.pyi
+index 78005bcb2..aa8de8b72 100644
+--- a/src/App/FreeCAD.module.pyi
++++ b/src/App/FreeCAD.module.pyi
+@@ -44,6 +44,23 @@ def Version() -> list[str]:
+     """Return the FreeCAD version components as strings."""
+     ...
+ 
++def MemoryState() -> dict[str, int | bool]:
++    """
++    The memory in bytes: total and available of the machine (or of the control group this process
++    is in), used by this process, reserve: what is to stay free, low: whether a long work would be
++    stopped or asked about now.
++    """
++    ...
++
++
++def SetMemoryReserve(megabytes: int = -1, /) -> None:
++    """
++    Below this much free memory a long work is stopped or asked about, until the program ends.
++    -1: worked out from the memory of the machine; 0: never.
++    """
++    ...
++
++
+ def ConfigGet(key: str, /) -> str:
+     """Return one application configuration value by key."""
+     ...
+diff --git a/src/App/LowMemory.cpp b/src/App/LowMemory.cpp
+new file mode 100644
+index 000000000..d8db0b5b1
+--- /dev/null
++++ b/src/App/LowMemory.cpp
+@@ -0,0 +1,321 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <format>
++#include <iostream>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#ifdef _WIN32
++# include <io.h>
++#else
++# include <unistd.h>
++#endif
++
++#include <Python.h>
++
++#include <Base/Console.h>
++#include <Base/Exception.h>
++#include <Base/FileInfo.h>
++#include <Base/MemoryGuard.h>
++#include <Base/Parameter.h>
++#include <Base/Stream.h>
++
++#include "Application.h"
++#include "LowMemory.h"
++#include "ProgramHelp.h"
++
++using Base::MemoryGuard;
++
++namespace
++{
++using Clock = std::chrono::steady_clock;
++constexpr int exitLowMemory = 75;  // EX_TEMPFAIL of sysexits.h
++
++// Never freed: the thread may look at them while the process ends
++struct Watch
++{
++    std::atomic<bool> run {false};
++    std::atomic<bool> console {true};  // (a module of another Python too)
++    std::atomic<bool> mayEnd {false};  // the program may be ended when nothing else stops it
++    std::atomic<Clock::rep> answered {0};
++    std::atomic<Clock::rep> quietUntil {0};
++    std::atomic<bool> breakIn {false};  // a call of Python is under way
++    std::thread thread;
++};
++
++Watch& watch()
++{
++    static Watch* theWatch = new Watch;
++    return *theWatch;
++}
++
++bool isTerminal(int fd)
++{
++#ifdef _WIN32
++    return _isatty(fd) != 0;
++#else
++    return isatty(fd) != 0;
++#endif
++}
++
++std::string situation(const MemoryGuard::Question& q)
++{
++    const std::string left = App::LowMemory::amount(q.state.available);
++    const std::string all = App::LowMemory::amount(q.state.total);
++    const std::string ours = App::LowMemory::amount(q.state.ours);
++    if (App::ProgramHelp::japanese()) {
++        if (q.needed > 0) {
++            return std::format(
++                "{} を開くには約 {} のメモリが要りそうですが、空きは {}（全体 {}）です。",
++                q.what, App::LowMemory::amount(q.needed), left, all
++            );
++        }
++        return std::format(
++            "メモリの空きが残り {} です（全体 {}、このプログラムが {}）。", left, all, ours
++        );
++    }
++    if (q.needed > 0) {
++        return std::format(
++            "Opening {} is thought to take about {} of memory; {} of {} are free.",
++            q.what, App::LowMemory::amount(q.needed), left, all
++        );
++    }
++    return std::format("{} of memory are left (of {}; this program has {}).", left, all, ours);
++}
++
++std::string stopWords(const MemoryGuard::Question& q)
++{
++    if (App::ProgramHelp::japanese()) {
++        return situation(q)
++            + "パソコンが動かなくなる前に止めました。続けるには --low-memory continue を付けます";
++    }
++    return situation(q)
++        + " Stopped before the machine begins to swap. --low-memory continue goes on";
++}
++
++bool askOnTerminal(const MemoryGuard::Question& q)
++{
++    const bool ja = App::ProgramHelp::japanese();
++    std::cerr << "\n" << situation(q) << "\n"
++              << (ja ? "続けるとパソコン全体がとても遅くなることがあります。続けますか？ [y/N] "
++                     : "Going on may make the whole machine very slow. Go on? [y/N] ")
++              << std::flush;
++    std::string line;
++    if (!std::getline(std::cin, line)) {
++        std::cin.clear();
++        return false;
++    }
++    const auto first = line.find_first_not_of(" \t");
++    return first != std::string::npos && (line[first] == 'y' || line[first] == 'Y');
++}
++
++// On the main thread, between two steps of a script
++int breakIntoPython(void* /*unused*/)
++{
++    watch().breakIn = false;
++    if (!watch().run) {
++        return 0;
++    }
++    try {
++        MemoryGuard::check();
++    }
++    catch (const Base::Exception& e) {
++        // what the script does about it (its finally and except) is not broken into at once
++        watch().quietUntil = (Clock::now() + std::chrono::seconds(2)).time_since_epoch().count();
++        PyErr_SetString(e.getPyExceptionType(), e.what());
++        return -1;
++    }
++    return 0;
++}
++
++void look()
++{
++    Watch& w = watch();
++    std::uint64_t looksThen = 0;
++    Clock::time_point since {};
++    while (w.run) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(300));
++        if (!w.run) {
++            return;
++        }
++        if (!MemoryGuard::isLow()) {
++            since = {};
++            continue;
++        }
++        const auto now = Clock::now();
++        if (!w.console) {
++            // The window answers: nothing long runs on its thread, or it looks by itself
++            const Clock::duration quiet(now.time_since_epoch().count() - w.answered.load());
++            if (quiet < std::chrono::seconds(2)) {
++                continue;
++            }
++        }
++        if (now.time_since_epoch().count() < w.quietUntil) {
++            continue;
++        }
++        if (!w.breakIn.exchange(true) && Py_AddPendingCall(&breakIntoPython, nullptr) != 0) {
++            w.breakIn = false;
++        }
++        if (!w.console || !w.mayEnd) {
++            continue;
++        }
++        // A work that neither looks nor is a script (one step of the kernel): the program is
++        // ended while the machine still answers, when hardly anything is left
++        if (since == Clock::time_point {} || MemoryGuard::looks() != looksThen) {
++            since = now;
++            looksThen = MemoryGuard::looks();
++            continue;
++        }
++        MemoryGuard::Question q;
++        q.state = MemoryGuard::state();
++        if (now - since > std::chrono::seconds(2)
++            && q.state.available < MemoryGuard::reserve() / 3) {
++            const std::string words = (App::ProgramHelp::japanese() ? "エラー: " : "Error: ")
++                + stopWords(q) + "\n";
++            std::fputs(words.c_str(), stderr);
++            std::fflush(nullptr);
++            std::_Exit(exitLowMemory);
++        }
++    }
++}
++
++std::uint32_t little(const char* p, int bytes)
++{
++    std::uint32_t value = 0;
++    for (int i = bytes - 1; i >= 0; --i) {
++        value = (value << 8) | static_cast<unsigned char>(p[i]);
++    }
++    return value;
++}
++}  // namespace
++
++std::string App::LowMemory::amount(std::uint64_t bytes)
++{
++    constexpr double MiB = 1024.0 * 1024.0;
++    const double mb = static_cast<double>(bytes) / MiB;
++    return mb < 1000.0 ? std::format("{:.0f} MB", mb) : std::format("{:.1f} GB", mb / 1024.0);
++}
++
++void App::LowMemory::start(bool console)
++{
++    Watch& w = watch();
++    if (w.run) {
++        return;
++    }
++    auto& config = Application::Config();
++    std::int64_t reserve = GetApplication()
++                               .GetParameterGroupByPath("User parameter:BaseApp/Preferences/General")
++                               ->GetInt("MemoryReserveMB", -1);
++    if (auto it = config.find("MemoryReserve"); it != config.end()) {
++        reserve = std::atoll(it->second.c_str());
++    }
++    std::string mode;
++    if (auto it = config.find("LowMemory"); it != config.end()) {
++        mode = it->second;
++    }
++    if (mode == "continue") {
++        reserve = 0;
++    }
++    w.console = console;
++    MemoryGuard::setReserve(reserve < 0 ? -1 : reserve * 1024 * 1024);
++    if (console) {
++        // somebody at a terminal is asked; a script that runs by itself is stopped
++        const bool terminal = isTerminal(0) && isTerminal(2);
++        const bool asks = mode == "ask" || (mode.empty() && terminal);
++        MemoryGuard::setAsker(
++            asks ? std::function<bool(const MemoryGuard::Question&)>(askOnTerminal) : nullptr
++        );
++        MemoryGuard::setWords(stopWords);
++        w.mayEnd = !asks;
++    }
++    if (reserve == 0) {
++        return;
++    }
++    w.answered = Clock::now().time_since_epoch().count();
++    w.run = true;
++    w.thread = std::thread(look);
++    // exit() without stop(): the thread is not to call into what is gone
++    std::atexit([] { App::LowMemory::stop(); });
++}
++
++void App::LowMemory::stop()
++{
++    Watch& w = watch();
++    w.run = false;
++    if (w.thread.joinable()) {
++        w.thread.join();
++    }
++}
++
++void App::LowMemory::mainThreadAnswers()
++{
++    watch().answered = Clock::now().time_since_epoch().count();
++}
++
++bool App::LowMemory::inConsole()
++{
++    return watch().console;
++}
++
++std::uint64_t App::LowMemory::neededToOpen(const std::string& path)
++{
++    // The list at the end of the archive has the sizes of the files in it
++    Base::ifstream in(Base::FileInfo(path), std::ios::in | std::ios::binary);
++    if (!in) {
++        return 0;
++    }
++    in.seekg(0, std::ios::end);
++    const std::streamoff size = in.tellg();
++    const std::streamoff tail = std::min<std::streamoff>(size, 22 + 65535);
++    std::string end(static_cast<std::size_t>(std::max<std::streamoff>(tail, 0)), '\0');
++    in.seekg(size - tail);
++    if (!in.read(end.data(), tail)) {
++        return 0;
++    }
++    const std::size_t at = end.rfind(std::string("PK\5\6", 4));
++    if (at == std::string::npos || at + 22 > end.size()) {
++        return 0;
++    }
++    const std::uint32_t length = little(&end[at + 12], 4);
++    const std::uint32_t start = little(&end[at + 16], 4);
++    if (static_cast<std::streamoff>(start) + length > size) {
++        return 0;
++    }
++    std::string list(length, '\0');
++    in.seekg(start);
++    if (!in.read(list.data(), length)) {
++        return 0;
++    }
++    // Measured with a document of 321 shapes (118 MB as text): 3 times the text without a window,
++    // 8 times with the triangles and what draws them. The binary form is about a third of the text
++    std::uint64_t text = 0;
++    std::uint64_t others = 0;
++    for (std::size_t i = 0; i + 46 <= list.size() && list.compare(i, 4, "PK\1\2", 4) == 0;) {
++        const std::uint64_t bytes = little(&list[i + 24], 4);
++        const std::size_t name = little(&list[i + 28], 2);
++        const std::size_t more = little(&list[i + 30], 2) + little(&list[i + 32], 2);
++        if (i + 46 + name > list.size()) {
++            break;
++        }
++        const std::string file = list.substr(i + 46, name);
++        if (file.ends_with(".brp")) {
++            text += bytes;
++        }
++        else if (file.ends_with(".bin")) {
++            text += 3 * bytes;
++        }
++        else {
++            others += bytes;
++        }
++        i += 46 + name + more;
++    }
++    return text * (watch().console ? 3 : 8) + others * 2;
++}
+diff --git a/src/App/LowMemory.h b/src/App/LowMemory.h
+new file mode 100644
+index 000000000..239139fe7
+--- /dev/null
++++ b/src/App/LowMemory.h
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++#include <Base/MemoryGuard.h>
++
++namespace App::LowMemory
++{
++
++/** What is done when the memory runs low in the middle of a work, and what is told about it
++ * (Base::MemoryGuard looks at the memory, the rest is here).
++ *
++ * Starts a thread that looks while a Python script or a work without steps runs: a script is
++ * stopped by an exception, and without a window a work that cannot be stopped ends the program
++ * before the machine swaps (exit code 75), unless it was told to go on.
++ */
++AppExport void start(bool console);
++AppExport void stop();
++
++/// On the main thread of the window, every second or so: it answers, no need to break in
++AppExport void mainThreadAnswers();
++
++/// "1.2 GB", "640 MB"
++AppExport std::string amount(std::uint64_t bytes);
++
++/// About how much opening this document takes, from the sizes of the files in its archive
++AppExport std::uint64_t neededToOpen(const std::string& path);
++
++/// Without a window: a work stopped is an error of the script
++AppExport bool inConsole();
++
++}  // namespace App::LowMemory
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index d27ebbf12..329ea5c56 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -230,6 +230,11 @@ const OptionText optionTexts[] = {
+     {"disable-addon", "config", "このアドオンを読み込まない"},
+     {"single-instance", "config", "1 つだけ起動する"},
+     {"safe-mode", "config", "セーフモードで起動する"},
++    {"low-memory", "config",
++     "作業の途中でメモリが残り少なくなったとき: stop（エラーで止める。端末でなければこれが既定）、"
++     "ask（続けるか聞く。端末の既定）、continue（見張らずに続ける）"},
++    {"memory-reserve", "config",
++     "空きメモリがこの値（MB）を切ったら少ないとみなす（既定は全体の 10 分の 1、512〜1536）"},
+     {"pass", "config", "後ろの引数をすべてスクリプトに渡す（'--' と同じ）"},
+     // freecad-plus: the output of every option
+     {"progress", "output",
+diff --git a/src/Base/CMakeLists.txt b/src/Base/CMakeLists.txt
+index ae371de3d..267fd50eb 100644
+--- a/src/Base/CMakeLists.txt
++++ b/src/Base/CMakeLists.txt
+@@ -249,6 +249,7 @@ SET(FreeCADBase_CPP_SRCS
+     InputSource.cpp
+     Interpreter.cpp
+     Matrix.cpp
++    MemoryGuard.cpp
+     MatrixPyImp.cpp
+     Observer.cpp
+     Resources/schemas/Parameter.xsd
+@@ -329,6 +330,7 @@ SET(FreeCADBase_HPP_SRCS
+     InputSource.h
+     Interpreter.h
+     Matrix.h
++    MemoryGuard.h
+     Maturity.h
+     NumericFormatting.h
+     Observer.h
+diff --git a/src/Base/MemoryGuard.cpp b/src/Base/MemoryGuard.cpp
+new file mode 100644
+index 000000000..a76409d1e
+--- /dev/null
++++ b/src/Base/MemoryGuard.cpp
+@@ -0,0 +1,506 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <limits>
++#include <mutex>
++#include <optional>
++#include <thread>
++#include <vector>
++
++#if defined(_WIN32)
++# ifndef NOMINMAX
++#  define NOMINMAX
++# endif
++# include <windows.h>
++# include <psapi.h>
++#elif defined(__APPLE__)
++# include <mach/mach.h>
++# include <sys/sysctl.h>
++#endif
++
++#include "Exception.h"
++#include "MemoryGuard.h"
++
++using namespace Base;
++
++namespace
++{
++using Clock = std::chrono::steady_clock;
++constexpr std::uint64_t MiB = 1024ULL * 1024ULL;
++
++#if defined(__linux__)
++// "Name:   123 kB" lines
++std::uint64_t kilobytesOf(const char* file, std::initializer_list<const char*> names)
++{
++    std::uint64_t sum = 0;
++    std::ifstream in(file);
++    std::string line;
++    while (std::getline(in, line)) {
++        for (const char* name : names) {
++            const std::size_t n = std::strlen(name);
++            if (line.compare(0, n, name) == 0 && line.size() > n && line[n] == ':') {
++                sum += std::strtoull(line.c_str() + n + 1, nullptr, 10) * 1024ULL;
++            }
++        }
++    }
++    return sum;
++}
++
++std::optional<std::uint64_t> numberIn(const std::string& file)
++{
++    std::ifstream in(file);
++    std::uint64_t value = 0;
++    if (in >> value) {
++        return value;
++    }
++    return std::nullopt;  // not there, or "max"
++}
++
++// The control groups the process is in (a container, systemd-run -p MemoryMax): the memory
++// allowed may be less than that of the machine
++const std::vector<std::string>& groups()
++{
++    static const std::vector<std::string> dirs = [] {
++        std::vector<std::string> out;
++        std::ifstream in("/proc/self/cgroup");
++        std::string line;
++        while (std::getline(in, line)) {
++            if (line.compare(0, 3, "0::") != 0) {
++                continue;
++            }
++            std::string path = line.substr(3);
++            while (!path.empty() && path != "/") {
++                out.push_back("/sys/fs/cgroup" + path);
++                path.erase(path.rfind('/'));
++            }
++            out.emplace_back("/sys/fs/cgroup");
++        }
++        return out;
++    }();
++    return dirs;
++}
++
++void limitByGroups(MemoryState& state)
++{
++    for (const std::string& dir : groups()) {
++        const auto most = numberIn(dir + "/memory.max");
++        if (!most) {
++            continue;
++        }
++        const auto used = numberIn(dir + "/memory.current");
++        if (!used) {
++            continue;
++        }
++        // the files read are in it too, and are given up when the memory is needed
++        std::uint64_t files = 0;
++        std::ifstream in(dir + "/memory.stat");
++        std::string name;
++        std::uint64_t value = 0;
++        while (in >> name >> value) {
++            if (name == "inactive_file" || name == "active_file") {
++                files += value;
++            }
++        }
++        const std::uint64_t held = *used > files ? *used - files : 0;
++        state.total = std::min(state.total, *most);
++        state.available = std::min(state.available, *most > held ? *most - held : 0);
++    }
++}
++#endif
++
++// All of it on the heap and never freed: a thread may look while the process ends
++struct Guard
++{
++    std::mutex mutex;
++    std::condition_variable changed;
++    std::thread::id mainThread;
++    std::function<bool(const MemoryGuard::Question&)> ask;
++    std::function<void()> wake;
++    std::function<std::string(const MemoryGuard::Question&)> words;
++    std::function<void(const std::string&)> report;
++    bool mainOnly = false;
++
++    bool asking = false;  // somebody is asked; the others wait
++    std::thread::id asker;
++    std::optional<MemoryGuard::Question> pending;  // for the main thread to ask
++    bool answered = false;
++    bool answer = false;
++
++    std::uint64_t allowance = 0;  // after "go on": the next question when less than this is left
++    Clock::time_point stopUntil {};
++    std::string lastWords;
++
++    std::atomic<std::int64_t> reserveBytes {-1};
++    std::atomic<Clock::rep> nextLook {0};
++    std::atomic<bool> stopping {false};
++    std::atomic<std::uint64_t> looks {0};
++};
++
++Guard& guard()
++{
++    static Guard* theGuard = new Guard;
++    return *theGuard;
++}
++
++constexpr auto lookEvery = std::chrono::milliseconds(150);
++// After a stop the other threads of the work, and the steps after the one that was stopped, stop
++// without being asked about, as long as they come one after the other
++constexpr auto stopsFor = std::chrono::milliseconds(1000);
++// How long a thread waits for the main thread to come to the question
++constexpr auto waitForMain = std::chrono::seconds(5);
++
++std::uint64_t reserveOf(const MemoryState& state)
++{
++    const std::int64_t set = guard().reserveBytes.load();
++    if (set >= 0) {
++        return static_cast<std::uint64_t>(set);
++    }
++    return std::clamp<std::uint64_t>(state.total / 10, 512 * MiB, 1536 * MiB);
++}
++
++// A process that holds little did not fill the memory and does not free it by stopping: a small
++// script is not stopped because of what another program took
++bool oursToFree(const MemoryState& state)
++{
++    return guard().reserveBytes.load() >= 0 || state.ours >= 500 * MiB;
++}
++
++std::string wordsOf(Guard& g, const MemoryGuard::Question& q)
++{
++    if (g.words) {
++        return g.words(q);
++    }
++    return "Stopped: the memory is nearly used up (" + std::to_string(q.state.available / MiB)
++        + " MB left)";
++}
++
++// With the lock held. True when the work is to stop
++bool decide(Guard& g, std::unique_lock<std::mutex>& lock, const MemoryGuard::Question& q)
++{
++    const bool onMain = std::this_thread::get_id() == g.mainThread;
++    bool goOn = false;
++    bool askedSomebody = false;
++
++    g.asking = true;
++    g.asker = std::this_thread::get_id();
++    if (g.ask && (!g.mainOnly || onMain)) {
++        auto ask = g.ask;
++        lock.unlock();
++        try {
++            goOn = ask(q);
++        }
++        catch (...) {
++            goOn = false;
++        }
++        lock.lock();
++        askedSomebody = true;
++    }
++    else if (g.ask) {
++        g.pending = q;
++        g.answered = false;
++        auto wake = g.wake;
++        lock.unlock();
++        if (wake) {
++            wake();
++        }
++        lock.lock();
++        // the main thread may wait for this work to end, its window not answering
++        g.changed.wait_for(lock, waitForMain, [&g] { return !g.pending || g.answered; });
++        if (g.pending) {
++            g.pending.reset();
++        }
++        else {
++            g.changed.wait(lock, [&g] { return g.answered; });
++            goOn = g.answer;
++            askedSomebody = true;
++        }
++    }
++    g.asking = false;
++    g.asker = {};
++
++    g.lastWords = wordsOf(g, q);
++    if (goOn) {
++        g.allowance = q.state.available / 2;
++    }
++    else {
++        g.stopUntil = Clock::now() + stopsFor;
++        g.stopping = true;
++    }
++    g.changed.notify_all();
++    if (!goOn && !askedSomebody && g.report) {
++        auto report = g.report;
++        const std::string words = g.lastWords;
++        lock.unlock();
++        report(words);
++        lock.lock();
++    }
++    return !goOn;
++}
++
++// With the lock held: whether the memory is so low that it is to be asked about
++bool lowNow(Guard& g, const MemoryState& state)
++{
++    const std::uint64_t reserve = reserveOf(state);
++    if (state.available > reserve + reserve / 2) {
++        g.allowance = 0;  // it recovered
++    }
++    const std::uint64_t limit = g.allowance > 0 ? std::min(g.allowance, reserve) : reserve;
++    return state.total > 0 && reserve > 0 && state.available < limit && oursToFree(state);
++}
++
++void answerOnMain(Guard& g, std::unique_lock<std::mutex>& lock)
++{
++    const MemoryGuard::Question q = *g.pending;
++    g.pending.reset();
++    g.changed.notify_all();
++    auto ask = g.ask;
++    const auto asker = g.asker;
++    g.asker = std::this_thread::get_id();  // what runs while it is asked does not wait for it
++    lock.unlock();
++    bool goOn = false;
++    try {
++        goOn = ask && ask(q);
++    }
++    catch (...) {
++        goOn = false;
++    }
++    lock.lock();
++    g.asker = asker;
++    g.answer = goOn;
++    g.answered = true;
++    g.changed.notify_all();
++    g.changed.wait(lock, [&g] { return !g.asking; });
++}
++
++// True when the work is to stop
++bool look()
++{
++    Guard& g = guard();
++    if (g.reserveBytes.load(std::memory_order_relaxed) == 0) {
++        return false;
++    }
++    const auto now = Clock::now();
++    if (!g.stopping.load(std::memory_order_relaxed)
++        && now.time_since_epoch().count() < g.nextLook.load(std::memory_order_relaxed)) {
++        return false;
++    }
++
++    std::unique_lock lock(g.mutex);
++    g.looks++;
++    if (g.asking) {
++        if (g.asker == std::this_thread::get_id()) {
++            return false;  // a work inside the question (the window draws itself)
++        }
++        if (g.pending && g.mainOnly && std::this_thread::get_id() == g.mainThread) {
++            answerOnMain(g, lock);
++        }
++        else {
++            g.changed.wait(lock, [&g] { return !g.asking; });
++        }
++    }
++    if (g.stopping) {
++        if (now < g.stopUntil) {
++            g.stopUntil = now + stopsFor;
++            return true;
++        }
++        g.stopping = false;
++    }
++    const MemoryState state = MemoryGuard::state();
++    g.nextLook = (Clock::now() + lookEvery).time_since_epoch().count();
++    if (!lowNow(g, state)) {
++        return false;
++    }
++    MemoryGuard::Question q;
++    q.state = state;
++    return decide(g, lock, q);
++}
++
++[[noreturn]] void stopWork()
++{
++    Guard& g = guard();
++    std::string words;
++    {
++        std::lock_guard lock(g.mutex);
++        words = g.lastWords;
++        // The work ends here by the exception; the next one is asked about anew
++        if (std::this_thread::get_id() == g.mainThread) {
++            g.stopping = false;
++        }
++    }
++    throw LowMemoryException(words);
++}
++}  // namespace
++
++MemoryState MemoryGuard::state()
++{
++    MemoryState state;
++#if defined(_WIN32)
++    MEMORYSTATUSEX memory {};
++    memory.dwLength = sizeof(memory);
++    if (GlobalMemoryStatusEx(&memory)) {
++        state.total = memory.ullTotalPhys;
++        // the memory that can still be promised (with the page file) may end before the physical
++        state.available = std::min(memory.ullAvailPhys, memory.ullAvailPageFile);
++    }
++    PROCESS_MEMORY_COUNTERS_EX counters {};
++    if (K32GetProcessMemoryInfo(
++            GetCurrentProcess(),
++            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),  // NOLINT
++            sizeof(counters)
++        )) {
++        state.ours = counters.PrivateUsage;
++    }
++#elif defined(__APPLE__)
++    std::size_t size = sizeof(state.total);
++    sysctlbyname("hw.memsize", &state.total, &size, nullptr, 0);
++    vm_statistics64_data_t vm {};
++    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
++    if (host_statistics64(
++            mach_host_self(),
++            HOST_VM_INFO64,
++            reinterpret_cast<host_info64_t>(&vm),  // NOLINT
++            &count
++        )
++        == KERN_SUCCESS) {
++        state.available = (static_cast<std::uint64_t>(vm.free_count) + vm.inactive_count
++                           + vm.purgeable_count)
++            * vm_kernel_page_size;
++    }
++    else {
++        state.total = 0;
++    }
++    task_vm_info_data_t task {};
++    count = TASK_VM_INFO_COUNT;
++    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&task), &count)  // NOLINT
++        == KERN_SUCCESS) {
++        state.ours = task.phys_footprint;
++    }
++#elif defined(__linux__)
++    state.total = kilobytesOf("/proc/meminfo", {"MemTotal"});
++    state.available = kilobytesOf("/proc/meminfo", {"MemAvailable"});
++    state.ours = kilobytesOf("/proc/self/status", {"VmRSS", "VmSwap"});
++    limitByGroups(state);
++#endif
++    return state;
++}
++
++std::uint64_t MemoryGuard::reserve()
++{
++    return reserveOf(state());
++}
++
++void MemoryGuard::setReserve(std::int64_t bytes)
++{
++    Guard& g = guard();
++    std::lock_guard lock(g.mutex);
++    g.reserveBytes = bytes < 0 ? -1 : bytes;
++    g.allowance = 0;
++    g.stopping = false;
++    g.nextLook = 0;
++}
++
++void MemoryGuard::setAsker(
++    std::function<bool(const Question&)> ask,
++    bool mainThreadOnly,
++    std::function<void()> wake
++)
++{
++    Guard& g = guard();
++    std::lock_guard lock(g.mutex);
++    g.ask = std::move(ask);
++    g.wake = std::move(wake);
++    g.mainOnly = mainThreadOnly;
++    g.mainThread = std::this_thread::get_id();
++}
++
++void MemoryGuard::setWords(std::function<std::string(const Question&)> words)
++{
++    std::lock_guard lock(guard().mutex);
++    guard().words = std::move(words);
++}
++
++void MemoryGuard::setReporter(std::function<void(const std::string&)> report)
++{
++    std::lock_guard lock(guard().mutex);
++    guard().report = std::move(report);
++}
++
++void MemoryGuard::check()
++{
++    if (look()) {
++        stopWork();
++    }
++}
++
++bool MemoryGuard::stopAsked() noexcept
++{
++    try {
++        return look();
++    }
++    catch (...) {
++        return false;
++    }
++}
++
++void MemoryGuard::checkBefore(std::uint64_t needed, const std::string& what)
++{
++    Guard& g = guard();
++    // Little is not worth a question: what is low is found at the steps
++    if (g.reserveBytes.load() == 0 || needed < 200 * MiB) {
++        return;
++    }
++    Question q;
++    q.state = state();
++    q.needed = needed;
++    q.what = what;
++    {
++        std::unique_lock lock(g.mutex);
++        const std::uint64_t reserve = reserveOf(q.state);
++        if (g.asking || q.state.total == 0 || q.state.available >= needed + reserve) {
++            return;
++        }
++        const std::uint64_t before = g.allowance;
++        if (!decide(g, lock, q)) {
++            // Told once that it may become low: asked again when little is left indeed
++            g.allowance = before > 0 ? before : reserve / 2;
++            return;
++        }
++    }
++    stopWork();
++}
++
++std::string MemoryGuard::lastWords()
++{
++    std::lock_guard lock(guard().mutex);
++    return guard().lastWords;
++}
++
++bool MemoryGuard::answerPending()
++{
++    Guard& g = guard();
++    std::unique_lock lock(g.mutex);
++    if (!g.pending) {
++        return false;
++    }
++    answerOnMain(g, lock);
++    return true;
++}
++
++bool MemoryGuard::isLow()
++{
++    Guard& g = guard();
++    const MemoryState now = state();
++    std::lock_guard lock(g.mutex);
++    return !g.asking && lowNow(g, now);
++}
++
++std::uint64_t MemoryGuard::looks()
++{
++    return guard().looks.load();
++}
+diff --git a/src/Base/MemoryGuard.h b/src/Base/MemoryGuard.h
+new file mode 100644
+index 000000000..30b9a3f87
+--- /dev/null
++++ b/src/Base/MemoryGuard.h
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <cstdint>
++#include <functional>
++#include <string>
++
++#include "Exception.h"
++#include "FCGlobal.h"
++
++namespace Base
++{
++
++/// The memory of the machine and what this process has of it, in bytes
++struct MemoryState
++{
++    std::uint64_t total = 0;      ///< 0 when it is not known
++    std::uint64_t available = 0;  ///< what can be had without swapping
++    std::uint64_t ours = 0;       ///< held by this process
++};
++
++/// The work was stopped because the memory is low
++class LowMemoryException: public AbortException
++{
++public:
++    using AbortException::AbortException;
++};
++
++/** Looks at the memory while a long work goes on, and has it stop, or asks whether it is to go on,
++ * before the machine begins to swap.
++ *
++ * On a laptop with little memory a large document filled it, and the whole machine could not be
++ * used any more while it swapped: nothing could be stopped then, the window did not answer. The
++ * works call check() (or stopAsked(), where an exception cannot be thrown) at their steps.
++ *
++ * It asks once, and again when half of what was left then is gone too.
++ */
++class BaseExport MemoryGuard
++{
++public:
++    struct Question
++    {
++        MemoryState state;
++        std::uint64_t needed = 0;  ///< what the work is thought to need; 0 in the middle of one
++        std::string what;          ///< the file to be opened, when there is one
++    };
++
++    static MemoryState state();
++
++    /// Free memory below this is low. 0: the guard is off
++    static std::uint64_t reserve();
++    /// bytes < 0: worked out from the memory of the machine (a tenth, 0.5 to 1.5 GB)
++    static void setReserve(std::int64_t bytes);
++
++    /** What is asked: true to go on. Without it the work stops. mainThreadOnly: the question is
++     * asked on the main thread (the one that called this); another thread waits for it, after
++     * having it called by wake, and stops when the main thread does not come to it.
++     */
++    static void setAsker(
++        std::function<bool(const Question&)> ask,
++        bool mainThreadOnly = false,
++        std::function<void()> wake = {}
++    );
++    /// The words of a question, for the exception and the report of a stop nobody was asked about
++    static void setWords(std::function<std::string(const Question&)> words);
++    /// What to do with the words of a stop nobody was asked about
++    static void setReporter(std::function<void(const std::string&)> report);
++
++    /// At the steps of a work: throws LowMemoryException when it is to stop
++    static void check();
++    /// The same for a place that cannot throw: true when the work is to stop
++    static bool stopAsked() noexcept;
++    /// Before a work that is thought to need that many bytes: throws LowMemoryException as check()
++    static void checkBefore(std::uint64_t needed, const std::string& what);
++
++    /// What was said of the last stop, for a work that has to throw by itself after stopAsked()
++    static std::string lastWords();
++
++    /// On the main thread: asks what another thread waits for. False when there was nothing
++    static bool answerPending();
++    /// Whether check() would stop or ask now. Asks nobody
++    static bool isLow();
++    /// Counts the looks at the memory by works: one that does not move on is in a work that does
++    /// not look
++    static std::uint64_t looks();
++};
++
++}  // namespace Base
+diff --git a/src/Base/Reader.cpp b/src/Base/Reader.cpp
+index 92b3c98b2..a367b451c 100644
+--- a/src/Base/Reader.cpp
++++ b/src/Base/Reader.cpp
+@@ -39,6 +39,7 @@
+ #include "Exception.h"
+ #include "InputSource.h"
+ #include "Persistence.h"
++#include "MemoryGuard.h"
+ #include "Sequencer.h"
+ #include "Stream.h"
+ #include "XMLTools.h"
+@@ -480,6 +481,7 @@ void Base::XMLReader::readFiles(zipios::ZipInputStream& zipstream) const
+         // If this condition is true both file names match and we can read-in the data, otherwise
+         // no file name for the current entry in the zip was registered.
+         if (jt != FileList.end()) {
++            Base::MemoryGuard::check();
+             try {
+                 Base::Reader reader(zipstream, jt->FileName, FileVersion);
+                 reader.setSize(entry->getSize());
+@@ -488,6 +490,9 @@ void Base::XMLReader::readFiles(zipios::ZipInputStream& zipstream) const
+                     reader.getLocalReader()->readFiles(zipstream);
+                 }
+             }
++            catch (const Base::LowMemoryException&) {
++                throw;
++            }
+             catch (...) {
+                 // For any exception we just continue with the next file.
+                 // It doesn't matter if the last reader has read more or
+diff --git a/src/Gui/Application.cpp b/src/Gui/Application.cpp
+index 5c224fed0..a11a23ad1 100644
+--- a/src/Gui/Application.cpp
++++ b/src/Gui/Application.cpp
+@@ -95,6 +95,7 @@
+ #include "ImageView.h"
+ #include "InputHintPy.h"
+ #include "LinkViewPy.h"
++#include "LowMemoryGui.h"
+ #include "MainWindow.h"
+ #include "Macro.h"
+ #include "FreeCADGuiModulePy.h"
+@@ -2859,6 +2860,8 @@ void Application::runApplication()
+     // gets called once we start the event loop
+     QTimer::singleShot(0, &mw, SLOT(delayedStartup()));
+ 
++    startLowMemoryGuard();
++
+     // run the Application event loop
+     Base::Console().log("Init: Entering event loop\n");
+ 
+diff --git a/src/Gui/CMakeLists.txt b/src/Gui/CMakeLists.txt
+index ea279b07c..3b0ae3c03 100644
+--- a/src/Gui/CMakeLists.txt
++++ b/src/Gui/CMakeLists.txt
+@@ -1132,6 +1132,7 @@ SET(Widget_CPP_SRCS
+     PrefWidgets.cpp
+     InputField.cpp
+     NumericLocale.cpp
++    LowMemoryGui.cpp
+     ProgressBar.cpp
+     HoldViews.cpp
+     ProgressDialog.cpp
+@@ -1165,6 +1166,7 @@ SET(Widget_HPP_SRCS
+     NotificationArea.h
+     PrefWidgets.h
+     InputField.h
++    LowMemoryGui.h
+     ProgressBar.h
+     HoldViews.h
+     ProgressDialog.h
+diff --git a/src/Gui/Language/fallback_ja.tsv b/src/Gui/Language/fallback_ja.tsv
+index 3807e67d7..9fcbfc556 100644
+--- a/src/Gui/Language/fallback_ja.tsv
++++ b/src/Gui/Language/fallback_ja.tsv
+@@ -98,6 +98,7 @@
+ %1 next result	%1 次の結果
+ %1 non-manifolds	%1 個のノンマニフォールドがあります
+ %1 not found. Would you like to start from the beginning?	%1 が見つかりません。最初から始めますか？
++%1 objects in the group selected. Click again to select the group itself	グループの中の %1 個を選びました。もう一度クリックすると、グループだけを選びます
+ %1 objects selected	%1 個のオブジェクトを選択
+ %1 of %2 (%3/sec) %4	%2 の %1 (%3/秒) %4 
+ %1 of %2 - Stopped	%2 の %1 - 停止
+@@ -117,10 +118,15 @@
+ %1 pick center	%1 中心を選択
+ %1 pick center point	%1 中心点を選択
+ %1 pick circle center	%1 円の中心を選択
++%1 pick circle or arc	%1 円か円弧を選ぶ
+ %1 pick corner	%1 コーナーを選択
+ %1 pick corner point	%1 角の点を指定
+ %1 pick dimension position	%1 寸法の位置を指定
+ %1 pick distance	%1 距離を指定
++%1 pick edge	%1 線を選ぶ
++%1 pick edge or first point	%1 線か 1 つ目の点を選ぶ
++%1 pick edge or second point	%1 線か 2 つ目の点を選ぶ
++%1 pick edge to block	%1 固定する線を選ぶ
+ %1 pick edge to extend	%1 延長するエッジを選択
+ %1 pick edge to trim	%1 トリムするエッジを選択
+ %1 pick ellipse center	%1 楕円の中心を選択
+@@ -133,6 +139,7 @@
+ %1 pick first control point	%1 最初の制御点を選択
+ %1 pick first corner	%1 1番目のコーナーを選択
+ %1 pick first dimension point	%1 寸法の 1 点目を指定
++%1 pick first edge	%1 1 本目の線を選ぶ
+ %1 pick first edge or point	%1 最初のエッジ、または点を選択
+ %1 pick first knot	%1 最初のノットを選択
+ %1 pick first point	%1 最初の点を選択
+@@ -140,6 +147,7 @@
+ %1 pick first rim point	%1 1番目の周上の点を選択
+ %1 pick focus point	%1 焦点を選択
+ %1 pick insertion point	%1 挿入点を選択
++%1 pick line	%1 直線を選ぶ
+ %1 pick location on edge to split	%1 エッジを分割する位置を選択
+ %1 pick minor axis endpoint	%1 短軸の端点を選択
+ %1 pick new base face or object	%1：新しいベースの面またはオブジェクトを指定
+@@ -147,13 +155,20 @@
+ %1 pick next dimension point	%1 次の寸法の点を指定
+ %1 pick next point	%1 次の点を選択
+ %1 pick next point, snap to first point to close	%1 次の点を選択してください。最初の点にスナップして閉じます。
++%1 pick next point/edge, or empty space to finish	%1 次の点か線を選ぶ（何もない所をクリックすると終わり）
+ %1 pick node to edit	%1 編集する節点を選択
+ %1 pick opposite corner	%1 反対のコーナーを選択
+ %1 pick opposite point	%1 対角点を選択
+ %1 pick opposite point of selection rectangle	%1 選択の四角形の対角の点を指定
++%1 pick optional perpendicular point	%1 直角にする点を選ぶ（なくてもよい）
++%1 pick optional tangent point	%1 接する点を選ぶ（なくてもよい）
+ %1 pick planar face or object	%1：平らな面またはオブジェクトを指定
+ %1 pick point	%1 点を選択
+ %1 pick point on host	%1：ホスト上の点を指定
++%1 pick point or curve	%1 点か曲線を選ぶ
++%1 pick point or edge	%1 点か線を選ぶ
++%1 pick point to lock	%1 固定する点を選ぶ
++%1 pick point/edge	%1 点か線を選ぶ
+ %1 pick polygon center	%1 ポリゴン中心をピック
+ %1 pick radius	%1 半径を選択
+ %1 pick reference distance	%1 基準の距離を指定
+@@ -166,7 +181,12 @@
+ %1 pick second corner	%1 2番目のコーナーを選択
+ %1 pick second dimension point	%1 寸法の 2 点目を指定
+ %1 pick second edge	%1 2番目のえッジを選択
++%1 pick second edge or point	%1 2 本目の線か点を選ぶ
++%1 pick second line	%1 2 本目の直線を選ぶ
++%1 pick second line or point	%1 2 本目の直線か点を選ぶ
+ %1 pick second point	%1 2番目の点を選択
++%1 pick second point or curve	%1 2 つ目の点か曲線を選ぶ
++%1 pick second point or edge	%1 2 つ目の点か線を選ぶ
+ %1 pick second rim point	%1 2番目の周上の点を選択
+ %1 pick sketch to copy	%1 コピーするスケッチを選択
+ %1 pick slot angle	%1 長円形の角度を選択
+@@ -180,6 +200,9 @@
+ %1 pick start point of displacement	%1 移動の始点を指定
+ %1 pick start point of mirror line	%1 鏡映線の始点を指定
+ %1 pick starting point	%1 開始点を選択
++%1 pick symmetry line	%1 対称の軸にする直線を選ぶ
++%1 pick symmetry line or point	%1 対称の軸にする直線か点を選ぶ
++%1 pick symmetry point	%1 対称の中心にする点を選ぶ
+ %1 pick target	%1 対象を指定
+ %1 pick text point	%1 文字の点を指定
+ %1 pick third arc point	%1 円弧の3番目の点を選択
+@@ -189,12 +212,14 @@
+ %1 pick tile origin	%1：タイルの原点を指定
+ %1 pick top-left point	%1 左上の点を選択
+ %1 place a point	%1 1点を配置
++%1 place dimension	%1 寸法を置く
+ %1 place node	%1 節点を置く
+ %1 processed out of %2 selected	選択した %2 のうち %1 が処理されました。
+ %1 reversed external geometry arcs were found. Their endpoints are encircled in the 3D view.\n\n%2 constraints are linking to the endpoints. The constraints have been listed in the report view (menu View -> Panels -> Report view).\n\nClick "Swap endpoints in constraints" button to reassign endpoints. Do this only once to sketches created in FreeCAD older than v0.15	%1 個の反転した外部ジオメトリー円弧を発見しました。3Dビュー上で端点が囲まれています。\n\n%2 個の拘束が端点にリンクしています。拘束のリストをレポートビューに表示しています（メニューの表示→パネル→レポートビュー）。\n\n端点を再割り当てするには「拘束内の端点を交換」ボタンをクリックしてください。この処理はv0.15より古いFreeCADで作成したスケッチに1度だけ適用してください。
+ %1 reversed external geometry arcs were found. Their endpoints are encircled in the 3D view.\n\nHowever, no constraints linking to the endpoints were found.	%1 個の反転した外部ジオメトリーの円弧が見つかりました。3Dビュー上で端点が囲まれています。\n\nただし端点にリンクする拘束が見つかりません。
+ %1 rotate tile CW / Shift+%1 rotate tile CCW	%1：タイルを時計回りに回転 / Shift+%1：タイルを反時計回りに回転
+ %1 run Move, Rotate or Scale on subelements	%1 部分要素に移動・回転・拡大縮小を実行
++%1 s	%1 秒
+ %1 search	%1 検索
+ %1 select a base object	%1：ベースオブジェクトを選択
+ %1 select a planar object	%1 平面的なオブジェクトを選択
+@@ -251,6 +276,7 @@
+ %1 toggle rounded corners	%1 角丸を切り替え
+ %1 undo last point	%1 最後の点を元に戻す
+ %1 works only on parts.	%1は部品にのみ適用できます。
++%1#%2 (not found)	%1#%2（見つかりません）
+ %1+%2 add face or object	%1+%2：面またはオブジェクトを追加
+ %1+%2 add planar face or object	%1+%2：平らな面またはオブジェクトを追加
+ %1, %2	%1 の %2
+@@ -735,6 +761,9 @@ A single section of the fence	フェンスの1区画
+ A single selected face must have four edges.	単一の選択面は4本のエッジを持つ必要があります。
+ A sketch that describes the cutting tool	切断の道具の形を表すスケッチ
+ A slot to save the OpenInventor representation of this object, if enabled	有効な場合に、このオブジェクトの OpenInventor 表現を保存する領域
++A smaller radius often works: the rounding has to fit on the faces next to the edge.	半径を小さくすると作れることが多いです（丸めは辺の両側の面に収まる大きさまで）。
++A smaller size often works: the chamfer has to fit on the faces next to the edge.	大きさを小さくすると作れることが多いです（面取りは辺の両側の面に収まる大きさまで）。
++A smaller thickness often works, and so does making the walls before the rounding and the chamfer.	厚みを小さくするか、丸め・面取りより前に厚みを付けると作れることが多いです。
+ A space to keep free (not a part): checked for overlaps only; not in the parts list, the mass or the exports	確保する空間（部品ではない）: 重なりの検査だけに使い、部品表・重さ・書き出しには入れない
+ A splash screen is a small loading window that is shown\nwhen FreeCAD is launching. If this option is checked, FreeCAD will\ndisplay the splash screen.	スプラッシュ画面とは FreeCAD 起動時に表示される小さな読み込みウィンドウのことです。\nこのオプションがチェックされている場合、FreeCAD はスプラッシュ画面を表示します。
+ A standard (MasterFormat, Omniclass…) code for this material	このマテリアルのための標準 (MasterFormat、Omniclass…) コード
+@@ -1540,6 +1569,7 @@ Applies multiple transformations to the selected features or active body	選択
+ Applies the %1 preference pack	ユーザー設定パック %1 を適用
+ Applies the current style to the selected objects and groups	選択したオブジェクトとグループに現在のスタイルを適用
+ Applies the setting to all links	すべてのリンクに設定を適用
++Applies these tessellation settings to all objects in currently open documents	この面の細かさの設定を、いま開いているファイルのすべてのものに適用します
+ Applies thickness and removes the selected faces	厚みを適用し、選択した面を削除
+ Apply	適用する
+ Apply Axial	軸を適用
+@@ -1561,6 +1591,7 @@ Apply the above style to selected object(s)	選択したオブジェクトに上
+ Apply the selected class to selected objects	選択したクラスを選択したオブジェクトに適用します
+ Apply the thickness towards the solids interior	立体の内側に向かって厚みを付ける
+ Apply to Existing Sketches	既存のスケッチに適用
++Apply to Open Documents	開いているファイルに適用
+ Apply to all	すべてに適用
+ Apply to all selected objects (%1) and their children	選択したすべてのオブジェクト (%1) とその子要素に適用
+ Approximate B-Spline Curve…	Bスプライン曲線を生成…
+@@ -1662,6 +1693,8 @@ Assembling animation…	組み立てアニメーション…
+ Assembly	組立
+ Assembly Format	アセンブリ形式
+ Assembly Joints	アセンブリ ジョイント
++Assembly drawing	組立図
++Assembly joint	組立のジョイント
+ Assembly per document	ドキュメントごとのアセンブリ数
+ Assembly per document in sub-directory	サブディレクトリ内のドキュメントごとのアセンブリ数
+ Asset Location	アセットの場所
+@@ -2529,8 +2562,8 @@ Chamfer Parameters	面取りパラメーター
+ Chamfer Type	面取りの種類
+ Chamfer all edges if true, else use only those edges in Base property.\nIf true, then this overrides any edge changes made to the Base property or in the dialog.\n	オンなら、すべての辺を面取りします。オフなら、「元」で指定した辺だけを面取りします。\nオンにすると、「元」や画面で行った辺の指定より優先します。\n
+ Chamfer failed: OCC kernel error in chamfer computation	面取りに失敗しました：面取り計算におけるOCCカーネルエラー
+-Chamfer failed: size is incompatible with the shape geometry. Reduce the size, select fewer edges, or ensure edges have sufficient width.	面取りできません: 大きさがこの形に合いません。大きさを小さくするか、選ぶ辺を減らすか、辺の幅が足りているか確かめてください
+-Chamfer failed: size may be too large for adjacent edges sharing a vertex. Reduce the size or chamfer edges individually.	面取りできません: 1 つの角に集まる辺に対して、大きさが大きすぎるかもしれません。大きさを小さくするか、辺を 1 本ずつ面取りしてください
++Chamfer failed: size is incompatible with the shape geometry. Reduce the size, select fewer edges, or ensure edges have sufficient width.	面取りできませんでした: 大きさが形に合いません。大きさを小さくするか、選ぶ辺を減らすか、辺の両側に十分な幅があるかを確かめてください。
++Chamfer failed: size may be too large for adjacent edges sharing a vertex. Reduce the size or chamfer edges individually.	面取りできませんでした: 頂点でつながる隣の辺に対して大きさが大きすぎるようです。大きさを小さくするか、辺を 1 本ずつ面取りしてください。
+ Chamfer failed: the parameters are incompatible with this shape geometry. Try reducing the size, selecting fewer edges, or ensuring the selected edges have sufficient width.	面取りできません: 設定がこの形に合いません。大きさを小さくするか、選ぶ辺を減らすか、辺の幅が足りているか確かめてください
+ Chamfer parameters	面取りパラメーター
+ Chamfer size	面取りの大きさ
+@@ -2543,6 +2576,7 @@ Change Style	スタイルの変更
+ Change Value	値を変更
+ Change a dimension	寸法を変える
+ Change a size afterwards	寸法をあとから変える
++Change a value, or press “✕ Cancel” to leave the part as it was.	値を変えるか、「✕ やめる」で元のままにしてください。
+ Change face colors	面の色を変更
+ Change line attributes	線の属性を変更
+ Change material	マテリアルを変更
+@@ -2570,6 +2604,7 @@ Character	文字
+ Character used to indicate diameter dimensions	直径寸法を表すために使用する記号
+ Chat with an AI that looks at the model, changes it and checks the result. Needs your Anthropic API key	モデルを見て、直して、確かめる AI と話す。Anthropic の API キーが要ります
+ Check	チェック
++Check (changed)	検査（変更あり）
+ Check Geometry	幾何形状のチェック
+ Check Geometry Results	ジオメトリの結果を確認
+ Check Mesh	メッシュを確認
+@@ -2801,6 +2836,7 @@ Click the top face, then “Hole”, then where the hole goes	上の面をクリ
+ Click to change. A number, a unit (10 mm, 1/2 in), arithmetic, or = and an expression	クリックで変えられます。数・単位付き（10 mm、1/2 in）・計算式、または = のあとに式
+ Click to copy the number	クリックで数値をコピーします
+ Click to open it and list its parts	クリックで開いて、中の部品を一覧に出します
++Click what to measure; hold Ctrl for the second and later picks	測りたい面・辺・点をクリックします。2 つ目からは Ctrl を押しながらクリック
+ Click where it ends, or type the length and press Enter	終わりの点をクリックするか、長さを打ち込んで Enter
+ Click where the point goes (hold Ctrl for a copy)	行き先の点をクリックしてください（Ctrl を押しながらでコピー）
+ Click where the profile starts (on a face it lies on the face)	フレームの始まりの点をクリック（面の上なら面に載せます）
+@@ -3295,6 +3331,7 @@ CosmeticVertex Save/Restore	表示用の頂点の保存と復元
+ Cosmetics	表示用
+ Could Not Open File	ファイルを開けませんでした
+ Could not check the stored key.	しまってあるキーを確かめられませんでした。
++Could not check whether {0} and {1} overlap (the boolean operation failed)	{0} と {1} が重なっているかを確かめられませんでした（形の計算に失敗）
+ Could not compute a shape	シェイプを計算できませんでした
+ Could not create face from sketch.\nIntersecting sketch entities in a sketch are not allowed.	スケッチから面を作成できませんでした。\nスケッチ内のスケッチ図形を交差させることはできません。
+ Could not create face from sketch.\nIntersecting sketch entities or multiple faces in a sketch are not allowed for making a pocket up to a face.	スケッチから面を作成できませんでした。\nスケッチ内の交差するスケッチ図形や複数面では、面までのポケットは作れません。
+@@ -4738,6 +4775,7 @@ Distributed	分散
+ Distributes projections automatically\nusing the given X/Y spacings	指定したX/Y比率を使用して投影を自動配置
+ Distributes the extrusion length equally to both sides	両側に均等に押し出し長さを分配
+ Distribution	分布
++Do Not Open	開かない
+ Do all BIM objects and materials have a standard classification code defined?	すべての BIM オブジェクトとマテリアルに標準分類コードが定義されていますか？
+ Do all BIM objects have a material?	すべてのBIMオブジェクトにマテリアルがありますか?
+ Do all common IFC types have the corresponding Property Set?	一般的な IFC タイプのすべてに対応するプロパティセットがありますか？
+@@ -4870,6 +4908,7 @@ Drag screen with two fingers OR press Alt + middle mouse button.	画面を2本
+ Drag screen with two fingers OR press right mouse button.	二本指ですスクリーンをドラッグするか、右マウスボタンを押します。
+ Drag the items to reorder the list	リスト順を変更するにはアイテムをドラッグ
+ Drag the refinement that should be altered into the Manipulate object in the document tree	変更する再分割を、ドキュメントツリー内の操作オブジェクトにドラッグしてください
++Drag to move the bar	ドラッグでバーを動かす
+ Drag to move the cube	ドラッグでキューブの場所を動かす
+ Drag to turn freely, double-click to also center the model	ドラッグで自由に回す・ダブルクリックでモデルを真ん中にも寄せる
+ Drag to turn the view around the vertical axis	ドラッグで縦の軸のまわりに回す
+@@ -4883,6 +4922,7 @@ Draw a sketch and turn it into a solid	スケッチを描いて立体にしま
+ Draw style	描画スタイル
+ Drawing	図面
+ Drawing View Line Definitions	ドローイング・ビューの線の定義
++Drawing a sketch (the flat shape a solid is made from)	スケッチを描く（立体のもとになる平らな形）
+ Drawing create page	Drawing ページ作成
+ Drawing dimension lost its geometry	図面の寸法が形を見失った
+ Drawing style	描画スタイル
+@@ -5837,7 +5877,7 @@ Failed to load image file	画像ファイルの読み込みに失敗しました
+ Failed to load toolbit: {e}	ツールビットの読み込みに失敗しました: {e}
+ Failed to make shell:	殻を作れません:
+ Failed to make shell: unexpected output shape type	殻を作れません（思っていない種類の形になりました）
+-Failed to make thick solid	厚みを付けた立体を作れません（厚みが大きすぎるか、選んだ面が合っていません）
++Failed to make thick solid	厚みのある立体を作れませんでした
+ Failed to map selected tool to an OCL tool type.	選択したツールをOCLツールタイプにマッピングできませんでした。
+ Failed to obtain profile shape	プロファイルのシェイプを取得できませんでした。
+ Failed to open directory.	ディレクトリを開けませんでした。
+@@ -5898,6 +5938,7 @@ FeatureFirst	形を先に
+ Features	形
+ Features Settings	フィーチャー設定
+ Features cannot be moved	フィーチャーを移動できません。
++Features with the Common operation cannot be transformed as tool shapes, transform the body instead	「共通部分」の加工は並べる・映すの対象にできません。部品ごと並べてください
+ Feed	フィード
+ Feed Mode	送りモード
+ Feed Precision	送りの精度
+@@ -5936,6 +5977,7 @@ File Name (auto)	ファイル名 (自動)
+ File Not Found	ファイルが見つかりません
+ File Pattern	模様のファイル
+ File Size (kB)	ファイルサイズ (kB)
++File changed on disk	ファイルが外で変更されています
+ File contains approximately {} geometric entities.	図形はおよそ {} 個です。
+ File does not exist.	ファイルが存在しません。
+ File exists	ファイルが存在します。
+@@ -5990,7 +6032,7 @@ Fillet failed: the blending surface would be self-intersecting. Try reducing the
+ Fillet failed: the radius may be too large or incompatible with the selected edges. Reduce the radius or select fewer edges.	丸めできません: 半径が大きすぎるか、選んだ辺に合わないかもしれません。半径を小さくするか、選ぶ辺を減らしてください
+ Fillet not possible on selected shapes	選択したシェイプではフィレットを作成できません。
+ Fillet operation failed. The selected edges may contain geometry that cannot be filleted together. Try filleting edges individually or with a smaller radius.	フィレット操作に失敗しました。選択したエッジに同時にはフィレットできないジオメトリーが含まれている可能性があります。個別にエッジをフィレットするか、半径を小さくしてみてください。
+-Fillet operation failed. Try a smaller radius or fillet edges individually.	丸めに失敗しました。半径を小さくするか、辺を 1 本ずつ丸めてください
++Fillet operation failed. Try a smaller radius or fillet edges individually.	丸められませんでした。半径を小さくするか、辺を 1 本ずつ丸めてください。
+ Fillet parameter	フィレットパラメーター
+ Fillet partially applied: some edges could not be filleted. Reduce the radius or fillet edges individually.	丸められない辺があり、一部だけ丸めました。半径を小さくするか、辺を 1 本ずつ丸めてください
+ Fillet partially applied: some edges failed. Reduce the radius or fillet individually.	丸められない辺があり、一部だけ丸めました。半径を小さくするか、辺を 1 本ずつ丸めてください
+@@ -6509,6 +6551,7 @@ Glyphs not present:	グリフが存在しません：
+ Gmsh Binary	Gmsh バイナリ
+ Gmsh Version	Gmshのバージョン
+ Gmsh path	Gmshのパス
++Go On	続ける
+ Go back to an earlier conversation and go on with it	前の会話に戻って、続きから話す
+ Go back to last item selected	最後に選択した項目に戻ります
+ Go to &Deepest Linked Object	最も深いリンクされたオブジェクトへ移動(&D)
+@@ -6516,6 +6559,8 @@ Go to End	最後へ移動
+ Go to Linked Assembly	リンクされたアセンブリに移動
+ Go to Selection	選択へ移動
+ Goes in:	入るもの:
++Going on may make the whole computer very slow. Closing other programs or documents first makes room.	このまま開くと、パソコン全体がとても遅くなることがあります。先にほかのソフトや文書を閉じると空きができます。
++Going on may make the whole computer very slow. When it is stopped, the model stays as it is, with this step not finished.	このまま続けると、パソコン全体がとても遅くなることがあります。止めた場合、この処理は途中までになりますが、モデルは残ります。
+ Going on with this conversation.	この会話の続きから話します。
+ Gradient	勾配
+ Gradient [K/m]	熱勾配 [K/m]
+@@ -7345,6 +7390,7 @@ Includes children of sub-assemblies in the bill of materials	部品表にサブ
+ Incompatibility of edge	エッジの非互換性
+ Incompatibility of face	面の非互換性
+ Incompatibility of vertex	頂点の非互換性
++Incompatible Profiles	合わない断面
+ Incompatible Reference Set	互換性のない参照セットです。
+ Incompatible geometry is selected.	互換性のないジオメトリが選択されています。
+ Incompatible unit	単位が合いません
+@@ -8247,6 +8293,7 @@ Long Edge	長いエッジ
+ Long description of commands	コマンドの説明
+ Long edge	長いエッジ
+ Long press timeout	長押しタイムアウト
++Long side	長い辺
+ LongDashDashed	一点鎖線
+ LongDashDoubleDashed	二点鎖線
+ LongDashDoubleShortDash	二点鎖線
+@@ -8602,6 +8649,7 @@ Medium (%1px)	中（%1px）
+ Membrane	薄膜
+ Membrane and Bending	膜と曲げ
+ Menu text	メニューテキスト
++Menu: files, the window, the preferences and help	メニュー: ファイル・ウィンドウ・設定・ヘルプ
+ Merge	マージ
+ Merge Cells	セルの結合
+ Merge Document	ドキュメントを統合
+@@ -9725,6 +9773,7 @@ One compound for all	全てでひとつのコンパウンド
+ One compound per floor	フロアあたりひとつのコンパウンド
+ One field for each frame	フレームごとに1つのフィールド
+ One item	ひとつの部品
++One item: the overlaps of its parts are not checked	ひとまとまりの品物: 中の部品どうしの重なりは検査しません
+ One more	もう 1 つ
+ One of the selected edges should be a line.	選択されているエッジの1つが直線である必要があります
+ One of the selected has to be on the sketch.	選択されているアイテムの1つがスケッチ上にある必要があります.
+@@ -9741,6 +9790,8 @@ One-item containers: {0} (their parts are not checked against each other; a mode
+ Online Help	オンラインヘルプ
+ Online mode	オンラインモード
+ Only	のみ
++Only %1 of memory are left (of %2; FreeCAD has %3).	メモリの空きが残り %1 です（全体 %2、FreeCAD が %3 を使用中）。
++Only %1 of memory are left. Save your work and close what you do not need	メモリの空きが残り %1 です。保存してから、使っていない文書やソフトを閉じてください
+ Only Draft lines and wires can be joined	ドラフト線とワイヤーのみが結合できます。
+ Only Draft lines, wires, and curves can be highlighted	強調表示できるのは Draft の線・ワイヤー・曲線だけです
+ Only a single face can be extruded	一面のみ押し出すことができます
+@@ -9807,6 +9858,7 @@ Open &Recent	最近使用したものを開く(&R)
+ Open 1-pane	開き 1 枚
+ Open 2-pane	開き 2 枚
+ Open Addon Manager	アドオンマネージャーを開く
++Open Anyway	このまま開く
+ Open CAD Format	Open CAD 形式
+ Open Containing Folder	保持フォルダーを開く
+ Open Curve	曲線を開く
+@@ -9827,6 +9879,7 @@ Open a document or import files.	ドキュメントを開く、またはファ
+ Open a new document at startup	起動時に新しいドキュメントを開く
+ Open a new viewer or restart %1 to apply anti-aliasing changes.	アンチ・エイリアスの変更を適用するには、新しいビューアーを開くまたは %1 を再起動してください。
+ Open and Non-Manifold Vertices	開放頂点と非多様体頂点
++Open and closed profiles cannot be combined in one loft.	開いた断面と閉じた断面は、1 つのロフトにまとめられません。
+ Open another IFC file	別の IFC ファイルを開く
+ Open arrow	白抜き矢印
+ Open channel section parameter	開水路セクションパラメーター
+@@ -9854,6 +9907,7 @@ OpenSCAD cannot be found on the system.\nVisit https://openscad.org/ to install
+ OpenSCAD executable	OpenSCAD 実行可能ファイル
+ OpenSCAD file contains both 2D and 3D shapes. That is not supported in this importer, all shapes must have the same dimensionality.	OpenSCAD ファイルには、2次元形状と3次元形状の両方が含まれています。このインポートではサポートされていません。すべての形状は同じ次元である必要があります。
+ Opening	開口部
++Opening %1 is thought to take about %2 of memory, and %3 of %4 are free.	「%1」を開くには約 %2 のメモリが要りそうですが、空きは %3（全体 %4）です。
+ Opening %1…	%1 を開いています…
+ Opening Multiple Links	複数のリンクを開きます
+ Opening file failed	ファイルを開けませんでした。
+@@ -10190,6 +10244,7 @@ Parts not joined to the ground	土台につながっていない部品
+ Parts overlap	部品どうしの干渉
+ Parts shelf	部品の棚
+ Parts that may overlap	重なってよい部品
++Parts that may overlap this one on purpose (names): the pair is not checked	わざとこの部品と重ねてある部品（名前）: その組は検査しません
+ Parts: {}	部品: {}
+ Pass Custom G-code through Post Processor	カスタム G-code をポストプロセッサーに通す
+ Pass Custom G-code through Post Processor should be enabled for legacy post processor	従来のポストプロセッサーでは「カスタム G-code をポストプロセッサーに通す」を有効にする必要があります
+@@ -10354,6 +10409,8 @@ Pick start point of mirror line	鏡像線の始点を選択
+ Pick target point	対象点を選択
+ Pick text position	テキスト位置を選択
+ Pick the opposite point of the selection rectangle	選択四角形の対角点を選択
++Pick the part to move, then with Ctrl the part it should touch, and press this again	動かす部品を選び、Ctrl を押しながら触れさせたい相手の部品を選んでから、もう一度押してください
++Pick the sketch (the flat shape) the solid is made from in the list, then “✓ Done”.<br><span style='color:#5a6572'>An empty list: there is no sketch that is not used yet. Press “✕ Cancel”, click a face and draw one with “Draw Sketch”.</span>	立体のもとにするスケッチ（平らな形）を一覧から選び、「✓ 終わる」を押します。<br><span style='color:#5a6572'>一覧が空のときは、まだ使っていないスケッチがありません。「✕ やめる」を押し、面をクリックして「スケッチを描く」で形を描いてください。</span>
+ Pick two connector parts (or a face on each, where the wire leaves) and open this again, or route the cables of a file.	コネクタの部品を 2 つ（または線が出る面をそれぞれ 1 つ）選んでから開き直すか、配線のファイルから通す。
+ Pick two or more whole parts (Ctrl+click) to line them up	そろえる部品を 2 つ以上選んでください（Ctrl を押しながらクリック）
+ Pick “Rectangle” in the band at the top and click two corners	上の帯の「四角形」を押して、2 つの角をクリック
+@@ -10974,6 +11031,7 @@ Read BREP	BREP を読み込む
+ Read more about it here.	詳細についてはこちら。
+ Read-Only	読み取り専用
+ Read-only	読み取り専用
++Reading %1	%1 を読み込み中
+ Reading from '%1' failed.	'%1' からの読み取りに失敗しました。
+ Reading {0} again failed: {1}	{0} を読み直せませんでした: {1}
+ Ready	準備完了
+@@ -11010,7 +11068,6 @@ Reciprocity condition	相互条件
+ Recombine	再結合
+ Recomputation required	再計算が必要です
+ Recompute	再計算
+-Recompute...	再計算しています…
+ Recompute Cells	セルを再計算
+ Recompute Object	オブジェクトを再計算
+ Recompute after commit	コミット後に再計算
+@@ -11699,6 +11756,7 @@ Same as 'Maximum iterations', but for redundant solving	「最大反復数」と
+ Same as 'Sketch size multiplier', but for redundant solving	「スケッチサイズ倍率」と同じですが、冗長ソルバー用のものです
+ Same circles	同じ大きさの円も
+ Same direction	同じ向きの辺も
++Same part twice in the same place	同じ部品が同じ場所に 2 つあります
+ SameAsOuter	外側と同じ
+ Sample interval	サンプル間隔
+ Sample interval limits are 0.0001 to 25.4 millimeters.	サンプル間隔制限は0.0001~25.4ミリメートルです。
+@@ -11990,7 +12048,7 @@ Select Device	デバイスを選択
+ Select Edge	エッジを選択
+ Select Elements	要素を選択
+ Select Face	面を選択
+-Select Faces	面を選択
++Select Faces	面を選ぶ
+ Select Faces/Edges/Vertexes	面/辺/頂点を選択
+ Select Group	グループを選択
+ Select Group Contents	グループコンテンツを選択
+@@ -12709,6 +12767,7 @@ Shininess	光沢
+ Sho&w Selection	選択したものを表示(&W)
+ Short Edge	短いエッジ
+ Short edge	短いエッジ
++Short side	短い辺
+ Short text about the view	ビューについての短い説明
+ Shortcut	ショートカット
+ Shortcut to activate this workbench	このワークベンチをアクティブにするショートカット
+@@ -13530,6 +13589,7 @@ Stop angle	停止角度
+ Stop at max input	最大入力で停止
+ Stop downloading	ダウンロードを中止します。
+ Stop index(angle) for rotational scan	回転スキャンの停止インデックス（角度）
++Stop it (Esc)	中止する（Esc）
+ Stop processing	処理を停止
+ Stop running simulation	実行中のシミュレーションを停止
+ Stop the AI first, then go back to an earlier conversation.	AI を止めてから、前の会話に戻ってください。
+@@ -13537,6 +13597,7 @@ Stop the macro recording session	マクロの記録セッションを停止
+ Stop this check (it runs again after the next change)	この検査をやめる（次に形を変えたら、また調べます）
+ Stopped with an error: {0}	エラーで止まりました: {0}
+ Stopping after the current pair…	いま調べている組が終わったら止めます…
++Stopping…	中止しています…
+ Stops	停止
+ Stops the active operation while in edit mode	編集モード中にアクティブな操作を停止
+ Storage	ストレージ
+@@ -14270,6 +14331,7 @@ The depth where the ramp dressup is enabled.\nAbove this depth ramps are not gen
+ The design check could not finish: {0}	設計の検査が途中で止まりました: {0}
+ The design check reports: {0} — {1}. Find the cause and fix it.	設計の検査で指摘が出ています: {0} — {1}。原因を調べて直してください。
+ The design check runs as you work and shows overlapping or floating parts at the right of the status bar; click it for the list.	作業しているあいだ設計の検査が動き、部品の重なりや浮きを右下に出します。クリックで一覧が開きます。
++The design check: overlaps of parts, parts that float, steps and sketches that cannot be made. Click to check now and see the list. It does not run by itself.	設計の検査: 部品の重なり、浮いている部品、作れない手順やスケッチを調べます。押すと今の形を調べて一覧を出します。自動では走りません。
+ The desired width of the chamfer	望ましい面取り幅
+ The diameter of the bar	鉄筋の直径
+ The diameter of this pipe, if not based on a profile	プロファイルに基づかない場合の、このパイプの直径
+@@ -14317,6 +14379,7 @@ The documentation pages will be fetched from an automatic Markdown conversion\no
+ The documentation pages will be fetched from the official\nFreeCADwiki at https://wiki.freecad.org	ドキュメントページは https://wiki.freecad.org にある公式 FreeCAD ウィキから取得されます。
+ The documentation will open in a new tab inside the FreeCAD interface. This requires the PySide QtWebengineWidgets component.	ドキュメントをFreeCADインターフェース内の新しいタブで開きます。PySide QtWebengineWidgetsコンポーネントが必要です。
+ The documentation will open in the default web browser	ドキュメントはデフォルトのウェブブラウザで開きます。
++The draft produced an invalid solid. Try a smaller angle or a different neutral plane.	抜き勾配で正しくない立体になりました。角度を小さくするか、基準の面を変えてください。
+ The draw style of the objects contained within this layer	このレイヤーに含まれるオブジェクトの描画スタイル
+ The drawing of this file as DXF or PDF (a drawing is made first if there is none)	このファイルの図面を DXF か PDF で（図面が無ければ先に作ります）
+ The duration of navigation animations in milliseconds	ミリ秒単位でのナビゲーションアニメーションの速度
+@@ -14344,6 +14407,7 @@ The field 'Last modified by' will be set to specified author when saving the fil
+ The field to use as X data	Xデータとして使用する場
+ The field to use as Y data	Yデータとして使用する場
+ The file '%1' cannot be opened.	ファイル '%1' を開くことができませんでした。
++The file '%1' has been modified outside of this session since it was opened or last saved.\n\nDo you want to overwrite it?	ファイル「%1」は、開いたあと（または最後に保存したあと）に、この画面の外で変更されています。\n\n上書きしますか？
+ The file containing this bitmap	この画像のファイル
+ The file contains external dependencies. Do you want to save the dependent files, too?	このファイルには外部依存関係が含まれています。依存ファイルも保存しますか？
+ The fill ratio of this sheet	このシートの充填率
+@@ -14359,6 +14423,7 @@ The first object does not have a shape	最初のオブジェクトにはシェ
+ The first object of the joint	ジョイントの1つ目のオブジェクト
+ The first reference of the joint	ジョイントの1つ目の参照
+ The first statement cannot be pipelined.	最初のステートメントはパイプラインにできません。
++The flat shape drawn here is made a solid afterwards, with “Pad”.<br><b>1.</b> Draw the shape with the tools above<br><b>2.</b> Give the sizes with “Dimension”<br><b>3.</b> “✓ Done”<br><span style='color:#5a6572'>A line turns green when nothing of it can move any more. A sketch can be ended before that.</span>	ここで描いた平らな形を、あとで「押し出す」で立体にします。<br><b>1.</b> 上の道具で形を描く<br><b>2.</b> 「寸法」で大きさを決める<br><b>3.</b> 「✓ 終わる」<br><span style='color:#5a6572'>大きさと位置がすべて決まった線は緑になります。決まる前でも終われます。</span>
+ The following BIM objects are not extrusions:	次の BIM オブジェクトは押し出しではありません:
+ The following BIM objects are not standard cases:	次の BIM オブジェクトは標準ケースではありません:
+ The following BIM objects have an invalid or non-solid geometry:	次の BIM オブジェクトのジオメトリは無効か、ソリッドではありません:
+@@ -14508,6 +14573,7 @@ The line width of the hatch)	ハッチングの線の太さ
+ The line width of the objects contained within this layer	このレイヤーに含まれるオブジェクトの線の幅
+ The line width of this object	このオブジェクトの線幅
+ The line width to draw this axis	この軸を描く線幅
++The lines of the drawing are ready	図面の線ができました
+ The linked Panel cuts	リンクされたパネルカット
+ The linked object	リンクされたオブジェクト
+ The list of IDs of the relative profiles of the roof segments	屋根の各区画の相対プロファイルの ID の一覧
+@@ -14522,6 +14588,8 @@ The list of overhangs of the roof segments	屋根の各区画の軒の出の一
+ The list of points defining the leader line; normally a list of three points.\n\nThe first point should be the position of the text, that is, the 'Placement',\nand the last point should be the tip of the line, that is, the 'Target Point'.\nThe middle point is calculated automatically depending on the chosen\n'Straight Direction' and the 'Straight Distance' value and sign.\n\nIf 'Straight Direction' is set to 'Custom', the 'Points' property\ncan be set as a list of arbitrary points.	引出線を定義する点のリスト。通常は3点のリストです。\n\n最初の点はテキスト位置、つまり「Placement」、\n最後の点は線の先端、つまり「Target Point」になります。\n中間の点は「Straight Direction」と「Straight Distance」の値の\n選択・設定に従って自動で計算されます。\n\n「Straight Direction」が「Custom」に設定されている場合は\n「Points」プロパティには任意の点のリストを設定できます。
+ The list of projects present on the BIM Server	BIMサーバーに存在するプロジェクトのリスト
+ The list of thicknesses of the roof segments	屋根の各区画の厚さの一覧
++The lists of constraints and elements ▸	拘束と要素の一覧 ▸
++The lists of constraints and elements ▾	拘束と要素の一覧 ▾
+ The longitude of this site in decimal degrees.\nPositive values are east of the Prime Meridian, negative values are west.	この敷地の経度（10進数の度）です。\n正の値は本初子午線より東、負の値は西を表します。
+ The machine was imported. Review it in the editor.\n\n{summary}	マシンをインポートしました。エディターで確認してください。\n\n{summary}
+ The macro '%1' already exists. Overwrite it?	マクロ '%1' は既に存在します。上書きしますか？
+@@ -14538,6 +14606,7 @@ The maximum allowable ramp entry angle. Set to zero to disable limitation by ram
+ The maximum number of faces of a polygon, prism or frustum. If fn is greater than this value the object is considered to be a circular. Set to 0 for no limit	ポリゴン、角柱、錐体の最大面数。fnがこの値より大きい場合、オブジェクトは円と見なされます。無限にする場合は0を設定してください。
+ The maximum number of objects Draft Edit is allowed to process at the same time	ドラフト編集で同時に処理できるオブジェクトの最大数
+ The maximum value must be higher than the minimum value.	最大値は最小値よりも大きくする必要があります。
++The memory is running low	メモリの空きが少なくなっています
+ The mesh '%1' is a solid.	'%1'はソリッドメッシュです。
+ The mesh '%1' is not a solid.	メッシュ '%1' はソリッドではありません。
+ The mesh kernel	メッシュの本体
+@@ -14545,6 +14614,7 @@ The minimum distance for adaptive sampling. e.g. Sample: 1.0mm, Min Sample: 0.1m
+ The minor radius of the holes of this element	この要素の穴の短半径
+ The mirroring axis	ミラーリングの軸
+ The model description of this equipment	この設備品の型式の説明
++The model has changed since the last check. Click to check again and see the list.	前の検査のあとで形が変わっています。押すと調べ直して一覧を出します。
+ The model will be rotated around this axis.	モデルはこの軸を中心に回転します。
+ The month of the year to show the sun position	太陽の位置を表示する月
+ The moved feature appears after the currently set tip.	移動したフィーチャは、現在設定されているTIPの後に表示されます。
+@@ -14685,6 +14755,7 @@ The perimeter length of the projected area	投影した領域の周長
+ The physical (postal) address of this site	このサイトの物理（郵便）住所
+ The pick radius of edit nodes	編集ノードの選択半径
+ The picked lines do not make a closed outline, so they cannot be extruded. Close the gaps, or pick lines that go all the way round.	選んだ線は閉じた輪郭になっていないので、押し出せません。すき間をなくすか、ぐるりと一周する線を選んでください。
++The picked part container or group is one item (a chair, a bed welded together): the design check does not report the overlaps of its parts. Again to undo.	選んだ入れ物やグループを、ひとまとまりの品物（溶接した椅子やベッドなど）として扱います: 検査は中の部品どうしの重なりを指摘しません。もう一度押すと元に戻ります。
+ The pipes linked by this connector	このコネクターで接続されたパイプ
+ The pitch of the helix	らせんのピッチ
+ The placement for each array element	各整列要素の配置
+@@ -15003,6 +15074,7 @@ The width of this pipe, if not based on a profile	プロファイルに基づか
+ The width of this wall. Not used if this wall is based on a face. Disabled and ignored if Base object (ArchSketch) provides the information.	この壁の幅。この壁が面に基づく場合は使用されません。ベースオブジェクト（ArchSketch）がこの情報を提供する場合は無効になり、無視されます。
+ The width of this window	この窓の幅
+ The width the line is drawn with	線を描画する際の太さ
++The work was stopped.	処理を止めました。
+ The working plane will align to the current\nview each time a command is started	作業平面はコマンドの開始時に現在のビューに整列します。
+ The yaw angle used for certain clearing patterns	一定のクリアリング・パターンに使用されるヨー角度
+ The {order} reference of the joint	ジョイントの {order} 番目の参照
+@@ -15052,8 +15124,8 @@ Thick 0,70	太 0,70
+ Thickness	厚み
+ Thickness Parameters	厚みパラメーター
+ Thickness [mm]	厚み [mm]
+-Thickness error: Resulting shape is invalid	厚みを付けた結果の形が正しくありません（厚みや選んだ面を見直してください）
+-Thickness error: the thickness did not change the solid; it may be too large	厚みを付けても形が変わりません（厚みが部品より大きすぎる可能性があります）
++Thickness error: Resulting shape is invalid	厚みを付けられませんでした: できた形が正しくありません
++Thickness error: the thickness did not change the solid; it may be too large	厚みを付けられませんでした: 立体が変わりませんでした。厚みが大きすぎるようです
+ Thickness of pattern lines	パターン線の太さ
+ Thickness of the flange	フランジの厚さ
+ Thickness of the flanges	フランジの厚さ
+@@ -15085,6 +15157,7 @@ This color might be used when the environment does not define a color for the gr
+ This color might be used when the environment does not define a color for the sky	環境で空の色が定義されていない場合にこの色が使われることがあります
+ This constraint does not make sense for non-linear curves.	この拘束は非線形な曲線に対して無効です。
+ This constraint only makes sense on a line segment or a pair of points.	この拘束は1線分または点ペアに対してのみ有効です。
++This could not be made with these settings.	この設定では形を作れませんでした。
+ This dialog assists in creating and configuring a new BIM project in FreeCAD	このダイアログは FreeCAD で新しい BIM プロジェクトを作成・設定する際に役立ちます
+ This dialog will help set FreeCAD up for efficient BIM workflow by setting a couple FreeCAD options. This dialog can be accessed again anytime from menu Manage -> Setup, and more options are available under the edit -> preferences menu.	このダイアログでは、FreeCAD のいくつかのオプションを設定して、効率的な BIM ワークフローを行えるように FreeCAD を準備します。このダイアログはメニューの 管理 -> セットアップ からいつでも再び開くことができ、さらに多くのオプションは 編集 -> 設定 メニューにあります。
+ This dialog window will help generate a list of components, dimensions, and materials from an opened BIM file for quantity surveyor purposes.	このダイアログは、開いている BIM ファイルからコンポーネント、寸法、マテリアルの一覧を作成し、数量積算に役立てるためのものです。
+@@ -15101,7 +15174,7 @@ This function will be deprecated in {}. Please use '{}'.	この機能は {} で
+ This function will be deprecated. Please use '{}'.	この機能は非推奨になります。'{}' を使用してください。
+ This functionality is not available due to VTK Python module conflict	この機能はVTKのPythonモジュールが競合しているため利用できません
+ This gap between neighbours, the reference stays: {}	となりとの間隔をこの値にする（基準は動かない）: {}
+-This is FreeCAD changed by freecad-plus:	FreeCAD を freecad-plus が改良した版です。
++This is FreeCAD changed by freecad-plus:	freecad-plus は、FreeCAD をもとに使いやすく作り直した版です。
+ This is a delay during which the mouse is inactive, after entering numbers\nmanually in any of the coordinate fields. Setting this to 0 disables the delay.\nIf a delay of 1 is set, after entering a numeric value, the mouse will not\nupdate the field anymore during one second, to avoid moving the mouse\naccidentally and modifying the entered value.	任意の座標フィールドに手動で数字を入力した後、マウスが非アクティブになる遅延時間。\n遅延1を設定した場合、数値を入力した後の1秒の間、マウスの動きで意図せず入力値が変更されないようにマウスはそのフィールドを更新しなくなります。
+ This is similar to the square impulse but the top has a sloping ramp. It is good for building a smooth piecewise linear function by adding a series of these.\nT1 is the start of the impulse.\nT2 is the end of the impulse.\nH1 is the height at T1 at the beginning of the ramp.\nH2 is the height at T2 at the end of the ramp.\nSLOPE defines the steepness of the transition between 0 and H1 and H2 to 0 about time = T1 and T2 respectively. Higher values gives sharper cornered impulses. SLOPE = 1000 or greater are suitable.	方形インパルスに似ていますが、上部に傾斜ランプがあります。一連のランプを追加することで滑らかな区分線形関数の構築に適しています。\nT1はインパルスの開始時間です。\nT2はインパルスの終了時間です。\nH1はランプの開始時のT1の高さです。\nH2はランプの終了時のT2の高さです。\nSLOPEはそれぞれ時間 = T1とT2付近での、0とH1の間、またH2から0への遷移の勾配を定義します。値が大きいほど角の鋭いインパルスになります。SLOPE = 1000以上が適しています。
+ This is the PDF Version FreeCAD will use to export to PDF	これはFreeCADがPDFエクスポートで使用するPDFのバージョンです。
+@@ -15587,6 +15660,7 @@ Transformed Copy	変換コピー
+ Transformed Feature Messages	変換フィーチャーメッセージ
+ Transforms the selected object	選択したオブジェクトを変換
+ Transforms the selected object in the 3D view	3Dビューで選択されたオブジェクトを変換
++Transforms the selected objects in the 3D view	選んだものを 3D ビューの中で動かします
+ TransientReference property to ReferenceMode	TransientReference プロパティを ReferenceMode へ
+ Transition	つなぎ方
+ Transition mode	つなぎ方
+@@ -16074,6 +16148,7 @@ Uses the original (incorrect) scaling method for SVG symbols, Spreadsheet views
+ Uses the outline of the base geometry.	ベースジオメトリーの輪郭を使用
+ Uses while calculates arcs. Smaller increases accuracy, but slows down computation	円弧の計算時に使用します。小さくすると精度が上がりますが、計算が遅くなります
+ Using Center of Boundbox instead.	代わりに、バウンディングボックスの中心を使用します。
++Using “{}”	「{}」を使っています
+ Utilities	ユーティリティ
+ Utility	ユーティリティ
+ Utility to offset planar shapes	平面形状用オフセットユーティリティ
+@@ -16359,6 +16434,7 @@ Which part of the X field vector to use for the X axis	X軸に使用するX場
+ Which part of the Y field vector to use for the Y axis	Y軸に使用するY場ベクトルの部分
+ Which points of the two faces go together. "Keep" only moves the part straight onto the face	2 つの面のどこを合わせるか。「今の位置のまま」は、面にまっすぐ寄せるだけ
+ Which profile feature to base the holes on	穴の元にする輪郭の形
++Which shape is used	どの形を使うか
+ Which side to cut	切断する側
+ Which spread sheet to bind to	どのスプレッドシートにバインドするか
+ Which vector field is used to orient the glyphs	どのベクトル場を使用してグリフの方向を設定しますか？
+@@ -16448,6 +16524,7 @@ Working Plane Top	作業平面 上面
+ Working Plane View	作業平面ビュー
+ Working directory	作業ディレクトリ
+ Working on “{}”	「{}」を編集しています
++Working out the lines of the drawing ({} parts, without sizes): they come up when they are ready	図面の線を計算しています（部品 {} 個。寸法は付けません）。計算が済むと線が出ます
+ Working plane orientation	作業平面の向き
+ Workplan	ワークプラン
+ World	ワールド
+@@ -16458,6 +16535,7 @@ Write	書き込み
+ Write .inp File	.Inp ファイルを書き出し
+ Write comments to input file	入力ファイルにコメントを書く
+ Write out curves in parametric space of surface	表面のパラメトリック空間で曲線を描く
++Writing %1	%1 を書き出し中
+ Writing camera position	カメラ位置を書き込んでいます
+ Writing objects shown/hidden state	オブジェクトの表示/非表示の状態を書き込み
+ Written: {}	書き出しました: {}
+@@ -16803,6 +16881,7 @@ ground: the largest cluster ({0} parts) and the parts on the floor (the lowest p
+ ground: {0} ({1} parts)	土台: {0}（部品 {1} 個）
+ has a different value	異なる値です。
+ has a null shape	のシェイプが空です
++has an invalid	の次の値が正しくありません:
+ has an invalid shape	のシェイプが無効です
+ has no solid	にソリッドがありません
+ height	高さ
+@@ -16879,6 +16958,7 @@ onto: <b>{}</b>	合わせ先: <b>{}</b>
+ operation collides with model.	工程がモデルと衝突します。
+ operation time is	工程時間:
+ or	か
++or related attributes	（または関係する値）
+ other	その他
+ overlap {0} and {1} at {2} ({3} positions)	重なり {0} と {1}: {2}（{3} 位置）
+ overlaps by pair of parts:	部品の組ごとの重なり:
+@@ -16928,6 +17008,7 @@ the name cannot be empty	名前を空にすることはできません
+ the objects' rules to ignore (DesignCheckIgnore, in the file)	物で無視する規則（DesignCheckIgnore、ファイル内）
+ the parts' pairs allowed to overlap (DesignCheckOverlapOK, in the file)	部品どうしの重なってよい組（DesignCheckOverlapOK、ファイル内）
+ the polygon is invalid, must have 3 or more sides	多角形は 3 辺以上にしてください
++the video only: no overlap measured (--sweep-video-only)	動画だけ: 重なりは測っていない（--sweep-video-only）
+ thick slash	太いスラッシュ
+ thread of {}	{} のねじ穴
+ thread {:g} mm deep	ねじ深さ {:g} mm
+@@ -16936,6 +17017,7 @@ to report view.	レポートビューへ。
+ tool object	ツールオブジェクト
+ top	上
+ touches nothing: {0}, {1:.3f} mm from {2}	触れていない: {0}（{2} まで {1:.3f} mm）
++touching nothing where they are in the model, not counted at the positions: {0}	モデルの位置でもともとどこにも触れていないので、各位置の浮きに数えない: {0}
+ unable to load texture	テクスチャーを読み込めません。
+ unit mismatch	単位の不一致
+ unknown error	不明なエラー
+@@ -16976,6 +17058,7 @@ z88r path	z88rのパス
+ {0} and {1}: {2} screws through a nut too thin to hold (M{3:g}: its thread {4:.1f} mm, at least {5:.1f} mm wanted)	{0} と {1}: ねじ {2} 本が薄すぎるナットを貫通（M{3:g}: ナットのねじ {4:.1f} mm、{5:.1f} mm は欲しい）
+ {0} and {1}: {2} screws through the nut (M{3:g}: the engagement is the nut's thickness, {4:.1f} mm)	{0} と {1}: ねじ {2} 本がナットを貫通（M{3:g}: かかりはナットの厚さ {4:.1f} mm）
+ {0} angles checked	{0} の角度を調べた
++{0} are the same shape in the same place ({1} parts): one of them is likely there twice	{0} は同じ形が同じ場所にあります（{1} 個）: どれかが 2 重に置かれているようです
+ {0} cannot be moved: its placement is set by a formula or an attachment	{0} は動かせない: 配置が式か取り付けで決まっている
+ {0} changed on disk and was read again	{0} がディスクで変わったので読み直しました
+ {0} changed on disk; not read again: the document has changes not saved	{0} がディスクで変わりましたが、保存していない変更があるので読み直しませんでした
+@@ -17086,6 +17169,7 @@ z88r path	z88rのパス
+ {} warning(s) found.	{} 件の警告が見つかりました。
+ {}: Data source not available	{}: データ元が利用できません
+ {}If no geometry is added to the list, all remaining ones are used.	{}リストにジオメトリが追加されない場合、残りのジオメトリ全てが使用されます。
++“Check” at the right of the status bar looks for overlapping or floating parts when it is pressed; click a finding to see it.	右下の「検査」を押すと、部品の重なりや浮きを調べます。出た指摘をクリックすると、その場所を見せます。
+ “{}” and its copies	「{}」とその写し
+ ↑↓ choose · Enter run · Esc close	↑↓ で選ぶ ・ Enter で使う ・ Esc で閉じる
+ → Can be fixed: {0}	→ 直せる: {0}
+@@ -17093,5 +17177,3 @@ z88r path	z88rのパス
+ ✓ Done	✓ 終わる
+ ✕ Cancel	✕ やめる
+ 🔍 What do you want to do? e.g. “export for 3D printing”, “DXF to solid”	🔍 やりたいことを入力 ―「3D プリント用に書き出す」「DXF を立体にする」
+-the video only: no overlap measured (--sweep-video-only)	動画だけ: 重なりは測っていない（--sweep-video-only）
+-touching nothing where they are in the model, not counted at the positions: {0}	モデルの位置でもともとどこにも触れていないので、各位置の浮きに数えない: {0}
+diff --git a/src/Gui/LowMemoryGui.cpp b/src/Gui/LowMemoryGui.cpp
+new file mode 100644
+index 000000000..dbd2ea457
+--- /dev/null
++++ b/src/Gui/LowMemoryGui.cpp
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <QApplication>
++#include <QCoreApplication>
++#include <QMessageBox>
++#include <QPushButton>
++#include <QTimer>
++
++#include <App/Application.h>
++#include <App/LowMemory.h>
++#include <Base/Console.h>
++#include <Base/MemoryGuard.h>
++#include <Base/Sequencer.h>
++
++#include "LowMemoryGui.h"
++#include "MainWindow.h"
++#include "WaitCursor.h"
++
++using Base::MemoryGuard;
++
++namespace
++{
++QString tr(const char* text)
++{
++    return QCoreApplication::translate("Gui::LowMemory", text);
++}
++
++QString amount(std::uint64_t bytes)
++{
++    return QString::fromStdString(App::LowMemory::amount(bytes));
++}
++
++QString situation(const MemoryGuard::Question& q)
++{
++    if (q.needed > 0) {
++        return tr("Opening %1 is thought to take about %2 of memory, and %3 of %4 are free.")
++            .arg(
++                QString::fromStdString(q.what),
++                amount(q.needed),
++                amount(q.state.available),
++                amount(q.state.total)
++            );
++    }
++    return tr("Only %1 of memory are left (of %2; FreeCAD has %3).")
++        .arg(amount(q.state.available), amount(q.state.total), amount(q.state.ours));
++}
++
++// On the main thread. True: go on
++bool ask(const MemoryGuard::Question& q)
++{
++    Gui::WaitCursor wait;
++    wait.restoreCursor();
++    QMessageBox box(
++        QMessageBox::Warning,
++        tr("The memory is running low"),
++        situation(q),
++        QMessageBox::NoButton,
++        Gui::getMainWindow()
++    );
++    box.setObjectName(QStringLiteral("LowMemoryQuestion"));
++    box.setInformativeText(
++        q.needed > 0
++            ? tr("Going on may make the whole computer very slow. Closing other programs or "
++                 "documents first makes room.")
++            : tr("Going on may make the whole computer very slow. When it is stopped, the model "
++                 "stays as it is, with this step not finished.")
++    );
++    QPushButton* stop = box.addButton(q.needed > 0 ? tr("Do Not Open") : tr("Stop"), QMessageBox::RejectRole);
++    QPushButton* goOn = box.addButton(q.needed > 0 ? tr("Open Anyway") : tr("Go On"), QMessageBox::AcceptRole);
++    box.setDefaultButton(stop);
++    box.setEscapeButton(stop);
++    box.exec();
++    wait.setWaitCursor();
++    return box.clickedButton() == goOn;
++}
++}  // namespace
++
++void Gui::startLowMemoryGuard()
++{
++    static bool started = false;
++    if (started) {
++        return;
++    }
++    started = true;
++
++    // A run nobody sits at (--low-memory stop, the tests) is stopped, not left waiting for an answer
++    auto& config = App::Application::Config();
++    const auto mode = config.find("LowMemory");
++    const bool asks = mode != config.end() ? mode->second != "stop" : config["RunMode"] != "Internal";
++    MemoryGuard::setAsker(asks ? std::function<bool(const MemoryGuard::Question&)>(ask) : nullptr, true, [] {
++        // another thread waits: asked as soon as the window comes to it
++        QMetaObject::invokeMethod(qApp, [] { MemoryGuard::answerPending(); }, Qt::QueuedConnection);
++    });
++    MemoryGuard::setWords([](const MemoryGuard::Question& q) {
++        return (situation(q) + QLatin1Char(' ') + tr("The work was stopped.")).toStdString();
++    });
++    MemoryGuard::setReporter([](const std::string& words) {
++        Base::Console().warning("{}\n", words);
++    });
++    App::LowMemory::start(false);
++
++    auto timer = new QTimer(Gui::getMainWindow());
++    QObject::connect(timer, &QTimer::timeout, timer, [told = false, count = 0]() mutable {
++        App::LowMemory::mainThreadAnswers();
++        if (++count % 5 != 0 || Base::SequencerBase::Instance().isRunning()) {
++            return;
++        }
++        // Nothing runs and it is low: said once, until it has recovered
++        if (!MemoryGuard::isLow()) {
++            told = false;
++        }
++        else if (!told) {
++            told = true;
++            const auto state = MemoryGuard::state();
++            Gui::getMainWindow()->showMessage(
++                tr("Only %1 of memory are left. Save your work and close what you do not need")
++                    .arg(amount(state.available)),
++                15000
++            );
++        }
++    });
++    timer->start(1000);
++}
+diff --git a/src/Gui/LowMemoryGui.h b/src/Gui/LowMemoryGui.h
+new file mode 100644
+index 000000000..82b67c155
+--- /dev/null
++++ b/src/Gui/LowMemoryGui.h
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <FCGlobal.h>
++
++namespace Gui
++{
++
++/** Asks in a window whether a work is to go on when the memory runs low, and says so in the status
++ * bar when it is low while nothing runs (App::LowMemory, Base::MemoryGuard). Called once, with the
++ * main window there.
++ */
++GuiExport void startLowMemoryGuard();
++
++}  // namespace Gui
+diff --git a/src/Mod/Part/App/ProgressIndicator.cpp b/src/Mod/Part/App/ProgressIndicator.cpp
+index 1b32268b1..c680e6ae4 100644
+--- a/src/Mod/Part/App/ProgressIndicator.cpp
++++ b/src/Mod/Part/App/ProgressIndicator.cpp
+@@ -24,6 +24,8 @@
+ 
+ #include "PreCompiled.h"
+ 
++#include <Base/MemoryGuard.h>
++
+ #include "ProgressIndicator.h"
+ 
+ 
+@@ -66,7 +68,7 @@ void ProgressIndicator::Show(const Message_ProgressScope& theScope, const Standa
+ 
+ Standard_Boolean ProgressIndicator::UserBreak()
+ {
+-    return progress->wasCanceled();
++    return progress->wasCanceled() || Base::MemoryGuard::stopAsked();
+ }
+ 
+ void ProgressIndicator::Reset()
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index efba7d994..882d5453c 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -52,6 +52,7 @@
+ 
+ #include <Base/Exception.h>
+ #include <Base/FileInfo.h>
++#include <Base/MemoryGuard.h>
+ #include <Base/Stream.h>
+ #include <Base/UserActivity.h>
+ 
+@@ -2214,6 +2215,8 @@ std::atomic<unsigned> interferenceGeneration {0};
+ // of the run that started last: its pairs and how many of them are measured
+ std::atomic<std::size_t> interferencePairs {0};
+ std::atomic<std::size_t> interferencePairsDone {0};
++// the run that stopped because the memory is low
++std::atomic<unsigned> interferenceLowMemory {0};
+ 
+ // What a boolean asks, at each of its steps, whether to go on. It is told to stop when the run
+ // was cancelled (a pair of heavy solids took seconds more before it was looked at), and a run
+@@ -2244,6 +2247,12 @@ public:
+     Standard_Boolean UserBreak() override
+     {
+         wait();
++        if (!cancelled() && Base::MemoryGuard::stopAsked()) {
++            // all its threads: the pairs measured so far are not the answer
++            unsigned mine = generation;
++            interferenceLowMemory = mine + 1;
++            interferenceGeneration.compare_exchange_strong(mine, mine + 1);
++        }
+         return cancelled();
+     }
+ 
+@@ -2579,6 +2588,9 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+         next = 0;
+         run(nthreads, worker);
+     }
++    if (interferenceLowMemory.load() == generation + 1) {
++        throw Base::LowMemoryException(Base::MemoryGuard::lastWords());
++    }
+     auto t2 = clock::now();
+ 
+     std::vector<InterferencePair> result;
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index d91d94ff3..aff6779f3 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -157,6 +157,8 @@ if(BUILD_GUI)
+     list(APPEND Unified_Scripts TestEditionGui.py)
+     # the compass ring of the navigation cube: "FreeCAD -t TestNaviCompassGui"
+     list(APPEND Unified_Scripts TestNaviCompassGui.py)
++    # asked in a window when the memory runs low: "FreeCAD -t TestLowMemoryGui"
++    list(APPEND Unified_Scripts TestLowMemoryGui.py)
+     # the log of the times the window could not answer: "FreeCAD -t TestFreezeMeterGui"
+     list(APPEND Unified_Scripts TestFreezeMeterGui.py)
+     # the design check's exclusions on the status button and in the list: "FreeCAD -t TestDesignCheckGui"
+@@ -175,6 +177,8 @@ list(APPEND Unified_Scripts EstimateTools.py ThermalEstimate.py QuickStrength.py
+ # window of HelpPages.py (Help menu, Ctrl+K「使い方」, the Help buttons of the tools) and copied to
+ # docs/ of freecad-plus by tools/export_patches.sh; --help, the pages and their links checked by
+ # "FreeCADCmd -t TestHelp"
++# a long work stopped before the machine swaps: "FreeCADCmd -t TestLowMemory"
++list(APPEND Unified_Scripts TestLowMemory.py)
+ list(APPEND Unified_Scripts HelpPages.py TestHelp.py help-index.md board.md mass.md fasteners.md
+     parts-shelf.md step-place-fit.md conversion.md update.md rebuild-watch.md)
+ 
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index 303546809..dfaed5ae1 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -7,6 +7,9 @@ from PySide import QtCore, QtGui, QtWidgets
+ 
+ import DesignCheck
+ 
++# The work stopped because the memory runs low too: it is no Exception, as KeyboardInterrupt
++STOPPED = (Exception, App.Base.FreeCADAbort)
++
+ translate = App.Qt.translate
+ QT_TRANSLATE_NOOP = App.Qt.QT_TRANSLATE_NOOP
+ 
+@@ -570,7 +573,7 @@ class Panel:
+             r = next(gen)
+         except StopIteration:
+             r = None
+-        except Exception as e:
++        except STOPPED as e:
+             self._steps = None
+             self._set_busy(False)
+             self.head.setText(translate("DesignCheck", "The check stopped with an error: {0}").format(e))
+@@ -796,7 +799,7 @@ class Panel:
+         self.doc.openTransaction(translate("DesignCheck", "Fix a design check problem"))
+         try:
+             msg = DesignCheck.fix(self.doc, issue)
+-        except Exception as e:
++        except STOPPED as e:
+             self.doc.abortTransaction()
+             self._report([translate("DesignCheck", "Could not fix: {0}").format(e)])
+             return
+@@ -815,7 +818,7 @@ class Panel:
+         try:
+             move = DesignCheck.issue_fix(self.doc, issue)
+             result = DesignCheck.apply_fix(issue, self.doc) if move is not None else None
+-        except Exception as e:
++        except STOPPED as e:
+             QtWidgets.QApplication.restoreOverrideCursor()
+             self._report([translate("DesignCheck", "Could not move: {0}").format(e)])
+             return
+@@ -1061,7 +1064,7 @@ class Indicator:
+         limit = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Unified/DesignCheck").GetInt("AutoMaxParts", 400)
+         try:
+             many = DesignCheck.count_parts(doc) > limit
+-        except Exception as e:
++        except STOPPED as e:
+             self.stop()
+             self.show_failed(doc, e)
+             return
+@@ -1109,7 +1112,7 @@ class Indicator:
+             if self.steps is gen:
+                 self.stop()
+             return
+-        except Exception as e:
++        except STOPPED as e:
+             doc = self.step_doc
+             self.stop()
+             self.show_failed(doc, e)
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 7b45bd8ac..18b32724f 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13643,4 +13643,51 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>名称未設定</translation>
+     </message>
+ </context>
++<context>
++    <name>Gui::LowMemory</name>
++    <message>
++        <source>The memory is running low</source>
++        <translation>メモリの空きが少なくなっています</translation>
++    </message>
++    <message>
++        <source>Opening %1 is thought to take about %2 of memory, and %3 of %4 are free.</source>
++        <translation>「%1」を開くには約 %2 のメモリが要りそうですが、空きは %3（全体 %4）です。</translation>
++    </message>
++    <message>
++        <source>Only %1 of memory are left (of %2; FreeCAD has %3).</source>
++        <translation>メモリの空きが残り %1 です（全体 %2、FreeCAD が %3 を使用中）。</translation>
++    </message>
++    <message>
++        <source>Going on may make the whole computer very slow. Closing other programs or documents first makes room.</source>
++        <translation>このまま開くと、パソコン全体がとても遅くなることがあります。先にほかのソフトや文書を閉じると空きができます。</translation>
++    </message>
++    <message>
++        <source>Going on may make the whole computer very slow. When it is stopped, the model stays as it is, with this step not finished.</source>
++        <translation>このまま続けると、パソコン全体がとても遅くなることがあります。止めた場合、この処理は途中までになりますが、モデルは残ります。</translation>
++    </message>
++    <message>
++        <source>Do Not Open</source>
++        <translation>開かない</translation>
++    </message>
++    <message>
++        <source>Open Anyway</source>
++        <translation>このまま開く</translation>
++    </message>
++    <message>
++        <source>Go On</source>
++        <translation>続ける</translation>
++    </message>
++    <message>
++        <source>The work was stopped.</source>
++        <translation>処理を止めました。</translation>
++    </message>
++    <message>
++        <source>Only %1 of memory are left. Save your work and close what you do not need</source>
++        <translation>メモリの空きが残り %1 です。保存してから、使っていない文書やソフトを閉じてください</translation>
++    </message>
++    <message>
++        <source>Stop</source>
++        <translation>止める</translation>
++    </message>
++</context>
+ </TS>
+diff --git a/src/Mod/Unified/TestLowMemory.py b/src/Mod/Unified/TestLowMemory.py
+new file mode 100644
+index 000000000..75c660895
+--- /dev/null
++++ b/src/Mod/Unified/TestLowMemory.py
+@@ -0,0 +1,121 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""A long work is stopped before the machine runs out of memory and swaps (--low-memory,
++--memory-reserve). With a reserve larger than any machine has, the memory is low all the time.
++
++  FreeCADCmd -t TestLowMemory
++"""
++import os
++import subprocess
++import tempfile
++import unittest
++
++import FreeCAD as App
++
++import DrawingPdf
++
++ALL = "100000000"  # MB
++
++
++class LowMemoryTest(unittest.TestCase):
++    def setUp(self):
++        self.dir = tempfile.TemporaryDirectory(prefix="メモリ ")
++
++    def tearDown(self):
++        App.SetMemoryReserve()
++        self.dir.cleanup()
++
++    def path(self, name):
++        return os.path.join(self.dir.name, name)
++
++    def run_script(self, text, *options, stdin=subprocess.DEVNULL, lang="ja_JP.UTF-8"):
++        script = self.path("試験.py")
++        with open(script, "w", encoding="utf-8") as f:
++            f.write(text)
++        env = dict(os.environ, LANG=lang, LC_ALL="", LC_MESSAGES="", PYTHONUTF8="1")
++        proc = subprocess.run([DrawingPdf._freecadcmd(), *options, script], capture_output=True,
++                              timeout=120, stdin=stdin, env=env)  # fmt: skip
++        return proc.returncode, (proc.stdout + proc.stderr).decode("utf-8", "replace")
++
++    def test_the_state(self):
++        state = App.MemoryState()
++        self.assertGreater(state["total"], 100 << 20)
++        self.assertGreater(state["total"], state["available"])
++        self.assertGreater(state["used"], 10 << 20)
++        self.assertTrue(512 << 20 <= state["reserve"] <= 1536 << 20, state)
++        App.SetMemoryReserve(0)
++        self.assertFalse(App.MemoryState()["low"])
++        App.SetMemoryReserve(int(ALL))
++        self.assertTrue(App.MemoryState()["low"])
++
++    def test_a_recompute_is_an_error_of_the_script(self):
++        # it must not go on and save a model half computed
++        code, text = self.run_script(
++            "import FreeCAD as A\nd = A.newDocument('r')\nd.addObject('Part::Box', 'B')\n"
++            "d.recompute()\nprint('WENT', 'ON')\n", "--memory-reserve", ALL)  # fmt: skip
++        self.assertNotEqual(code, 0, text)
++        self.assertNotIn("WENT ON", text)
++        self.assertIn("メモリの空きが残り", text)
++        self.assertIn("--low-memory continue", text)
++
++    def test_a_plain_python_loop(self):
++        code, text = self.run_script(
++            "import time\nfor i in range(600):\n    time.sleep(0.05)\nprint('WENT', 'ON')\n",
++            "--memory-reserve", ALL)  # fmt: skip
++        self.assertNotEqual(code, 0, text)
++        self.assertNotIn("WENT ON", text)
++
++    def test_what_the_script_does_about_it_is_let_finish(self):
++        code, text = self.run_script(
++            "import time\ntry:\n    while True:\n        time.sleep(0.05)\n"
++            "finally:\n    for i in range(10):\n        time.sleep(0.05)\n    print('TIDIED', 'UP')\n",
++            "--memory-reserve", ALL)  # fmt: skip
++        self.assertNotEqual(code, 0, text)
++        self.assertIn("TIDIED UP", text)
++
++    def test_told_to_go_on(self):
++        code, text = self.run_script(
++            "import FreeCAD as A\nd = A.newDocument('r')\nd.addObject('Part::Box', 'B')\n"
++            "d.recompute()\nprint('VOLUME', round(d.B.Shape.Volume))\n",
++            "--low-memory", "continue", "--memory-reserve", ALL)  # fmt: skip
++        self.assertEqual(code, 0, text)
++        self.assertIn("VOLUME 1000", text)
++
++    def test_asked_and_answered(self):
++        script = (
++            "import FreeCAD as A\nd = A.newDocument('r')\nd.addObject('Part::Box', 'B')\n"
++            "d.recompute()\nprint('VOLUME', round(d.B.Shape.Volume))\n"
++        )
++        for answer, goes_on in (("y\n", True), ("n\n", False)):
++            with open(self.path("答え"), "w") as f:
++                f.write(answer * 20)
++            with open(self.path("答え")) as f:
++                code, text = self.run_script(script, "--low-memory", "ask", "--memory-reserve", ALL,
++                                             stdin=f)  # fmt: skip
++            self.assertIn("続けますか？", text)
++            self.assertEqual(code == 0, goes_on, text)
++            self.assertEqual("VOLUME 1000" in text, goes_on, text)
++
++    def test_a_document_stopped_while_it_opens_is_closed(self):
++        # half of it read, it could be saved over the file
++        path = self.path("部品.FCStd")
++        doc = App.newDocument("half")
++        for i in range(3):
++            doc.addObject("Part::Box", "B%d" % i)
++        doc.recompute()
++        doc.saveAs(path)
++        App.closeDocument(doc.Name)
++        before = open(path, "rb").read()
++        code, text = self.run_script(
++            "import FreeCAD as A\n"
++            "A.SetMemoryReserve(%s)\n"
++            "try:\n    A.openDocument(%r)\n    print('OPENED')\n"
++            "except Exception as e:\n    A.SetMemoryReserve(0)\n"
++            "    print('STOPPED', len(A.listDocuments()), e)\n" % (ALL, path))  # fmt: skip
++        self.assertIn("STOPPED 0", text)
++        self.assertNotIn("OPENED", text)
++        self.assertEqual(open(path, "rb").read(), before)
++
++    def test_another_value_is_refused(self):
++        code, text = self.run_script("print('RAN')\n", "--low-memory", "maybe")
++        self.assertNotEqual(code, 0)
++        self.assertNotIn("RAN", text)
+diff --git a/src/Mod/Unified/TestLowMemoryGui.py b/src/Mod/Unified/TestLowMemoryGui.py
+new file mode 100644
+index 000000000..8270ca869
+--- /dev/null
++++ b/src/Mod/Unified/TestLowMemoryGui.py
+@@ -0,0 +1,145 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""With a window it is asked whether a long work is to go on when the memory runs low.
++
++  FreeCAD --low-memory ask -t TestLowMemoryGui
++
++(with -t alone nobody is asked: a run of tests is not left waiting for an answer)
++"""
++import os
++import re
++import tempfile
++import threading
++import time
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++import Part
++from PySide import QtCore, QtWidgets
++
++ALL = 100000000  # MB: the memory is low all the time
++
++
++class LowMemoryGuiTest(unittest.TestCase):
++    def setUp(self):
++        if App.ConfigGet("RunMode") == "Internal" and App.ConfigGet("LowMemory") != "ask":
++            self.skipTest("run with --low-memory ask")
++        self.asked = []
++        self.answer = None
++        self.timer = QtCore.QTimer()
++        self.timer.timeout.connect(self.press)
++        self.timer.start(50)
++        self.doc = App.newDocument("LowMemory")
++
++    def tearDown(self):
++        self.timer.stop()
++        App.SetMemoryReserve()
++        for name in list(App.listDocuments()):
++            App.closeDocument(name)
++
++    def press(self):
++        box = QtWidgets.QApplication.activeModalWidget()
++        if not isinstance(box, QtWidgets.QMessageBox) or box.objectName() != "LowMemoryQuestion":
++            return
++        self.asked.append(box.windowTitle() + "\n" + box.text() + "\n" + box.informativeText())
++        for button in box.buttons():
++            go_on = box.buttonRole(button) == QtWidgets.QMessageBox.AcceptRole
++            self.asked[-1] += "\n" + button.text()
++            if go_on == self.answer:
++                wanted = button
++        wanted.click()
++
++    def boxes(self, count):
++        for i in range(count):
++            self.doc.addObject("Part::Box", "B%d" % i)
++
++    def test_go_on(self):
++        self.boxes(3)
++        self.answer = True
++        App.SetMemoryReserve(ALL)
++        self.doc.recompute()
++        # once: again only when half of what was left is gone
++        self.assertEqual(len(self.asked), 1, self.asked)
++        self.assertAlmostEqual(self.doc.B2.Shape.Volume, 1000, 6)
++
++    def test_stop(self):
++        self.boxes(3)
++        self.answer = False
++        App.SetMemoryReserve(ALL)
++        self.doc.recompute()
++        self.assertEqual(len(self.asked), 1, self.asked)
++        self.assertTrue(self.doc.B2.Shape.isNull())
++        # and it can be computed later: nothing is broken
++        App.SetMemoryReserve(0)
++        self.doc.recompute()
++        self.assertAlmostEqual(self.doc.B2.Shape.Volume, 1000, 6)
++
++    def test_no_english_in_japanese(self):
++        if not Gui.getLocale().startswith("Japan"):
++            self.skipTest("the window is not in Japanese")
++        self.boxes(1)
++        self.answer = False
++        App.SetMemoryReserve(ALL)
++        self.doc.recompute()
++        words = set(re.findall(r"[A-Za-z]{2,}", self.asked[0])) - {"GB", "MB", "FreeCAD"}
++        self.assertEqual(words, set(), self.asked[0])
++
++    def test_a_work_on_another_thread_asks_the_window(self):
++        shapes = [Part.makeBox(10, 10, 10, App.Vector(6 * i, 0, 0)) for i in range(6)]
++        for answer in (False, True):
++            self.answer = answer
++            self.asked = []
++            App.SetMemoryReserve(ALL)
++            result = []
++
++            def work():
++                try:
++                    result.append(Part.findInterferences(shapes, threads=2))
++                except BaseException as e:  # noqa: BLE001
++                    result.append(e)
++
++            thread = threading.Thread(target=work)
++            thread.start()
++            end = time.time() + 30
++            while thread.is_alive() and time.time() < end:
++                QtWidgets.QApplication.processEvents()
++                time.sleep(0.01)
++            self.assertFalse(thread.is_alive())
++            self.assertGreaterEqual(len(self.asked), 1)
++            if answer:
++                self.assertEqual(len(result[0]), 5, result)
++            else:
++                # not a shorter list, which would read as fewer overlaps
++                self.assertIsInstance(result[0], App.Base.FreeCADAbort, result)
++
++    def test_the_design_check_says_it_was_stopped(self):
++        import DesignCheckGui
++
++        for i in range(4):
++            b = self.doc.addObject("Part::Feature", "F%d" % i)
++            b.Shape = Part.makeBox(10 + i, 10, 10, App.Vector(6 * i, 0, 0))
++        self.doc.recompute()
++        steps = DesignCheckGui.DesignCheck.iter_run(self.doc, background=True)
++        self.answer = False
++        App.SetMemoryReserve(ALL)
++        end = time.time() + 30
++        with self.assertRaises(DesignCheckGui.STOPPED):
++            while time.time() < end:
++                next(steps)
++                QtWidgets.QApplication.processEvents()
++
++    def test_a_document_not_opened(self):
++        with tempfile.TemporaryDirectory(prefix="メモリ ") as folder:
++            path = os.path.join(folder, "部品.FCStd")
++            self.boxes(3)
++            self.doc.recompute()
++            self.doc.saveAs(path)
++            App.closeDocument(self.doc.Name)
++            self.answer = False
++            App.SetMemoryReserve(ALL)
++            with self.assertRaises((Exception, App.Base.FreeCADAbort)):
++                App.openDocument(path)
++            self.assertEqual(App.listDocuments(), {})
++            self.answer = True
++            App.SetMemoryReserve(ALL)
++            self.assertEqual(len(App.openDocument(path).Objects), 3)
+-- 
+2.43.0
+

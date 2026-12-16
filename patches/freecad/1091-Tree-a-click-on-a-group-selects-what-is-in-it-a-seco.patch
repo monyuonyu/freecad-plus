@@ -1,0 +1,473 @@
+From 1ebbd44f4cf73c2924dda30264b989bc6eaf5276 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 11:31:28 +0900
+Subject: [PATCH 1091/1096] Tree: a click on a group selects what is in it, a
+ second click the group itself
+
+The objects of a group can be moved or changed together with one click.
+With a panel open, with a key held, or on a part (which moves as one
+already) the click is what it was. GroupClickSelectsContents turns it off.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Language/FreeCAD_ja.ts |   5 ++
+ src/Gui/Tree.cpp               | 108 +++++++++++++++++++++++++++++++
+ src/Gui/Tree.h                 |   5 ++
+ src/Gui/TreeParams.cpp         |  44 +++++++++++++
+ src/Gui/TreeParams.h           |  13 ++++
+ src/Gui/TreeParams.py          |   6 ++
+ src/Mod/Part/TestPartGui.py    | 115 +++++++++++++++++++++++++++++++++
+ 7 files changed, 296 insertions(+)
+
+diff --git a/src/Gui/Language/FreeCAD_ja.ts b/src/Gui/Language/FreeCAD_ja.ts
+index 16e7d664e..97a2bed9d 100644
+--- a/src/Gui/Language/FreeCAD_ja.ts
++++ b/src/Gui/Language/FreeCAD_ja.ts
+@@ -9138,6 +9138,11 @@ the current copy will be lost.
+       <source>Selects all objects that are children of this group</source>
+       <translation>このグループの子要素であるすべてのオブジェクトを選択</translation>
+     </message>
++    <message>
++      <location filename="../Tree.cpp" line="2240"/>
++      <source>%1 objects in the group selected. Click again to select the group itself</source>
++      <translation>グループの中の %1 個を選びました。もう一度クリックすると、グループだけを選びます</translation>
++    </message>
+     <message>
+       <location filename="../ViewProviderGroupExtension.cpp" line="243"/>
+       <source>The group '%1' contains %2 object(s). Delete them as well?</source>
+diff --git a/src/Gui/Tree.cpp b/src/Gui/Tree.cpp
+index 0f6fd46ad..75109089a 100644
+--- a/src/Gui/Tree.cpp
++++ b/src/Gui/Tree.cpp
+@@ -21,6 +21,8 @@
+  ***************************************************************************/
+ 
+ 
++#include <set>
++#include <utility>
+ #include <optional>
+ 
+ #include <QAction>
+@@ -62,6 +64,7 @@
+ #include "Tree.h"
+ #include "BitmapFactory.h"
+ #include "Command.h"
++#include "Control.h"
+ #include "Document.h"
+ #include "ExpressionCompleter.h"
+ #include "Macro.h"
+@@ -2123,6 +2126,7 @@ void TreeWidget::mousePressEvent(QMouseEvent* event)
+         }
+     }
+ 
++    clickedGroup = groupToOpenUp(event);
+     if (event->button() == Qt::LeftButton) {
+         QTreeWidgetItem* pressedItem = itemAt(event->pos());
+         if (pressedItem && pressedItem->childCount() > 0) {
+@@ -2130,6 +2134,7 @@ void TreeWidget::mousePressEvent(QMouseEvent* event)
+             int x = event->pos().x();
+             if (x >= itemRect.left() - indentation() && x < itemRect.left()) {
+                 expandIndicatorPressed = true;
++                clickedGroup = nullptr;
+             }
+         }
+     }
+@@ -2137,6 +2142,99 @@ void TreeWidget::mousePressEvent(QMouseEvent* event)
+     QTreeWidget::mousePressEvent(event);
+ }
+ 
++namespace
++{
++// A folder of the tree: a plain group, without a place of its own (a part or a body moves as one)
++const App::DocumentObjectGroup* plainGroup(const App::DocumentObject* obj)
++{
++    return obj && obj->getTypeId() == App::DocumentObjectGroup::getClassTypeId()
++        ? static_cast<const App::DocumentObjectGroup*>(obj)
++        : nullptr;
++}
++
++// What is in the group, and in the groups in it
++void contentsOf(
++    const App::DocumentObjectGroup* group,
++    std::vector<App::DocumentObject*>& out,
++    std::set<const App::DocumentObject*>& seen
++)
++{
++    for (auto obj : group->Group.getValues()) {
++        if (!obj || !obj->isAttachedToDocument() || !seen.insert(obj).second) {
++            continue;
++        }
++        if (auto inner = plainGroup(obj)) {
++            contentsOf(inner, out, seen);
++            continue;
++        }
++        auto vp = Application::Instance->getViewProvider<ViewProviderDocumentObject>(obj);
++        if (vp && vp->isSelectable()) {
++            out.push_back(obj);
++        }
++    }
++}
++
++std::vector<App::DocumentObject*> contentsOf(const App::DocumentObjectGroup* group)
++{
++    std::vector<App::DocumentObject*> out;
++    std::set<const App::DocumentObject*> seen {group};
++    contentsOf(group, out, seen);
++    return out;
++}
++}  // namespace
++
++const App::DocumentObject* TreeWidget::groupToOpenUp(const QMouseEvent* event) const
++{
++    // Not while a panel is open: a group clicked then may be what it asks for
++    if (event->button() != Qt::LeftButton || event->modifiers() != Qt::NoModifier
++        || !TreeParams::getGroupClickSelectsContents() || Control().activeDialog()) {
++        return nullptr;
++    }
++    auto item = itemAt(event->pos());
++    if (!item || item->type() != ObjectType) {
++        return nullptr;
++    }
++    auto group = plainGroup(static_cast<DocumentObjectItem*>(item)->object()->getObject());
++    if (!group) {
++        return nullptr;
++    }
++    const auto contents = contentsOf(group);
++    if (contents.empty()) {
++        return nullptr;
++    }
++    // All of it selected already: this click is for the group itself (its name, its deletion)
++    std::set<const App::DocumentObject*> selected;
++    for (const auto& sel : Gui::Selection().getCompleteSelection()) {
++        selected.insert(sel.pResolvedObject ? sel.pResolvedObject : sel.pObject);
++    }
++    if (selected == std::set<const App::DocumentObject*>(contents.begin(), contents.end())) {
++        return nullptr;
++    }
++    return group;
++}
++
++void TreeWidget::selectContentsOf(const App::DocumentObject* obj)
++{
++    const auto group = plainGroup(obj);
++    if (!group) {
++        return;
++    }
++    const auto contents = contentsOf(group);
++    if (TreeParams::getRecordSelection()) {
++        Gui::Selection().selStackPush();
++    }
++    Gui::Selection().clearCompleteSelection();
++    Gui::Selection().setSelection(group->getDocument()->getName(), contents);
++    if (TreeParams::getRecordSelection()) {
++        Gui::Selection().selStackPush();
++    }
++    getMainWindow()->showMessage(
++        QObject::tr("%1 objects in the group selected. Click again to select the group itself")
++            .arg(contents.size()),
++        8000
++    );
++}
++
+ void TreeWidget::mouseMoveEvent(QMouseEvent* event)
+ {
+     if (expandIndicatorPressed || visibilityIconPressed) {
+@@ -2148,12 +2246,21 @@ void TreeWidget::mouseMoveEvent(QMouseEvent* event)
+ void TreeWidget::mouseReleaseEvent(QMouseEvent* event)
+ {
+     expandIndicatorPressed = false;
++    const App::DocumentObject* group = std::exchange(clickedGroup, nullptr);
+     if (visibilityIconPressed) {
+         visibilityIconPressed = false;
+         event->accept();
+         return;
+     }
+     QTreeWidget::mouseReleaseEvent(event);
++    // (the group that was pressed, not another one by now: it is looked up again)
++    if (group && event->button() == Qt::LeftButton) {
++        auto item = itemAt(event->pos());
++        if (item && item->type() == ObjectType
++            && static_cast<DocumentObjectItem*>(item)->object()->getObject() == group) {
++            selectContentsOf(group);
++        }
++    }
+ }
+ 
+ void TreeWidget::mouseDoubleClickEvent(QMouseEvent* event)
+@@ -2281,6 +2388,7 @@ void TreeWidget::startDragging()
+ void TreeWidget::startDrag(Qt::DropActions supportedActions)
+ {
+     Base::StateLocker guard(_DraggingActive);
++    clickedGroup = nullptr;  // the group itself is dragged
+     QTreeWidget::startDrag(supportedActions);
+     if (_DragEventFilter) {
+         _DragEventFilter = false;
+diff --git a/src/Gui/Tree.h b/src/Gui/Tree.h
+index a90077996..559ef7552 100644
+--- a/src/Gui/Tree.h
++++ b/src/Gui/Tree.h
+@@ -209,6 +209,9 @@ private:
+ 
+     // Helpers for the two-stage "Select All" feature
+     void selectGroupItems(const QTreeWidgetItem* group, bool recursive);
++    /// The group whose contents a click at this place selects, or null
++    const App::DocumentObject* groupToOpenUp(const QMouseEvent* event) const;
++    void selectContentsOf(const App::DocumentObject* group);
+     void selectAllDocumentLevel();
+     void selectAllGroupLevel(const QTreeWidgetItem* targetNode, bool isGroup);
+     void clearSelectAllContext();
+@@ -333,6 +336,8 @@ private:
+     // State tracking for the two-stage "Select All" operation
+     bool lastSelectAllParent = false;   // true if last select was group-level, used for double-tap
+                                         // detection
++    /// The group a plain click is on (pressed, not released yet): its contents are selected then
++    const App::DocumentObject* clickedGroup = nullptr;
+     bool inSelectAllOperation = false;  // prevents context from resetting when we change selection
+                                         // in code
+ 
+diff --git a/src/Gui/TreeParams.cpp b/src/Gui/TreeParams.cpp
+index 0060c0c61..2af02b602 100644
+--- a/src/Gui/TreeParams.cpp
++++ b/src/Gui/TreeParams.cpp
+@@ -82,6 +82,7 @@ public:
+     long ColumnSize2;
+     long ColumnSize3;
+     bool TreeToolTipIcon;
++    bool GroupClickSelectsContents;
+     bool VisibilityIcon;
+ 
+     // Auto generated code (Tools/params_utils.py:245)
+@@ -168,6 +169,8 @@ public:
+         funcs["ColumnSize3"] = &TreeParamsP::updateColumnSize3;
+         TreeToolTipIcon = handle->GetBool("TreeToolTipIcon", false);
+         funcs["TreeToolTipIcon"] = &TreeParamsP::updateTreeToolTipIcon;
++        GroupClickSelectsContents = handle->GetBool("GroupClickSelectsContents", true);
++        funcs["GroupClickSelectsContents"] = &TreeParamsP::updateGroupClickSelectsContents;
+         VisibilityIcon = handle->GetBool("VisibilityIcon", true);
+         funcs["VisibilityIcon"] = &TreeParamsP::updateVisibilityIcon;
+     }
+@@ -456,6 +459,11 @@ public:
+     {
+         self->TreeToolTipIcon = self->handle->GetBool("TreeToolTipIcon", false);
+     }
++    // Auto generated code (Tools/params_utils.py:288)
++    static void updateGroupClickSelectsContents(TreeParamsP* self)
++    {
++        self->GroupClickSelectsContents = self->handle->GetBool("GroupClickSelectsContents", true);
++    }
+     // Auto generated code (Tools/params_utils.py:296)
+     static void updateVisibilityIcon(TreeParamsP* self)
+     {
+@@ -1698,6 +1706,42 @@ void TreeParams::removeTreeToolTipIcon()
+     instance()->handle->RemoveBool("TreeToolTipIcon");
+ }
+ 
++// Auto generated code (Tools/params_utils.py:350)
++const char* TreeParams::docGroupClickSelectsContents()
++{
++    return QT_TRANSLATE_NOOP(
++        "TreeParams",
++        "Clicking a group selects the objects in it, to work on them together. "
++        "A second click selects the group itself."
++    );
++}
++
++// Auto generated code (Tools/params_utils.py:358)
++const bool& TreeParams::getGroupClickSelectsContents()
++{
++    return instance()->GroupClickSelectsContents;
++}
++
++// Auto generated code (Tools/params_utils.py:366)
++const bool& TreeParams::defaultGroupClickSelectsContents()
++{
++    const static bool def = true;
++    return def;
++}
++
++// Auto generated code (Tools/params_utils.py:375)
++void TreeParams::setGroupClickSelectsContents(const bool& v)
++{
++    instance()->handle->SetBool("GroupClickSelectsContents", v);
++    instance()->GroupClickSelectsContents = v;
++}
++
++// Auto generated code (Tools/params_utils.py:384)
++void TreeParams::removeGroupClickSelectsContents()
++{
++    instance()->handle->RemoveBool("GroupClickSelectsContents");
++}
++
+ // Auto generated code (Tools/params_utils.py:350)
+ const char* TreeParams::docVisibilityIcon()
+ {
+diff --git a/src/Gui/TreeParams.h b/src/Gui/TreeParams.h
+index 642a5ceaa..2b27b52c9 100644
+--- a/src/Gui/TreeParams.h
++++ b/src/Gui/TreeParams.h
+@@ -482,6 +482,19 @@ public:
+     static const char* docTreeToolTipIcon();
+     //@}
+ 
++    // Auto generated code (Tools/params_utils.py:138)
++    //@{
++    /// Accessor for parameter GroupClickSelectsContents
++    ///
++    /// Clicking a group selects the objects in it, to work on them together. A second click
++    /// selects the group itself.
++    static const bool& getGroupClickSelectsContents();
++    static const bool& defaultGroupClickSelectsContents();
++    static void removeGroupClickSelectsContents();
++    static void setGroupClickSelectsContents(const bool& v);
++    static const char* docGroupClickSelectsContents();
++    //@}
++
+     // Auto generated code (Tools/params_utils.py:138)
+     //@{
+     /// Accessor for parameter VisibilityIcon
+diff --git a/src/Gui/TreeParams.py b/src/Gui/TreeParams.py
+index f081a9386..e35b7a024 100644
+--- a/src/Gui/TreeParams.py
++++ b/src/Gui/TreeParams.py
+@@ -131,6 +131,12 @@ Params = [
+     ParamInt("ColumnSize2", 0),
+     ParamInt("ColumnSize3", 0),
+     ParamBool("TreeToolTipIcon", False, title="Show icon in tool tip"),
++    ParamBool(
++        "GroupClickSelectsContents",
++        True,
++        title="Click on a group selects its contents",
++        doc="Clicking a group selects the objects in it, to work on them together. A second click selects the group itself.",
++    ),
+     ParamBool(
+         "VisibilityIcon",
+         True,
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index c0f52123e..90b45533d 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -1780,6 +1780,121 @@ class TransformSeveralTestCases(unittest.TestCase):
+         self.assertTrue(self.two.Placement.Base.isEqual(FreeCAD.Vector(30, 0, 0), 1e-7))
+ 
+ 
++class GroupClickSelectsContentsTestCases(unittest.TestCase):
++    """A click on a group in the tree selects what is in it, so that it can be moved as one; a
++    second click selects the group itself, for its name or its deletion."""
++
++    def setUp(self):
++        FreeCADGui.Control.closeDialog()
++        FreeCADGui.Selection.removeSelectionGate()
++        self.params = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/TreeView")
++        self.doc = FreeCAD.newDocument("GroupClick")
++        self.group = self.doc.addObject("App::DocumentObjectGroup", "Outer")
++        inner = self.doc.addObject("App::DocumentObjectGroup", "Inner")
++        self.empty = self.doc.addObject("App::DocumentObjectGroup", "Empty")
++        self.part = self.doc.addObject("App::Part", "Assembly")
++        inside = self.box("InsideThePart", 0)
++        self.part.addObject(inside)
++        link = self.doc.addObject("App::Link", "Linked")
++        self.alone = self.box("Alone", 80)
++        link.LinkedObject = self.alone
++        inner.addObjects([self.box("Deep", 20), link])
++        self.group.addObjects([self.box("One", 40), self.box("Two", 60), inner, self.part])
++        self.contents = {"One", "Two", "Deep", "Linked", "Assembly"}
++        self.doc.recompute()
++        FreeCADGui.Selection.clearSelection()
++        self.pump(0.5)
++        self.tree = FreeCADGui.getMainWindow().findChild(QtWidgets.QTreeWidget)
++        self.items = self.find()
++
++    def tearDown(self):
++        self.params.RemBool("GroupClickSelectsContents")
++        FreeCADGui.Control.closeDialog()
++        if FreeCADGui.ActiveDocument and FreeCADGui.ActiveDocument.getInEdit():
++            FreeCADGui.ActiveDocument.resetEdit()
++        FreeCAD.closeDocument(self.doc.Name)
++
++    def box(self, name, x):
++        obj = self.doc.addObject("Part::Feature", name)
++        obj.Shape = Part.makeBox(10, 10, 10)
++        obj.Placement.Base.x = x
++        return obj
++
++    @staticmethod
++    def pump(seconds=0.25):
++        import time
++
++        end = time.time() + seconds
++        while time.time() < end:
++            QtWidgets.QApplication.processEvents()
++            time.sleep(0.01)
++
++    def find(self):
++        for tree in FreeCADGui.getMainWindow().findChildren(QtWidgets.QTreeWidget):
++            found = {}
++            it = QtWidgets.QTreeWidgetItemIterator(tree)
++            while it.value():
++                found.setdefault(it.value().text(0), it.value())
++                it += 1
++            if "Outer" in found and "Alone" in found:
++                self.tree = tree
++                return found
++        self.fail("no tree with the document")
++
++    def click(self, name, modifier=QtCore.Qt.NoModifier, button=QtCore.Qt.LeftButton):
++        from PySide6 import QtTest
++
++        item = self.items[name]
++        self.tree.scrollToItem(item)
++        rect = self.tree.visualItemRect(item)
++        # on the name, past the eye and the icon (the size of the tree itself may be unset: -1)
++        icon = self.tree.style().pixelMetric(QtWidgets.QStyle.PM_SmallIconSize)
++        icon = max(icon, self.tree.iconSize().width())
++        at = QtCore.QPoint(rect.left() + 3 * icon + 12, rect.center().y())
++        QtTest.QTest.mouseClick(self.tree.viewport(), button, modifier, at)
++        self.pump()
++
++    def selected(self):
++        return {s.Object.Name for s in FreeCADGui.Selection.getSelectionEx("", 0)}
++
++    def testContentsThenTheGroupItself(self):
++        self.click("Outer")
++        self.assertEqual(self.selected(), self.contents)
++        self.assertFalse(self.items["Outer"].isSelected())
++        self.assertTrue(self.items["One"].isSelected())
++        self.click("Outer")
++        self.assertEqual(self.selected(), {"Outer"})
++        self.click("Outer")
++        self.assertEqual(self.selected(), self.contents)
++        self.click("Inner")
++        self.assertEqual(self.selected(), {"Deep", "Linked"})
++        self.click("Inner")
++        self.assertEqual(self.selected(), {"Inner"})
++
++    def testOthersAsTheyWere(self):
++        self.click("Empty")
++        self.assertEqual(self.selected(), {"Empty"})
++        self.click("Assembly")  # a part has its own place: it moves as one already
++        self.assertEqual(self.selected(), {"Assembly"})
++        self.click("Alone")
++        self.click("Outer", QtCore.Qt.ControlModifier)
++        self.assertEqual(self.selected(), {"Alone", "Outer"})
++        self.params.SetBool("GroupClickSelectsContents", False)
++        self.click("Alone")
++        self.click("Outer")
++        self.assertEqual(self.selected(), {"Outer"})
++
++    def testMovedAsOne(self):
++        self.click("Outer")
++        self.assertTrue(FreeCADGui.isCommandActive("Std_TransformManip"))
++        FreeCADGui.runCommand("Std_TransformManip")
++        self.pump()
++        self.assertIsNotNone(FreeCADGui.ActiveDocument.getInEdit())
++        # a panel is open: a group clicked may be what it asks for
++        self.click("Inner")
++        self.assertNotEqual(self.selected(), {"Deep", "Linked"})
++
++
+ class TreeNameNotCutTestCases(unittest.TestCase):
+     """A name is shown whole in a tree that is wide enough for it. The width of a row was worked
+     out from what the ink of the text covers, which is less than the room the text takes when it
+-- 
+2.43.0
+

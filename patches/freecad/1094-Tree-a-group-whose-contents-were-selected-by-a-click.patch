@@ -1,0 +1,139 @@
+From 3dc9a7b3ce57bdfa7167c2f0f52e2e1e2198c63a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 11:53:35 +0900
+Subject: [PATCH 1094/1096] Tree: a group whose contents were selected by a
+ click is shown as selected
+
+Folded, nothing of what was selected was seen. How to come to the group
+itself stays in the status bar, after the words of the selection.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Tree.cpp            | 39 ++++++++++++++++++++++++++++++-------
+ src/Gui/Tree.h              |  4 ++++
+ src/Mod/Part/TestPartGui.py | 20 +++++++++++++++++++
+ 3 files changed, 56 insertions(+), 7 deletions(-)
+
+diff --git a/src/Gui/Tree.cpp b/src/Gui/Tree.cpp
+index 75109089a..303490305 100644
+--- a/src/Gui/Tree.cpp
++++ b/src/Gui/Tree.cpp
+@@ -496,6 +496,10 @@ void TreeWidgetItemDelegate::initStyleOption(QStyleOptionViewItem* option, const
+             docItem->object() && !docItem->isVisibleInTree()) {
+             option->state &= ~QStyle::State_Enabled;
+         }
++        if (tree->openedGroup && static_cast<DocumentObjectItem*>(item)->object()
++            && static_cast<DocumentObjectItem*>(item)->object()->getObject() == tree->openedGroup) {
++            option->state |= QStyle::State_Selected;
++        }
+     }
+ 
+     option->textElideMode = Qt::ElideMiddle;
+@@ -2223,16 +2227,28 @@ void TreeWidget::selectContentsOf(const App::DocumentObject* obj)
+     if (TreeParams::getRecordSelection()) {
+         Gui::Selection().selStackPush();
+     }
+-    Gui::Selection().clearCompleteSelection();
+-    Gui::Selection().setSelection(group->getDocument()->getName(), contents);
++    {
++        Base::StateLocker opening(openingGroup);
++        Gui::Selection().clearCompleteSelection();
++        Gui::Selection().setSelection(group->getDocument()->getName(), contents);
++    }
++    openedGroup = group;
++    viewport()->update();
+     if (TreeParams::getRecordSelection()) {
+         Gui::Selection().selStackPush();
+     }
+-    getMainWindow()->showMessage(
+-        QObject::tr("%1 objects in the group selected. Click again to select the group itself")
+-            .arg(contents.size()),
+-        8000
+-    );
++    // after the words the selection itself is told with
++    QTimer::singleShot(150, this, [this, group, count = contents.size()] {
++        if (openedGroup == group) {
++            getMainWindow()->showMessage(
++                QObject::tr(
++                    "%1 objects in the group selected. Click again to select the group itself"
++                )
++                    .arg(count),
++                8000
++            );
++        }
++    });
+ }
+ 
+ void TreeWidget::mouseMoveEvent(QMouseEvent* event)
+@@ -4213,6 +4229,11 @@ void TreeWidget::onItemSelectionChanged()
+ 
+     _LastSelectedTreeWidget = this;
+ 
++    if (openedGroup && !openingGroup) {
++        openedGroup = nullptr;  // (the selection is not told back to the tree it is made in)
++        viewport()->update();
++    }
++
+     if (!inSelectAllOperation && lastSelectAllParent) {
+         clearSelectAllContext();
+     }
+@@ -4446,6 +4467,10 @@ void TreeWidget::onSelectionChanged(const SelectionChanges& msg)
+         case SelectionChanges::RmvSelection:
+         case SelectionChanges::SetSelection:
+         case SelectionChanges::ClrSelection: {
++            if (openedGroup && !openingGroup) {
++                openedGroup = nullptr;
++                viewport()->update();
++            }
+             int timeout = TreeParams::getSelectionTimeout();
+             if (timeout <= 0) {
+                 timeout = 1;
+diff --git a/src/Gui/Tree.h b/src/Gui/Tree.h
+index 559ef7552..f0c0f157b 100644
+--- a/src/Gui/Tree.h
++++ b/src/Gui/Tree.h
+@@ -338,6 +338,10 @@ private:
+                                         // detection
+     /// The group a plain click is on (pressed, not released yet): its contents are selected then
+     const App::DocumentObject* clickedGroup = nullptr;
++    /// The group whose contents are the selection: shown as selected too, its contents may be
++    /// folded away. Only compared, it may be gone
++    const App::DocumentObject* openedGroup = nullptr;
++    bool openingGroup = false;
+     bool inSelectAllOperation = false;  // prevents context from resetting when we change selection
+                                         // in code
+ 
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 90b45533d..bdb54cc45 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -1871,6 +1871,26 @@ class GroupClickSelectsContentsTestCases(unittest.TestCase):
+         self.click("Inner")
+         self.assertEqual(self.selected(), {"Inner"})
+ 
++    def look(self, name):
++        self.pump(0.4)
++        # the colour of the row, between the name and the rim of what is marked
++        image = self.tree.viewport().grab(self.tree.visualItemRect(self.items[name])).toImage()
++        return image.pixelColor(52, 3).name()
++
++    def testTheGroupIsSeenToBeSelected(self):
++        # folded, nothing of what was selected was seen in the tree
++        self.click("Alone")
++        self.items["Outer"].setExpanded(False)
++        plain = self.look("Outer")
++        self.click("Outer")
++        self.assertEqual(self.selected(), self.contents)
++        self.assertNotEqual(self.look("Outer"), plain)
++        # and how to come to the group itself is told
++        label = FreeCADGui.getMainWindow().statusBar().findChild(QtWidgets.QLabel, "actionLabel")
++        self.assertIn("5 ", label.text())
++        self.click("Alone")
++        self.assertEqual(self.look("Outer"), plain)
++
+     def testOthersAsTheyWere(self):
+         self.click("Empty")
+         self.assertEqual(self.selected(), {"Empty"})
+-- 
+2.43.0
+

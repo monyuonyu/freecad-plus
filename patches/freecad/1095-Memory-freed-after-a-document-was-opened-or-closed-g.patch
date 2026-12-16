@@ -1,0 +1,122 @@
+From 20f807c0de0651bd1516ab90fccd50cabf2a5bba Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 12:03:47 +0900
+Subject: [PATCH 1095/1096] Memory freed after a document was opened or closed
+ goes back to the machine
+
+The allocator kept what reading and meshing a document had used for a
+moment: 280 MB of the 1.5 GB of a document of 330 parts. When the memory
+is low it is given back first, before anybody is asked.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Base/MemoryGuard.cpp | 25 ++++++++++++++++++++++++-
+ src/Base/MemoryGuard.h   |  3 +++
+ src/Gui/LowMemoryGui.cpp | 11 +++++++++++
+ 3 files changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/src/Base/MemoryGuard.cpp b/src/Base/MemoryGuard.cpp
+index a76409d1e..2ab42448b 100644
+--- a/src/Base/MemoryGuard.cpp
++++ b/src/Base/MemoryGuard.cpp
+@@ -22,6 +22,8 @@
+ #elif defined(__APPLE__)
+ # include <mach/mach.h>
+ # include <sys/sysctl.h>
++#elif defined(__GLIBC__)
++# include <malloc.h>
+ #endif
+ 
+ #include "Exception.h"
+@@ -134,6 +136,7 @@ struct Guard
+ 
+     std::uint64_t allowance = 0;  // after "go on": the next question when less than this is left
+     Clock::time_point stopUntil {};
++    Clock::time_point giveBackAfter {};
+     std::string lastWords;
+ 
+     std::atomic<std::int64_t> reserveBytes {-1};
+@@ -311,7 +314,18 @@ bool look()
+         }
+         g.stopping = false;
+     }
+-    const MemoryState state = MemoryGuard::state();
++    MemoryState state = MemoryGuard::state();
++    if (lowNow(g, state) && Clock::now() > g.giveBackAfter) {
++        // what is free in this process first, nobody is asked for that
++        g.giveBackAfter = Clock::now() + std::chrono::seconds(10);
++        lock.unlock();
++        MemoryGuard::giveBack();
++        lock.lock();
++        if (g.asking) {
++            return false;  // another thread came to the question by now: at the next step
++        }
++        state = MemoryGuard::state();
++    }
+     g.nextLook = (Clock::now() + lookEvery).time_since_epoch().count();
+     if (!lowNow(g, state)) {
+         return false;
+@@ -492,6 +506,15 @@ bool MemoryGuard::answerPending()
+     return true;
+ }
+ 
++void MemoryGuard::giveBack()
++{
++#if defined(_WIN32)
++    HeapCompact(GetProcessHeap(), 0);
++#elif defined(__GLIBC__)
++    malloc_trim(0);
++#endif
++}
++
+ bool MemoryGuard::isLow()
+ {
+     Guard& g = guard();
+diff --git a/src/Base/MemoryGuard.h b/src/Base/MemoryGuard.h
+index 30b9a3f87..0b52d9565 100644
+--- a/src/Base/MemoryGuard.h
++++ b/src/Base/MemoryGuard.h
+@@ -79,6 +79,9 @@ public:
+ 
+     /// On the main thread: asks what another thread waits for. False when there was nothing
+     static bool answerPending();
++    /// What was freed but kept by the allocator goes back to the machine: after a document was read
++    /// (its text and the work of the threads that meshed it) or closed. Any thread
++    static void giveBack();
+     /// Whether check() would stop or ask now. Asks nobody
+     static bool isLow();
+     /// Counts the looks at the memory by works: one that does not move on is in a work that does
+diff --git a/src/Gui/LowMemoryGui.cpp b/src/Gui/LowMemoryGui.cpp
+index dbd2ea457..b6c38bf51 100644
+--- a/src/Gui/LowMemoryGui.cpp
++++ b/src/Gui/LowMemoryGui.cpp
+@@ -1,5 +1,7 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
+ 
++#include <thread>
++
+ #include <QApplication>
+ #include <QCoreApplication>
+ #include <QMessageBox>
+@@ -99,9 +101,18 @@ void Gui::startLowMemoryGuard()
+     });
+     App::LowMemory::start(false);
+ 
++    // After a document was opened or closed, once nothing runs any more: 220 MB of 1.5 GB were only
++    // kept by the allocator (a document of 330 parts). On a thread, it takes a moment
++    static int settle = 0;
++    App::GetApplication().signalFinishOpenDocument.connect([] { settle = 5; });
++    App::GetApplication().signalDeletedDocument.connect([] { settle = 2; });
++
+     auto timer = new QTimer(Gui::getMainWindow());
+     QObject::connect(timer, &QTimer::timeout, timer, [told = false, count = 0]() mutable {
+         App::LowMemory::mainThreadAnswers();
++        if (settle > 0 && !Base::SequencerBase::Instance().isRunning() && --settle == 0) {
++            std::thread(&MemoryGuard::giveBack).detach();
++        }
+         if (++count % 5 != 0 || Base::SequencerBase::Instance().isRunning()) {
+             return;
+         }
+-- 
+2.43.0
+

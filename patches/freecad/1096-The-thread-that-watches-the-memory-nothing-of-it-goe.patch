@@ -1,0 +1,158 @@
+From cb7e725df4c724d6bb63c6acd3dd1d50c95d3b1c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 12:10:51 +0900
+Subject: [PATCH 1096/1096] The thread that watches the memory: nothing of it
+ goes before it at the end
+
+It read a static list while the program ended (a crash in 2 of 500 runs on
+a busy machine, after the work was done), and the end waited up to 0.3 s
+for it. A work that looks at the memory by itself is not broken into.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/LowMemory.cpp            | 32 +++++++++++++++++++++++---------
+ src/Base/MemoryGuard.cpp         |  7 ++++---
+ src/Mod/Unified/TestLowMemory.py | 12 ++++++++++++
+ 3 files changed, 39 insertions(+), 12 deletions(-)
+
+diff --git a/src/App/LowMemory.cpp b/src/App/LowMemory.cpp
+index d8db0b5b1..a0449a21e 100644
+--- a/src/App/LowMemory.cpp
++++ b/src/App/LowMemory.cpp
+@@ -4,6 +4,7 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <condition_variable>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <format>
+@@ -11,6 +12,7 @@
+ #include <mutex>
+ #include <string>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
+ #ifdef _WIN32
+@@ -48,6 +50,8 @@ struct Watch
+     std::atomic<Clock::rep> answered {0};
+     std::atomic<Clock::rep> quietUntil {0};
+     std::atomic<bool> breakIn {false};  // a call of Python is under way
++    std::mutex mutex;
++    std::condition_variable ended;
+     std::thread thread;
+ };
+ 
+@@ -124,12 +128,12 @@ int breakIntoPython(void* /*unused*/)
+     if (!watch().run) {
+         return 0;
+     }
+-    try {
+-        MemoryGuard::check();
+-    }
+-    catch (const Base::Exception& e) {
++    // The stop stays asked for a moment: what is broken into may be an observer of the document that
++    // takes the exception, and the work around it would go on to its end
++    if (MemoryGuard::stopAsked()) {
+         // what the script does about it (its finally and except) is not broken into at once
+         watch().quietUntil = (Clock::now() + std::chrono::seconds(2)).time_since_epoch().count();
++        const Base::LowMemoryException e(MemoryGuard::lastWords());
+         PyErr_SetString(e.getPyExceptionType(), e.what());
+         return -1;
+     }
+@@ -140,12 +144,18 @@ void look()
+ {
+     Watch& w = watch();
+     std::uint64_t looksThen = 0;
++    std::uint64_t looksBefore = 0;
+     Clock::time_point since {};
+     while (w.run) {
+-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+-        if (!w.run) {
+-            return;
++        {
++            std::unique_lock lock(w.mutex);
++            if (w.ended.wait_for(lock, std::chrono::milliseconds(300), [&w] { return !w.run; })) {
++                return;
++            }
+         }
++        // A work that looks by itself is not broken into, in whatever of it is Python just then: an
++        // observer of the document took the exception, and the work went on
++        const bool looking = std::exchange(looksBefore, MemoryGuard::looks()) != MemoryGuard::looks();
+         if (!MemoryGuard::isLow()) {
+             since = {};
+             continue;
+@@ -158,7 +168,7 @@ void look()
+                 continue;
+             }
+         }
+-        if (now.time_since_epoch().count() < w.quietUntil) {
++        if (looking || now.time_since_epoch().count() < w.quietUntil) {
+             continue;
+         }
+         if (!w.breakIn.exchange(true) && Py_AddPendingCall(&breakIntoPython, nullptr) != 0) {
+@@ -249,7 +259,11 @@ void App::LowMemory::start(bool console)
+ void App::LowMemory::stop()
+ {
+     Watch& w = watch();
+-    w.run = false;
++    {
++        std::lock_guard lock(w.mutex);
++        w.run = false;
++    }
++    w.ended.notify_all();
+     if (w.thread.joinable()) {
+         w.thread.join();
+     }
+diff --git a/src/Base/MemoryGuard.cpp b/src/Base/MemoryGuard.cpp
+index 2ab42448b..2eaa45b8b 100644
+--- a/src/Base/MemoryGuard.cpp
++++ b/src/Base/MemoryGuard.cpp
+@@ -68,7 +68,8 @@ std::optional<std::uint64_t> numberIn(const std::string& file)
+ // allowed may be less than that of the machine
+ const std::vector<std::string>& groups()
+ {
+-    static const std::vector<std::string> dirs = [] {
++    // (never freed: the thread that watches reads it while the statics of the program go)
++    static const auto* dirs = new std::vector<std::string>([] {
+         std::vector<std::string> out;
+         std::ifstream in("/proc/self/cgroup");
+         std::string line;
+@@ -84,8 +85,8 @@ const std::vector<std::string>& groups()
+             out.emplace_back("/sys/fs/cgroup");
+         }
+         return out;
+-    }();
+-    return dirs;
++    }());
++    return *dirs;
+ }
+ 
+ void limitByGroups(MemoryState& state)
+diff --git a/src/Mod/Unified/TestLowMemory.py b/src/Mod/Unified/TestLowMemory.py
+index 75c660895..5381fa827 100644
+--- a/src/Mod/Unified/TestLowMemory.py
++++ b/src/Mod/Unified/TestLowMemory.py
+@@ -64,6 +64,18 @@ class LowMemoryTest(unittest.TestCase):
+         self.assertNotEqual(code, 0, text)
+         self.assertNotIn("WENT ON", text)
+ 
++    def test_a_stop_taken_by_an_observer_is_no_go_on(self):
++        # the script is broken into wherever it is: here always in an observer, which prints what
++        # went wrong in it and lets the document go on
++        code, text = self.run_script(
++            "import time\nimport FreeCAD as A\n"
++            "class Slow:\n    def slotCreatedObject(self, obj):\n        for i in range(30):\n"
++            "            time.sleep(0.05)\n"
++            "A.addDocumentObserver(Slow())\nd = A.newDocument('r')\nd.addObject('Part::Box', 'B')\n"
++            "d.recompute()\nprint('WENT', 'ON')\n", "--memory-reserve", ALL)  # fmt: skip
++        self.assertNotEqual(code, 0, text)
++        self.assertNotIn("WENT ON", text)
++
+     def test_what_the_script_does_about_it_is_let_finish(self):
+         code, text = self.run_script(
+             "import time\ntry:\n    while True:\n        time.sleep(0.05)\n"
+-- 
+2.43.0
+
