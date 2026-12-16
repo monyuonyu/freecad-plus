@@ -1,0 +1,376 @@
+From 06e4a7f14c99d63ffd5d96b2694269b02a3497a6 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 15:42:59 +0900
+Subject: [PATCH 1100/1100] The design check copies the parts in a sixth of the
+ time, and says the same each time
+
+Part.withOwnTopology: faces, edges and vertices of their own, the surfaces and
+curves shared. Shape.copy() took 5.5 s for a compound of 69 000 faces, 0.7 s
+it is now. The check of a model of 330 parts: 75 s instead of 89, and nothing
+in it holds the window for 0.4 s any more (0.8 s before).
+
+The booleans of findInterferences leave their arguments as they are. Their
+tolerances grew, and the next pair with one of the two shapes came out
+otherwise: a pair of 44 mm3 was now and then 6 mm3 in the same model, as the
+threads happened to take the pairs.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/SpatialQueries.cpp     |  4 +-
+ src/Mod/Part/App/ViewTools.cpp          | 79 +++++++++++++++++++++++--
+ src/Mod/Part/App/ViewTools.h            |  7 +++
+ src/Mod/Part/App/ViewToolsPy.cpp        | 24 ++++++++
+ src/Mod/Part/parttests/TestPartViews.py | 38 ++++++++++++
+ src/Mod/Unified/DesignCheck.py          | 25 +++++++-
+ 6 files changed, 168 insertions(+), 9 deletions(-)
+
+diff --git a/src/Mod/Part/App/SpatialQueries.cpp b/src/Mod/Part/App/SpatialQueries.cpp
+index c4f967c17..56010c4cb 100644
+--- a/src/Mod/Part/App/SpatialQueries.cpp
++++ b/src/Mod/Part/App/SpatialQueries.cpp
+@@ -13,7 +13,6 @@
+ #include <thread>
+ 
+ #include <BRepBndLib.hxx>
+-#include <BRepBuilderAPI_Copy.hxx>
+ #include <BRepClass3d_SolidClassifier.hxx>
+ #include <BRepGProp_Face.hxx>
+ #include <BRepMesh_IncrementalMesh.hxx>
+@@ -36,6 +35,7 @@
+ #include "SpatialQueries.h"
+ #include "Tools.h"
+ #include "TopoShapePy.h"
++#include "ViewTools.h"
+ 
+ using namespace Part::Spatial;
+ 
+@@ -67,7 +67,7 @@ void addTriangles(Triangles& tri, const TopoDS_Shape& in, int shapeIndex)
+ {
+     // a copy: no mesh is left on the caller's shape, and a finer one already there
+     // (exportStl's 0.01 mm) is not used
+-    TopoDS_Shape shape = BRepBuilderAPI_Copy(in, Standard_False, Standard_False).Shape();
++    TopoDS_Shape shape = Part::ViewTools::withOwnTopology(in);
+     Part::Tools::meshShape(shape, tri.deflection, false, 0.3, true);
+     TopTools_IndexedMapOfShape faceMap;
+     TopExp::MapShapes(shape, TopAbs_FACE, faceMap);
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index 882d5453c..eba9c4778 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -22,6 +22,10 @@
+ 
+ #include <zlib.h>
+ 
++#include <BRep_Builder.hxx>
++#include <BRep_TEdge.hxx>
++#include <BRep_CurveRepresentation.hxx>
++#include <BRep_ListOfCurveRepresentation.hxx>
+ #include <BRep_Tool.hxx>
+ #include <BRepAdaptor_Curve.hxx>
+ #include <BRepAdaptor_Surface.hxx>
+@@ -46,6 +50,8 @@
+ #include <TopTools_IndexedMapOfShape.hxx>
+ #include <TopTools_ListOfShape.hxx>
+ #include <TopoDS.hxx>
++#include <TopoDS_Iterator.hxx>
++#include <TopoDS_TShape.hxx>
+ #include <TopLoc_Location.hxx>
+ 
+ #include <clipper2/clipper.h>
+@@ -324,7 +330,7 @@ TopoDS_Shape meshedCopy(const TopoDS_Shape& source, double deflection)
+             return found->second.meshed.Located(source.Location());
+         }
+     }
+-    TopoDS_Shape copy = BRepBuilderAPI_Copy(bare, Standard_False, Standard_False).Shape();
++    TopoDS_Shape copy = Part::ViewTools::withOwnTopology(bare);
+     BRepMesh_IncrementalMesh(copy, deflection, Standard_False, 0.35, Standard_True);
+     {
+         std::lock_guard<std::mutex> lock(meshedCopiesMutex);
+@@ -2287,6 +2293,10 @@ TopoDS_Shape commonOf(
+         op.SetFuzzyValue(fuzzy);
+     }
+     op.SetRunParallel(Standard_False);
++    // Without this it makes the tolerances of its arguments larger, and the next pair with one of
++    // them comes out otherwise: a pair of 44 mm³ was now and then 6 mm³ in the same model, as the
++    // threads happened to take the pairs
++    op.SetNonDestructive(Standard_True);
+     op.Build(progress->Start());
+     done = op.IsDone();
+     return done ? op.Shape() : TopoDS_Shape();
+@@ -2497,7 +2507,8 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+     std::size_t measured = todo.size();
+ 
+     auto worker = [&]() {
+-        // booleans may add pcurves to their arguments: give each thread its own copies
++        // each thread has its own copies, the geometry too: with the surfaces shared the threads
++        // counted the users of the same ones up and down, and all of it took a tenth longer
+         std::unordered_map<int, TopoDS_Shape> copies;
+         auto get = [&](int i) -> const TopoDS_Shape& {
+             if (nthreads == 1) {
+@@ -2520,8 +2531,10 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+             }
+             try {
+                 bool done = false;
++                const TopoDS_Shape& first = get(candidates[k].first);
++                const TopoDS_Shape& second = get(candidates[k].second);
+                 TopoDS_Shape common
+-                    = commonOf(get(candidates[k].first), get(candidates[k].second), tol, progress, done);
++                    = commonOf(first, second, tol, progress, done);
+                 if (progress->cancelled()) {
+                     break;  // stopped inside the boolean: not a boolean that failed
+                 }
+@@ -2534,7 +2547,7 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+                     // holes, the walls of their holes 0.0012 mm apart, came back empty with
+                     // thousands of mm³ overlapping)
+                     TopoDS_Shape again
+-                        = commonOf(get(candidates[k].first), get(candidates[k].second), 0.01, progress, done);
++                        = commonOf(first, second, 0.01, progress, done);
+                     if (progress->cancelled()) {
+                         break;
+                     }
+@@ -2612,3 +2625,61 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+     }
+     return result;
+ }
++
++namespace
++{
++using OwnTopology = std::unordered_map<const TopoDS_TShape*, Handle(TopoDS_TShape)>;
++
++Handle(TopoDS_TShape) ownTopology(const Handle(TopoDS_TShape) & from, OwnTopology& done)
++{
++    auto known = done.find(from.get());
++    if (known != done.end()) {
++        return known->second;
++    }
++    // the faces without their triangles, the edges with their curves
++    Handle(TopoDS_TShape) to = from->EmptyCopy();
++    if (Handle(BRep_TEdge) edge = Handle(BRep_TEdge)::DownCast(to)) {
++        auto& curves = edge->ChangeCurves();
++        for (BRep_ListOfCurveRepresentation::Iterator it(curves); it.More();) {
++            const Handle(BRep_CurveRepresentation)& curve = it.Value();
++            if (curve->IsPolygon3D() || curve->IsPolygonOnTriangulation()
++                || curve->IsPolygonOnSurface()) {
++                curves.Remove(it);
++            }
++            else {
++                it.Next();
++            }
++        }
++    }
++    TopoDS_Shape bare;
++    bare.TShape(from);
++    TopoDS_Shape made;
++    made.TShape(to);
++    to->Free(Standard_True);
++    BRep_Builder builder;
++    for (TopoDS_Iterator it(bare, Standard_False, Standard_False); it.More(); it.Next()) {
++        TopoDS_Shape child = it.Value();
++        child.TShape(ownTopology(child.TShape(), done));
++        builder.Add(made, child);
++    }
++    to->Closed(from->Closed());
++    to->Infinite(from->Infinite());
++    to->Convex(from->Convex());
++    to->Orientable(from->Orientable());
++    to->Checked(from->Checked());
++    to->Free(from->Free());
++    done.emplace(from.get(), to);
++    return to;
++}
++}  // namespace
++
++TopoDS_Shape Part::ViewTools::withOwnTopology(const TopoDS_Shape& shape)
++{
++    if (shape.IsNull()) {
++        return {};
++    }
++    OwnTopology done;
++    TopoDS_Shape copy = shape;
++    copy.TShape(ownTopology(shape.TShape(), done));
++    return copy;
++}
+diff --git a/src/Mod/Part/App/ViewTools.h b/src/Mod/Part/App/ViewTools.h
+index 33f092a4c..ec035314e 100644
+--- a/src/Mod/Part/App/ViewTools.h
++++ b/src/Mod/Part/App/ViewTools.h
+@@ -214,6 +214,13 @@ PartExport std::vector<InterferencePair> findInterferences(
+     bool background = false
+ );
+ 
++/** A copy with faces, edges and vertices of its own and the surfaces and curves shared, without the
++ * triangles: one thread can read it while another cuts the shape into triangles or works on it
++ * (those write into the faces and edges, not into the geometry).  BRepBuilderAPI_Copy gives such
++ * a copy too, but goes through the geometry of every edge on every face: 5.5 s for a compound of
++ * 69 000 faces, and as much for each thread. */
++PartExport TopoDS_Shape withOwnTopology(const TopoDS_Shape& shape);
++
+ /// Adds the Python functions of the headless views to the Part module
+ void addPythonFunctions(PyObject* module);
+ 
+diff --git a/src/Mod/Part/App/ViewToolsPy.cpp b/src/Mod/Part/App/ViewToolsPy.cpp
+index 742b817f9..f88712118 100644
+--- a/src/Mod/Part/App/ViewToolsPy.cpp
++++ b/src/Mod/Part/App/ViewToolsPy.cpp
+@@ -683,6 +683,26 @@ PyObject* pairDigestPy(PyObject* /*self*/, PyObject* args)
+     return Py_BuildValue("(y#O)", out.data(), static_cast<Py_ssize_t>(out.size()), turned ? Py_True : Py_False);
+ }
+ 
++PyObject* withOwnTopologyPy(PyObject* /*self*/, PyObject* args)
++{
++    PyObject* pyShape = nullptr;
++    if (!PyArg_ParseTuple(args, "O!", &Part::TopoShapePy::Type, &pyShape)) {
++        return nullptr;
++    }
++    try {
++        Part::TopoShape copy(
++            Part::ViewTools::withOwnTopology(
++                static_cast<Part::TopoShapePy*>(pyShape)->getTopoShapePtr()->getShape()
++            )
++        );
++        return copy.getPyObject();
++    }
++    catch (const Standard_Failure& e) {
++        PyErr_SetString(Part::PartExceptionOCCError, e.GetMessageString());
++        return nullptr;
++    }
++}
++
+ PyObject* shapeFingerprintPy(PyObject* /*self*/, PyObject* args)
+ {
+     PyObject* pyShape = nullptr;
+@@ -999,6 +1019,10 @@ PyMethodDef methods[] = {
+      "pairDigest(digestA, shapeA, digestB, shapeB) -> (bytes, turned)\n"
+      "Tells two shapes (with their shapeDigest) but for where the two are together: pairs of one\n"
+      "digest touch alike and overlap by the same. turned: shapeB is the first of the pair."},
++    {"withOwnTopology", withOwnTopologyPy, METH_VARARGS,
++     "withOwnTopology(shape) -> shape\n"
++     "A copy with faces, edges and vertices of its own and the surfaces and curves shared, without "
++     "triangles and element names: for another thread to read while the shape is meshed."},
+     {"shapeFingerprint",
+      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(shapeFingerprintPy)),
+      METH_VARARGS,
+diff --git a/src/Mod/Part/parttests/TestPartViews.py b/src/Mod/Part/parttests/TestPartViews.py
+index e15d6fb09..09a59c60b 100644
+--- a/src/Mod/Part/parttests/TestPartViews.py
++++ b/src/Mod/Part/parttests/TestPartViews.py
+@@ -549,6 +549,44 @@ class TestPartViews(unittest.TestCase):
+         subpaths = [p.get("d").count("M") for p in ET.parse(svg).getroot().iter("{%s}path" % NS["svg"])]
+         self.assertEqual(sorted(subpaths)[-1], 2)
+ 
++    def test_a_pair_leaves_its_shapes_as_they_are(self):
++        # the volume of a pair depended on the pairs its shapes were in before: their tolerances
++        # had been made larger
++        a = Part.makeBox(10, 10, 10)
++        b = Part.makeBox(10, 10, 10, App.Vector(5, 0.004, 0.003))
++        c = Part.makeCylinder(3, 20, App.Vector(5.003, 5, -5))
++        shapes = [a, b, c]
++
++        def tolerances():
++            return [[x.Tolerance for x in s.Vertexes + s.Edges + s.Faces] for s in shapes]
++
++        before = tolerances()
++        pairs = Part.findInterferences(shapes, tolerance=0.01, threads=1)
++        self.assertEqual(len(pairs), 3)
++        self.assertEqual(tolerances(), before)
++        self.assertEqual(Part.findInterferences(shapes, tolerance=0.01, threads=1), pairs)
++
++    def test_with_own_topology(self):
++        box = Part.makeBox(10, 20, 30)
++        body = box.makeFillet(2, box.Edges[:4])
++        bent = Part.makeCylinder(4, 9).cut(Part.makeSphere(3))
++        mirrored = bent.mirror(App.Vector(20, 0, 0), App.Vector(1, 0, 0))
++        twice = [bent.translated(App.Vector(40, 0, 0)), bent.translated(App.Vector(60, 0, 0))]
++        shape = Part.makeCompound([body, bent, mirrored, Part.makeCompound(twice), Part.Vertex(1, 2, 3)])
++        shape.Placement = App.Placement(App.Vector(1, 2, 3), App.Rotation(10, 20, 30))
++        shape.tessellate(0.1)
++        copy = Part.withOwnTopology(shape)
++        self.assertEqual(copy.exportBrepToString(), shape.exportBrepToString())
++        self.assertTrue(copy.isValid())
++        self.assertFalse(copy.isPartner(shape))
++        self.assertFalse(any(x.isPartner(y) for x, y in zip(copy.Faces, shape.Faces)))
++        # what was one shape in two places still is
++        self.assertTrue(copy.Solids[3].isPartner(copy.Solids[4]))
++        # and what is done to the copy is not done to the shape it is from
++        copy.Faces[0].fixTolerance(0.01)
++        self.assertLess(max(f.Tolerance for f in shape.Faces), 0.001)
++        self.assertTrue(Part.withOwnTopology(Part.Shape()).isNull())
++
+     def testFindInterferences(self):
+         a = Part.makeBox(10, 10, 10)
+         b = Part.makeBox(10, 10, 10, App.Vector(5, 5, 5))  # overlaps a by 125
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index dbd416374..189692510 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -222,7 +222,8 @@ def _global_shape(o):
+     A copy of its own (the threads of the check read it while the window cuts the shape of the
+     object into triangles), made again only when the shape of the object is another one: the
+     check after each recompute copied every part of the model (15 parts, 0.05 to 0.3 s on the
+-    thread of the window)"""
++    thread of the window). The surfaces are shared: nobody writes into them, and Shape.copy()
++    took 6 s of a check of 330 parts"""
+     try:
+         src = Part.getShape(o, "", needSubElement=False, transform=False)
+         at = (o.Document.Name, o.Name)
+@@ -233,7 +234,7 @@ def _global_shape(o):
+         if kept is None or not kept[0].isPartner(src):
+             if len(_SHAPE_COPIES) > 2000:
+                 _SHAPE_COPIES.clear()
+-            kept = _SHAPE_COPIES[at] = (src, src.copy())
++            kept = _SHAPE_COPIES[at] = (src, Part.withOwnTopology(src))
+         s = kept[1].translated(App.Vector(0, 0, 0))  # its own place, the geometry shared with the copy
+         s.Placement = _global_placement(o)
+         return s
+@@ -245,6 +246,7 @@ def forget_document(name):
+     """The copies kept of the shapes of a document that closes"""
+     for at in [at for at in _SHAPE_COPIES if at[0] == name]:
+         del _SHAPE_COPIES[at]
++    _FINGERPRINTS.clear()
+ 
+ 
+ 
+@@ -792,7 +794,7 @@ def _valid_aside(s, key, wait=True):
+     running = _VALID_RUNNING.get(key)
+     if running is None:
+         # its own copy: the window may cut the shape into triangles meanwhile, writing into it
+-        copy = s.copy()
++        copy = Part.withOwnTopology(s)
+         out = {}
+ 
+         def work():
+@@ -901,7 +903,23 @@ _FIT_CACHE = {}
+ _TOUCH_CACHE = {}
+ 
+ 
++# {id(shape): (the shape, its hash, its fingerprint)}: a check asks three times for each part
++_FINGERPRINTS = {}
++
++
+ def _fingerprint(s):
++    at = s.hashCode()  # another one when the shape was moved or changed since
++    kept = _FINGERPRINTS.get(id(s))
++    if kept is not None and kept[0] is s and kept[1] == at:
++        return kept[2]
++    if len(_FINGERPRINTS) > 2000:
++        _FINGERPRINTS.clear()
++    made = _fingerprint_of(s)
++    _FINGERPRINTS[id(s)] = (s, at, made)
++    return made
++
++
++def _fingerprint_of(s):
+     # the vertices, counts and box: the volume and area (computed each time) took most of it.
+     # Counted where the shape is: s.Vertexes, s.Faces and s.Edges made a Python object of each
+     # (0.1 s of a plate with 400 holes, on the thread of the window, twice a check)
+@@ -5398,6 +5416,7 @@ def iter_run(doc=None, **options):
+     checks = []
+     yield Progress(0, 0, translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
+     shapes = {}
++    _FINGERPRINTS.clear()  # (of the shapes of the check before)
+     for _ in iter_parts(doc, shapes):
+         yield Progress(0, 0, translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
+     for name, check in (("loaded", check_loaded), ("features", check_features), ("bodies", check_bodies),
+-- 
+2.43.0
+

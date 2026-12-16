@@ -1,0 +1,150 @@
+From e325d5592568b7bbdcb0975838adc3891fae4c9c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 14:43:37 +0900
+Subject: [PATCH 1098/1100] Part: what small parts are drawn with is worked out
+ faster
+
+The points and triangles made one were kept in std::unordered_map and
+std::unordered_set, with a piece of memory for each. One flat table does it
+now: the first picture of a model of 330 parts takes 0.68 s instead of 0.92,
+the longest step of zooming in 0.33 s instead of 0.48. What is drawn is the
+same to the pixel.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/Gui/FarFaces.cpp | 60 ++++++++++++++++++++++++++++-------
+ 1 file changed, 48 insertions(+), 12 deletions(-)
+
+diff --git a/src/Mod/Part/Gui/FarFaces.cpp b/src/Mod/Part/Gui/FarFaces.cpp
+index de06b7f0d..de97a8418 100644
+--- a/src/Mod/Part/Gui/FarFaces.cpp
++++ b/src/Mod/Part/Gui/FarFaces.cpp
+@@ -5,8 +5,8 @@
+ #include <cmath>
+ #include <cstring>
+ #include <limits>
+-#include <unordered_map>
+-#include <unordered_set>
++#include <utility>
++#include <vector>
+ 
+ #include <Inventor/SbMatrix.h>
+ #include <Inventor/SbViewVolume.h>
+@@ -46,15 +46,51 @@ struct Cell
+     std::int64_t x, y, z;
+     bool operator==(const Cell&) const = default;
+ };
+-struct CellHash
++
++/** The cells met so far, numbered in the order they came.  One table without a piece of memory for
++ * each of them: with std::unordered_map that memory took much of the first picture.
++ */
++class Cells
+ {
+-    std::size_t operator()(const Cell& c) const
++public:
++    Cells()
++        : slots(1024, -1)
++    {}
++    /// The number of the cell, and whether it is a new one
++    std::pair<int, bool> add(const Cell& c)
++    {
++        std::size_t at = find(c);
++        if (slots[at] >= 0) {
++            return {slots[at], false};
++        }
++        const int number = static_cast<int>(cells.size());
++        cells.push_back(c);
++        slots[at] = number;
++        if (2 * cells.size() > slots.size()) {
++            slots.assign(4 * slots.size(), -1);
++            for (std::size_t i = 0; i < cells.size(); ++i) {
++                slots[find(cells[i])] = static_cast<int>(i);
++            }
++        }
++        return {number, true};
++    }
++
++private:
++    /// Where the cell is in the table, or is to be
++    std::size_t find(const Cell& c) const
+     {
+         std::uint64_t h = static_cast<std::uint64_t>(c.x) * 0x9e3779b97f4a7c15ULL;
+         h = (h ^ (h >> 32)) + static_cast<std::uint64_t>(c.y) * 0xc2b2ae3d27d4eb4fULL;
+         h = (h ^ (h >> 29)) + static_cast<std::uint64_t>(c.z) * 0x165667b19e3779f9ULL;
+-        return static_cast<std::size_t>(h ^ (h >> 32));
++        const std::size_t mask = slots.size() - 1;
++        std::size_t at = static_cast<std::size_t>(h ^ (h >> 32)) & mask;
++        while (slots[at] >= 0 && !(cells[slots[at]] == c)) {
++            at = (at + 1) & mask;
++        }
++        return at;
+     }
++    std::vector<int> slots;  // the numbers; a power of two of them, at most half of them taken
++    std::vector<Cell> cells;
+ };
+ 
+ /// The points of one cell are one: the first of them
+@@ -76,12 +112,12 @@ public:
+                 static_cast<std::int64_t>(std::floor(p[1] / cell)),
+                 static_cast<std::int64_t>(std::floor(p[2] / cell))
+             };
+-            auto [it, fresh] = cells.try_emplace(c, static_cast<int>(places.size()));
++            const auto [number, fresh] = cells.add(c);
+             if (fresh) {
+                 places.push_back(p);
+                 firsts.push_back(point);
+             }
+-            to = it->second;
++            to = number;
+         }
+         return to;
+     }
+@@ -92,7 +128,7 @@ private:
+     const SbVec3f* points;
+     double cell;
+     std::vector<int> joined;
+-    std::unordered_map<Cell, int, CellHash> cells;
++    Cells cells;
+ };
+ }  // namespace
+ 
+@@ -258,7 +294,7 @@ bool FarFaces::build(double cell)
+     std::vector<SbVec3f> normals;
+     std::vector<int32_t> index;
+     std::vector<std::pair<int, int>> ofFace;  // of a place: the face it was last used by, and as which point
+-    std::unordered_set<Cell, CellHash> drawn;
++    Cells drawn;
+     int triangle = 0;
+     for (int part = 0; part < partCount; ++part) {
+         for (int t = 0; t < partTriangles[part] && triangle < triangles; ++t, ++triangle) {
+@@ -271,7 +307,7 @@ bool FarFaces::build(double cell)
+             }
+             // two that are one now (turned the same way) are drawn once
+             Cell same = a < b && a < c ? Cell {a, b, c} : b < a && b < c ? Cell {b, c, a} : Cell {c, a, b};
+-            if (!drawn.insert(same).second) {
++            if (!drawn.add(same).second) {
+                 continue;
+             }
+             ofFace.resize(place.places.size(), {-1, -1});
+@@ -344,7 +380,7 @@ bool FarLines::build(double cell)
+ {
+     Joined place(source.points, source.pointCount, cell);
+     std::vector<int32_t> index;
+-    std::unordered_set<Cell, CellHash> drawn;
++    Cells drawn;
+     long long all = 0;
+     long long left = 0;
+     int last = -1;     // the place the line has come to
+@@ -354,7 +390,7 @@ bool FarLines::build(double cell)
+         if (at >= 0 && last >= 0) {
+             ++all;
+         }
+-        if (at < 0 || last < 0 || !drawn.insert({std::min(at, last), std::max(at, last), 0}).second) {
++        if (at < 0 || last < 0 || !drawn.add({std::min(at, last), std::max(at, last), 0}).second) {
+             // a new line, or a piece drawn already (also: one of no length, the first time drawn
+             // as the dot it is)
+             if (at != last || at < 0) {
+-- 
+2.43.0
+
