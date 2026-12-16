@@ -1,0 +1,934 @@
+From 1ef5050bfcda694813784dbf856241de6f1b6752 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 07:54:27 +0900
+Subject: [PATCH 1088/1090] Part: a part small on the screen is drawn with the
+ triangles that can be told apart there
+
+A connector of 2000 small faces has 130 000 triangles and was drawn with all of
+them also when it was forty pixels wide: eighteen of them, inside closed boxes,
+were seven tenths of the time of drawing a model of 330 parts with the CPU. For
+a part of many triangles, plain (not picked, of one color, not transparent),
+the points nearer than half a pixel are now made one and the triangles and
+lines that are then no more are left out: 0.49 s a picture is 0.16 s, the
+picture the same to the eye. The shape, picking and measuring are as before.
+(User parameter View/SmallPartsWithFewerTriangles.)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/Gui/AppPartGui.cpp     |  15 +
+ src/Mod/Part/Gui/CMakeLists.txt     |   2 +
+ src/Mod/Part/Gui/FarFaces.cpp       | 421 ++++++++++++++++++++++++++++
+ src/Mod/Part/Gui/FarFaces.h         | 125 +++++++++
+ src/Mod/Part/Gui/SoBrepEdgeSet.cpp  |  17 +-
+ src/Mod/Part/Gui/SoBrepEdgeSet.h    |   5 +
+ src/Mod/Part/Gui/SoBrepFaceSet.cpp  |  28 +-
+ src/Mod/Part/Gui/SoBrepFaceSet.h    |   7 +
+ src/Mod/Part/TestPartGui.py         | 111 ++++++++
+ src/Mod/TechDraw/App/SeenSolids.cpp |   4 +-
+ 10 files changed, 731 insertions(+), 4 deletions(-)
+ create mode 100644 src/Mod/Part/Gui/FarFaces.cpp
+ create mode 100644 src/Mod/Part/Gui/FarFaces.h
+
+diff --git a/src/Mod/Part/Gui/AppPartGui.cpp b/src/Mod/Part/Gui/AppPartGui.cpp
+index c89943b8d..98bc4e1bf 100644
+--- a/src/Mod/Part/Gui/AppPartGui.cpp
++++ b/src/Mod/Part/Gui/AppPartGui.cpp
+@@ -36,6 +36,7 @@
+ 
+ #include <Mod/Part/App/PreviewExtension.h>
+ 
++#include "FarFaces.h"
+ #include "MeshTwins.h"
+ #include "AttacherTexts.h"
+ #include "PropertyEnumAttacherItem.h"
+@@ -114,6 +115,13 @@ public:
+             "How many shapes, meshed ahead for the view, took the mesh of a shape of the\n"
+             "same geometry (the same part placed again) since the program started."
+         );
++        add_varargs_method(
++            "sparedWhenSmall",
++            &Module::sparedWhenSmall,
++            "sparedWhenSmall() -> int\n"
++            "How many triangles and segments of lines were not drawn, of parts small on the\n"
++            "screen, since the program started."
++        );
+         initialize("This module is the PartGui module.");  // register with Python
+     }
+ 
+@@ -125,6 +133,13 @@ private:
+         }
+         return Py::Long(MeshTwins::taken());
+     }
++    Py::Object sparedWhenSmall(const Py::Tuple& args)
++    {
++        if (!PyArg_ParseTuple(args.ptr(), "")) {
++            throw Py::Exception();
++        }
++        return Py::asObject(PyLong_FromLongLong(FarShape::spared()));
++    }
+ };
+ 
+ PyObject* initModule()
+diff --git a/src/Mod/Part/Gui/CMakeLists.txt b/src/Mod/Part/Gui/CMakeLists.txt
+index 8def5dd32..ce1aab32f 100644
+--- a/src/Mod/Part/Gui/CMakeLists.txt
++++ b/src/Mod/Part/Gui/CMakeLists.txt
+@@ -188,6 +188,8 @@ SET(PartGui_SRCS
+     ViewProviderDatum.h
+     ViewProviderExt.cpp
+     ViewProviderExt.h
++    FarFaces.cpp
++    FarFaces.h
+     HoldVisuals.h
+     MeshTwins.cpp
+     MeshTwins.h
+diff --git a/src/Mod/Part/Gui/FarFaces.cpp b/src/Mod/Part/Gui/FarFaces.cpp
+new file mode 100644
+index 000000000..de06b7f0d
+--- /dev/null
++++ b/src/Mod/Part/Gui/FarFaces.cpp
+@@ -0,0 +1,421 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstring>
++#include <limits>
++#include <unordered_map>
++#include <unordered_set>
++
++#include <Inventor/SbMatrix.h>
++#include <Inventor/SbViewVolume.h>
++#include <Inventor/SbViewportRegion.h>
++#include <Inventor/actions/SoGLRenderAction.h>
++#include <Inventor/elements/SoCoordinateElement.h>
++#include <Inventor/elements/SoModelMatrixElement.h>
++#include <Inventor/elements/SoLazyElement.h>
++#include <Inventor/elements/SoNormalBindingElement.h>
++#include <Inventor/elements/SoNormalElement.h>
++#include <Inventor/elements/SoViewVolumeElement.h>
++#include <Inventor/elements/SoViewportRegionElement.h>
++#include <Inventor/misc/SoState.h>
++#include <Inventor/nodes/SoIndexedFaceSet.h>
++#include <Inventor/nodes/SoIndexedLineSet.h>
++#include <Inventor/nodes/SoVertexProperty.h>
++
++#include <App/Application.h>
++#include <Base/Parameter.h>
++
++#include "FarFaces.h"
++
++using namespace PartGui;
++
++namespace
++{
++// a part of fewer numbers (four for a triangle) is drawn as it is
++constexpr int fewIndices = 8000;
++constexpr int fewLineIndices = 2000;
++// worth it only when a good part of them is gone
++constexpr double worthIt = 0.6;
++
++std::atomic<long long> sparedCount {0};
++
++struct Cell
++{
++    std::int64_t x, y, z;
++    bool operator==(const Cell&) const = default;
++};
++struct CellHash
++{
++    std::size_t operator()(const Cell& c) const
++    {
++        std::uint64_t h = static_cast<std::uint64_t>(c.x) * 0x9e3779b97f4a7c15ULL;
++        h = (h ^ (h >> 32)) + static_cast<std::uint64_t>(c.y) * 0xc2b2ae3d27d4eb4fULL;
++        h = (h ^ (h >> 29)) + static_cast<std::uint64_t>(c.z) * 0x165667b19e3779f9ULL;
++        return static_cast<std::size_t>(h ^ (h >> 32));
++    }
++};
++
++/// The points of one cell are one: the first of them
++class Joined
++{
++public:
++    Joined(const SbVec3f* points, int count, double cell)
++        : points(points)
++        , cell(cell)
++        , joined(count, -1)
++    {}
++    int operator()(int point)
++    {
++        int& to = joined[point];
++        if (to < 0) {
++            const SbVec3f& p = points[point];
++            const Cell c {
++                static_cast<std::int64_t>(std::floor(p[0] / cell)),
++                static_cast<std::int64_t>(std::floor(p[1] / cell)),
++                static_cast<std::int64_t>(std::floor(p[2] / cell))
++            };
++            auto [it, fresh] = cells.try_emplace(c, static_cast<int>(places.size()));
++            if (fresh) {
++                places.push_back(p);
++                firsts.push_back(point);
++            }
++            to = it->second;
++        }
++        return to;
++    }
++    std::vector<SbVec3f> places;
++    std::vector<int> firsts;  // the point each place is of
++
++private:
++    const SbVec3f* points;
++    double cell;
++    std::vector<int> joined;
++    std::unordered_map<Cell, int, CellHash> cells;
++};
++}  // namespace
++
++bool FarShape::enabled()
++{
++    static ParameterGrp::handle group = App::GetApplication().GetParameterGroupByPath(
++        "User parameter:BaseApp/Preferences/View"
++    );
++    return group->GetBool("SmallPartsWithFewerTriangles", true);
++}
++
++long long FarShape::spared()
++{
++    return sparedCount;
++}
++
++void FarShape::count(long long n)
++{
++    sparedCount += n;
++}
++
++double FarShape::halfPixel(SoState* state) const
++{
++    if (box.isEmpty()) {
++        return 0.0;
++    }
++    const SbMatrix& matrix = SoModelMatrixElement::get(state);
++    const SbViewVolume& volume = SoViewVolumeElement::get(state);
++    const SbVec2s pixels = SoViewportRegionElement::get(state).getViewportSizePixels();
++    if (pixels[0] < 1) {
++        return 0.0;
++    }
++    // how much the part is enlarged
++    double larger = 0.0;
++    for (int i = 0; i < 3; ++i) {
++        larger = std::max<double>(larger, SbVec3f(matrix[i][0], matrix[i][1], matrix[i][2]).length());
++    }
++    // a pixel where the part is nearest to the eye (a corner of its box)
++    const SbVec3f low = box.getMin();
++    const SbVec3f high = box.getMax();
++    double pixel = std::numeric_limits<double>::max();
++    const SbVec3f eye = volume.getProjectionPoint();
++    const SbVec3f ahead = volume.getProjectionDirection();
++    for (int i = 0; i < 8; ++i) {
++        SbVec3f corner((i & 1) ? high[0] : low[0], (i & 2) ? high[1] : low[1], (i & 4) ? high[2] : low[2]);
++        matrix.multVecMatrix(corner, corner);
++        if (volume.getProjectionType() == SbViewVolume::PERSPECTIVE
++            && (corner - eye).dot(ahead) <= volume.getNearDist()) {
++            return 0.0;
++        }
++        pixel = std::min<double>(pixel, volume.getWorldToScreenScale(corner, 1.0F / float(pixels[0])));
++    }
++    if (!(larger > 0.0) || !(pixel > 0.0) || !std::isfinite(pixel)) {
++        return 0.0;
++    }
++    return 0.5 * pixel / larger;
++}
++
++bool FarShape::ready(SoState* state, const int32_t* coordIndex, int coordIndexCount, bool withNormals)
++{
++    const SoCoordinateElement* coords = SoCoordinateElement::getInstance(state);
++    if (!coords || !coords->is3D() || coords->getNum() < 1) {
++        return false;
++    }
++    Source now;
++    now.index = coordIndex;
++    now.indexCount = coordIndexCount;
++    now.points = coords->getArrayPtr3();
++    now.pointCount = coords->getNum();
++    if (withNormals) {
++        const SoNormalElement* normals = SoNormalElement::getInstance(state);
++        if (!normals || normals->getNum() < 1) {
++            return false;
++        }
++        now.normals = normals->getArrayPtr();
++        now.normalCount = normals->getNum();
++    }
++    auto add = [&now](const void* data, std::size_t size) {
++        std::uint32_t words[3] {};
++        std::memcpy(words, data, size);
++        for (auto w : words) {
++            now.sample = (now.sample ^ w) * 1099511628211ULL;
++        }
++    };
++    // a shape changed may have its arrays where the old one had them
++    for (int i = 0; i < 64; ++i) {
++        add(now.points + static_cast<std::ptrdiff_t>(now.pointCount - 1) * i / 63, sizeof(SbVec3f));
++        add(coordIndex + static_cast<std::ptrdiff_t>(coordIndexCount - 1) * i / 63, sizeof(int32_t));
++    }
++    if (!(now == source)) {
++        source = now;
++        built = none;
++        useless = none;
++        box.makeEmpty();
++        const int known = withNormals ? std::min(now.pointCount, now.normalCount) : now.pointCount;
++        plain = usable();
++        for (int i = 0; plain && i < coordIndexCount; ++i) {
++            if (coordIndex[i] >= known) {
++                plain = false;
++            }
++            else if (coordIndex[i] >= 0) {
++                box.extendBy(now.points[coordIndex[i]]);
++            }
++        }
++    }
++    if (!plain) {
++        return false;
++    }
++    const double cell = halfPixel(state);
++    if (!(cell > 0.0)) {
++        return false;
++    }
++    const int level = static_cast<int>(std::floor(std::log2(cell)));
++    // one built a little finer does as well (not built again at every step of a zoom)
++    if (built != none && built <= level && built >= level - 1) {
++        return true;
++    }
++    built = none;
++    if (level <= useless) {
++        return false;
++    }
++    if (!build(std::ldexp(1.0, level))) {
++        useless = level;
++        return false;
++    }
++    built = level;
++    return true;
++}
++
++FarFaces::FarFaces()
++    : faces(new SoIndexedFaceSet)
++    , vertices(new SoVertexProperty)
++{
++    faces->ref();
++    vertices->normalBinding = SoVertexProperty::PER_VERTEX_INDEXED;
++    faces->vertexProperty = vertices;
++}
++
++FarFaces::~FarFaces()
++{
++    faces->unref();
++}
++
++bool FarFaces::usable() const
++{
++    if (source.indexCount % 4 != 0) {
++        return false;
++    }
++    for (int i = 0; i < source.indexCount; i += 4) {
++        const int32_t* t = source.index + i;
++        if (t[0] < 0 || t[1] < 0 || t[2] < 0 || t[3] != -1) {
++            return false;
++        }
++    }
++    return true;
++}
++
++bool FarFaces::build(double cell)
++{
++    const int triangles = source.indexCount / 4;
++    Joined place(source.points, source.pointCount, cell);
++    std::vector<SbVec3f> points;
++    std::vector<SbVec3f> normals;
++    std::vector<int32_t> index;
++    std::vector<std::pair<int, int>> ofFace;  // of a place: the face it was last used by, and as which point
++    std::unordered_set<Cell, CellHash> drawn;
++    int triangle = 0;
++    for (int part = 0; part < partCount; ++part) {
++        for (int t = 0; t < partTriangles[part] && triangle < triangles; ++t, ++triangle) {
++            const int32_t* corner = source.index + 4 * static_cast<std::ptrdiff_t>(triangle);
++            const int a = place(corner[0]);
++            const int b = place(corner[1]);
++            const int c = place(corner[2]);
++            if (a == b || b == c || c == a) {
++                continue;
++            }
++            // two that are one now (turned the same way) are drawn once
++            Cell same = a < b && a < c ? Cell {a, b, c} : b < a && b < c ? Cell {b, c, a} : Cell {c, a, b};
++            if (!drawn.insert(same).second) {
++                continue;
++            }
++            ofFace.resize(place.places.size(), {-1, -1});
++            for (int k = 0; k < 3; ++k) {
++                const int at = place(corner[k]);
++                if (ofFace[at].first != part) {
++                    ofFace[at] = {part, static_cast<int>(points.size())};
++                    points.push_back(place.places[at]);
++                    normals.push_back(source.normals[corner[k]]);
++                }
++                index.push_back(ofFace[at].second);
++            }
++            index.push_back(-1);
++        }
++        if (double(index.size()) > worthIt * source.indexCount) {
++            return false;
++        }
++    }
++    vertices->vertex.setNum(0);
++    vertices->normal.setNum(0);
++    faces->coordIndex.setNum(0);
++    vertices->vertex.setValues(0, static_cast<int>(points.size()), points.data());
++    vertices->normal.setValues(0, static_cast<int>(normals.size()), normals.data());
++    faces->coordIndex.setValues(0, static_cast<int>(index.size()), index.data());
++    less = triangles - static_cast<long long>(index.size() / 4);
++    return true;
++}
++
++bool FarFaces::render(
++    SoGLRenderAction* action,
++    const int32_t* coordIndex,
++    int coordIndexCount,
++    const int32_t* triangles,
++    int parts
++)
++{
++    partTriangles = triangles;
++    partCount = parts;
++    if (coordIndexCount < fewIndices || partCount < 1 || !enabled()
++        || !ready(action->getState(), coordIndex, coordIndexCount, true)) {
++        return false;
++    }
++    if (faces->coordIndex.getNum() > 0) {
++        faces->GLRender(action);
++    }
++    count(less);
++    return true;
++}
++
++FarLines::FarLines()
++    : lines(new SoIndexedLineSet)
++    , vertices(new SoVertexProperty)
++{
++    lines->ref();
++    vertices->normalBinding = SoVertexProperty::PER_VERTEX_INDEXED;
++    lines->vertexProperty = vertices;
++}
++
++FarLines::~FarLines()
++{
++    lines->unref();
++}
++
++bool FarLines::usable() const
++{
++    return true;
++}
++
++bool FarLines::build(double cell)
++{
++    Joined place(source.points, source.pointCount, cell);
++    std::vector<int32_t> index;
++    std::unordered_set<Cell, CellHash> drawn;
++    long long all = 0;
++    long long left = 0;
++    int last = -1;     // the place the line has come to
++    bool open = false;  // the line written ends there
++    for (int i = 0; i < source.indexCount; ++i) {
++        const int at = source.index[i] < 0 ? -1 : place(source.index[i]);
++        if (at >= 0 && last >= 0) {
++            ++all;
++        }
++        if (at < 0 || last < 0 || !drawn.insert({std::min(at, last), std::max(at, last), 0}).second) {
++            // a new line, or a piece drawn already (also: one of no length, the first time drawn
++            // as the dot it is)
++            if (at != last || at < 0) {
++                if (open) {
++                    index.push_back(-1);
++                }
++                open = false;
++            }
++        }
++        else {
++            if (!open) {
++                index.push_back(last);
++            }
++            index.push_back(at);
++            open = true;
++            ++left;
++        }
++        last = at;
++    }
++    if (open) {
++        index.push_back(-1);
++    }
++    if (double(index.size()) > worthIt * source.indexCount) {
++        return false;
++    }
++    vertices->vertex.setNum(0);
++    lines->coordIndex.setNum(0);
++    vertices->vertex.setValues(0, static_cast<int>(place.places.size()), place.places.data());
++    vertices->normal.setNum(0);
++    if (source.normals) {
++        std::vector<SbVec3f> normals;
++        normals.reserve(place.firsts.size());
++        for (int point : place.firsts) {
++            normals.push_back(source.normals[point]);
++        }
++        vertices->normal.setValues(0, static_cast<int>(normals.size()), normals.data());
++    }
++    lines->coordIndex.setValues(0, static_cast<int>(index.size()), index.data());
++    less = all - left;
++    return true;
++}
++
++bool FarLines::render(SoGLRenderAction* action, const int32_t* coordIndex, int coordIndexCount)
++{
++    if (coordIndexCount < fewLineIndices || !enabled()) {
++        return false;
++    }
++    // the lines are lit as the faces beside them are, when there are normals
++    SoState* state = action->getState();
++    const SoNormalElement* normals = SoNormalElement::getInstance(state);
++    const bool lit = SoLazyElement::getLightModel(state) != SoLazyElement::BASE_COLOR && normals
++        && normals->getNum() > 0;
++    if (lit && SoNormalBindingElement::get(state) != SoNormalBindingElement::PER_VERTEX_INDEXED) {
++        return false;
++    }
++    if (!ready(state, coordIndex, coordIndexCount, lit)) {
++        return false;
++    }
++    if (lines->coordIndex.getNum() > 0) {
++        lines->GLRender(action);
++    }
++    count(less);
++    return true;
++}
+diff --git a/src/Mod/Part/Gui/FarFaces.h b/src/Mod/Part/Gui/FarFaces.h
+new file mode 100644
+index 000000000..04055ae7c
+--- /dev/null
++++ b/src/Mod/Part/Gui/FarFaces.h
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <cstdint>
++#include <vector>
++
++#include <Inventor/SbBox3f.h>
++#include <Inventor/SbVec3f.h>
++
++class SoGLRenderAction;
++class SoIndexedFaceSet;
++class SoIndexedLineSet;
++class SoState;
++class SoVertexProperty;
++
++namespace PartGui
++{
++
++/** What a part is drawn with when it is small on the screen.
++ *
++ * A connector of 2000 small faces has 130 000 triangles, and is drawn with all of them also when
++ * it is forty pixels wide: eighteen of them, inside closed boxes, were seven tenths of the time
++ * of drawing a model of 330 parts.  Here the points nearer to each other than half a pixel are
++ * made one, and the triangles and lines that are then no more are left out.  What is picked,
++ * measured or drawn on paper is not touched: this is for the screen alone.
++ */
++class FarShape
++{
++public:
++    FarShape() = default;
++    virtual ~FarShape() = default;
++    FarShape(const FarShape&) = delete;
++    FarShape& operator=(const FarShape&) = delete;
++    FarShape(FarShape&&) = delete;
++    FarShape& operator=(FarShape&&) = delete;
++
++    /// Whether parts small on the screen are drawn so (a user parameter)
++    static bool enabled();
++    /// How many triangles and segments of lines were not drawn for it since the program started
++    static long long spared();
++
++protected:
++    struct Source
++    {
++        const int32_t* index = nullptr;
++        int indexCount = 0;
++        const SbVec3f* points = nullptr;
++        int pointCount = 0;
++        const SbVec3f* normals = nullptr;
++        int normalCount = 0;
++        std::uint64_t sample = 0;
++        bool operator==(const Source& other) const = default;
++    };
++
++    /** Whether what is built for the size the part has now on the screen can be drawn (built here
++     * if need be). */
++    bool ready(SoState* state, const int32_t* coordIndex, int coordIndexCount, bool withNormals);
++    /// Builds it with the points joined in cells of this size; false: not worth it
++    virtual bool build(double cell) = 0;
++    /// Whether the index is as build() wants it
++    virtual bool usable() const = 0;
++
++    Source source;
++    long long less = 0;  // triangles or segments spared by what is built
++    static void count(long long n);
++
++private:
++    /// The length, in the coordinates of the part, of half a pixel; 0 when it cannot be told
++    double halfPixel(SoState* state) const;
++
++    SbBox3f box;
++    bool plain = false;
++    // the points are joined in cells of 2^level; what is built, and the largest found useless
++    static constexpr int none = -10000;
++    int built = none;
++    int useless = none;
++};
++
++/// The faces: the points made one are so for all of them (no gaps), each keeps its own normals
++class FarFaces: public FarShape
++{
++public:
++    FarFaces();
++    ~FarFaces() override;
++
++    /** Draws the faces so if that is worth it, else returns false and has drawn nothing.
++     * partTriangles is how many triangles each face has. */
++    bool render(
++        SoGLRenderAction* action,
++        const int32_t* coordIndex,
++        int coordIndexCount,
++        const int32_t* partTriangles,
++        int partCount
++    );
++
++private:
++    bool build(double cell) override;
++    bool usable() const override;
++
++    const int32_t* partTriangles = nullptr;
++    int partCount = 0;
++    SoIndexedFaceSet* faces;
++    SoVertexProperty* vertices;
++};
++
++/// The edges
++class FarLines: public FarShape
++{
++public:
++    FarLines();
++    ~FarLines() override;
++
++    /// Draws the lines so if that is worth it, else returns false and has drawn nothing
++    bool render(SoGLRenderAction* action, const int32_t* coordIndex, int coordIndexCount);
++
++private:
++    bool build(double cell) override;
++    bool usable() const override;
++
++    SoIndexedLineSet* lines;
++    SoVertexProperty* vertices;
++};
++
++}  // namespace PartGui
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+index acc53c950..a583b8daf 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+@@ -45,6 +45,7 @@
+ #include <Gui/Selection/SoFCUnifiedSelection.h>
+ #include <Gui/Selection/Selection.h>
+ #include <Base/Color.h>
++#include "FarFaces.h"
+ #include "SoBrepEdgeSet.h"
+ #include "ViewProviderExt.h"
+ 
+@@ -278,6 +279,19 @@ SoBrepEdgeSet::~SoBrepEdgeSet()
+     }
+ }
+ 
++bool SoBrepEdgeSet::drawFar(SoGLRenderAction* action)
++{
++    SoState* state = action->getState();
++    if (SoMaterialBindingElement::get(state) != SoMaterialBindingElement::OVERALL
++        || SoLazyElement::getTransparency(state, 0) > 0.0F) {
++        return false;
++    }
++    if (!farLines) {
++        farLines = std::make_unique<FarLines>();
++    }
++    return farLines->render(action, coordIndex.getValues(0), coordIndex.getNum());
++}
++
+ void SoBrepEdgeSet::GLRender(SoGLRenderAction* action)
+ {
+     auto state = action->getState();
+@@ -401,7 +415,8 @@ void SoBrepEdgeSet::GLRender(SoGLRenderAction* action)
+ 
+         state->pop();
+     }
+-    else {
++    else if ((ctx && (!ctx->selectionIndex.empty() || ctx->highlightIndex >= 0)) || ctx2
++             || hasAnyHighlight || !drawFar(action)) {
+         inherited::GLRender(action);
+     }
+ 
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.h b/src/Mod/Part/Gui/SoBrepEdgeSet.h
+index bebbc2f92..32a7c8c6e 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.h
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.h
+@@ -38,6 +38,7 @@ class SoCoordinateElement;
+ namespace PartGui
+ {
+ 
++class FarLines;
+ class ViewProviderPartExt;
+ 
+ class PartGuiExport SoBrepEdgeSet: public SoIndexedLineSet
+@@ -122,6 +123,10 @@ private:
+ 
+     // backreference to viewprovider that owns this node
+     ViewProviderPartExt* viewProvider = nullptr;
++
++    // drawn instead when small on the screen (false: not drawn)
++    bool drawFar(SoGLRenderAction* action);
++    std::unique_ptr<FarLines> farLines;
+ };
+ 
+ }  // namespace PartGui
+diff --git a/src/Mod/Part/Gui/SoBrepFaceSet.cpp b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+index dcf6463b0..79233ef77 100644
+--- a/src/Mod/Part/Gui/SoBrepFaceSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+@@ -52,6 +52,7 @@
+ #include <Gui/Selection/SoFCUnifiedSelection.h>
+ #include <Gui/Inventor/So3DAnnotation.h>
+ 
++#include "FarFaces.h"
+ #include "SoBrepFaceSet.h"
+ #include "ViewProviderExt.h"
+ 
+@@ -719,7 +720,11 @@ void SoBrepFaceSet::GLRender(SoGLRenderAction* action)
+         return;
+     }
+ 
+-    inherited::GLRender(action);
++    // plain and small on the screen: with the triangles that can be told apart there
++    const bool drawnSmall = !pushed && !ctx && !ctx2 && !hasOverlayFields && drawFar(action);
++    if (!drawnSmall) {
++        inherited::GLRender(action);
++    }
+     if (pushed) {
+         state->pop();
+     }
+@@ -779,6 +784,27 @@ void SoBrepFaceSet::GLRender(SoGLRenderAction* action)
+     }
+ }
+ 
++bool SoBrepFaceSet::drawFar(SoGLRenderAction* action)
++{
++    SoState* state = action->getState();
++    const bool ownNormals = normalIndex.getNum() > 0 && normalIndex[0] >= 0;
++    if (ownNormals || findMaterialBinding(state) != OVERALL
++        || findNormalBinding(state) != PER_VERTEX_INDEXED || SoTextureEnabledElement::get(state)
++        || SoLazyElement::getTransparency(state, 0) > 0.0F) {
++        return false;
++    }
++    if (!farFaces) {
++        farFaces = std::make_unique<FarFaces>();
++    }
++    return farFaces->render(
++        action,
++        coordIndex.getValues(0),
++        coordIndex.getNum(),
++        partIndex.getValues(0),
++        partIndex.getNum()
++    );
++}
++
+ void SoBrepFaceSet::GLRenderBelowPath(SoGLRenderAction* action)
+ {
+     inherited::GLRenderBelowPath(action);
+diff --git a/src/Mod/Part/Gui/SoBrepFaceSet.h b/src/Mod/Part/Gui/SoBrepFaceSet.h
+index 7bf4548b3..0368fda7f 100644
+--- a/src/Mod/Part/Gui/SoBrepFaceSet.h
++++ b/src/Mod/Part/Gui/SoBrepFaceSet.h
+@@ -35,6 +35,7 @@
+ namespace PartGui
+ {
+ 
++class FarFaces;
+ class ViewProviderPartExt;
+ 
+ /**
+@@ -133,6 +134,9 @@ private:
+     void renderHighlight(SoGLRenderAction* action, SelContextPtr);
+     void renderSelection(SoGLRenderAction* action, SelContextPtr, bool push = true);
+ 
++    /// Drawn with fewer triangles, being small on the screen (false: not drawn)
++    bool drawFar(SoGLRenderAction* action);
++
+     bool overrideMaterialBinding(SoGLRenderAction* action, SelContextPtr ctx, SelContextPtr ctx2);
+ 
+ #ifdef RENDER_GLARRAYS
+@@ -155,6 +159,9 @@ private:
+     SoIndexedFaceSet* overlayFaceSet {nullptr};
+     std::vector<int32_t> overlayCoordIndex;
+ 
++    // drawn instead when small on the screen
++    std::unique_ptr<FarFaces> farFaces;
++
+     // backreference to viewprovider that owns this node
+     ViewProviderPartExt* viewProvider = nullptr;
+ };
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 8d62b4baa..c0f52123e 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -642,6 +642,117 @@ class SamePartMeshedOnceTestCases(unittest.TestCase):
+             self.assertEqual(self.drawn(obj), first, obj.Name)
+ 
+ 
++class SmallOnTheScreenTestCases(unittest.TestCase):
++    """A part small on the screen is drawn with the triangles and lines that can be told apart
++    there (eighteen connectors of 130 000 triangles, forty pixels wide, were seven tenths of the
++    time of drawing a model of 330 parts), and looks the same"""
++
++    def setUp(self):
++        self.view = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/View")
++        self.before = self.view.GetBool("SmallPartsWithFewerTriangles", True)
++        self.view.SetBool("SmallPartsWithFewerTriangles", True)
++        self.doc = FreeCAD.newDocument("SmallOnTheScreen")
++        self.part = self.doc.addObject("Part::Feature", "Fine")
++        self.part.Shape = self.rings(8)
++        self.doc.recompute()
++        self.gui = FreeCADGui.ActiveDocument.ActiveView
++        self.gui.setCameraType("Orthographic")
++        self.gui.viewIsometric()
++        self.gui.fitAll()
++        self.events()
++        self.near = self.gui.getCameraNode().height.getValue()
++
++    def tearDown(self):
++        self.view.SetBool("SmallPartsWithFewerTriangles", self.before)
++        FreeCADGui.Selection.clearSelection()
++        FreeCAD.closeDocument(self.doc.Name)
++
++    @staticmethod
++    def rings(n):
++        plate = Part.makeBox(10 * n, 10 * n, 2)
++        rings = [
++            Part.makeTorus(3, 1, FreeCAD.Vector(10 * i + 5, 10 * j + 5, 3))
++            for i in range(n)
++            for j in range(n)
++        ]
++        return Part.makeCompound([plate] + rings)
++
++    @staticmethod
++    def events():
++        for _ in range(8):
++            QtWidgets.QApplication.processEvents()
++
++    def spared(self, height):
++        """Triangles and lines not drawn when the view is this high, drawn once or more"""
++        before = PartGui.sparedWhenSmall()
++        self.gui.getCameraNode().height.setValue(height)
++        self.events()
++        return PartGui.sparedWhenSmall() - before
++
++    def picture(self):
++        self.events()
++        return self.gui.graphicsView().grab().toImage()
++
++    def different(self, one, other):
++        """How many points of two pictures differ clearly, of how many that are not background"""
++        self.assertEqual(one.size(), other.size())
++        ground = one.pixelColor(2, one.height() // 2)
++        differ = drawn = 0
++        # the part is in the middle; the cube and the axes are at the edge
++        for y in range(one.height() // 3, 2 * one.height() // 3):
++            for x in range(one.width() // 3, 2 * one.width() // 3):
++                a, b = one.pixelColor(x, y), other.pixelColor(x, y)
++                if max(abs(a.red() - b.red()), abs(a.green() - b.green()), abs(a.blue() - b.blue())) > 64:
++                    differ += 1
++                if abs(a.lightness() - ground.lightness()) > 40:
++                    drawn += 1
++        return differ, drawn
++
++    def testFarLooksTheSame(self):
++        far = 12 * self.near
++        self.assertGreater(self.spared(far), 10000)
++        fewer = self.picture()
++        self.view.SetBool("SmallPartsWithFewerTriangles", False)
++        self.assertEqual(self.spared(1.0001 * far), 0)
++        self.gui.getCameraNode().height.setValue(far)
++        whole = self.picture()
++        differ, drawn = self.different(whole, fewer)
++        self.assertGreater(drawn, 200)
++        self.assertLess(differ, 0.05 * drawn)
++
++    def testNearIsDrawnWhole(self):
++        self.assertEqual(self.spared(0.2 * self.near), 0)
++
++    def testPickedIsDrawnWhole(self):
++        self.spared(12 * self.near)
++        FreeCADGui.Selection.addSelection(self.part)
++        self.events()
++        self.assertEqual(self.spared(12.001 * self.near), 0)
++
++    def testAnotherShapeIsDrawn(self):
++        """The shape changed while it is small: the new one is drawn"""
++        far = 12 * self.near
++        self.assertGreater(self.spared(far), 0)
++        self.part.Shape = self.rings(4)
++        self.doc.recompute()
++        self.assertGreater(self.spared(1.0001 * far), 0)
++        self.gui.getCameraNode().height.setValue(far)
++        fewer = self.picture()
++        self.view.SetBool("SmallPartsWithFewerTriangles", False)
++        self.assertEqual(self.spared(1.0001 * far), 0)
++        self.gui.getCameraNode().height.setValue(far)
++        differ, drawn = self.different(self.picture(), fewer)
++        self.assertGreater(drawn, 50)
++        self.assertLess(differ, 0.05 * drawn)
++
++    def testShapeIsNotTouched(self):
++        """What is picked and measured has all its triangles"""
++        triangles = ToggleAllObjectsTestCases.triangles
++        before = triangles(self.part)
++        self.assertGreater(self.spared(12 * self.near), 0)
++        self.assertEqual(triangles(self.part), before)
++
++
+ class ProgressBarOfShortWorkTestCases(unittest.TestCase):
+     """A boolean operation reports its progress. One that is over in a moment leaves the window
+     as it is: the bar does not come up and go again and the status bar keeps its text. Every
+diff --git a/src/Mod/TechDraw/App/SeenSolids.cpp b/src/Mod/TechDraw/App/SeenSolids.cpp
+index 5ca311d53..8b5a2e908 100644
+--- a/src/Mod/TechDraw/App/SeenSolids.cpp
++++ b/src/Mod/TechDraw/App/SeenSolids.cpp
+@@ -85,10 +85,10 @@ TopoDS_Shape SeenSolids::from(const gp_Ax2& axes, double pixel) const
+     };
+ 
+     // how far the model reaches, and each of its parts
+-    constexpr double far = std::numeric_limits<double>::max();
++    constexpr double beyond = std::numeric_limits<double>::max();
+     struct Reach
+     {
+-        double u1 = far, u2 = -far, v1 = far, v2 = -far;
++        double u1 = beyond, u2 = -beyond, v1 = beyond, v2 = -beyond;
+     };
+     std::vector<Reach> reaches(m_parts.size());
+     Reach all;
+-- 
+2.43.0
+

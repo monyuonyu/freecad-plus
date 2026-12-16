@@ -1,0 +1,641 @@
+From a04ec8d45e624f979830240625d80e8a3864f775 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 10:17:12 +0900
+Subject: [PATCH 1090/1090] Base, Part: a shape not changed since the last save
+ goes into the archive as it was made then
+
+A document of 330 parts (122 MB of text) held the window 9.6 s at each save: 4.9 s the first time
+now, 0.7 s after that; the recovery file 1.9 s, now 1.25 and 0.5 s. The archive holds the same files.
+
+- The files made on other threads are deflated there too, and each thread takes the next file
+  until there is none. They were made up to eight files ahead of the one written: small files
+  between the shapes took up those places, and the shapes were made one at a time.
+- The file of a shape is kept with what the shape was, as text and as binary; it is put into the
+  next archive while Part::digestOf is the same (a shape changed in place is written anew).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/3rdParty/zipios++/zipoutputstream.cpp    |   6 +
+ src/3rdParty/zipios++/zipoutputstream.h      |   5 +
+ src/3rdParty/zipios++/zipoutputstreambuf.cpp |  41 +++++-
+ src/3rdParty/zipios++/zipoutputstreambuf.h   |   7 +
+ src/Base/SaveInThread.h                      |  27 ++++
+ src/Base/Writer.cpp                          | 146 +++++++++++++++----
+ src/Base/Writer.h                            |   2 +
+ src/Mod/Part/App/PropertyTopoShape.cpp       |  45 ++++++
+ src/Mod/Part/App/PropertyTopoShape.h         |   6 +
+ src/Mod/Part/App/ShapeDigest.cpp             |  13 ++
+ src/Mod/Part/parttests/TestSaveInThreads.py  |  55 ++++++-
+ 11 files changed, 313 insertions(+), 40 deletions(-)
+
+diff --git a/src/3rdParty/zipios++/zipoutputstream.cpp b/src/3rdParty/zipios++/zipoutputstream.cpp
+index 4c4046995..55c4f26cc 100644
+--- a/src/3rdParty/zipios++/zipoutputstream.cpp
++++ b/src/3rdParty/zipios++/zipoutputstream.cpp
+@@ -64,6 +64,12 @@ void ZipOutputStream::putNextEntry(const std::string& entryName) {
+ }
+ 
+ 
++void ZipOutputStream::putDeflatedEntry(const std::string& entryName, const std::string& deflated,
++                                       uint32 size, uint32 crc) {
++  ozf->putDeflatedEntry( ZipCDirEntry(entryName), deflated, size, crc ) ;
++}
++
++
+ void ZipOutputStream::setComment( const std::string &comment ) {
+   ozf->setComment( comment ) ;
+ }
+diff --git a/src/3rdParty/zipios++/zipoutputstream.h b/src/3rdParty/zipios++/zipoutputstream.h
+index 23f3fbca8..c6cf589f7 100644
+--- a/src/3rdParty/zipios++/zipoutputstream.h
++++ b/src/3rdParty/zipios++/zipoutputstream.h
+@@ -54,6 +54,11 @@ public:
+   */
+   void putNextEntry(const std::string& entryName);
+ 
++  /** Writes a whole entry that is deflated already
++      (see ZipOutputStreambuf::putDeflatedEntry). */
++  void putDeflatedEntry(const std::string& entryName, const std::string& deflated,
++                        uint32 size, uint32 crc);
++
+   /** Sets the global comment for the Zip archive. */
+   void setComment( const std::string& comment ) ;
+ 
+diff --git a/src/3rdParty/zipios++/zipoutputstreambuf.cpp b/src/3rdParty/zipios++/zipoutputstreambuf.cpp
+index e62d58555..4b953eb18 100644
+--- a/src/3rdParty/zipios++/zipoutputstreambuf.cpp
++++ b/src/3rdParty/zipios++/zipoutputstreambuf.cpp
+@@ -18,6 +18,17 @@ using std::endl ;
+ using std::min ;
+ using std::vector ;
+ 
++// Mark Donszelmann: added current date and time
++static int dosTimeNow() {
++  time_t ltime;
++  time( &ltime );
++  struct tm *now;
++  now = localtime( &ltime );
++  return (now->tm_year - 80) << 25 | (now->tm_mon + 1) << 21 | now->tm_mday << 16 |
++              now->tm_hour << 11 | now->tm_min << 5 | now->tm_sec >> 1;
++}
++
++
+ ZipOutputStreambuf::ZipOutputStreambuf( streambuf *outbuf, bool del_outbuf ) 
+   : DeflateOutputStreambuf( outbuf, false, del_outbuf ),
+     _open_entry( false    ),
+@@ -81,6 +92,27 @@ void ZipOutputStreambuf::putNextEntry( const ZipCDirEntry &entry ) {
+ }
+ 
+ 
++void ZipOutputStreambuf::putDeflatedEntry( const ZipCDirEntry &entry, const string &deflated,
++					   uint32 size, uint32 crc ) {
++  if ( _open_entry )
++    closeEntry() ;
++
++  _entries.push_back( entry ) ;
++  ZipCDirEntry &ent = _entries.back() ;
++
++  ostream os( _outbuf ) ;
++  ent.setLocalHeaderOffset( os.tellp() ) ;
++  ent.setMethod( DEFLATED ) ;
++  ent.setSize( size ) ;
++  ent.setCrc( crc ) ;
++  ent.setCompressedSize( deflated.size() ) ;
++  ent.setTime( dosTimeNow() ) ;
++
++  os << static_cast< ZipLocalEntry >( ent ) ;
++  os.write( deflated.data(), deflated.size() ) ;
++}
++
++
+ void ZipOutputStreambuf::setComment( const string &comment ) {
+   _zip_comment = comment ;
+ }
+@@ -146,14 +178,7 @@ void ZipOutputStreambuf::updateEntryHeaderInfo() {
+   entry.setCompressedSize( curr_pos - entry.getLocalHeaderOffset() 
+ 			   - entry.getLocalHeaderSize() ) ;
+ 
+-  // Mark Donszelmann: added current date and time
+-  time_t ltime;
+-  time( &ltime );
+-  struct tm *now;
+-  now = localtime( &ltime );
+-  int dosTime = (now->tm_year - 80) << 25 | (now->tm_mon + 1) << 21 | now->tm_mday << 16 |
+-              now->tm_hour << 11 | now->tm_min << 5 | now->tm_sec >> 1;
+-  entry.setTime(dosTime);
++  entry.setTime(dosTimeNow());
+ 
+   // write ZipLocalEntry header to header position
+   os.seekp( entry.getLocalHeaderOffset() ) ;
+diff --git a/src/3rdParty/zipios++/zipoutputstreambuf.h b/src/3rdParty/zipios++/zipoutputstreambuf.h
+index ed609c5b5..eae51bff3 100644
+--- a/src/3rdParty/zipios++/zipoutputstreambuf.h
++++ b/src/3rdParty/zipios++/zipoutputstreambuf.h
+@@ -49,6 +49,13 @@ public:
+       entry. */
+   void putNextEntry( const ZipCDirEntry &entry ) ;
+ 
++  /** Writes a whole entry that is deflated already (without zlib header:
++      made on another thread, or kept from an earlier archive).
++      @param size the size of what was deflated.
++      @param crc its CRC-32. */
++  void putDeflatedEntry( const ZipCDirEntry &entry, const string &deflated,
++			 uint32 size, uint32 crc ) ;
++
+   /** Sets the global comment for the Zip archive. */
+   void setComment( const string &comment ) ;
+ 
+diff --git a/src/Base/SaveInThread.h b/src/Base/SaveInThread.h
+index 3624a4b66..5a030e57f 100644
+--- a/src/Base/SaveInThread.h
++++ b/src/Base/SaveInThread.h
+@@ -2,7 +2,10 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
+ #include <functional>
++#include <memory>
++#include <string>
+ 
+ #include "FCGlobal.h"
+ 
+@@ -11,6 +14,27 @@ namespace Base
+ 
+ class Writer;
+ 
++/// A file of an archive, deflated (raw, without the zlib header) at the level said
++struct PackedFile
++{
++    std::string deflated;
++    std::uint32_t size = 0;
++    std::uint32_t crc = 0;
++    int level = 0;
++};
++
++/** Where an object keeps its file as it went into the archive last, to be put into the next one as
++ * it is while the object is the same (a document of 330 parts was turned into 122 MB of text and
++ * deflated again at each save, after one part was moved too).  Both are called on another thread.
++ */
++struct KeptFile
++{
++    /// The file kept, when it is of this level and what the object was made of has not changed
++    std::function<std::shared_ptr<const PackedFile>(int level)> get;
++    /// Keeps the file just made
++    std::function<void(std::shared_ptr<const PackedFile>)> set;
++};
++
+ /** A persistent object whose file written beside the XML (SaveDocFile) can be made on another
+  * thread: the ZipWriter makes such files on all cores while it writes the others, then puts them
+  * into the archive in their order (the shapes of a document were turned into text one after the
+@@ -25,6 +49,9 @@ public:
+      * it runs while the document saves its other files); or an empty job to have SaveDocFile
+      * called as usual. */
+     virtual std::function<void(Writer&)> docFileJob(const Writer& writer) const = 0;
++    /** Called on the thread that saves, after docFileJob gave a job: where the file is kept, or
++     * an empty one when it is made each time. */
++    virtual KeptFile docFileKept(const Writer& writer) const;
+ };
+ 
+ }  // namespace Base
+diff --git a/src/Base/Writer.cpp b/src/Base/Writer.cpp
+index 4cea0520c..172bd522f 100644
+--- a/src/Base/Writer.cpp
++++ b/src/Base/Writer.cpp
+@@ -23,6 +23,7 @@
+  ***************************************************************************/
+ 
+ 
++#include <atomic>
+ #include <memory>
+ #include <set>
+ #include <vector>
+@@ -35,6 +36,8 @@
+ #include <map>
+ #include <thread>
+ 
++#include <zlib.h>
++
+ #include "Writer.h"
+ #include "Base64.h"
+ #include "Base64Filter.h"
+@@ -379,68 +382,149 @@ void ZipWriter::putNextEntry(const char* file, const char* obj)
+ 
+ SaveInThread::~SaveInThread() = default;
+ 
++KeptFile SaveInThread::docFileKept(const Writer& /*writer*/) const
++{
++    return {};
++}
++
++namespace
++{
++std::shared_ptr<const PackedFile> packed(const std::string& text, int level)
++{
++    auto file = std::make_shared<PackedFile>();
++    file->level = level;
++    file->size = static_cast<std::uint32_t>(text.size());
++    z_stream zs {};
++    // as zipios does: no zlib header
++    if (deflateInit2(&zs, level, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
++        throw Base::RuntimeError("Failed to deflate a file of the document");
++    }
++    file->deflated.resize(deflateBound(&zs, static_cast<uLong>(text.size())));
++    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(text.data()));
++    zs.avail_in = static_cast<uInt>(text.size());
++    zs.next_out = reinterpret_cast<Bytef*>(file->deflated.data());
++    zs.avail_out = static_cast<uInt>(file->deflated.size());
++    const int result = deflate(&zs, Z_FINISH);
++    const auto made = zs.total_out;
++    deflateEnd(&zs);
++    if (result != Z_STREAM_END) {
++        throw Base::RuntimeError("Failed to deflate a file of the document");
++    }
++    file->deflated.resize(made);
++    file->deflated.shrink_to_fit();
++    file->crc = static_cast<std::uint32_t>(
++        crc32(crc32(0, Z_NULL, 0), reinterpret_cast<const Bytef*>(text.data()), static_cast<uInt>(text.size()))
++    );
++    return file;
++}
++}  // namespace
++
+ void ZipWriter::writeFiles()
+ {
+-    // The files that can be made on other threads (the shapes) are made ahead, a few per core,
++    // The files that can be made on other threads (the shapes) are made ahead, one on each core,
+     // while the others are written here; each goes into the archive at its place, so the archive
+     // is the same as when they were made one after the other.
++    // They are deflated there too: that of the 122 MB of a document of 330 parts, one after the
++    // other, was half of the 9 s its save held the window.
++    struct Made
++    {
++        std::shared_ptr<const PackedFile> file;
++        std::vector<std::string> errors;
++    };
+     struct Ahead
+     {
+         std::function<void(Writer&)> job;
+-        std::future<std::unique_ptr<StringWriter>> made;
++        KeptFile kept;
++        std::promise<Made> promise;
++        std::future<Made> made;
+     };
+     std::map<size_t, Ahead> ahead;
+-    std::vector<size_t> threaded;
++    std::vector<Ahead*> jobs;
+     for (size_t i = 0; i < FileList.size(); ++i) {
+         auto obj = dynamic_cast<const SaveInThread*>(FileList[i].Object);
+         if (!obj) {
+             continue;
+         }
+         if (auto job = obj->docFileJob(*this)) {
+-            ahead[i].job = std::move(job);
+-            threaded.push_back(i);
++            Ahead& a = ahead[i];
++            a.job = std::move(job);
++            a.kept = obj->docFileKept(*this);
++            a.made = a.promise.get_future();
++            jobs.push_back(&a);
+         }
+     }
+-    const size_t window = 2 * std::max(1u, std::thread::hardware_concurrency());
+-    size_t started = 0;
+-    size_t running = 0;
+-    auto startMore = [&]() {
+-        while (started < threaded.size() && running < window) {
+-            Ahead& a = ahead[threaded[started++]];
+-            const auto modes = getModes();
+-            a.made = std::async(std::launch::async, [job = std::move(a.job), modes]() {
+-                auto out = std::make_unique<StringWriter>();
+-                out->Stream().imbue(std::locale::classic());
+-                out->Stream().precision(std::numeric_limits<double>::digits10 + 1);
+-                out->Stream().setf(std::ios::fixed, std::ios::floatfield);
+-                out->setModes(modes);
+-                job(*out);
+-                return out;
+-            });
+-            ++running;
++    auto make = [modes = getModes(), level = level](const Ahead& a) {
++        Made made;
++        if (a.kept.get && (made.file = a.kept.get(level))) {
++            return made;
++        }
++        StringWriter out;
++        out.Stream().imbue(std::locale::classic());
++        out.Stream().precision(std::numeric_limits<double>::digits10 + 1);
++        out.Stream().setf(std::ios::fixed, std::ios::floatfield);
++        out.setModes(modes);
++        a.job(out);
++        made.file = packed(out.getString(), level);
++        made.errors = out.getErrors();
++        if (a.kept.set && made.errors.empty()) {
++            a.kept.set(made.file);
+         }
++        return made;
+     };
++    // Each thread takes the next file until there is none. (Not a number of files ahead of the
++    // one written: with many small files between the large ones, those took up all the places and
++    // the large ones were made one at a time.) What waits to be written is deflated: little.
++    std::atomic<size_t> next {0};
++    std::atomic<bool> stop {false};
++    auto work = [&]() {
++        for (size_t k = next++; k < jobs.size() && !stop; k = next++) {
++            Ahead& a = *jobs[k];
++            try {
++                a.promise.set_value(make(a));
++            }
++            catch (...) {
++                a.promise.set_exception(std::current_exception());
++            }
++            a.job = nullptr;
++            a.kept = {};
++        }
++    };
++    struct Threads
++    {
++        std::atomic<bool>& stop;
++        std::vector<std::thread> all;
++        ~Threads()
++        {
++            stop = true;  // a file failed here: the others are not needed
++            for (auto& thread : all) {
++                thread.join();
++            }
++        }
++    } threads {stop, {}};
++    const size_t cores = std::max(1u, std::thread::hardware_concurrency());
++    for (size_t i = 0; i < std::min(cores, jobs.size()); ++i) {
++        threads.all.emplace_back(work);
++    }
+ 
+     // use a while loop because it is possible that while
+     // processing the files new ones can be added
+     size_t index = 0;
+     while (index < FileList.size()) {
+-        startMore();
+         FileEntry entry = FileList[index];
+-        putNextEntry(entry.FileName.c_str());
+-        indent = 0;
+-        indBuf[0] = 0;
+         auto it = ahead.find(index);
+         if (it != ahead.end() && it->second.made.valid()) {
+-            std::unique_ptr<StringWriter> out = it->second.made.get();
+-            --running;
+-            ahead.erase(it);
+-            ZipStream << out->getString();
+-            for (const auto& error : out->getErrors()) {
++            const Made made = it->second.made.get();
++            Writer::putNextEntry(entry.FileName.c_str());
++            ZipStream.putDeflatedEntry(entry.FileName, made.file->deflated, made.file->size, made.file->crc);
++            Writer::checkErrNo();
++            for (const auto& error : made.errors) {
+                 addError(error);
+             }
+         }
+         else {
++            putNextEntry(entry.FileName.c_str());
++            indent = 0;
++            indBuf[0] = 0;
+             entry.Object->SaveDocFile(*this);
+         }
+         index++;
+diff --git a/src/Base/Writer.h b/src/Base/Writer.h
+index 7112f0896..7c0e4d59f 100644
+--- a/src/Base/Writer.h
++++ b/src/Base/Writer.h
+@@ -240,6 +240,7 @@ public:
+     }
+     void setLevel(int level)
+     {
++        this->level = level;
+         ZipStream.setLevel(level);
+     }
+     void putNextEntry(const char* filename, const char* objName = nullptr) override;
+@@ -251,6 +252,7 @@ public:
+ 
+ private:
+     zipios::ZipOutputStream ZipStream;
++    int level = 6;  // as the stream has it
+ };
+ 
+ /** The StringWriter class
+diff --git a/src/Mod/Part/App/PropertyTopoShape.cpp b/src/Mod/Part/App/PropertyTopoShape.cpp
+index 87d52a827..287ae5eda 100644
+--- a/src/Mod/Part/App/PropertyTopoShape.cpp
++++ b/src/Mod/Part/App/PropertyTopoShape.cpp
+@@ -23,6 +23,8 @@
+  ***************************************************************************/
+ 
+ 
++#include <mutex>
++#include <optional>
+ #include <sstream>
+ #include <Bnd_Box.hxx>
+ #include <BRepBndLib.hxx>
+@@ -48,6 +50,7 @@
+ #include "PartFeature.h"
+ #include "PartPyCXX.h"
+ #include "PropertyTopoShape.h"
++#include "ShapeDigest.h"
+ #include "TopoShapePy.h"
+ #include "PartFeature.h"
+ 
+@@ -725,6 +728,48 @@ void PropertyPartShape::SaveDocFile(Base::Writer& writer) const
+     }
+ }
+ 
++// The shape written last and its file.  The same TShape at the same place is the same file unless
++// the shape was changed where it is (a tolerance grown, a curve added by a later operation): the
++// digest of all of it tells that.
++struct PropertyPartShape::Saved
++{
++    std::mutex mutex;
++    TopoDS_Shape shape;
++    std::optional<ShapeDigest> digest;
++    std::shared_ptr<const Base::PackedFile> file;
++};
++
++Base::KeptFile PropertyPartShape::docFileKept(const Base::Writer& writer) const
++{
++    const TopoDS_Shape shape = _Shape.getShape();
++    if (shape.IsNull()) {
++        return {};
++    }
++    auto& saved = _Saved[writer.getMode("BinaryBrep") ? 1 : 0];
++    if (!saved) {
++        saved = std::make_shared<Saved>();
++    }
++    // (the property may go while the threads run: they hold on to what is kept, not to it)
++    Base::KeptFile kept;
++    auto digest = std::make_shared<std::optional<ShapeDigest>>();
++    kept.get = [saved = saved, shape, digest](int level) -> std::shared_ptr<const Base::PackedFile> {
++        *digest = digestOf(shape, true);
++        std::lock_guard<std::mutex> lock(saved->mutex);
++        if (*digest && saved->digest == *digest && saved->file && saved->file->level == level
++            && saved->shape.IsEqual(shape)) {
++            return saved->file;
++        }
++        return {};
++    };
++    kept.set = [saved = saved, shape, digest](std::shared_ptr<const Base::PackedFile> file) {
++        std::lock_guard<std::mutex> lock(saved->mutex);
++        saved->shape = shape;
++        saved->digest = *digest;
++        saved->file = *digest ? std::move(file) : nullptr;
++    };
++    return kept;
++}
++
+ std::function<void(Base::Writer&)> PropertyPartShape::docFileJob(const Base::Writer& writer) const
+ {
+     // the same as SaveDocFile, from a copy of the shape taken now (saveToFile uses one temporary
+diff --git a/src/Mod/Part/App/PropertyTopoShape.h b/src/Mod/Part/App/PropertyTopoShape.h
+index 258422f5a..aab6ade47 100644
+--- a/src/Mod/Part/App/PropertyTopoShape.h
++++ b/src/Mod/Part/App/PropertyTopoShape.h
+@@ -24,7 +24,9 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <map>
++#include <memory>
+ #include <vector>
+ 
+ #include <App/PropertyGeo.h>
+@@ -94,6 +96,7 @@ public:
+ 
+     void SaveDocFile(Base::Writer& writer) const override;
+     std::function<void(Base::Writer&)> docFileJob(const Base::Writer& writer) const override;
++    Base::KeptFile docFileKept(const Base::Writer& writer) const override;
+     void RestoreDocFile(Base::Reader& reader) override;
+ 
+     App::Property* Copy() const override;
+@@ -124,6 +127,9 @@ private:
+     std::string _Ver;
+     mutable int _HasherIndex = 0;
+     mutable bool _SaveHasher = false;
++    struct Saved;
++    /// What was written of the shape last, as text and as binary (the recovery file)
++    mutable std::array<std::shared_ptr<Saved>, 2> _Saved;
+ };
+ 
+ struct PartExport ShapeHistory
+diff --git a/src/Mod/Part/App/ShapeDigest.cpp b/src/Mod/Part/App/ShapeDigest.cpp
+index 64133f1ec..271b5bf02 100644
+--- a/src/Mod/Part/App/ShapeDigest.cpp
++++ b/src/Mod/Part/App/ShapeDigest.cpp
+@@ -3,6 +3,9 @@
+ #include <cmath>
+ #include <cstring>
+ 
++#include <BRep_CurveRepresentation.hxx>
++#include <BRep_ListOfCurveRepresentation.hxx>
++#include <BRep_TEdge.hxx>
+ #include <BRep_TVertex.hxx>
+ #include <BRep_Tool.hxx>
+ #include <Geom2d_BSplineCurve.hxx>
+@@ -131,6 +134,7 @@ public:
+     {
+         count(static_cast<int>(shape.ShapeType()));
+         count(static_cast<int>(shape.Orientation()));
++        count(shape.Closed() ? 1 : 0);
+         if (shape.ShapeType() == TopAbs_FACE) {
+             count(faces.FindIndex(shape));
+             return;
+@@ -426,6 +430,15 @@ Part::ShapeDigest digestAll(const TopoDS_Shape& placed, bool whole)
+         digest.count(BRep_Tool::Degenerated(edge) ? 1 : 0);
+         if (whole) {
+             digest.number(BRep_Tool::Tolerance(edge));
++            digest.count((BRep_Tool::SameParameter(edge) ? 1 : 0) + (BRep_Tool::SameRange(edge) ? 2 : 0));
++            // how smoothly the faces meet in it
++            if (auto tedge = Handle(BRep_TEdge)::DownCast(edge.TShape())) {
++                for (BRep_ListOfCurveRepresentation::Iterator it(tedge->Curves()); it.More(); it.Next()) {
++                    if (it.Value()->IsRegularity()) {
++                        digest.count(static_cast<int>(it.Value()->Continuity()));
++                    }
++                }
++            }
+         }
+         TopoDS_Vertex v1, v2;
+         TopExp::Vertices(edge, v1, v2);
+diff --git a/src/Mod/Part/parttests/TestSaveInThreads.py b/src/Mod/Part/parttests/TestSaveInThreads.py
+index 2f0ef8720..1bcc0b092 100644
+--- a/src/Mod/Part/parttests/TestSaveInThreads.py
++++ b/src/Mod/Part/parttests/TestSaveInThreads.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+ """The shapes of a document are turned into text on all cores when it is saved: the archive must
+-hold the same files, in the same order, as when they were written one after the other."""
++hold the same files, in the same order, as when they were written one after the other. What
++has not changed since the last save is put into the archive as it was made then: it too must be what
++writing it anew gives."""
+ 
+ import os
+ import shutil
+@@ -30,6 +32,8 @@ class TestSaveInThreads(unittest.TestCase):
+ 
+     def tearDown(self):
+         self.grp.RemBool("SaveInThreads")
++        self.grp.RemBool("SaveBinaryBrep")
++        self.grp.RemInt("CompressionLevel")
+         App.closeDocument(self.doc.Name)
+         shutil.rmtree(self.dir, ignore_errors=True)
+ 
+@@ -62,3 +66,52 @@ class TestSaveInThreads(unittest.TestCase):
+                     self.assertAlmostEqual(other.Volume, o.Shape.Volume, places=12)
+         finally:
+             App.closeDocument(doc.Name)
++
++    def same_as_written_anew(self):
++        """Saved with what is kept of the last save, and with all of it written anew"""
++        kept = self.save(True)
++        with zipfile.ZipFile(os.path.join(self.dir, "t1.FCStd")) as z:
++            self.assertIsNone(z.testzip())
++        anew = self.save(False)
++        self.assertEqual([n for n, _ in kept], [n for n, _ in anew])
++        for (n, a), (_, b) in zip(kept, anew):
++            self.assertEqual(a, b, n)
++        return dict(kept)
++
++    def test_saved_again_after_changes(self):
++        first = self.same_as_written_anew()
++        self.assertEqual(self.same_as_written_anew(), first)  # nothing changed
++        self.doc.Box3.Length = 12
++        self.doc.Box5.Placement.Base.y = 4
++        self.doc.recompute()
++        second = self.same_as_written_anew()
++        changed = sorted(n for n in first if n.endswith(".brp") and first[n] != second[n])
++        self.assertTrue(changed)
++        self.assertLess(len(changed), 8)  # of those two boxes and their fillets
++        self.doc.undo() if self.doc.UndoCount else None
++        self.same_as_written_anew()
++
++    def test_a_shape_changed_where_it_is(self):
++        # the same shape object with a tolerance grown: not the file kept
++        shape = Part.makeBox(5, 6, 7)
++        self.doc.Small.Shape = shape
++        self.doc.recompute()  # not recomputed, its place is written another way from the second save on
++        first = self.same_as_written_anew()
++        shape.fixTolerance(0.005)
++        self.assertAlmostEqual(self.doc.Small.Shape.Faces[0].Tolerance, 0.005)  # it is the one saved
++        second = self.same_as_written_anew()
++        self.assertNotEqual(first["Small.Shape.brp"], second["Small.Shape.brp"])
++
++    def test_as_the_settings_say(self):
++        sizes = {}
++        for level in (9, 0, 9, 1):
++            self.grp.SetInt("CompressionLevel", level)
++            self.same_as_written_anew()
++            sizes[level] = os.path.getsize(os.path.join(self.dir, "t1.FCStd"))
++        self.assertLess(sizes[9], sizes[1])
++        self.assertLess(sizes[1], sizes[0])
++        self.grp.SetBool("SaveBinaryBrep", True)
++        self.assertTrue(any(n.endswith(".bin") for n in self.same_as_written_anew()))
++        self.grp.SetBool("SaveBinaryBrep", False)
++        self.assertTrue(any(n.endswith(".brp") for n in self.same_as_written_anew()))
++        self.assertFalse(any(n.endswith(".bin") for n, _ in self.save(True)))
+-- 
+2.43.0
+

@@ -1,0 +1,1806 @@
+From 5659c938df67b854246e553f3544c5af07705165 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 16 Dec 2026 08:27:29 +0900
+Subject: [PATCH 1089/1090] DesignCheck: the same two parts lying the same way
+ to each other are looked into once
+
+The first check of a model of 330 parts (93 kinds of them, 2311 solids) took 384 s, 89 s now,
+with the same 376 findings in the same order.
+
+- Part::digestOf (from PartGui's MeshTwins, which uses it now) tells the geometry of a shape bit
+  for bit but for where it is placed; with `whole` also its tolerances, the curves on its
+  surfaces and its shells. Part::pairOf tells two shapes but for where the two are together.
+- findInterferences makes one boolean for the pairs of one key (778 of 6810), and the others take
+  its volume and its centre moved to where they are; a boolean that failed is tried for each. The
+  exact boxes are worked out on all threads, once for each part at each angle (34 s to 3 s).
+- The design check takes whether a shape is valid or open, whether two parts touch and what the
+  overlap of two parts is from the same parts elsewhere in the model (Part.shapeDigest,
+  Part.pairDigest). A pair with a region allowed in the model is looked into by itself.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/CMakeLists.txt         |   2 +
+ src/Mod/Part/App/ShapeDigest.cpp        | 515 ++++++++++++++++++++++++
+ src/Mod/Part/App/ShapeDigest.h          |  62 +++
+ src/Mod/Part/App/ViewTools.cpp          | 181 ++++++++-
+ src/Mod/Part/App/ViewTools.h            |   1 +
+ src/Mod/Part/App/ViewToolsPy.cpp        |  56 +++
+ src/Mod/Part/Gui/MeshTwins.cpp          | 355 +---------------
+ src/Mod/Part/parttests/TestPartViews.py |  35 ++
+ src/Mod/Unified/DesignCheck.py          | 148 ++++++-
+ src/Mod/Unified/TestDesignCheck.py      |  97 +++++
+ 10 files changed, 1063 insertions(+), 389 deletions(-)
+ create mode 100644 src/Mod/Part/App/ShapeDigest.cpp
+ create mode 100644 src/Mod/Part/App/ShapeDigest.h
+
+diff --git a/src/Mod/Part/App/CMakeLists.txt b/src/Mod/Part/App/CMakeLists.txt
+index 1889ac2c0..32b5352fa 100644
+--- a/src/Mod/Part/App/CMakeLists.txt
++++ b/src/Mod/Part/App/CMakeLists.txt
+@@ -626,6 +626,8 @@ SET(Part_SRCS
+     PyException.h
+     Tools.cpp
+     Tools.h
++    ShapeDigest.cpp
++    ShapeDigest.h
+     ViewTools.cpp
+     ViewTools.h
+     ViewToolsPy.cpp
+diff --git a/src/Mod/Part/App/ShapeDigest.cpp b/src/Mod/Part/App/ShapeDigest.cpp
+new file mode 100644
+index 000000000..64133f1ec
+--- /dev/null
++++ b/src/Mod/Part/App/ShapeDigest.cpp
+@@ -0,0 +1,515 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <cmath>
++#include <cstring>
++
++#include <BRep_TVertex.hxx>
++#include <BRep_Tool.hxx>
++#include <Geom2d_BSplineCurve.hxx>
++#include <Geom2d_BezierCurve.hxx>
++#include <Geom2d_Circle.hxx>
++#include <Geom2d_Ellipse.hxx>
++#include <Geom2d_Line.hxx>
++#include <Geom2d_TrimmedCurve.hxx>
++#include <Geom_BSplineCurve.hxx>
++#include <Geom_BSplineSurface.hxx>
++#include <Geom_BezierCurve.hxx>
++#include <Geom_BezierSurface.hxx>
++#include <Geom_Circle.hxx>
++#include <Geom_ConicalSurface.hxx>
++#include <Geom_CylindricalSurface.hxx>
++#include <Geom_Ellipse.hxx>
++#include <Geom_Hyperbola.hxx>
++#include <Geom_Line.hxx>
++#include <Geom_OffsetCurve.hxx>
++#include <Geom_OffsetSurface.hxx>
++#include <Geom_Parabola.hxx>
++#include <Geom_Plane.hxx>
++#include <Geom_RectangularTrimmedSurface.hxx>
++#include <Geom_SphericalSurface.hxx>
++#include <Geom_SurfaceOfLinearExtrusion.hxx>
++#include <Geom_SurfaceOfRevolution.hxx>
++#include <Geom_ToroidalSurface.hxx>
++#include <Geom_TrimmedCurve.hxx>
++#include <Standard_Failure.hxx>
++#include <TopExp.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopLoc_Location.hxx>
++#include <TopTools_IndexedMapOfShape.hxx>
++#include <TopoDS.hxx>
++#include <TopoDS_Edge.hxx>
++#include <TopoDS_Face.hxx>
++#include <TopoDS_Iterator.hxx>
++#include <TopoDS_Shape.hxx>
++#include <TopoDS_Vertex.hxx>
++#include <gp_Ax1.hxx>
++#include <gp_Ax2.hxx>
++#include <gp_Ax22d.hxx>
++#include <gp_Ax3.hxx>
++#include <gp_Trsf.hxx>
++
++#include "ShapeDigest.h"
++
++namespace
++{
++
++// geometry of a kind not told apart here: the shape is meshed on its own
++struct NotKnown
++{};
++
++// Two hashes of 64 bits run side by side over the same words.  The numbers go in bit for bit:
++// shapes written from one part have the same bits, and a shape that differs in the last bit of
++// one number is another shape.
++class Digest
++{
++public:
++    void word(std::uint64_t v)
++    {
++        for (int i = 0; i < 8; ++i) {
++            a = (a ^ ((v >> (8 * i)) & 0xff)) * 1099511628211ULL;
++        }
++        b ^= v + 0x9e3779b97f4a7c15ULL + (b << 6) + (b >> 2);
++        b *= 0xff51afd7ed558ccdULL;
++        b ^= b >> 33;
++    }
++    void number(double d)
++    {
++        std::uint64_t v = 0;
++        std::memcpy(&v, &d, sizeof(v));
++        word(v);
++    }
++    void count(long long n)
++    {
++        word(static_cast<std::uint64_t>(n));
++    }
++    void xyz(const gp_XYZ& p)
++    {
++        number(p.X());
++        number(p.Y());
++        number(p.Z());
++    }
++    void xy(const gp_XY& p)
++    {
++        number(p.X());
++        number(p.Y());
++    }
++    void axes(const gp_Ax22d& ax)
++    {
++        xy(ax.Location().XY());
++        xy(ax.XDirection().XY());
++        xy(ax.YDirection().XY());
++    }
++    void place(const TopLoc_Location& loc)
++    {
++        if (loc.IsIdentity()) {
++            count(0);
++            return;
++        }
++        count(1);
++        const gp_Trsf t = loc.Transformation();
++        for (int r = 1; r <= 3; ++r) {
++            for (int c = 1; c <= 4; ++c) {
++                number(t.Value(r, c));
++            }
++        }
++    }
++    void axes(const gp_Ax3& ax)
++    {
++        xyz(ax.Location().XYZ());
++        xyz(ax.Direction().XYZ());
++        xyz(ax.XDirection().XYZ());
++        xyz(ax.YDirection().XYZ());
++    }
++    void axes(const gp_Ax2& ax)
++    {
++        xyz(ax.Location().XYZ());
++        xyz(ax.Direction().XYZ());
++        xyz(ax.XDirection().XYZ());
++        xyz(ax.YDirection().XYZ());
++    }
++    void parts(const TopoDS_Shape& shape, const TopTools_IndexedMapOfShape& faces)
++    {
++        count(static_cast<int>(shape.ShapeType()));
++        count(static_cast<int>(shape.Orientation()));
++        if (shape.ShapeType() == TopAbs_FACE) {
++            count(faces.FindIndex(shape));
++            return;
++        }
++        if (shape.ShapeType() > TopAbs_FACE) {
++            return;
++        }
++        for (TopoDS_Iterator it(shape); it.More(); it.Next()) {
++            parts(it.Value(), faces);
++        }
++        count(-1);
++    }
++    void curve(const Handle(Geom_Curve)& c);
++    void curve(const Handle(Geom2d_Curve)& c);
++    void surface(const Handle(Geom_Surface)& s);
++
++    Part::ShapeDigest value() const
++    {
++        return {a, b};
++    }
++
++private:
++    std::uint64_t a = 14695981039346656037ULL;
++    std::uint64_t b = 0x243f6a8885a308d3ULL;
++};
++
++void Digest::curve(const Handle(Geom_Curve)& c)
++{
++    if (c.IsNull()) {
++        count(0);
++    }
++    else if (auto line = Handle(Geom_Line)::DownCast(c)) {
++        count(1);
++        xyz(line->Position().Location().XYZ());
++        xyz(line->Position().Direction().XYZ());
++    }
++    else if (auto circle = Handle(Geom_Circle)::DownCast(c)) {
++        count(2);
++        axes(circle->Position());
++        number(circle->Radius());
++    }
++    else if (auto ellipse = Handle(Geom_Ellipse)::DownCast(c)) {
++        count(3);
++        axes(ellipse->Position());
++        number(ellipse->MajorRadius());
++        number(ellipse->MinorRadius());
++    }
++    else if (auto spline = Handle(Geom_BSplineCurve)::DownCast(c)) {
++        count(4);
++        count(spline->Degree());
++        count(spline->IsPeriodic() ? 1 : 0);
++        count(spline->NbPoles());
++        for (int i = 1; i <= spline->NbPoles(); ++i) {
++            xyz(spline->Pole(i).XYZ());
++            number(spline->Weight(i));
++        }
++        count(spline->NbKnots());
++        for (int i = 1; i <= spline->NbKnots(); ++i) {
++            number(spline->Knot(i));
++            count(spline->Multiplicity(i));
++        }
++    }
++    else if (auto bezier = Handle(Geom_BezierCurve)::DownCast(c)) {
++        count(5);
++        count(bezier->NbPoles());
++        for (int i = 1; i <= bezier->NbPoles(); ++i) {
++            xyz(bezier->Pole(i).XYZ());
++            number(bezier->Weight(i));
++        }
++    }
++    else if (auto trimmed = Handle(Geom_TrimmedCurve)::DownCast(c)) {
++        count(6);
++        number(trimmed->FirstParameter());
++        number(trimmed->LastParameter());
++        curve(trimmed->BasisCurve());
++    }
++    else if (auto offset = Handle(Geom_OffsetCurve)::DownCast(c)) {
++        count(7);
++        number(offset->Offset());
++        xyz(offset->Direction().XYZ());
++        curve(offset->BasisCurve());
++    }
++    else if (auto hyperbola = Handle(Geom_Hyperbola)::DownCast(c)) {
++        count(8);
++        axes(hyperbola->Position());
++        number(hyperbola->MajorRadius());
++        number(hyperbola->MinorRadius());
++    }
++    else if (auto parabola = Handle(Geom_Parabola)::DownCast(c)) {
++        count(9);
++        axes(parabola->Position());
++        number(parabola->Focal());
++    }
++    else {
++        throw NotKnown();
++    }
++}
++
++void Digest::curve(const Handle(Geom2d_Curve)& c)
++{
++    if (c.IsNull()) {
++        count(0);
++    }
++    else if (auto line = Handle(Geom2d_Line)::DownCast(c)) {
++        count(1);
++        xy(line->Location().XY());
++        xy(line->Direction().XY());
++    }
++    else if (auto circle = Handle(Geom2d_Circle)::DownCast(c)) {
++        count(2);
++        axes(circle->Position());
++        number(circle->Radius());
++    }
++    else if (auto ellipse = Handle(Geom2d_Ellipse)::DownCast(c)) {
++        count(3);
++        axes(ellipse->Position());
++        number(ellipse->MajorRadius());
++        number(ellipse->MinorRadius());
++    }
++    else if (auto spline = Handle(Geom2d_BSplineCurve)::DownCast(c)) {
++        count(4);
++        count(spline->Degree());
++        count(spline->IsPeriodic() ? 1 : 0);
++        count(spline->NbPoles());
++        for (int i = 1; i <= spline->NbPoles(); ++i) {
++            xy(spline->Pole(i).XY());
++            number(spline->Weight(i));
++        }
++        count(spline->NbKnots());
++        for (int i = 1; i <= spline->NbKnots(); ++i) {
++            number(spline->Knot(i));
++            count(spline->Multiplicity(i));
++        }
++    }
++    else if (auto bezier = Handle(Geom2d_BezierCurve)::DownCast(c)) {
++        count(5);
++        count(bezier->NbPoles());
++        for (int i = 1; i <= bezier->NbPoles(); ++i) {
++            xy(bezier->Pole(i).XY());
++            number(bezier->Weight(i));
++        }
++    }
++    else if (auto trimmed = Handle(Geom2d_TrimmedCurve)::DownCast(c)) {
++        count(6);
++        number(trimmed->FirstParameter());
++        number(trimmed->LastParameter());
++        curve(trimmed->BasisCurve());
++    }
++    else {
++        throw NotKnown();
++    }
++}
++
++void Digest::surface(const Handle(Geom_Surface)& s)
++{
++    if (s.IsNull()) {
++        count(0);
++    }
++    else if (auto plane = Handle(Geom_Plane)::DownCast(s)) {
++        count(1);
++        axes(plane->Position());
++    }
++    else if (auto cylinder = Handle(Geom_CylindricalSurface)::DownCast(s)) {
++        count(2);
++        axes(cylinder->Position());
++        number(cylinder->Radius());
++    }
++    else if (auto cone = Handle(Geom_ConicalSurface)::DownCast(s)) {
++        count(3);
++        axes(cone->Position());
++        number(cone->RefRadius());
++        number(cone->SemiAngle());
++    }
++    else if (auto sphere = Handle(Geom_SphericalSurface)::DownCast(s)) {
++        count(4);
++        axes(sphere->Position());
++        number(sphere->Radius());
++    }
++    else if (auto torus = Handle(Geom_ToroidalSurface)::DownCast(s)) {
++        count(5);
++        axes(torus->Position());
++        number(torus->MajorRadius());
++        number(torus->MinorRadius());
++    }
++    else if (auto spline = Handle(Geom_BSplineSurface)::DownCast(s)) {
++        count(6);
++        count(spline->UDegree());
++        count(spline->VDegree());
++        count((spline->IsUPeriodic() ? 1 : 0) + (spline->IsVPeriodic() ? 2 : 0));
++        count(spline->NbUPoles());
++        count(spline->NbVPoles());
++        for (int i = 1; i <= spline->NbUPoles(); ++i) {
++            for (int j = 1; j <= spline->NbVPoles(); ++j) {
++                xyz(spline->Pole(i, j).XYZ());
++                number(spline->Weight(i, j));
++            }
++        }
++        count(spline->NbUKnots());
++        for (int i = 1; i <= spline->NbUKnots(); ++i) {
++            number(spline->UKnot(i));
++            count(spline->UMultiplicity(i));
++        }
++        count(spline->NbVKnots());
++        for (int i = 1; i <= spline->NbVKnots(); ++i) {
++            number(spline->VKnot(i));
++            count(spline->VMultiplicity(i));
++        }
++    }
++    else if (auto bezier = Handle(Geom_BezierSurface)::DownCast(s)) {
++        count(7);
++        count(bezier->NbUPoles());
++        count(bezier->NbVPoles());
++        for (int i = 1; i <= bezier->NbUPoles(); ++i) {
++            for (int j = 1; j <= bezier->NbVPoles(); ++j) {
++                xyz(bezier->Pole(i, j).XYZ());
++                number(bezier->Weight(i, j));
++            }
++        }
++    }
++    else if (auto trimmed = Handle(Geom_RectangularTrimmedSurface)::DownCast(s)) {
++        count(8);
++        double u1 = 0, u2 = 0, v1 = 0, v2 = 0;
++        trimmed->Bounds(u1, u2, v1, v2);
++        number(u1);
++        number(u2);
++        number(v1);
++        number(v2);
++        surface(trimmed->BasisSurface());
++    }
++    else if (auto offset = Handle(Geom_OffsetSurface)::DownCast(s)) {
++        count(9);
++        number(offset->Offset());
++        surface(offset->BasisSurface());
++    }
++    else if (auto revolution = Handle(Geom_SurfaceOfRevolution)::DownCast(s)) {
++        count(10);
++        xyz(revolution->Axis().Location().XYZ());
++        xyz(revolution->Axis().Direction().XYZ());
++        curve(revolution->BasisCurve());
++    }
++    else if (auto extrusion = Handle(Geom_SurfaceOfLinearExtrusion)::DownCast(s)) {
++        count(11);
++        xyz(extrusion->Direction().XYZ());
++        curve(extrusion->BasisCurve());
++    }
++    else {
++        throw NotKnown();
++    }
++}
++
++struct Maps
++{
++    TopTools_IndexedMapOfShape vertices, edges, faces;
++    explicit Maps(const TopoDS_Shape& shape)
++    {
++        TopExp::MapShapes(shape, TopAbs_VERTEX, vertices);
++        TopExp::MapShapes(shape, TopAbs_EDGE, edges);
++        TopExp::MapShapes(shape, TopAbs_FACE, faces);
++    }
++};
++
++Part::ShapeDigest digestAll(const TopoDS_Shape& placed, bool whole)
++{
++    const TopoDS_Shape shape = placed.Located(TopLoc_Location());
++    Maps maps(shape);
++    Digest digest;
++    digest.count(maps.vertices.Extent());
++    digest.count(maps.edges.Extent());
++    digest.count(maps.faces.Extent());
++    for (int i = 1; i <= maps.vertices.Extent(); ++i) {
++        const TopoDS_Vertex& vertex = TopoDS::Vertex(maps.vertices(i));
++        digest.place(vertex.Location());
++        auto tvertex = Handle(BRep_TVertex)::DownCast(vertex.TShape());
++        if (tvertex.IsNull()) {
++            throw NotKnown();
++        }
++        digest.xyz(tvertex->Pnt().XYZ());
++        if (whole) {
++            digest.number(tvertex->Tolerance());
++        }
++    }
++    for (int i = 1; i <= maps.edges.Extent(); ++i) {
++        const TopoDS_Edge& edge = TopoDS::Edge(maps.edges(i));
++        digest.place(edge.Location());
++        TopLoc_Location loc;
++        double first = 0;
++        double last = 0;
++        Handle(Geom_Curve) curve = BRep_Tool::Curve(edge, loc, first, last);
++        digest.place(loc);
++        digest.number(first);
++        digest.number(last);
++        digest.curve(curve);
++        digest.count(BRep_Tool::Degenerated(edge) ? 1 : 0);
++        if (whole) {
++            digest.number(BRep_Tool::Tolerance(edge));
++        }
++        TopoDS_Vertex v1, v2;
++        TopExp::Vertices(edge, v1, v2);
++        digest.count(v1.IsNull() ? 0 : maps.vertices.FindIndex(v1));
++        digest.count(v2.IsNull() ? 0 : maps.vertices.FindIndex(v2));
++    }
++    for (int i = 1; i <= maps.faces.Extent(); ++i) {
++        const TopoDS_Face& face = TopoDS::Face(maps.faces(i));
++        digest.place(face.Location());
++        digest.count(static_cast<int>(face.Orientation()));
++        TopLoc_Location loc;
++        Handle(Geom_Surface) surface = BRep_Tool::Surface(face, loc);
++        digest.place(loc);
++        digest.surface(surface);
++        digest.count(BRep_Tool::NaturalRestriction(face) ? 1 : 0);
++        if (whole) {
++            digest.number(BRep_Tool::Tolerance(face));
++        }
++        int edges = 0;
++        for (TopExp_Explorer xp(face, TopAbs_EDGE); xp.More(); xp.Next()) {
++            digest.count(maps.edges.FindIndex(xp.Current()));
++            digest.count(static_cast<int>(xp.Current().Orientation()));
++            if (whole) {
++                double first = 0;
++                double last = 0;
++                Standard_Boolean stored = Standard_False;
++                const auto onSurface = BRep_Tool::CurveOnSurface(
++                    TopoDS::Edge(xp.Current()), face, first, last, &stored
++                );
++                digest.count(stored ? 1 : 0);
++                if (stored) {  // (that of a plane is worked out when it is asked for)
++                    digest.number(first);
++                    digest.number(last);
++                    digest.curve(onSurface);
++                }
++            }
++            ++edges;
++        }
++        digest.count(edges);
++    }
++    if (whole) {
++        // what is made of the faces: the solids and shells, and what is in which
++        digest.parts(shape, maps.faces);
++    }
++    return digest.value();
++}
++
++}  // namespace
++
++std::optional<Part::ShapeDigest> Part::digestOf(const TopoDS_Shape& shape, bool whole)
++{
++    if (shape.IsNull()) {
++        return std::nullopt;
++    }
++    try {
++        return digestAll(shape, whole);
++    }
++    catch (const NotKnown&) {
++        return std::nullopt;
++    }
++    catch (const Standard_Failure&) {
++        return std::nullopt;
++    }
++}
++
++std::pair<Part::PairKey, bool> Part::pairOf(
++    const ShapeDigest& digestA,
++    const TopoDS_Shape& a,
++    const ShapeDigest& digestB,
++    const TopoDS_Shape& b
++)
++{
++    const gp_Trsf placeA = a.Location().Transformation();
++    const gp_Trsf placeB = b.Location().Transformation();
++    auto steps = [](const gp_Trsf& t) {
++        std::array<long long, 12> out {};
++        for (int r = 1; r <= 3; ++r) {
++            for (int c = 1; c <= 4; ++c) {
++                out[(r - 1) * 4 + c - 1] = std::llround(t.Value(r, c) * (c == 4 ? 1e7 : 1e10));
++            }
++        }
++        return out;
++    };
++    const PairKey key {digestA, digestB, steps(placeA.Inverted() * placeB)};
++    const PairKey turned {digestB, digestA, steps(placeB.Inverted() * placeA)};
++    return turned < key ? std::make_pair(turned, true) : std::make_pair(key, false);
++}
+diff --git a/src/Mod/Part/App/ShapeDigest.h b/src/Mod/Part/App/ShapeDigest.h
+new file mode 100644
+index 000000000..83f22a530
+--- /dev/null
++++ b/src/Mod/Part/App/ShapeDigest.h
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <tuple>
++#include <utility>
++
++#include <Mod/Part/PartGlobal.h>
++
++class TopoDS_Shape;
++
++namespace Part
++{
++
++using ShapeDigest = std::array<std::uint64_t, 2>;
++
++/** 128 bits that tell the geometry of a shape, but for where the shape is placed: every vertex,
++ * every curve and surface with its values, the order of the edges of every face, where each is
++ * in the shape.  One part placed many times in a model is read as so many shapes of their own;
++ * by this they are known to be the same.  The numbers go in bit for bit: a shape that differs in
++ * the last bit of one number is another shape.
++ *
++ * The faces and edges are numbered as TopExp::MapShapes numbers them: of two shapes of one
++ * digest, face i of the one is face i of the other.
++ *
++ * @param whole  all that a boolean or a check of the shape goes by: the tolerances, the curves on
++ *               the surfaces, what solids and shells the faces make (a mesh for the view does
++ *               not need them)
++ * @return nothing when there is geometry in it of a kind not known here: such a shape is the
++ *         same as no other.  Reads the shape only; called on any thread.
++ */
++PartExport std::optional<ShapeDigest> digestOf(const TopoDS_Shape& shape, bool whole = false);
++
++/** Two shapes as they are but for where the two are together: pairs of one key overlap by the
++ * same, touch alike, lie at the same distance.  The same screw in the same hole has one key
++ * wherever the part with the hole is placed, and whichever of the two is named first. */
++struct PairKey
++{
++    ShapeDigest first {};
++    ShapeDigest second {};
++    // how the second lies to the first, in steps far below what a boolean tells apart (1e-7 mm,
++    // and 1e-10 of a direction: 1e-7 mm a metre away)
++    std::array<long long, 12> between {};
++
++    bool operator<(const PairKey& o) const
++    {
++        return std::tie(first, second, between) < std::tie(o.first, o.second, o.between);
++    }
++};
++
++/// The key of shapes a and b, and whether b is the first of the key
++PartExport std::pair<PairKey, bool> pairOf(
++    const ShapeDigest& digestA,
++    const TopoDS_Shape& a,
++    const ShapeDigest& digestB,
++    const TopoDS_Shape& b
++);
++
++}  // namespace Part
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index 1d1f826ee..efba7d994 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -1,19 +1,23 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <exception>
++#include <functional>
+ #include <iterator>
+ #include <limits>
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <sstream>
+ #include <thread>
++#include <tuple>
+ #include <unordered_map>
+ 
+ #include <zlib.h>
+@@ -30,6 +34,7 @@
+ #include <BRepPrimAPI_MakeBox.hxx>
+ #include <gp_Ax2.hxx>
+ #include <gp_Pln.hxx>
++#include <gp_Trsf.hxx>
+ #include <Bnd_Box.hxx>
+ #include <GCPnts_TangentialDeflection.hxx>
+ #include <GProp_GProps.hxx>
+@@ -50,6 +55,7 @@
+ #include <Base/Stream.h>
+ #include <Base/UserActivity.h>
+ 
++#include "ShapeDigest.h"
+ #include "Tools.h"
+ #include "ViewTools.h"
+ 
+@@ -2306,15 +2312,99 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+         double x0, y0, z0, x1, y1, z1;
+         bool valid;
+     };
++    const unsigned generation = interferenceGeneration.load();
++    const int most = threads > 0 ? threads : (int)std::max(1U, std::thread::hardware_concurrency());
++    auto run = [](int count, const std::function<void()>& work) {
++        if (count <= 1) {
++            work();
++            return;
++        }
++        std::vector<std::thread> pool;
++        for (int i = 0; i < count; ++i) {
++            pool.emplace_back(work);
++        }
++        for (auto& th : pool) {
++            th.join();
++        }
++    };
++    std::atomic<size_t> next {0};
++    // for each of count things, on all the threads; waits while the user is at work
++    auto forEach = [&](size_t count, const std::function<void(size_t)>& one) {
++        next = 0;
++        run(std::min<int>(most, std::max<int>(1, (int)count)), [&]() {
++            InterferenceProgress progress(generation, background);
++            for (size_t k = next++; k < count; k = next++) {
++                progress.wait();
++                if (progress.cancelled()) {
++                    break;
++                }
++                one(k);
++            }
++        });
++        next = 0;
++    };
++
++    // What each shape is, but for where it is placed: the same parts are told by it. (The box of
++    // a part is the exact one of its curves and surfaces; those of 2311 solids took 33 s one
++    // after the other: each kind of part, at each angle it is turned to, has it worked out once.)
++    std::vector<std::optional<Part::ShapeDigest>> digests(n);
++    if (n > 1) {
++        forEach(n, [&](size_t i) {
++            if (!shapes[i].IsNull()) {
++                digests[i] = Part::digestOf(shapes[i], true);
++            }
++        });
++    }
+     std::vector<Box> boxes(n);
+-    for (int i = 0; i < n; ++i) {
+-        Bnd_Box b;
+-        if (!shapes[i].IsNull()) {
+-            BRepBndLib::AddOptimal(shapes[i], b, Standard_False, Standard_False);
++    {
++        struct Turned
++        {
++            Part::ShapeDigest digest;
++            std::array<double, 9> turn;
++            bool operator<(const Turned& o) const
++            {
++                return std::tie(digest, turn) < std::tie(o.digest, o.turn);
++            }
++        };
++        auto shift = [&](int i) {
++            return shapes[i].Location().Transformation().TranslationPart();
++        };
++        std::map<Turned, int> known;
++        std::vector<int> boxOf(n);
++        std::vector<int> todo;
++        for (int i = 0; i < n; ++i) {
++            boxes[i].valid = false;
++            boxOf[i] = i;
++            if (digests[i]) {
++                const gp_Trsf t = shapes[i].Location().Transformation();
++                Turned key {*digests[i], {}};
++                for (int k = 0; k < 9; ++k) {
++                    key.turn[k] = t.Value(k / 3 + 1, k % 3 + 1);
++                }
++                boxOf[i] = known.emplace(key, i).first->second;
++            }
++            if (boxOf[i] == i) {
++                todo.push_back(i);
++            }
+         }
+-        boxes[i].valid = !b.IsVoid();
+-        if (boxes[i].valid) {
+-            b.Get(boxes[i].x0, boxes[i].y0, boxes[i].z0, boxes[i].x1, boxes[i].y1, boxes[i].z1);
++        forEach(todo.size(), [&](size_t k) {
++            const int i = todo[k];
++            Bnd_Box b;
++            if (!shapes[i].IsNull()) {
++                BRepBndLib::AddOptimal(shapes[i], b, Standard_False, Standard_False);
++            }
++            if (!b.IsVoid()) {
++                b.Get(boxes[i].x0, boxes[i].y0, boxes[i].z0, boxes[i].x1, boxes[i].y1, boxes[i].z1);
++                boxes[i].valid = true;
++            }
++        });
++        for (int i = 0; i < n; ++i) {
++            if (boxOf[i] != i && boxes[boxOf[i]].valid) {
++                const gp_XYZ d = shift(i) - shift(boxOf[i]);
++                const Box& o = boxes[boxOf[i]];
++                boxes[i] = {o.x0 + d.X(), o.y0 + d.Y(), o.z0 + d.Z(),
++                            o.x1 + d.X(), o.y1 + d.Y(), o.z1 + d.Z(), true};
++            }
+         }
+     }
+     // sweep and prune along x
+@@ -2361,14 +2451,42 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+ 
+     std::vector<double> volume(candidates.size(), 0.0);
+     std::vector<gp_Pnt> centre(candidates.size());
+-    int nthreads = threads > 0 ? threads : (int)std::max(1U, std::thread::hardware_concurrency());
+-    nthreads = std::min<int>(nthreads, std::max<int>(1, (int)candidates.size()));
+-    std::atomic<size_t> next {0};
+-    const unsigned generation = interferenceGeneration.load();
++    const int nthreads = std::min<int>(most, std::max<int>(1, (int)candidates.size()));
+     interferencePairsDone = 0;
+     interferencePairs = candidates.size();
+     std::mutex errorMutex;
+     std::string firstError;
++    // Pairs of the same two parts lying the same way to each other (the same bracket with the
++    // same screw, twenty times in a cabinet) overlap by the same: one of them is measured, and
++    // the others take its volume, and its centre moved to where they are.
++    std::vector<size_t> twinOf(candidates.size());  // the pair measured for each
++    std::vector<int> base(candidates.size());       // the shape its centre moves with
++    std::vector<size_t> todo;
++    std::vector<size_t> howMany(candidates.size(), 1);
++    {
++        std::map<Part::PairKey, size_t> known;
++        for (size_t k = 0; k < candidates.size(); ++k) {
++            int a = candidates[k].first;
++            int b = candidates[k].second;
++            twinOf[k] = k;
++            base[k] = a;
++            if (digests[a] && digests[b]) {
++                const auto [key, turned] = Part::pairOf(*digests[a], shapes[a], *digests[b], shapes[b]);
++                if (turned) {
++                    base[k] = b;
++                }
++                twinOf[k] = known.emplace(key, k).first->second;
++            }
++            if (twinOf[k] == k) {
++                todo.push_back(k);
++            }
++            else {
++                ++howMany[twinOf[k]];
++            }
++        }
++    }
++    std::size_t measured = todo.size();
++
+     auto worker = [&]() {
+         // booleans may add pcurves to their arguments: give each thread its own copies
+         std::unordered_map<int, TopoDS_Shape> copies;
+@@ -2384,7 +2502,9 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+             return it->second;
+         };
+         Handle(InterferenceProgress) progress = new InterferenceProgress(generation, background);
+-        for (size_t k = next++; k < candidates.size(); ++interferencePairsDone, k = next++) {
++        for (size_t at = next++; at < todo.size();
++             interferencePairsDone += howMany[todo[at]], at = next++) {
++            const size_t k = todo[at];
+             progress->wait();
+             if (progress->cancelled()) {
+                 break;  // cancelled: the pairs not done stay at 0
+@@ -2429,17 +2549,35 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+             }
+         }
+     };
+-    if (nthreads <= 1) {
+-        worker();
+-    }
+-    else {
+-        std::vector<std::thread> pool;
+-        for (int i = 0; i < nthreads; ++i) {
+-            pool.emplace_back(worker);
++    run(nthreads, worker);
++
++    // the pairs not measured: as their twin, but a boolean that failed for it may not fail for
++    // them, at another place
++    todo.clear();
++    for (size_t k = 0; k < candidates.size(); ++k) {
++        const size_t twin = twinOf[k];
++        if (twin == k) {
++            continue;
+         }
+-        for (auto& th : pool) {
+-            th.join();
++        if (volume[twin] < 0) {
++            todo.push_back(k);
++            continue;
++        }
++        volume[k] = volume[twin];
++        if (volume[k] > 0) {
++            centre[k] = centre[twin].Transformed(
++                shapes[base[k]].Location().Transformation()
++                * shapes[base[twin]].Location().Transformation().Inverted()
++            );
++        }
++    }
++    if (!todo.empty() && interferenceGeneration.load() == generation) {
++        measured += todo.size();
++        for (size_t k : todo) {
++            howMany[k] = 0;  // counted with their twin
+         }
++        next = 0;
++        run(nthreads, worker);
+     }
+     auto t2 = clock::now();
+ 
+@@ -2456,6 +2594,7 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+     }
+     if (stats) {
+         stats->candidates = candidates.size();
++        stats->measured = measured;
+         stats->secondsBoxes = std::chrono::duration<double>(t1 - t0).count();
+         stats->secondsBooleans = std::chrono::duration<double>(t2 - t1).count();
+     }
+diff --git a/src/Mod/Part/App/ViewTools.h b/src/Mod/Part/App/ViewTools.h
+index 0587ec738..33f092a4c 100644
+--- a/src/Mod/Part/App/ViewTools.h
++++ b/src/Mod/Part/App/ViewTools.h
+@@ -184,6 +184,7 @@ struct InterferencePair
+ struct InterferenceStats
+ {
+     std::size_t candidates = 0;  // pairs whose bounding boxes overlap
++    std::size_t measured = 0;    // of them, pairs a boolean was made for (the others are twins)
+     double secondsBoxes = 0;
+     double secondsBooleans = 0;
+ };
+diff --git a/src/Mod/Part/App/ViewToolsPy.cpp b/src/Mod/Part/App/ViewToolsPy.cpp
+index b3f65f890..742b817f9 100644
+--- a/src/Mod/Part/App/ViewToolsPy.cpp
++++ b/src/Mod/Part/App/ViewToolsPy.cpp
+@@ -3,6 +3,8 @@
+ // Python functions of the Part module for headless views and interference checks:
+ // see the method table at the end
+ 
++#include <optional>
++#include <cstring>
+ #include <Python.h>
+ 
+ #include <array>
+@@ -26,6 +28,7 @@
+ 
+ #include "OCCError.h"
+ #include "TopoShapePy.h"
++#include "ShapeDigest.h"
+ #include "ViewTools.h"
+ 
+ using namespace Part::ViewTools;
+@@ -636,6 +639,50 @@ PyObject* insidePointsPy(PyObject* /*self*/, PyObject* args)
+ // has and where its vertices are (to 0.1 um, in any order). In Python the same took 0.1 s of a
+ // plate with 400 holes: a Python object was made of each of its 1200 edges, 400 faces and 800
+ // vertices to count them and to read three numbers.
++PyObject* shapeDigestPy(PyObject* /*self*/, PyObject* args)
++{
++    PyObject* obj {};
++    if (!PyArg_ParseTuple(args, "O!", &Part::TopoShapePy::Type, &obj)) {
++        return nullptr;
++    }
++    const TopoDS_Shape shape = static_cast<Part::TopoShapePy*>(obj)->getTopoShapePtr()->getShape();
++    std::optional<Part::ShapeDigest> digest;
++    Py_BEGIN_ALLOW_THREADS
++    digest = Part::digestOf(shape, true);
++    Py_END_ALLOW_THREADS
++    if (!digest) {
++        Py_RETURN_NONE;
++    }
++    return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(digest->data()), sizeof(*digest));
++}
++
++PyObject* pairDigestPy(PyObject* /*self*/, PyObject* args)
++{
++    const char* bytes[2] {};
++    Py_ssize_t size[2] {};
++    PyObject* shape[2] {};
++    if (!PyArg_ParseTuple(args, "y#O!y#O!", &bytes[0], &size[0], &Part::TopoShapePy::Type, &shape[0],
++                          &bytes[1], &size[1], &Part::TopoShapePy::Type, &shape[1])) {
++        return nullptr;
++    }
++    Part::ShapeDigest digest[2];
++    for (int i = 0; i < 2; ++i) {
++        if (size[i] != static_cast<Py_ssize_t>(sizeof(digest[i]))) {
++            PyErr_SetString(PyExc_ValueError, "pairDigest: not a digest of Part.shapeDigest");
++            return nullptr;
++        }
++        std::memcpy(digest[i].data(), bytes[i], sizeof(digest[i]));
++    }
++    const auto& a = static_cast<Part::TopoShapePy*>(shape[0])->getTopoShapePtr()->getShape();
++    const auto& b = static_cast<Part::TopoShapePy*>(shape[1])->getTopoShapePtr()->getShape();
++    const auto [key, turned] = Part::pairOf(digest[0], a, digest[1], b);
++    std::string out;
++    out.append(reinterpret_cast<const char*>(key.first.data()), sizeof(key.first));
++    out.append(reinterpret_cast<const char*>(key.second.data()), sizeof(key.second));
++    out.append(reinterpret_cast<const char*>(key.between.data()), sizeof(key.between));
++    return Py_BuildValue("(y#O)", out.data(), static_cast<Py_ssize_t>(out.size()), turned ? Py_True : Py_False);
++}
++
+ PyObject* shapeFingerprintPy(PyObject* /*self*/, PyObject* args)
+ {
+     PyObject* pyShape = nullptr;
+@@ -782,6 +829,7 @@ PyObject* findInterferencesPy(PyObject* /*self*/, PyObject* args, PyObject* kwds
+         Py::Dict d;
+         d["shapes"] = Py::Long((long)shapes.size());
+         d["candidates"] = Py::Long((long)stats.candidates);
++        d["measured"] = Py::Long((long)stats.measured);
+         d["secondsBoxes"] = Py::Float(stats.secondsBoxes);
+         d["secondsBooleans"] = Py::Float(stats.secondsBooleans);
+         return Py::new_reference_to(Py::TupleN(list, d));
+@@ -943,6 +991,14 @@ PyMethodDef methods[] = {
+      "insidePoints(solid, points, tolerance=1e-6, checkFace=True) -> [bool]\n"
+      "Which of the points are inside the solid (with checkFace also those on a face of it): "
+      "Shape.isInside of many points, the solid prepared once."},
++    {"shapeDigest", shapeDigestPy, METH_VARARGS,
++     "shapeDigest(shape) -> bytes or None\n"
++     "Tells the geometry of the shape, but for where it is placed: two shapes of one digest are\n"
++     "the same part. None when there is geometry in it of a kind not known."},
++    {"pairDigest", pairDigestPy, METH_VARARGS,
++     "pairDigest(digestA, shapeA, digestB, shapeB) -> (bytes, turned)\n"
++     "Tells two shapes (with their shapeDigest) but for where the two are together: pairs of one\n"
++     "digest touch alike and overlap by the same. turned: shapeB is the first of the pair."},
+     {"shapeFingerprint",
+      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(shapeFingerprintPy)),
+      METH_VARARGS,
+diff --git a/src/Mod/Part/Gui/MeshTwins.cpp b/src/Mod/Part/Gui/MeshTwins.cpp
+index c5c3c73a0..8079762ed 100644
+--- a/src/Mod/Part/Gui/MeshTwins.cpp
++++ b/src/Mod/Part/Gui/MeshTwins.cpp
+@@ -5,7 +5,6 @@
+ #include <array>
+ #include <condition_variable>
+ #include <cstdint>
+-#include <cstring>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -15,47 +14,22 @@
+ #include <BRep_CurveRepresentation.hxx>
+ #include <BRep_ListOfCurveRepresentation.hxx>
+ #include <BRep_TEdge.hxx>
+-#include <BRep_TVertex.hxx>
+ #include <BRep_Tool.hxx>
+ #include <BRepTools.hxx>
+-#include <Geom_BSplineCurve.hxx>
+-#include <Geom_BSplineSurface.hxx>
+-#include <Geom_BezierCurve.hxx>
+-#include <Geom_BezierSurface.hxx>
+-#include <Geom_Circle.hxx>
+-#include <Geom_ConicalSurface.hxx>
+-#include <Geom_CylindricalSurface.hxx>
+-#include <Geom_Ellipse.hxx>
+-#include <Geom_Hyperbola.hxx>
+-#include <Geom_Line.hxx>
+-#include <Geom_OffsetCurve.hxx>
+-#include <Geom_OffsetSurface.hxx>
+-#include <Geom_Parabola.hxx>
+-#include <Geom_Plane.hxx>
+-#include <Geom_RectangularTrimmedSurface.hxx>
+-#include <Geom_SphericalSurface.hxx>
+-#include <Geom_SurfaceOfLinearExtrusion.hxx>
+-#include <Geom_SurfaceOfRevolution.hxx>
+-#include <Geom_ToroidalSurface.hxx>
+-#include <Geom_TrimmedCurve.hxx>
+ #include <Poly_Polygon3D.hxx>
+ #include <Poly_PolygonOnTriangulation.hxx>
+ #include <Poly_Triangulation.hxx>
+ #include <Standard_Failure.hxx>
+ #include <Standard_Version.hxx>
+ #include <TopExp.hxx>
+-#include <TopExp_Explorer.hxx>
+ #include <TopLoc_Location.hxx>
+ #include <TopTools_IndexedMapOfShape.hxx>
+ #include <TopoDS.hxx>
+ #include <TopoDS_Edge.hxx>
+ #include <TopoDS_Face.hxx>
+ #include <TopoDS_Shape.hxx>
+-#include <TopoDS_Vertex.hxx>
+-#include <gp_Ax1.hxx>
+-#include <gp_Ax2.hxx>
+-#include <gp_Ax3.hxx>
+-#include <gp_Trsf.hxx>
++
++#include <Mod/Part/App/ShapeDigest.h>
+ 
+ #include "MeshTwins.h"
+ 
+@@ -64,319 +38,6 @@ using namespace PartGui;
+ namespace
+ {
+ 
+-// geometry of a kind not told apart here: the shape is meshed on its own
+-struct NotKnown
+-{};
+-
+-// Two hashes of 64 bits run side by side over the same words.  The numbers go in bit for bit:
+-// shapes written from one part have the same bits, and a shape that differs in the last bit of
+-// one number is another shape.
+-class Digest
+-{
+-public:
+-    void word(std::uint64_t v)
+-    {
+-        for (int i = 0; i < 8; ++i) {
+-            a = (a ^ ((v >> (8 * i)) & 0xff)) * 1099511628211ULL;
+-        }
+-        b ^= v + 0x9e3779b97f4a7c15ULL + (b << 6) + (b >> 2);
+-        b *= 0xff51afd7ed558ccdULL;
+-        b ^= b >> 33;
+-    }
+-    void number(double d)
+-    {
+-        std::uint64_t v = 0;
+-        std::memcpy(&v, &d, sizeof(v));
+-        word(v);
+-    }
+-    void count(long long n)
+-    {
+-        word(static_cast<std::uint64_t>(n));
+-    }
+-    void xyz(const gp_XYZ& p)
+-    {
+-        number(p.X());
+-        number(p.Y());
+-        number(p.Z());
+-    }
+-    void place(const TopLoc_Location& loc)
+-    {
+-        if (loc.IsIdentity()) {
+-            count(0);
+-            return;
+-        }
+-        count(1);
+-        const gp_Trsf t = loc.Transformation();
+-        for (int r = 1; r <= 3; ++r) {
+-            for (int c = 1; c <= 4; ++c) {
+-                number(t.Value(r, c));
+-            }
+-        }
+-    }
+-    void axes(const gp_Ax3& ax)
+-    {
+-        xyz(ax.Location().XYZ());
+-        xyz(ax.Direction().XYZ());
+-        xyz(ax.XDirection().XYZ());
+-        xyz(ax.YDirection().XYZ());
+-    }
+-    void axes(const gp_Ax2& ax)
+-    {
+-        xyz(ax.Location().XYZ());
+-        xyz(ax.Direction().XYZ());
+-        xyz(ax.XDirection().XYZ());
+-        xyz(ax.YDirection().XYZ());
+-    }
+-    void curve(const Handle(Geom_Curve)& c);
+-    void surface(const Handle(Geom_Surface)& s);
+-
+-    std::array<std::uint64_t, 2> value() const
+-    {
+-        return {a, b};
+-    }
+-
+-private:
+-    std::uint64_t a = 14695981039346656037ULL;
+-    std::uint64_t b = 0x243f6a8885a308d3ULL;
+-};
+-
+-void Digest::curve(const Handle(Geom_Curve)& c)
+-{
+-    if (c.IsNull()) {
+-        count(0);
+-    }
+-    else if (auto line = Handle(Geom_Line)::DownCast(c)) {
+-        count(1);
+-        xyz(line->Position().Location().XYZ());
+-        xyz(line->Position().Direction().XYZ());
+-    }
+-    else if (auto circle = Handle(Geom_Circle)::DownCast(c)) {
+-        count(2);
+-        axes(circle->Position());
+-        number(circle->Radius());
+-    }
+-    else if (auto ellipse = Handle(Geom_Ellipse)::DownCast(c)) {
+-        count(3);
+-        axes(ellipse->Position());
+-        number(ellipse->MajorRadius());
+-        number(ellipse->MinorRadius());
+-    }
+-    else if (auto spline = Handle(Geom_BSplineCurve)::DownCast(c)) {
+-        count(4);
+-        count(spline->Degree());
+-        count(spline->IsPeriodic() ? 1 : 0);
+-        count(spline->NbPoles());
+-        for (int i = 1; i <= spline->NbPoles(); ++i) {
+-            xyz(spline->Pole(i).XYZ());
+-            number(spline->Weight(i));
+-        }
+-        count(spline->NbKnots());
+-        for (int i = 1; i <= spline->NbKnots(); ++i) {
+-            number(spline->Knot(i));
+-            count(spline->Multiplicity(i));
+-        }
+-    }
+-    else if (auto bezier = Handle(Geom_BezierCurve)::DownCast(c)) {
+-        count(5);
+-        count(bezier->NbPoles());
+-        for (int i = 1; i <= bezier->NbPoles(); ++i) {
+-            xyz(bezier->Pole(i).XYZ());
+-            number(bezier->Weight(i));
+-        }
+-    }
+-    else if (auto trimmed = Handle(Geom_TrimmedCurve)::DownCast(c)) {
+-        count(6);
+-        number(trimmed->FirstParameter());
+-        number(trimmed->LastParameter());
+-        curve(trimmed->BasisCurve());
+-    }
+-    else if (auto offset = Handle(Geom_OffsetCurve)::DownCast(c)) {
+-        count(7);
+-        number(offset->Offset());
+-        xyz(offset->Direction().XYZ());
+-        curve(offset->BasisCurve());
+-    }
+-    else if (auto hyperbola = Handle(Geom_Hyperbola)::DownCast(c)) {
+-        count(8);
+-        axes(hyperbola->Position());
+-        number(hyperbola->MajorRadius());
+-        number(hyperbola->MinorRadius());
+-    }
+-    else if (auto parabola = Handle(Geom_Parabola)::DownCast(c)) {
+-        count(9);
+-        axes(parabola->Position());
+-        number(parabola->Focal());
+-    }
+-    else {
+-        throw NotKnown();
+-    }
+-}
+-
+-void Digest::surface(const Handle(Geom_Surface)& s)
+-{
+-    if (s.IsNull()) {
+-        count(0);
+-    }
+-    else if (auto plane = Handle(Geom_Plane)::DownCast(s)) {
+-        count(1);
+-        axes(plane->Position());
+-    }
+-    else if (auto cylinder = Handle(Geom_CylindricalSurface)::DownCast(s)) {
+-        count(2);
+-        axes(cylinder->Position());
+-        number(cylinder->Radius());
+-    }
+-    else if (auto cone = Handle(Geom_ConicalSurface)::DownCast(s)) {
+-        count(3);
+-        axes(cone->Position());
+-        number(cone->RefRadius());
+-        number(cone->SemiAngle());
+-    }
+-    else if (auto sphere = Handle(Geom_SphericalSurface)::DownCast(s)) {
+-        count(4);
+-        axes(sphere->Position());
+-        number(sphere->Radius());
+-    }
+-    else if (auto torus = Handle(Geom_ToroidalSurface)::DownCast(s)) {
+-        count(5);
+-        axes(torus->Position());
+-        number(torus->MajorRadius());
+-        number(torus->MinorRadius());
+-    }
+-    else if (auto spline = Handle(Geom_BSplineSurface)::DownCast(s)) {
+-        count(6);
+-        count(spline->UDegree());
+-        count(spline->VDegree());
+-        count((spline->IsUPeriodic() ? 1 : 0) + (spline->IsVPeriodic() ? 2 : 0));
+-        count(spline->NbUPoles());
+-        count(spline->NbVPoles());
+-        for (int i = 1; i <= spline->NbUPoles(); ++i) {
+-            for (int j = 1; j <= spline->NbVPoles(); ++j) {
+-                xyz(spline->Pole(i, j).XYZ());
+-                number(spline->Weight(i, j));
+-            }
+-        }
+-        count(spline->NbUKnots());
+-        for (int i = 1; i <= spline->NbUKnots(); ++i) {
+-            number(spline->UKnot(i));
+-            count(spline->UMultiplicity(i));
+-        }
+-        count(spline->NbVKnots());
+-        for (int i = 1; i <= spline->NbVKnots(); ++i) {
+-            number(spline->VKnot(i));
+-            count(spline->VMultiplicity(i));
+-        }
+-    }
+-    else if (auto bezier = Handle(Geom_BezierSurface)::DownCast(s)) {
+-        count(7);
+-        count(bezier->NbUPoles());
+-        count(bezier->NbVPoles());
+-        for (int i = 1; i <= bezier->NbUPoles(); ++i) {
+-            for (int j = 1; j <= bezier->NbVPoles(); ++j) {
+-                xyz(bezier->Pole(i, j).XYZ());
+-                number(bezier->Weight(i, j));
+-            }
+-        }
+-    }
+-    else if (auto trimmed = Handle(Geom_RectangularTrimmedSurface)::DownCast(s)) {
+-        count(8);
+-        double u1 = 0, u2 = 0, v1 = 0, v2 = 0;
+-        trimmed->Bounds(u1, u2, v1, v2);
+-        number(u1);
+-        number(u2);
+-        number(v1);
+-        number(v2);
+-        surface(trimmed->BasisSurface());
+-    }
+-    else if (auto offset = Handle(Geom_OffsetSurface)::DownCast(s)) {
+-        count(9);
+-        number(offset->Offset());
+-        surface(offset->BasisSurface());
+-    }
+-    else if (auto revolution = Handle(Geom_SurfaceOfRevolution)::DownCast(s)) {
+-        count(10);
+-        xyz(revolution->Axis().Location().XYZ());
+-        xyz(revolution->Axis().Direction().XYZ());
+-        curve(revolution->BasisCurve());
+-    }
+-    else if (auto extrusion = Handle(Geom_SurfaceOfLinearExtrusion)::DownCast(s)) {
+-        count(11);
+-        xyz(extrusion->Direction().XYZ());
+-        curve(extrusion->BasisCurve());
+-    }
+-    else {
+-        throw NotKnown();
+-    }
+-}
+-
+-struct Maps
+-{
+-    TopTools_IndexedMapOfShape vertices, edges, faces;
+-    explicit Maps(const TopoDS_Shape& shape)
+-    {
+-        TopExp::MapShapes(shape, TopAbs_VERTEX, vertices);
+-        TopExp::MapShapes(shape, TopAbs_EDGE, edges);
+-        TopExp::MapShapes(shape, TopAbs_FACE, faces);
+-    }
+-};
+-
+-// The shape as it is but for where it is placed.  The faces and edges are numbered as
+-// TopExp::MapShapes numbers them: of two shapes of one digest, face i of the one is face i of
+-// the other (the same surface at the same place in the shape, between the same edges).
+-std::array<std::uint64_t, 2> digestOf(const TopoDS_Shape& placed)
+-{
+-    const TopoDS_Shape shape = placed.Located(TopLoc_Location());
+-    Maps maps(shape);
+-    Digest digest;
+-    digest.count(maps.vertices.Extent());
+-    digest.count(maps.edges.Extent());
+-    digest.count(maps.faces.Extent());
+-    for (int i = 1; i <= maps.vertices.Extent(); ++i) {
+-        const TopoDS_Vertex& vertex = TopoDS::Vertex(maps.vertices(i));
+-        digest.place(vertex.Location());
+-        auto tvertex = Handle(BRep_TVertex)::DownCast(vertex.TShape());
+-        if (tvertex.IsNull()) {
+-            throw NotKnown();
+-        }
+-        digest.xyz(tvertex->Pnt().XYZ());
+-    }
+-    for (int i = 1; i <= maps.edges.Extent(); ++i) {
+-        const TopoDS_Edge& edge = TopoDS::Edge(maps.edges(i));
+-        digest.place(edge.Location());
+-        TopLoc_Location loc;
+-        double first = 0;
+-        double last = 0;
+-        Handle(Geom_Curve) curve = BRep_Tool::Curve(edge, loc, first, last);
+-        digest.place(loc);
+-        digest.number(first);
+-        digest.number(last);
+-        digest.curve(curve);
+-        digest.count(BRep_Tool::Degenerated(edge) ? 1 : 0);
+-        TopoDS_Vertex v1, v2;
+-        TopExp::Vertices(edge, v1, v2);
+-        digest.count(v1.IsNull() ? 0 : maps.vertices.FindIndex(v1));
+-        digest.count(v2.IsNull() ? 0 : maps.vertices.FindIndex(v2));
+-    }
+-    for (int i = 1; i <= maps.faces.Extent(); ++i) {
+-        const TopoDS_Face& face = TopoDS::Face(maps.faces(i));
+-        digest.place(face.Location());
+-        digest.count(static_cast<int>(face.Orientation()));
+-        TopLoc_Location loc;
+-        Handle(Geom_Surface) surface = BRep_Tool::Surface(face, loc);
+-        digest.place(loc);
+-        digest.surface(surface);
+-        digest.count(BRep_Tool::NaturalRestriction(face) ? 1 : 0);
+-        int edges = 0;
+-        for (TopExp_Explorer xp(face, TopAbs_EDGE); xp.More(); xp.Next()) {
+-            digest.count(maps.edges.FindIndex(xp.Current()));
+-            digest.count(static_cast<int>(xp.Current().Orientation()));
+-            ++edges;
+-        }
+-        digest.count(edges);
+-    }
+-    return digest.value();
+-}
+-
+ // The triangles of the faces of `from` are given to the faces of `to` (the same objects, not
+ // copies: they are not changed once made), and what its edges are on them.  False, and `to`
+ // as it was, when `from` is not meshed all over.
+@@ -485,7 +146,7 @@ struct Meshed
+ };
+ struct Key
+ {
+-    std::array<std::uint64_t, 2> digest;
++    Part::ShapeDigest digest;
+     double angle;
+     bool operator<(const Key& other) const
+     {
+@@ -507,14 +168,10 @@ void MeshTwins::mesh(
+ )
+ {
+     Key key {};
+-    try {
+-        key = {digestOf(shape), angularDeflection};
++    if (auto digest = Part::digestOf(shape)) {
++        key = {*digest, angularDeflection};
+     }
+-    catch (const NotKnown&) {
+-        meshOne(shape);
+-        return;
+-    }
+-    catch (const Standard_Failure&) {
++    else {
+         meshOne(shape);
+         return;
+     }
+diff --git a/src/Mod/Part/parttests/TestPartViews.py b/src/Mod/Part/parttests/TestPartViews.py
+index f91f5a1b4..e15d6fb09 100644
+--- a/src/Mod/Part/parttests/TestPartViews.py
++++ b/src/Mod/Part/parttests/TestPartViews.py
+@@ -572,6 +572,41 @@ class TestPartViews(unittest.TestCase):
+         with self.assertRaises(IndexError):
+             Part.findInterferences([a, b], moving=[2])
+ 
++    def testTheSamePairIsMeasuredOnce(self):
++        # a bracket and its screw, the hole too small for it, placed eight times at all angles:
++        # every shape a copy of its own, as the parts of a file read from another program are
++        hole = Part.makeCylinder(2, 10, App.Vector(6, 7, -1))
++        bracket = Part.makeBox(30, 20, 5).cut(hole).Solids[0]
++        screw = Part.makeCylinder(2.5, 12, App.Vector(6, 7, -3)).Solids[0]
++        places = [
++            App.Placement(App.Vector(200 * i, 37.3 * i, -11.1 * i), App.Rotation(17 * i, 29 * i, 43 * i))
++            for i in range(8)
++        ]
++        shapes = []
++        for i, place in enumerate(places):
++            pair = [bracket.copy(), screw.copy()]
++            for s in pair:
++                s.Placement = place
++            shapes += pair if i % 2 else pair[::-1]  # whichever of the two comes first
++        pairs, stats = Part.findInterferences(shapes, stats=True, centers=True)
++        self.assertEqual((stats["candidates"], stats["measured"]), (8, 1))
++        self.assertEqual(Part.interferenceProgress(), (8, 8))
++        self.assertEqual([p[:2] for p in pairs], [(2 * i, 2 * i + 1) for i in range(8)])
++        for i, (a, b, volume, centre) in enumerate(pairs):
++            # each as when it is measured alone
++            (_a, _b, alone, at), = Part.findInterferences([shapes[a], shapes[b]], centers=True)
++            self.assertAlmostEqual(volume, alone, places=5)
++            self.assertLess(App.Vector(*centre).distanceToPoint(App.Vector(*at)), 1e-5, i)
++        # one screw a hundredth of a millimetre deeper, one a little thicker: pairs of their own
++        shapes[2].Placement = App.Placement(
++            places[1].multVec(App.Vector(0, 0, 0.01)), places[1].Rotation
++        )
++        shapes[4] = Part.makeCylinder(2.51, 12, App.Vector(6, 7, -3)).Solids[0]
++        shapes[4].Placement = places[2]
++        pairs, stats = Part.findInterferences(shapes, stats=True)
++        self.assertEqual((stats["candidates"], stats["measured"]), (8, 3))
++        self.assertGreater(pairs[2][2], pairs[0][2] + 0.1)
++
+ 
+ def _poly_area(poly):
+     def ring(r):
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index f58f83d00..dbd416374 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -716,12 +716,60 @@ STEP_SECONDS = 0.02
+ _VALID_CACHE = {}  # {fingerprint: isValid}: the automatic check runs after each recompute
+ 
+ 
++# The same part placed many times is as many shapes of their own when a model is read (330 parts
++# of 93 kinds): what is found of one of them is taken for the others, and what is found of two
++# parts for every two of the same kinds that lie the same way to each other. Told by all of the
++# geometry, bit for bit (Part.shapeDigest); kept in the caches below beside the fingerprints.
++_DIGESTS = {}  # {fingerprint: digest, or None when the shape is the same as no other}
++
++
++def _digest(s, fp=None):
++    fp = fp if fp is not None else _fingerprint(s)
++    if fp not in _DIGESTS:
++        if len(_DIGESTS) > 5000:
++            _DIGESTS.clear()
++        digest = Part.shapeDigest(s)
++        _DIGESTS[fp] = digest
++        return digest
++    return _DIGESTS[fp]
++
++
++def _pair_twin(a, b, fa=None, fb=None):
++    """(what tells the pair of shapes a and b but for where the two are together, whether b comes
++    first in it), or None when one of them is the same as no other"""
++    da, db = _digest(a, fa), _digest(b, fb)
++    return None if da is None or db is None else Part.pairDigest(da, a, db, b)
++
++
++def _remember_touch(key, touch):
++    if len(_TOUCH_CACHE) > 20000:
++        _TOUCH_CACHE.clear()
++    _TOUCH_CACHE[key] = touch
++
++
++def _valid_known(s, key):
++    """Whether it is known if the shape is valid: of itself, or of the same part elsewhere"""
++    if key not in _VALID_CACHE:
++        digest = _digest(s, key)
++        if digest is None or digest not in _VALID_CACHE:
++            return False
++        _VALID_CACHE[key] = _VALID_CACHE[digest]
++    return True
++
++
++def _remember_valid(s, key, valid):
++    if len(_VALID_CACHE) > 5000:
++        _VALID_CACHE.clear()
++    _VALID_CACHE[key] = valid
++    digest = _digest(s, key)
++    if digest is not None:
++        _VALID_CACHE[digest] = valid
++
++
+ def _valid(s, fp=None):
+     key = fp if fp is not None else _fingerprint(s)
+-    if key not in _VALID_CACHE:
+-        if len(_VALID_CACHE) > 5000:
+-            _VALID_CACHE.clear()
+-        _VALID_CACHE[key] = s.isValid()
++    if not _valid_known(s, key):
++        _remember_valid(s, key, s.isValid())
+     return _VALID_CACHE[key]
+ 
+ 
+@@ -762,9 +810,7 @@ def _valid_aside(s, key, wait=True):
+             t.join(0.005)
+         yield True
+     _VALID_RUNNING.pop(key, None)
+-    if len(_VALID_CACHE) > 5000:
+-        _VALID_CACHE.clear()
+-    _VALID_CACHE[key] = out.get("valid", False)
++    _remember_valid(s, key, out.get("valid", False))
+ 
+ 
+ def check_shapes(doc, issues, opt, shapes):
+@@ -785,7 +831,7 @@ def iter_check_shapes(doc, issues, opt, shapes):
+             last = time.perf_counter()
+         o = doc.getObject(n)
+         key = _fingerprint(s)
+-        if key not in _VALID_CACHE and key[1] > _VALID_ASIDE_FACES:  # its faces, as the fingerprint counts them
++        if key[1] > _VALID_ASIDE_FACES and not _valid_known(s, key):  # its faces, as the fingerprint counts them
+             yield from _valid_aside(s, key, wait=not opt.get("background"))
+             last = time.perf_counter()
+         if not _valid(s, key):
+@@ -815,10 +861,11 @@ def iter_check_shapes(doc, issues, opt, shapes):
+                                 [n], center))
+ 
+ 
+-_OPEN_SHELLS = {}  # {fingerprint: whether a shell of the shape is open}
++_OPEN_SHELLS = {}  # {digest (fingerprint when there is none): whether a shell of the shape is open}
+ 
+ 
+ def _open_shells(s, key):
++    key = _digest(s, key) or key
+     hit = _OPEN_SHELLS.get(key)
+     if hit is None:
+         if len(_OPEN_SHELLS) > 5000:
+@@ -1641,8 +1688,14 @@ def iter_interference(doc, issues, opt, shapes):
+             elif v > opt["interference_mm3"]:
+                 t = True
+             elif pair_touch:
+-                t = yield from _letting_go(_touches_steps(prep(na), prep(nb), opt["touch_mm"]), due,
+-                                           Progress(k, len(pairs), message(k)))  # fmt: skip
++                twin = _pair_twin(a, b, fp[na], fp[nb])
++                twin = twin and (twin[0], opt["touch_mm"], "faces")
++                t = _TOUCH_CACHE.get(twin) if twin else None
++                if t is None:
++                    t = yield from _letting_go(_touches_steps(prep(na), prep(nb), opt["touch_mm"]), due,
++                                               Progress(k, len(pairs), message(k)))  # fmt: skip
++                    if twin:
++                        _remember_touch(twin, t)
+             _remember(k_ab, (v, center, t))
+             _MEASURED.pop(k_ab, None)
+         if v is None:
+@@ -1669,7 +1722,7 @@ def iter_interference(doc, issues, opt, shapes):
+             regions = in_regions(na, nb)
+             pair_hints = ((hints[na], shanks.get(na)), (hints[nb], shanks.get(nb)))
+             if _detail_known(k_ab, regions, pair_hints):
+-                detail = _detail(k_ab, a, b, regions, pair_hints)
++                detail = _detail(k_ab, a, b, regions, pair_hints, (fp[na], fp[nb]))
+             else:
+                 # in a thread: its booleans let go of the GIL (Part, off the main thread), so the
+                 # window stays alive; an overlap's shapes held it up to a second a pair (2026-12-12)
+@@ -1677,9 +1730,9 @@ def iter_interference(doc, issues, opt, shapes):
+ 
+                 box = {}
+ 
+-                def work(k_ab=k_ab, a=a, b=b, regions=regions, pair_hints=pair_hints):
++                def work(k_ab=k_ab, a=a, b=b, regions=regions, pair_hints=pair_hints, prints=(fp[na], fp[nb])):
+                     try:
+-                        box["r"] = _detail(k_ab, a, b, regions, pair_hints)
++                        box["r"] = _detail(k_ab, a, b, regions, pair_hints, prints)
+                     except BaseException as e:
+                         box["e"] = e
+ 
+@@ -2420,15 +2473,21 @@ def iter_contact(doc, issues, opt, shapes):
+                 prints[n] = _fingerprint(shapes[n])
+         key = ((prints[a], prints[b]) if prints[a] <= prints[b] else (prints[b], prints[a])) + (tol,)
+         touch = _TOUCH_CACHE.get(key)
++        twin = None
++        if touch is None:
++            # the same two parts lying the same way to each other elsewhere in the model
++            twin = _pair_twin(shapes[a], shapes[b], prints[a], prints[b])
++            twin = twin and (twin[0], tol, "contact")
++            touch = _TOUCH_CACHE.get(twin) if twin else None
+         if touch is None:
+             # (a pair of large parts is hundreds of small measures: the window has its turn
+             # among them too - one such pair was 3.6 s)
+             shown = Progress(k, len(pairs), translate("DesignCheck", "Checking which parts touch ({0} of {1} pairs)")
+                              .format(k, len(pairs)))  # fmt: skip
+             touch = bool((yield from _letting_go(_in_contact_steps(prep[a], prep[b], tol), due, shown)))
+-            if len(_TOUCH_CACHE) > 20000:
+-                _TOUCH_CACHE.clear()
+-            _TOUCH_CACHE[key] = touch
++            _remember_touch(key, touch)
++            if twin:
++                _remember_touch(twin, touch)
+         if touch:
+             joined.join(a, b)
+     report["measured_pairs"] = measured
+@@ -4202,15 +4261,66 @@ def _detail_known(key, regions, hints):
+     return _detail_sig(key, regions, hints) in _DETAIL_CACHE
+ 
+ 
+-def _detail(key, a, b, regions, hints):
++def _detail(key, a, b, regions, hints, prints=(None, None)):
++    """prints: the fingerprints of a and b when they are known"""
+     sig = _detail_sig(key, regions, hints)
+     if sig not in _DETAIL_CACHE:
+         if len(_DETAIL_CACHE) > 2000:
+             _DETAIL_CACHE.clear()
+-        _DETAIL_CACHE[sig] = _overlap_detail(a, b, regions, hints)
++        # the same two parts lying the same way to each other elsewhere in the model (a region
++        # allowed is a place in the model: a pair with one is a pair of its own)
++        twin = None if regions else _pair_twin(a, b, *prints)
++        if twin is not None:
++            twin += (_hint_in_part(hints[0], a), _hint_in_part(hints[1], b))
++            known = _DETAIL_CACHE.get(twin)
++            if known is None:
++                known = _DETAIL_CACHE[twin] = (a.Placement, _overlap_detail(a, b, regions, hints))
++                _DETAIL_CACHE[sig] = known[1]
++            else:
++                _DETAIL_CACHE[sig] = _detail_moved(known[1], a.Placement * known[0].inverse())
++        else:
++            _DETAIL_CACHE[sig] = _overlap_detail(a, b, regions, hints)
+     return _DETAIL_CACHE[sig]
+ 
+ 
++def _hint_in_part(hint, shape):
++    """The hint of a part (screw_hint, or it and fastener_shank) with the shank where it is in the
++    part, not in the model"""
++    if not isinstance(hint, tuple) or hint[1] is None:
++        return hint
++    start, axis, length, d = hint[1]
++    back = shape.Placement.inverse()
++    return (hint[0], tuple(round(v, 6) for v in back.multVec(App.Vector(*start))),
++            tuple(round(v, 9) for v in back.Rotation.multVec(App.Vector(*axis))), length, d)  # fmt: skip
++
++
++def _detail_moved(detail, by):
++    """What _overlap_detail found, for the same two parts at another place (by: the placement that
++    takes the first pair to the other)"""
++    if detail is None:
++        return None
++
++    def at(p):
++        return by.multVec(App.Vector(*p))
++
++    pieces = []
++    for p in detail["pieces"]:
++        q = p.translated(App.Vector(0, 0, 0))
++        q.Placement = by * p.Placement
++        pieces.append(q)
++    out = dict(detail, pieces=pieces)
++    out["allowed"] = [dict(x, center=at(x["center"])) for x in detail["allowed"]]
++    out["threads"] = [dict(e, tip=tuple(at(e["tip"])), center=tuple(at(e["center"])),
++                           dir=tuple(by.Rotation.multVec(App.Vector(*e["dir"])))) for e in detail["threads"]]  # fmt: skip
++    if pieces:
++        bb = App.BoundBox()
++        for q in pieces:
++            bb.add(q.BoundBox)
++        out["bbox"] = (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)
++        out["center"] = at(detail["center"])
++    return out
++
++
+ def suggest_region(doc, issue):
+     """The region to offer for 「この範囲だけ許す」 on an overlap: a cylinder when the overlap lies in
+     a round face of one of the parts (a shank, a hole: the smallest round face around all of it),
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 3eca702c6..21221230b 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -2686,6 +2686,103 @@ if __name__ == "__main__":
+     unittest.main()
+ 
+ 
++class TheSamePartsManyTimesTest(unittest.TestCase):
++    """What is found of two parts is taken for every two of the same kinds that lie the same way
++    to each other (a model of 330 parts has 93 kinds: its first check took 384 s, 89 s by this);
++    the result is the one of each pair looked into by itself"""
++
++    CACHES = ("_VALID_CACHE", "_OPEN_SHELLS", "_TOUCH_CACHE", "_DETAIL_CACHE", "_PAIR_CACHE", "_MEASURED", "_DIGESTS")
++
++    def setUp(self):
++        self.doc = App.newDocument("SamePartsManyTimes")
++        V = App.Vector
++        # a bolt whose thread bites into its hole, and whose tip goes 3 mm into what is below it
++        block = Part.makeBox(40, 40, 30, V(-20, -20, -30)).cut(Part.makeCylinder(2.1, 15, V(0, 0, -15))).Solids[0]
++        bolt = Part.makeCylinder(2.5, 18, V(0, 0, -18)).fuse(Part.makeCylinder(4, 4)).Solids[0]
++        foot = Part.makeBox(40, 40, 5, V(-20, -20, -35)).Solids[0]  # touches the block only
++        for i in range(4):
++            place = App.Placement(V(150 * i, 31.7 * i, 12.3 * i), App.Rotation(17 * i, 29 * i, 43 * i))
++            for name, shape in (("Block", block), ("Bolt", bolt), ("Foot", foot)):
++                o = _feat(self.doc, "%s%d" % (name, i), shape.copy())  # a shape of its own each
++                o.Label = "Bolt M5x18 %d" % i if name == "Bolt" else o.Name
++                o.Placement = place
++        self.doc.recompute()
++        self.clear()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        self.clear()
++
++    def clear(self):
++        for name in self.CACHES:
++            getattr(DesignCheck, name).clear()
++
++    def counted(self, names):
++        """A check with how often each of the functions named was called: (issues, {name: calls})"""
++        calls = dict.fromkeys(names, 0)
++        real = {n: getattr(DesignCheck, n) for n in names}
++
++        def wrap(n):
++            def call(*args, **kw):
++                calls[n] += 1
++                return real[n](*args, **kw)
++
++            return call
++
++        for n in names:
++            setattr(DesignCheck, n, wrap(n))
++        try:
++            return DesignCheck.run(self.doc), calls
++        finally:
++            for n in names:
++                setattr(DesignCheck, n, real[n])
++
++    def told(self, issues):
++        def numbers(v):
++            return None if v is None else [round(x, 3) + 0.0 for x in v]
++
++        return [(i.rule, i.message, i.objects, numbers(i.location), numbers(i.bbox),
++                 [round(p.Volume, 4) for p in i.shapes or ()],
++                 [numbers(p.BoundBox.Center) for p in i.shapes or ()]) for i in issues]  # fmt: skip
++
++    def test_the_same_result_with_less_work(self):
++        names = ("_overlap_detail", "_touches_steps")
++        together, calls = self.counted(names)
++        # each pair by itself: no part is known to be another
++        self.clear()
++        digest = DesignCheck._digest
++        DesignCheck._digest = lambda s, fp=None: None
++        try:
++            alone, calls_alone = self.counted(names)
++        finally:
++            DesignCheck._digest = digest
++        self.assertEqual(calls["_overlap_detail"] * 4, calls_alone["_overlap_detail"])
++        self.assertLess(calls["_touches_steps"], calls_alone["_touches_steps"])
++        self.assertEqual(len([i for i in together if i.rule == "interference"]), 4)
++        self.assertEqual(len([i for i in together if i.rule == "thread_engagement"]), 4)
++        self.assertEqual(self.told(together), self.told(alone))
++
++    def test_one_that_lies_otherwise_is_looked_into(self):
++        bolt = self.doc.getObject("Bolt2")
++        place = App.Placement(bolt.Placement)
++        bolt.Placement = App.Placement(place.multVec(App.Vector(0, 0, -0.5)), place.Rotation)
++        self.doc.recompute()
++        found, calls = self.counted(("_overlap_detail",))
++        self.assertEqual(calls["_overlap_detail"], 2)
++        volume = {i.objects[0][-1]: i.volume for i in found if i.rule == "interference"}
++        self.assertAlmostEqual(volume["0"], volume["3"], places=4)
++        self.assertGreater(volume["2"], volume["0"] + 1)
++
++    def test_a_broken_part_is_told_at_each_place(self):
++        broken = Part.makeCompound([Part.makeBox(5, 5, 5), Part.Face(Part.Plane(), Part.makePolygon(
++            [App.Vector(0, 0, 50), App.Vector(10, 0, 50), App.Vector(10, 10, 50)]))])  # fmt: skip
++        for i in range(3):
++            _feat(self.doc, "Broken%d" % i, broken.copy()).Placement.Base = App.Vector(0, 0, 500 + 100 * i)
++        self.doc.recompute()
++        found = [i.objects for i in DesignCheck.run(self.doc) if i.rule == "invalid_shape"]
++        self.assertEqual(found, [["Broken0"], ["Broken1"], ["Broken2"]])
++
++
+ class SeparateAlongGapTest(unittest.TestCase):
+     """Out of an overlap along a direction: with the distance between the shapes, the bracket is
+     not halved by fifteen clash volumes, it comes back by the gap to where they touch"""
+-- 
+2.43.0
+
