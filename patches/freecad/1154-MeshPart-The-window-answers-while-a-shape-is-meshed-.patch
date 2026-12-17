@@ -1,0 +1,272 @@
+From d63d255fd3ccf27d2ebb5bcc960644e6614a4fce Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 17:41:25 +0900
+Subject: [PATCH 1154/1169] MeshPart: The window answers while a shape is
+ meshed, and the mesh can be stopped
+
+The mesh of a big shape is made on another thread, in a shape of its own: the triangles of the one
+that is shown are left alone. The faces are meshed side by side, in scripts as well; the mesh is
+the same. When it is stopped the panel stays for other values.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/MeshPart/App/AppMeshPartPy.cpp |  5 ++-
+ src/Mod/MeshPart/App/Mesher.cpp        | 40 +++++++++++++++--
+ src/Mod/MeshPart/App/Mesher.h          |  5 ++-
+ src/Mod/MeshPart/Gui/Tessellation.cpp  | 13 ++++--
+ src/Mod/MeshPart/Gui/Tessellation.h    |  2 +-
+ src/Mod/Unified/TestDesignCheckGui.py  | 60 ++++++++++++++++++++++++++
+ 6 files changed, 116 insertions(+), 9 deletions(-)
+
+diff --git a/src/Mod/MeshPart/App/AppMeshPartPy.cpp b/src/Mod/MeshPart/App/AppMeshPartPy.cpp
+index 245ad22f7..8672b3286 100644
+--- a/src/Mod/MeshPart/App/AppMeshPartPy.cpp
++++ b/src/Mod/MeshPart/App/AppMeshPartPy.cpp
+@@ -459,10 +459,13 @@ private:
+ 
+         auto runMesher = [](const MeshPart::Mesher& mesher) {
+             Mesh::MeshObject* mesh;
+-            {
++            try {
+                 Base::PyGILStateRelease releaser{};
+                 mesh = mesher.createMesh();
+             }
++            catch (const Base::AbortException&) {
++                throw Py::Exception(Base::PyExc_FC_FreeCADAbort, "User aborted");
++            }
+             return Py::asObject(new Mesh::MeshPy(mesh));
+         };
+ 
+diff --git a/src/Mod/MeshPart/App/Mesher.cpp b/src/Mod/MeshPart/App/Mesher.cpp
+index 30c665be6..21eb897e3 100644
+--- a/src/Mod/MeshPart/App/Mesher.cpp
++++ b/src/Mod/MeshPart/App/Mesher.cpp
+@@ -23,9 +23,12 @@
+  ***************************************************************************/
+ 
+ #include <algorithm>
++#include <memory>
+ 
++#include <BRepBuilderAPI_Copy.hxx>
+ #include <BRepMesh_IncrementalMesh.hxx>
+ #include <BRepTools.hxx>
++#include <Standard_Failure.hxx>
+ #include <Standard_Version.hxx>
+ #include <TopoDS_Shape.hxx>
+ 
+@@ -33,6 +36,7 @@
+ #include <Base/Tools.h>
+ #include <Mod/Mesh/App/Mesh.h>
+ #include <Mod/Part/App/BRepMesh.h>
++#include <Mod/Part/App/ShapeWork.h>
+ #include <Mod/Part/App/TopoShape.h>
+ 
+ #include "Mesher.h"
+@@ -224,11 +228,18 @@ Mesher::Mesher(const TopoDS_Shape& s)
+ 
+ Mesher::~Mesher() = default;
+ 
+-Mesh::MeshObject* Mesher::createStandard() const
++Mesh::MeshObject* Mesher::createStandard(const TopoDS_Shape& shape) const
+ {
+     if (!shape.IsNull()) {
+         BRepTools::Clean(shape);
+-        BRepMesh_IncrementalMesh aMesh(shape, deflection, relative, angularDeflection);
++        IMeshTools_Parameters params;
++        params.Deflection = deflection;
++        params.Angle = angularDeflection;
++        params.Relative = relative;
++        // (each face on its own: the mesh is the same)
++        params.InParallel = Part::ShapeWork::mayUseAll();
++        BRepMesh_IncrementalMesh aMesh(shape, params, Part::ShapeWork::next());
++        Part::ShapeWork::checkStop();
+     }
+ 
+     std::vector<Part::TopoShape::Domain> domains;
+@@ -239,10 +250,33 @@ Mesh::MeshObject* Mesher::createStandard() const
+ }
+ 
+ Mesh::MeshObject* Mesher::createMesh() const
++{
++    const bool aside = Part::ShapeWork::isLong({shape});
++    if (!aside) {
++        return createOf(shape);
++    }
++
++    std::unique_ptr<Mesh::MeshObject> mesh;
++    Part::ShapeWork::run("Calculating the shape", true, [&]() {
++        // The triangles are kept in the shape, and the view that goes on showing it reads them:
++        // they are made in a shape of its own, with the same curves and surfaces
++        TopoDS_Shape own;
++        try {
++            own = BRepBuilderAPI_Copy(shape, Standard_False, Standard_False).Shape();
++        }
++        catch (const Standard_Failure&) {
++            own = shape;
++        }
++        mesh.reset(createOf(own.IsNull() ? shape : own));
++    });
++    return mesh.release();
++}
++
++Mesh::MeshObject* Mesher::createOf(const TopoDS_Shape& shape) const
+ {
+     // OCC standard mesher
+     if (method == Standard) {
+-        return createStandard();
++        return createStandard(shape);
+     }
+ 
+ #ifndef HAVE_SMESH
+diff --git a/src/Mod/MeshPart/App/Mesher.h b/src/Mod/MeshPart/App/Mesher.h
+index 8fcdb8411..2ed6afd42 100644
+--- a/src/Mod/MeshPart/App/Mesher.h
++++ b/src/Mod/MeshPart/App/Mesher.h
+@@ -212,10 +212,13 @@ public:
+     //@}
+ #endif
+ 
++    /// With a big shape the window answers meanwhile. Throws Base::AbortException when the user
++    /// stopped it.
+     Mesh::MeshObject* createMesh() const;
+ 
+ private:
+-    Mesh::MeshObject* createStandard() const;
++    Mesh::MeshObject* createOf(const TopoDS_Shape& shape) const;
++    Mesh::MeshObject* createStandard(const TopoDS_Shape& shape) const;
+     Mesh::MeshObject* createFrom(SMESH_Mesh*) const;
+ 
+ private:
+diff --git a/src/Mod/MeshPart/Gui/Tessellation.cpp b/src/Mod/MeshPart/Gui/Tessellation.cpp
+index 03b107d3d..8e361dba7 100644
+--- a/src/Mod/MeshPart/Gui/Tessellation.cpp
++++ b/src/Mod/MeshPart/Gui/Tessellation.cpp
+@@ -36,6 +36,7 @@
+ #include <Gui/Command.h>
+ #include <Gui/Control.h>
+ #include <Gui/Document.h>
++#include <Gui/FreezeMeter.h>
+ #include <Gui/Selection/Selection.h>
+ #include <Gui/WaitCursor.h>
+ #include <Mod/Mesh/App/MeshFeature.h>
+@@ -305,13 +306,14 @@ bool Tessellation::accept()
+         return false;
+     }
+ 
+-    process(method, activeDoc, shapeObjects);
+-    return doClose;
++    return process(method, activeDoc, shapeObjects) && doClose;
+ }
+ 
+-void Tessellation::process(int method, App::Document* doc, const std::list<App::SubObjectT>& shapeObjects)
++// false when the user stopped it: the panel stays, for other values
++bool Tessellation::process(int method, App::Document* doc, const std::list<App::SubObjectT>& shapeObjects)
+ {
+     try {
++        Gui::FreezeMeter::Scope freeze("panel", "MeshPartGui::Tessellation");
+         Gui::WaitCursor wc;
+ 
+         saveParameters(method);
+@@ -362,10 +364,15 @@ void Tessellation::process(int method, App::Document* doc, const std::list<App::
+         }
+         doc->commitTransaction();
+     }
++    catch (const Base::AbortException&) {
++        doc->abortTransaction();
++        return false;
++    }
+     catch (const Base::Exception& e) {
+         doc->abortTransaction();
+         Base::Console().error("{}", e.what());
+     }
++    return true;
+ }
+ 
+ void Tessellation::saveParameters(int method)
+diff --git a/src/Mod/MeshPart/Gui/Tessellation.h b/src/Mod/MeshPart/Gui/Tessellation.h
+index 1913511e4..793886766 100644
+--- a/src/Mod/MeshPart/Gui/Tessellation.h
++++ b/src/Mod/MeshPart/Gui/Tessellation.h
+@@ -95,7 +95,7 @@ public:
+ 
+ protected:
+     void changeEvent(QEvent* e) override;
+-    void process(int method, App::Document* doc, const std::list<App::SubObjectT>&);
++    bool process(int method, App::Document* doc, const std::list<App::SubObjectT>&);
+     void saveParameters(int method);
+     void setFaceColors(int method, App::Document* doc, App::DocumentObject* obj);
+     void addFaceColors(Mesh::Feature* mesh, const std::vector<Base::Color>& colorPerSegm);
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 46f0864e4..caf096a41 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -639,6 +639,66 @@ class ShapeWorkTest(unittest.TestCase):
+         self.assertGreater(ticks.count, 10)
+         self.assertEqual(len(hatch.Shape.SubShapes), 360)
+ 
++    def test_a_mesh_of_a_shape_answers_and_stops(self):
++        import MeshPart
++
++        values = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Mesh/Meshing/Standard")
++        before = values.GetFloat("LinearDeflection", 0.1)
++        values.SetFloat("LinearDeflection", 0.01)
++        self.addCleanup(values.SetFloat, "LinearDeflection", before)
++        balls = self.doc.addObject("Part::Feature", "Balls")
++        Gui.activateWorkbench("MeshWorkbench")
++        self.addCleanup(Gui.Control.closeDialog)
++
++        def meshes():
++            return [obj for obj in self.doc.Objects if obj.TypeId == "Mesh::Feature"]
++
++        def press_ok():
++            wait_for(lambda: Gui.Control.activeDialog(), 5000)
++            for box in Gui.getMainWindow().findChildren(QtWidgets.QDialogButtonBox):
++                ok = box.button(QtWidgets.QDialogButtonBox.Ok)
++                if ok and ok.isVisible() and ok.isEnabled():
++                    ok.click()
++                    return
++            self.fail("no OK to press")
++
++        # stopped: there is no mesh, and the panel stays for other values
++        self.pressed = False
++        for n in (200, 600, 1800):
++            balls.Shape = Part.makeCompound(
++                [Part.makeSphere(5, App.Vector(11 * i, 0, 0)) for i in range(n)]
++            )
++            for obj in meshes():
++                self.doc.removeObject(obj.Name)
++            Gui.Selection.clearSelection()
++            Gui.Selection.addSelection(balls)
++            if not Gui.Control.activeDialog():
++                Gui.runCommand("Mesh_FromPartShape")
++            self.every(20, self.press_stop)
++            press_ok()
++            self.timers.pop().stop()
++            if self.pressed:
++                break
++        self.assertTrue(self.pressed)
++        self.assertEqual(meshes(), [])
++        self.assertTrue(Gui.Control.activeDialog())
++        # and another time, the window answering: the mesh is that of a script
++        ticks = Ticks()
++        try:
++            press_ok()
++        finally:
++            ticks.stop()
++        self.assertGreater(ticks.count, 10)
++        (made,) = meshes()
++        angle = values.GetFloat("AngularDeflection", 0.5)
++        expected = MeshPart.meshFromShape(
++            Shape=balls.Shape,
++            LinearDeflection=0.01,
++            AngularDeflection=App.Units.Quantity(angle, App.Units.Angle).getValueAs("rad").Value,
++            Relative=values.GetBool("RelativeLinearDeflection", False),
++        )
++        self.assertEqual(made.Mesh.Topology, expected.Topology)
++
+     def test_what_python_put_off_comes_after(self):
+         order = []
+         during = []
+-- 
+2.43.0
+

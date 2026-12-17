@@ -1,0 +1,409 @@
+From 29e20586ab3abb3ea0643b58eaa288f874f915f2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 22:33:20 +0900
+Subject: [PATCH 1166/1169] BIM, Import, Draft: The window answers while HTML
+ and compressed STEP are written
+
+HTML (WebGL): each point of a face was compared with all the points of the shape, each triangle and
+each edge with all of them. An assembly of 2300 solids was not written in minutes, now 78 s, on
+another thread; what the page holds is the same.
+
+Compressed STEP: the 14 s of compressing are spent on another thread, a MB at a time, with the name
+that was asked for (.stpz was written as .stpZ), and leave no STEP in the temporary folder.
+
+importDXF.run_aside(): subprocess.run() that lets the window answer and can be stopped. The DWG
+converter uses it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/BIM/importers/importWebGL.py | 187 +++++++++++++++------------
+ src/Mod/Draft/importDWG.py           |  25 +---
+ src/Mod/Draft/importDXF.py           |  25 ++++
+ src/Mod/Import/stepZ.py              |  38 ++++--
+ 4 files changed, 157 insertions(+), 118 deletions(-)
+
+diff --git a/src/Mod/BIM/importers/importWebGL.py b/src/Mod/BIM/importers/importWebGL.py
+index a03d22264..e93bd696f 100644
+--- a/src/Mod/BIM/importers/importWebGL.py
++++ b/src/Mod/BIM/importers/importWebGL.py
+@@ -208,6 +208,9 @@ def export(
+     populate_camera(data["camera"], camera, objectslist)
+     # objectslist = Arch.pruneIncluded(objectslist)
+ 
++    # What is asked of the objects and their views, which answer to the thread of the window only;
++    # the rest is worked out on another one, the window answering meanwhile
++    items = []
+     for obj in objectslist:
+         # Pull all obj data before we dig down the links
+         label = obj.Label
+@@ -264,72 +267,46 @@ def export(
+             "facesToFacets": [],
+             "floats": [],
+         }
++        deviation = 0.5
++        if objShape is not None and FreeCADGui and hasattr(obj.ViewObject, "Deviation"):
++            deviation = obj.ViewObject.Deviation
+ 
+-        if objShape is not None:
+-            deviation = 0.5
+-            if FreeCADGui and hasattr(obj.ViewObject, "Deviation"):
+-                deviation = obj.ViewObject.Deviation
++            # obj.ViewObject.DiffuseColor is length=1 when all faces are the same color, length=len(faces) for when they're not
++            diffuse = obj.ViewObject.DiffuseColor
++            if len(diffuse) == objShape.countElement("Face"):
++                for fc in diffuse:
++                    objdata["faceColors"].append(Draft.getrgb(fc, testbw=False))
++        items.append((objdata, objShape, mesh, deviation))
+ 
+-                # obj.ViewObject.DiffuseColor is length=1 when all faces are the same color, length=len(faces) for when they're not
+-                if len(obj.ViewObject.DiffuseColor) == len(objShape.Faces):
+-                    for fc in obj.ViewObject.DiffuseColor:
+-                        objdata["faceColors"].append(Draft.getrgb(fc, testbw=False))
++    html = html.replace("$pagetitle", FreeCAD.ActiveDocument.Label)
++    from importDXF import aside
+ 
+-            # get verts and facets for ENTIRE object
+-            shapeData = objShape.tessellate(deviation)
+-            mesh = Mesh.Mesh(shapeData)
++    aside("Writing %1", filename, lambda check: _write(items, data, html, filename, check))
++    FreeCAD.Console.PrintMessage(translate("Arch", "Successfully written") + f" {filename}\n")
++    return True
+ 
+-            if len(objShape.Faces) > 1:
+-                # Map each Facet created by tessellate() to a Face so that it can be colored correctly using faceColors
+-                # This is done by matching the results of a tessellate() on EACH FACE to the overall tessellate stored in shapeData
+-                # if there is any error in matching these two then we display the whole object as one face and forgo the face colors
+-                for f in objShape.Faces:
+-                    faceData = f.tessellate(deviation)
+-                    found = True
+-                    # face verts. List of type Vector()
+-                    for fv in range(len(faceData[0])):
+-                        found = False
+-                        for sv in range(len(shapeData[0])):  # shape verts
+-                            # do not use isEqual() here
+-                            if faceData[0][fv] == shapeData[0][sv]:
+-                                # replace with the index of shapeData[0]
+-                                faceData[0][fv] = sv
+-                                found = True
+-                                break
+-                        if not found:
+-                            break
+-                    if not found:
+-                        FreeCAD.Console.PrintMessage("Facet to Face Mismatch.\n")
+-                        objdata["facesToFacets"] = []
+-                        break
+ 
+-                    # map each of the face facets to the shape facets and make a list of shape facet indices that belong to this face
+-                    facetList = []
+-                    for ff in faceData[1]:  # face facets
+-                        found = False
+-                        for sf in range(len(shapeData[1])):  # shape facets
+-                            if (
+-                                faceData[0][ff[0]] in shapeData[1][sf]
+-                                and faceData[0][ff[1]] in shapeData[1][sf]
+-                                and faceData[0][ff[2]] in shapeData[1][sf]
+-                            ):
+-                                facetList.append(sf)
+-                                found = True
+-                                break
+-                        if not found:
+-                            break
+-                    if not found:
+-                        FreeCAD.Console.PrintMessage("Facet List Mismatch.\n")
+-                        objdata["facesToFacets"] = []
+-                        break
++def _write(items, data, html, filename, check):
++    """The page of the items (objdata, shape, mesh, deviation): export() itself. check(done=None)
++    ends it when it was stopped, and shows how far it is"""
+ 
+-                    if not disableCompression:
+-                        facetList = baseEncode(facetList)
++    for number, (objdata, objShape, mesh, deviation) in enumerate(items):
++        check(0.95 * number / len(items))
++        if objShape is not None:
++            # get verts and facets for ENTIRE object
++            shapeData = objShape.tessellate(deviation)
++            mesh = Mesh.Mesh(shapeData)
+ 
+-                    objdata["facesToFacets"].append(facetList)
++            if objShape.countElement("Face") > 1:
++                # each facet to its face, so that it can be coloured with faceColors
++                facesToFacets = _facets_of_faces(objShape, shapeData, deviation, check)
++                if not disableCompression:
++                    facesToFacets = [baseEncode(facetList) for facetList in facesToFacets]
++                objdata["facesToFacets"] = facesToFacets
+ 
+             wires = []  # Add wires
+             for f in objShape.Faces:
++                check()
+                 for w in f.Wires:
+                     wo = Part.Wire(Part.__sortEdges__(w.Edges))
+                     # use strings to avoid 0.00001 written as 1e-05
+@@ -338,10 +315,7 @@ def export(
+                         wire.extend([f"{v.x:.5f}", f"{v.y:.5f}", f"{v.z:.5f}"])
+                     wires.append(wire)
+             # edges of no face (a shape of wires only, a path): they were left out
+-            face_edges = [e for f in objShape.Faces for e in f.Edges]
+-            for e in objShape.Edges:
+-                if any(e.isSame(fe) for fe in face_edges):
+-                    continue
++            for e in _edges_of_no_face(objShape):
+                 wire = []
+                 for v in e.discretize(QuasiDeflection=0.005):
+                     wire.extend([f"{v.x:.5f}", f"{v.y:.5f}", f"{v.z:.5f}"])
+@@ -371,7 +345,6 @@ def export(
+ 
+         data["objects"].append(objdata)
+ 
+-    html = html.replace("$pagetitle", FreeCAD.ActiveDocument.Label)
+     version = FreeCAD.Version()
+     html = html.replace("$version", f"{version[0]}.{version[1]}.{version[2]}")
+ 
+@@ -383,10 +356,55 @@ def export(
+     html = html.replace("$data", json.dumps(data, separators=(",", ":")))  # Shape Data
+     html = html.replace("$threejs_version", threejs_version)
+ 
+-    with pyopen(filename, "w", encoding="utf-8") as outfile:
+-        outfile.write(html)
+-    FreeCAD.Console.PrintMessage(translate("Arch", "Successfully written") + f" {filename}\n")
+-    return True
++    check(0.95)
++    # beside it first: the file there was is as it was if this is stopped or fails
++    part = filename + ".part"
++    try:
++        with pyopen(part, "w", encoding="utf-8") as outfile:
++            outfile.write(html)
++        os.replace(part, filename)
++    finally:
++        if os.path.exists(part):
++            os.remove(part)
++
++
++def _facets_of_faces(shape, shapeData, deviation, check):
++    """The numbers of the facets of shapeData (what shape.tessellate(deviation) gave) that are those
++    of each face; [] when one is not found: the object is shown as one face then. Each point was
++    compared with all the points, each facet with all the facets: an object of 40 parts took
++    minutes"""
++    points, facets = shapeData
++    number = {}
++    for i, p in enumerate(points):
++        number.setdefault((p.x, p.y, p.z), i)
++    facet = {}
++    for i, f in enumerate(facets):
++        facet.setdefault(frozenset(f), i)
++
++    result = []
++    for f in shape.Faces:
++        check()
++        facePoints, faceFacets = f.tessellate(deviation)
++        names = [number.get((p.x, p.y, p.z)) for p in facePoints]
++        if None in names:
++            FreeCAD.Console.PrintMessage("Facet to Face Mismatch.\n")
++            return []
++        found = [facet.get(frozenset(names[i] for i in ff)) for ff in faceFacets]
++        if None in found:
++            FreeCAD.Console.PrintMessage("Facet List Mismatch.\n")
++            return []
++        result.append(found)
++    return result
++
++
++def _edges_of_no_face(shape):
++    """The edges of a shape that are in none of its faces"""
++    in_faces = {}
++    for f in shape.Faces:
++        for e in f.Edges:
++            in_faces.setdefault(e.hashCode(), []).append(e)
++    return [e for e in shape.Edges
++            if not any(e.isSame(fe) for fe in in_faces.get(e.hashCode(), ()))]  # fmt: skip
+ 
+ 
+ def get_view_properties(obj, label: str, colors: dict[str, str] | None) -> tuple[str, float]:
+@@ -518,27 +536,24 @@ def compress_verts(verts: list[str], floats: list[str]) -> tuple[list[int], list
+ 
+     # Reorder as np.unique orders the resulting array (needed for facet matching)
+     floats_v = floats_v[ind.argsort()]
+-    reindex = dict(zip(ind.argsort(), np.arange(ind.size)))
+-    verts_v = np.vectorize(lambda entry: reindex[entry])(verts_v)
+-
+-    # Get repeated indexes already existing from previous steps
+-    v_in_w = np.nonzero(np.isin(floats_v, floats))[0]
+-    w_in_v = np.nonzero(np.isin(floats, floats_v))[0]
+-    v_in_w2 = np.where(~np.isin(floats_v, floats))
+-
+-    # Order values the same
+-    v_in_w = v_in_w[floats_v[v_in_w].argsort()]
+-    w_in_v = w_in_v[np.array(floats)[w_in_v].argsort()]
+-
+-    # Replace repeated indexes that exist in floats
+-    new_index = len(floats)
+-    verts_v += new_index
+-    for vw, wv in zip(v_in_w + new_index, w_in_v):
+-        verts_v[verts_v == vw] = wv
+-
+-    # Remove indexes of repeated entries in floats_v
+-    for vw in (v_in_w + new_index)[v_in_w.argsort()][::-1]:
+-        verts_v[verts_v > vw] -= 1
++    rank = np.empty(ind.size, np.int64)
++    rank[ind.argsort()] = np.arange(ind.size)
++    verts_v = rank[np.ravel(verts_v)]
++
++    # The ones that are there from the steps before keep their number, the others follow them
++    # (each of the repeated ones was looked for in all the vertices, twice)
++    known = {}
++    for i, entry in enumerate(floats):
++        known.setdefault(entry, i)
++    place = np.empty(len(floats_v), np.int64)
++    v_in_w2 = []
++    for i, entry in enumerate(floats_v.tolist()):
++        if entry in known:
++            place[i] = known[entry]
++        else:
++            place[i] = len(floats) + len(v_in_w2)
++            v_in_w2.append(i)
++    verts_v = place[verts_v]
+ 
+     return verts_v.tolist(), np.concatenate([floats, floats_v[v_in_w2]]).tolist()
+ 
+diff --git a/src/Mod/Draft/importDWG.py b/src/Mod/Draft/importDWG.py
+index 78be9c67d..12734d762 100644
+--- a/src/Mod/Draft/importDWG.py
++++ b/src/Mod/Draft/importDWG.py
+@@ -425,7 +425,7 @@ def get_qcad_converter():
+     return None
+ 
+ 
+-def _run_converter(cmdline, cwd=None, title="Reading %1", name=""):
++def _run_converter(cmdline, cwd=None, title="Reading %1", name="", creationflags=0):
+     """Run a DWG converter: (exit code, what it printed), the window answering meanwhile (title,
+     name: see importDXF.aside). The command line (temporary paths) and
+     the converter's own lines ("Reading DXF file /tmp/tmp.../x.dxf") go to the log only; the
+@@ -433,27 +433,16 @@ def _run_converter(cmdline, cwd=None, title="Reading %1", name=""):
+     import subprocess
+ 
+     FCC.PrintLog(translate("draft", "Converting:") + " " + str(cmdline) + "\n")
+-
+-    def run(check):
+-        with subprocess.Popen(cmdline, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+-                              stdin=subprocess.DEVNULL) as proc:  # fmt: skip
+-            while True:
+-                try:
+-                    printed, _ = proc.communicate(timeout=0.1)
+-                    return proc.returncode, printed.decode("utf-8", "replace").strip()
+-                except subprocess.TimeoutExpired:
+-                    try:
+-                        check()
+-                    except BaseException:
+-                        proc.kill()
+-                        raise
+-
+     import importDXF
+ 
+-    code, out = importDXF.aside(title, name or str(cmdline[-1]), run)
++    done = importDXF.run_aside(
++        cmdline, title, name or str(cmdline[-1]), cwd=cwd, stdout=subprocess.PIPE,
++        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=creationflags
++    )  # fmt: skip
++    out = done.stdout.decode("utf-8", "replace").strip()
+     if out:
+         FCC.PrintLog(out + "\n")
+-    return code, out
++    return done.returncode, out
+ 
+ 
+ def _failed_run(cmdline, out):
+diff --git a/src/Mod/Draft/importDXF.py b/src/Mod/Draft/importDXF.py
+index 314989334..c6ad8dae5 100644
+--- a/src/Mod/Draft/importDXF.py
++++ b/src/Mod/Draft/importDXF.py
+@@ -3957,6 +3957,31 @@ def aside(title, filename, work):
+     return FreeCADGui.runAside(text.replace("%1", os.path.basename(filename)), run)
+ 
+ 
++def run_aside(args, title, filename, timeout=None, **options):
++    """subprocess.run(args, timeout=timeout, **options), the window answering meanwhile (title,
++    filename: see aside()). When it is stopped, or the time is over, the program is ended"""
++    import subprocess
++    import time
++
++    def run(check):
++        end = None if timeout is None else time.monotonic() + timeout
++        with subprocess.Popen(args, **options) as proc:
++            while True:
++                try:
++                    out, err = proc.communicate(timeout=0.1)
++                    return subprocess.CompletedProcess(args, proc.returncode, out, err)
++                except subprocess.TimeoutExpired:
++                    try:
++                        check()
++                        if end is not None and time.monotonic() > end:
++                            raise subprocess.TimeoutExpired(args, timeout)
++                    except BaseException:
++                        proc.kill()
++                        raise
++
++    return aside(title, filename, run)
++
++
+ def acis_solids(objectslist):
+     """solids(name, shape) for Import.writeDXFObject: the solids of an object as 3DSOLID entities
+     (ACIS SAT, AcisSat.write) with the colours of their faces, the rest of its shape as lines.
+diff --git a/src/Mod/Import/stepZ.py b/src/Mod/Import/stepZ.py
+index 4869ad24c..3779e8239 100644
+--- a/src/Mod/Import/stepZ.py
++++ b/src/Mod/Import/stepZ.py
+@@ -151,7 +151,8 @@ def export(objs, filename):
+ 
+     namefpath = os.path.join(basepath, fname)
+ 
+-    outfpath = os.path.join(basepath, fname) + ".stpZ"
++    # the name asked for: it was written as .stpZ beside a .stpz
++    outfpath = filename if ext.lower() == ".stpz" else os.path.join(basepath, fname) + ".stpZ"
+     outfpathT = os.path.join(tempdir, fname) + ".stpZ"
+     outfpath_stp = os.path.join(basepath, fname) + ".stp"
+     outfpathT_stp = os.path.join(tempdir, fname) + ".stp"
+@@ -165,19 +166,28 @@ def export(objs, filename):
+         os.remove(outfpathT_stp)
+         sayzw("Old temp file with the same name removed '" + outfpathT_stp + "'")
+     ImportGui.export(objs, outfpathT_stp)
+-    with builtins.open(outfpathT_stp, "rb") as f_in:
+-        file_content = f_in.read()
+-        new_f_content = file_content
+-        f_in.close()
+-    with gz.open(outfpathT_str, "wb") as f_out:
+-        f_out.write(new_f_content)
+-        f_out.close()
+-    if os.path.exists(outfpath):
+-        shutil.move(outfpathT_str, outfpath)
+-        # os.remove(outfpathT_stp)
+-    else:
+-        shutil.move(outfpathT_str, outfpath)
+-        # os.remove(outfpathT_stp)
++    import importDXF
++
++    # (it was read whole and written over itself, the window held for 14 s by 140 MB)
++    packed = outfpathT_str + ".gz"
++
++    def pack(check):
++        size = max(os.path.getsize(outfpathT_stp), 1)
++        with builtins.open(outfpathT_stp, "rb") as f_in, gz.open(packed, "wb", 6) as f_out:
++            while True:
++                block = f_in.read(1 << 20)
++                if not block:
++                    break
++                f_out.write(block)
++                check(f_in.tell() / size)
++
++    try:
++        importDXF.aside("Writing %1", outfpath, pack)
++        shutil.move(packed, outfpath)
++    finally:
++        for left in (packed, outfpathT_stp):
++            if os.path.exists(left):
++                os.remove(left)
+ 
+ 
+ ####
+-- 
+2.43.0
+

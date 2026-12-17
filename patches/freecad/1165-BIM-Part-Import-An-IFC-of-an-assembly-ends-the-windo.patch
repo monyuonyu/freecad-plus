@@ -1,0 +1,882 @@
+From 4e1b5da145c458aae3966f559a25fa89b93f50d1 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 21:20:24 +0900
+Subject: [PATCH 1165/1169] BIM, Part, Import: An IFC of an assembly ends, the
+ window answers while IFC and DAE are written
+
+An assembly of 2300 solids was not written as IFC in an hour, the window held: it takes 72 s.
+- The shape was brought to metres before it was triangulated, with the tolerance in metres: the
+  angle between two triangles follows the number of the tolerance, and a circle had 630 of them.
+  It is triangulated in mm.
+- The triangles of a solid are one IfcTriangulatedFaceSet (IFC4); each had an IfcFace, a bound, a
+  loop and three points of its own. IFC2X3 has no such entity: each point is written once there.
+- Parts, groups and sketches are written on another thread, what is asked of their views read
+  before. The entities are written one at a time (byte for byte what IfcOpenShell writes), to a
+  file beside the old one. What has a Proxy is written as before.
+
+DAE: a group has no Placement and ended the export. The lists of numbers are made by NumPy (more
+than 5 min, now 65 s), on another thread.
+
+A stop pressed when the file was there already said that the export of a BREP, STEP, IGES or glTF
+was stopped.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/BIM/importers/exportIFC.py    | 243 ++++++++++++++++++++------
+ src/Mod/BIM/importers/importDAE.py    | 129 ++++++++------
+ src/Mod/Import/Gui/AppImportGuiPy.cpp |  16 +-
+ src/Mod/Part/App/AppPartPy.cpp        |   1 +
+ src/Mod/Part/App/ShapeWork.cpp        |  10 +-
+ src/Mod/Part/App/ShapeWork.h          |   4 +
+ src/Mod/Unified/TestCliExport.py      |  86 ++++++++-
+ src/Mod/Unified/TestDesignCheckGui.py |  12 +-
+ 8 files changed, 386 insertions(+), 115 deletions(-)
+
+diff --git a/src/Mod/BIM/importers/exportIFC.py b/src/Mod/BIM/importers/exportIFC.py
+index 46507874a..769318bee 100644
+--- a/src/Mod/BIM/importers/exportIFC.py
++++ b/src/Mod/BIM/importers/exportIFC.py
+@@ -42,6 +42,7 @@ import math
+ import os
+ import time
+ import tempfile
++from pathlib import Path
+ from builtins import open as pyopen
+ 
+ import FreeCAD
+@@ -62,6 +63,14 @@ from importers.importIFCHelper import dd2dms
+ 
+ PARAMS = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/BIM")
+ 
++# What was read of the view providers for an export on another thread: see export()
++views = {}
++
++
++def checkStop(done=None):
++    """Ends the export when it was stopped: _export() puts what export() gave it here"""
++
++
+ # Templates and other definitions ****
+ # Specific FreeCAD <-> IFC slang translations
+ translationtable = {
+@@ -265,7 +274,71 @@ def export(exportList, filename, colors=None, preferences=None):
+         It is an optional dictionary of `objName:shapeColorTuple`
+         or `objName:diffuseColorList` elements to be used in non-GUI mode
+         if you want to be able to export colors.
++
++    The window answers meanwhile, with a button to stop, when there are only parts to write (an
++    assembly of 2300 solids held it for minutes). What has a Proxy or keeps its identifier is
++    written as before: its code may ask for its view, and the document may be changed by it.
+     """
++    global views
++    views = {}
++    ours = None
++    if FreeCAD.GuiUp and isinstance(filename, str):
++        if preferences is None:
++            try:
++                preferences = getPreferences()
++            except ModuleNotFoundError:
++                pass  # said below
++        ours = preferences and _onlyParts(exportList, preferences)
++    if not ours:
++        return _export(exportList, filename, colors, preferences, lambda done=None: None)
++    from importDXF import aside
++
++    views = {ob.Name: _View(ob.ViewObject) for ob in ours if ob.ViewObject}
++    try:
++        return aside(
++            "Writing %1",
++            filename,
++            lambda check: _export(exportList, filename, colors, preferences, check),
++        )
++    finally:
++        views = {}
++
++
++class _View:
++    """What is asked here of a view provider, which answers to the thread of the window only"""
++
++    def __init__(self, vp):
++        for name in ("ShapeColor", "LineColor", "TextColor", "Transparency", "DiffuseColor",
++                     "FontSize", "Justification", "EndArrow", "DisplayLength", "DisplayHeight"):
++            if hasattr(vp, name):
++                setattr(self, name, getattr(vp, name))
++
++
++def _viewOf(obj):
++    """The view provider of an object, or what was read of it before"""
++    return views[obj.Name] if obj.Name in views else getattr(obj, "ViewObject", None)
++
++
++def _onlyParts(exportList, preferences):
++    """The objects an export comes to when they are parts, groups and sketches only, else None"""
++    if preferences["FULL_PARAMETRIC"]:
++        return None
++    if preferences["IGNORE_STD_GROUPS"]:
++        objects = _prepare_export_list_skipping_std_groups(exportList, preferences)
++    else:
++        objects = Draft.get_group_contents(exportList, walls=True, addgroups=True)
++    for ob in objects:
++        if getattr(ob, "Proxy", None) is not None:
++            return None
++        if hasattr(ob, "IfcData") or hasattr(ob, "GlobalId"):
++            return None
++    return objects
++
++
++def _export(exportList, filename, colors, preferences, check):
++    """export() itself. check(done=None) ends it when it was stopped, and shows how far it is"""
++    global checkStop
++    checkStop = check
+     try:
+         global ifcopenshell
+         import ifcopenshell
+@@ -339,6 +412,11 @@ def export(exportList, filename, colors=None, preferences=None):
+         # create IFC file
+ 
+         ifcfile = ifcopenshell.open(templatefile)
++        # what goes before the entities, as IfcOpenShell writes it: for _write()
++        ifcfile.write(templatefile)
++        with pyopen(templatefile, encoding="utf-8") as f:
++            header = f.read().split("DATA;\n", 1)[0] + "DATA;\n"
++        os.remove(templatefile)
+         ifcfile = exportIFCHelper.writeUnits(ifcfile, preferences["IFC_UNIT"])
+ 
+     history = ifcfile.by_type("IfcOwnerHistory")
+@@ -503,8 +581,9 @@ def export(exportList, filename, colors=None, preferences=None):
+ 
+     # products
+ 
+-    for obj in objectslist:
++    for number, obj in enumerate(objectslist):
+ 
++        check(0.9 * number / len(objectslist))
+         if obj.Name in products:
+             # never export same product twice
+             continue
+@@ -1665,14 +1744,22 @@ def export(exportList, filename, colors=None, preferences=None):
+         if filename.lower().endswith("json"):
+             writeJson(filename, ifcfile)
+         else:
+-            ifcfile.write(filename)
++            # aside first: the file there was is as it was if this is stopped or fails
++            part = filename + ".part"
++            try:
++                if filename.lower().endswith(".ifc"):
++                    _write(ifcfile, header, part, check)
++                else:
++                    ifcfile.write(part, ifcopenshell.guess_format(Path(filename)))
++                os.replace(part, filename)
++            finally:
++                if os.path.exists(part):
++                    os.remove(part)
+ 
+-        if preferences["STORE_UID"]:
++        if preferences["STORE_UID"] and not views:
+             # some properties might have been changed
+             FreeCAD.ActiveDocument.recompute()
+ 
+-        os.remove(templatefile)
+-
+         if preferences["DEBUG"] and ifcbin.compress and (not filename.lower().endswith("json")):
+             f = pyopen(filename, "r")
+             s = len(f.read().split("\n"))
+@@ -2398,7 +2485,7 @@ def getRepresentation(
+                                 )
+                             dataset = [fcshape]
+                         for fcsolid in dataset:
+-                            fcsolid.scale(preferences["SCALE_FACTOR"])  # to meters
++                            checkStop()
+                             faces = []
+                             curves = False
+                             shapetype = "brep"
+@@ -2413,7 +2500,7 @@ def getRepresentation(
+                                                     e.FirstParameter
+                                                     + (e.LastParameter - e.FirstParameter) / 2
+                                                 )
+-                                                > 0.0001
++                                                > 0.0001 * preferences["SCALE_FACTOR"]
+                                             ):
+                                                 curves = True
+                                                 break
+@@ -2421,11 +2508,16 @@ def getRepresentation(
+                                             pass
+                                         except Base.FreeCADError:
+                                             pass
++                                if curves:
++                                    break
+                             if curves:
+                                 joinfacets = params.get_param_arch("ifcJoinCoplanarFacets")
+                                 usedae = params.get_param_arch("ifcUseDaeOptions")
++                                if joinfacets or usedae:
++                                    inmeters = fcsolid.copy()
++                                    inmeters.scale(preferences["SCALE_FACTOR"])
+                                 if joinfacets:
+-                                    result = Arch.removeCurves(fcsolid, dae=usedae)
++                                    result = Arch.removeCurves(inmeters, dae=usedae)
+                                     if result:
+                                         fcsolid = result
+                                     else:
+@@ -2436,24 +2528,41 @@ def getRepresentation(
+                                     if usedae:
+                                         from importers import importDAE
+ 
+-                                        tris = importDAE.triangulate(fcsolid)
++                                        tris = importDAE.triangulate(inmeters)
+                                     else:
+-                                        # the shape is in metres here: the tolerance (mm) too.
+-                                        # 1 m made a part of 20 mm 4 triangles, its curved faces
+-                                        # none (survey 2026-12)
+-                                        tris = fcsolid.tessellate(tessellation * preferences["SCALE_FACTOR"])
+-                                    for tri in tris[1]:
+-                                        pts = [
+-                                            ifcbin.createIfcCartesianPoint(tuple(tris[0][i]))
+-                                            for i in tri
+-                                        ]
+-                                        loop = ifcbin.createIfcPolyLoop(pts)
+-                                        bound = ifcfile.createIfcFaceOuterBound(loop, True)
+-                                        face = ifcfile.createIfcFace([bound])
+-                                        faces.append(face)
+-                                        fcsolid = (
+-                                            Part.Shape()
+-                                        )  # empty shape so below code is not executed
++                                        # in mm, as the tolerance is, and to metres after: 1 m made
++                                        # a part of 20 mm 4 triangles (survey 2026-12), and from
++                                        # 0.001 the angle between two triangles follows too, which
++                                        # made 630 of a circle
++                                        tris = fcsolid.tessellate(tessellation)
++                                        factor = preferences["SCALE_FACTOR"]
++                                        tris = (
++                                            [(p.x * factor, p.y * factor, p.z * factor) for p in tris[0]],
++                                            tris[1],
++                                        )
++                                    closed = bool(fcsolid.Solids) or fcsolid.isClosed()
++                                    if tris[1]:
++                                        # empty shape so below code is not executed
++                                        fcsolid = Part.Shape()
++                                    else:
++                                        fcsolid.scale(preferences["SCALE_FACTOR"])
++                                    if tris[1] and preferences["SCHEMA"] != "IFC2X3":
++                                        shapes.append(_triangulated(ifcfile, *tris, closed))
++                                    else:
++                                        # each point once: three for each triangle were most of
++                                        # the file, and of the time
++                                        points = {}
++                                        for tri in tris[1]:
++                                            for i in tri:
++                                                if i not in points:
++                                                    points[i] = ifcfile.createIfcCartesianPoint(
++                                                        tuple(tris[0][i])
++                                                    )
++                                            loop = ifcfile.createIfcPolyLoop([points[i] for i in tri])
++                                            bound = ifcfile.createIfcFaceOuterBound(loop, True)
++                                            faces.append(ifcfile.createIfcFace([bound]))
++                            else:
++                                fcsolid.scale(preferences["SCALE_FACTOR"])  # to meters
+ 
+                             for fcface in fcsolid.Faces:
+                                 loops = []
+@@ -2494,6 +2603,10 @@ def getRepresentation(
+ 
+     if shapes:
+ 
++        if solidType == "Brep" and any(s.is_a("IfcTriangulatedFaceSet") for s in shapes):
++            alike = all(s.is_a("IfcTriangulatedFaceSet") for s in shapes)
++            solidType = "Tessellation" if alike else "SurfaceOrSolidModel"
++
+         colorshapes = shapes  # to keep track of individual shapes for coloring below
+         if tostore:
+             subrep = ifcfile.createIfcShapeRepresentation(context, "Body", solidType, shapes)
+@@ -2530,18 +2643,18 @@ def getRepresentation(
+                     # this is a diffusecolor. For now, use the first color - #TODO: Support per-face colors
+                     diffusecolor = color
+                     shapecolor = color[0]
+-        elif FreeCAD.GuiUp and (not subtraction) and hasattr(obj.ViewObject, "ShapeColor"):
++        elif FreeCAD.GuiUp and (not subtraction) and hasattr(_viewOf(obj), "ShapeColor"):
+             # every object gets a surface style. If the obj has a material, the surfstyle
+             # is named after it. Revit will treat surfacestyles as materials (and discard
+             # actual ifcmaterial)
+-            shapecolor = obj.ViewObject.ShapeColor[:3]
+-            transparency = obj.ViewObject.Transparency / 100.0
++            shapecolor = _viewOf(obj).ShapeColor[:3]
++            transparency = _viewOf(obj).Transparency / 100.0
+             if transparency == 1:
+                 # fix buggy fully transparent materials
+                 # TODO there is some problem somewhere in ShapeAppearance that needs solving.
+                 transparency = 0.0
+-            if hasattr(obj.ViewObject, "DiffuseColor"):
+-                diffusecolor = obj.ViewObject.DiffuseColor
++            if hasattr(_viewOf(obj), "DiffuseColor"):
++                diffusecolor = _viewOf(obj).DiffuseColor
+         if shapecolor and (shapetype != "clone"):  # cloned objects are already colored
+             key = None
+             rgbt = [shapecolor + (transparency,)] * len(shapes)
+@@ -2589,6 +2702,38 @@ def getRepresentation(
+     return productdef, placement, shapetype
+ 
+ 
++def _write(ifcfile, header, filename, check):
++    """What ifcfile.write(filename) writes, one entity at a time: for the 200 MB of an assembly
++    that held Python, and the window with it, for 16 s"""
++    entities = ifcfile.wrapped_data
++    numbers = sorted(entities.entity_names())
++    with pyopen(filename, "w", encoding="utf-8", newline="") as f:
++        f.write(header)
++        for i, number in enumerate(numbers):
++            if i % 256 == 0:
++                check(0.9 + 0.1 * i / len(numbers))
++            f.write(entities.by_id(number).to_string(True) + ";\n")
++        f.write("ENDSEC;\nEND-ISO-10303-21;\n")
++
++
++def _triangulated(ifcfile, points, triangles, closed):
++    """The triangles of a solid, or of faces that close none, as one IfcTriangulatedFaceSet (IFC4). As an IfcFacetedBrep each one
++    was an IfcFace, an IfcFaceOuterBound, an IfcPolyLoop and three IfcCartesianPoint: an
++    assembly of 2300 solids was not written in an hour"""
++    points = [tuple(p) for p in points]
++    index = [(a + 1, b + 1, c + 1) for a, b, c in triangles]
++    coordinates = ifcfile.createIfcCartesianPointList3D()
++    faceset = ifcfile.createIfcTriangulatedFaceSet(coordinates, None, closed)
++    try:
++        # what the two attributes are set with, without a walk through each number for an entity
++        coordinates.wrapped_data.setArgumentAsAggregateOfAggregateOfDouble(0, points)
++        faceset.wrapped_data.setArgumentAsAggregateOfAggregateOfInt(3, index)
++    except (AttributeError, TypeError):
++        coordinates.CoordList = points
++        faceset.CoordIndex = index
++    return faceset
++
++
+ def _faceColours(obj, orig, shape, colors):
+     """The colour (r, g, b, transparency) of each face of shape (orig, obj's shape as exported,
+     cleaned by removeSplitter), from the colors dict given or the view provider; None when the
+@@ -2597,10 +2742,10 @@ def _faceColours(obj, orig, shape, colors):
+     if colors and obj.Name in colors:
+         c = colors[obj.Name]
+         cols = list(c) if isinstance(c[0], (tuple, list)) else [c]
+-    elif FreeCAD.GuiUp and hasattr(obj, "ViewObject") and hasattr(obj.ViewObject, "ShapeColor"):
+-        t = obj.ViewObject.Transparency / 100.0
+-        dc = getattr(obj.ViewObject, "DiffuseColor", None)
+-        cols = [tuple(c[:3]) + (t,) for c in dc] if dc else [tuple(obj.ViewObject.ShapeColor[:3]) + (t,)]
++    elif FreeCAD.GuiUp and _viewOf(obj) and hasattr(_viewOf(obj), "ShapeColor"):
++        t = _viewOf(obj).Transparency / 100.0
++        dc = getattr(_viewOf(obj), "DiffuseColor", None)
++        cols = [tuple(c[:3]) + (t,) for c in dc] if dc else [tuple(_viewOf(obj).ShapeColor[:3]) + (t,)]
+     if not cols:
+         return None
+     cols = [tuple(c[:3]) + ((c[3] if len(c) > 3 else 0.0),) for c in cols]
+@@ -2840,7 +2985,7 @@ def _text_lines(ifcfile, ifcbin, texts, anno, alignment, preferences):
+     height = getattr(anno, "DxfTextHeight", 0) or 0
+     if not height:
+         try:
+-            height = anno.ViewObject.FontSize.Value
++            height = _viewOf(anno).FontSize.Value
+         except Exception:
+             height = 2.5
+     step = height * 1.5 * preferences["SCALE_FACTOR"]
+@@ -2935,7 +3080,7 @@ def create_annotation(anno, ifcfile, context, history, preferences):
+     if anno.isDerivedFrom("Part::Feature"):
+         if Draft.getType(anno) == "Hatch":
+             objectType = "HATCH"
+-        elif getattr(anno.ViewObject, "EndArrow", False):
++        elif getattr(_viewOf(anno), "EndArrow", False):
+             objectType = "LEADER"
+         elif anno.Shape.Faces:
+             objectType = "AREA"
+@@ -3000,13 +3145,13 @@ def create_annotation(anno, ifcfile, context, history, preferences):
+             tuple(anno.Placement.Rotation.multVec(FreeCAD.Vector(1, 0, 0)))
+         )
+         alg = "LEFT"
+-        if FreeCAD.GuiUp and hasattr(anno.ViewObject, "Justification"):
+-            if anno.ViewObject.Justification == "Right":
++        if FreeCAD.GuiUp and hasattr(_viewOf(anno), "Justification"):
++            if _viewOf(anno).Justification == "Right":
+                 alg = "RIGHT"
+         reps = _text_lines(ifcfile, ifcbin, anno.Text, anno, alg, preferences)
+     elif Draft.getType(anno) in ["Dimension", "LinearDimension", "AngularDimension"] and not (
+-        FreeCAD.GuiUp and getattr(getattr(anno, "ViewObject", None), "Proxy", None) is not None
+-        and hasattr(anno.ViewObject.Proxy, "p1")
++        FreeCAD.GuiUp and getattr(_viewOf(anno), "Proxy", None) is not None
++        and hasattr(_viewOf(anno).Proxy, "p1")
+     ):
+         # without the GUI (no view provider to take the lines from): from the dimension's own
+         # points, as the view provider draws them; they were left out (survey 2026-12)
+@@ -3019,7 +3164,7 @@ def create_annotation(anno, ifcfile, context, history, preferences):
+     elif Draft.getType(anno) in ["Dimension", "LinearDimension", "AngularDimension"]:
+         if FreeCAD.GuiUp:
+             objectType = "DIMENSION"
+-            vp = anno.ViewObject.Proxy
++            vp = _viewOf(anno).Proxy
+             if "BBIMDIMS" in preferences and preferences["BBIMDIMS"]:
+                 sh = Part.makePolygon([vp.p2, vp.p3])
+             else:
+@@ -3050,11 +3195,11 @@ def create_annotation(anno, ifcfile, context, history, preferences):
+         )
+         objectType = "DRAWING"
+         l = w = h = 1000
+-        if anno.ViewObject:
+-            if anno.ViewObject.DisplayLength.Value:
+-                l = anno.ViewObject.DisplayLength.Value
+-            if anno.ViewObject.DisplayHeight.Value:
+-                w = anno.ViewObject.DisplayHeight.Value
++        if _viewOf(anno):
++            if _viewOf(anno).DisplayLength.Value:
++                l = _viewOf(anno).DisplayLength.Value
++            if _viewOf(anno).DisplayHeight.Value:
++                w = _viewOf(anno).DisplayHeight.Value
+         if anno.Depth.Value:
+             h = anno.Depth.Value
+         l = FreeCAD.Vector(l, w, h).multiply(preferences["SCALE_FACTOR"])
+@@ -3072,7 +3217,7 @@ def create_annotation(anno, ifcfile, context, history, preferences):
+         return None
+ 
+     colours = {}
+-    if getattr(anno, "ViewObject", None) is None:
++    if _viewOf(anno) is None:
+         # without the GUI: the colours read from the drawing or kept from the .FCStd
+         try:
+             import CliExport
+@@ -3083,8 +3228,8 @@ def create_annotation(anno, ifcfile, context, history, preferences):
+         except ImportError:
+             pass
+     for coldef in ["LineColor", "TextColor", "ShapeColor"]:
+-        if hasattr(anno.ViewObject, coldef) or coldef in colours:
+-            rgb = colours[coldef] if coldef in colours else getattr(anno.ViewObject, coldef)[:3]
++        if hasattr(_viewOf(anno), coldef) or coldef in colours:
++            rgb = colours[coldef] if coldef in colours else getattr(_viewOf(anno), coldef)[:3]
+             if rgb in curvestyles:
+                 psa = curvestyles[rgb]
+             else:
+diff --git a/src/Mod/BIM/importers/importDAE.py b/src/Mod/BIM/importers/importDAE.py
+index 52c4e3ab0..cfd9da322 100644
+--- a/src/Mod/BIM/importers/importDAE.py
++++ b/src/Mod/BIM/importers/importDAE.py
+@@ -201,11 +201,41 @@ def export(
+              {objName: diffuseColorList} elements to be used in non-GUI
+              mode if you want to be able to export colors.
+ 
++    The window answers meanwhile, with a button to stop.
+     """
+     if not import_collada():
+         return
+     if colors is None:
+         colors = {}
++    objects = Draft.get_group_contents(
++        exports,
++        walls=True,
++        addgroups=True,
++    )
++    objects = Arch.pruneIncluded(objects, strict=True)
++    # the children of a part are found on the way
++    for obj in objects:
++        if obj.isDerivedFrom("App::Part"):
++            objects.extend(child for child in obj.OutList if child not in objects)
++    # a view provider answers to the thread of the window only
++    shape_colors = {}
++    if FreeCAD.GuiUp:
++        for obj in objects:
++            if hasattr(obj.ViewObject, "ShapeColor"):
++                shape_colors[obj.Name] = obj.ViewObject.ShapeColor[:3]
++    from importDXF import aside
++
++    aside(
++        "Writing %1",
++        filename,
++        lambda check: _export(objects, filename, colors, shape_colors, check),
++    )
++    FreeCAD.Console.PrintMessage(f'file "{filename}" successfully created.\n')
++
++
++def _export(objects, filename, colors, shape_colors, check):
++    """export() itself, on another thread when there is a window. check(done=None) ends it when it
++    was stopped, and shows how far it is."""
+     scale = params.get_param_arch("ColladaScalingFactor")
+     scale = scale * 0.001  # from millimeters (FreeCAD) to meters (Collada)
+     default_color = Draft.get_rgba_tuple(params.get_param_view("DefaultShapeColor"))[:3]
+@@ -230,14 +260,9 @@ def export(
+     default_mat = None
+     obj_ind = 0
+     scene_nodes = []
+-    objects = Draft.get_group_contents(
+-        exports,
+-        walls=True,
+-        addgroups=True,
+-    )
+-    objects = Arch.pruneIncluded(objects, strict=True)
+ 
+-    for obj in objects:
++    for number, obj in enumerate(objects):
++        check(0.8 * number / len(objects))
+         is_link = obj.isDerivedFrom("App::Link")
+         if is_link:
+             real_obj = obj.getLinkedObject(True)
+@@ -247,8 +272,11 @@ def export(
+             global_pl = get_global_placement(obj)
+         elif hasattr(obj, "getGlobalPlacement"):
+             global_pl = obj.getGlobalPlacement()
+-        else:
++        elif hasattr(obj, "Placement"):
+             global_pl = obj.Placement
++        else:
++            # a group has none, and nothing of its own to write (it ended the export)
++            continue
+         findex = np.array([])
+         m: Optional[Mesh.Mesh] = None
+         if real_obj.isDerivedFrom("Part::Feature"):
+@@ -264,33 +292,26 @@ def export(
+             )
+             m = real_obj.Mesh.copy()
+             m.transform(global_pl.toMatrix())
+-        elif obj.isDerivedFrom("App::Part"):
+-            for child in obj.OutList:
+-                objects.append(child)
+-            continue
+         else:
+             continue
+         if m:
+-            topology = m.Topology
+-            facets = m.Facets
++            vertices, triangles = m.Topology
++            vertices = np.array([tuple(v) for v in vertices], float).reshape(-1, 3)
++            triangles = np.array(triangles, np.int64).reshape(-1, 3)
+ 
+             # Vertex indices.
+-            vindex = np.empty(len(topology[0]) * 3)
+-            for i in range(len(topology[0])):
+-                v = topology[0][i]
+-                vindex[list(range(i * 3, i * 3 + 3))] = (v.x * scale, v.y * scale, v.z * scale)
++            vindex = (vertices * scale).ravel()
+ 
+             # Normals.
+-            nindex = np.empty(len(facets) * 3)
+-            for i in range(len(facets)):
+-                n = facets[i].Normal
+-                nindex[list(range(i * 3, i * 3 + 3))] = (n.x, n.y, n.z)
++            first, second, third = (vertices[triangles[:, i]] for i in range(3))
++            normals = np.cross(second - first, third - first)
++            length = np.linalg.norm(normals, axis=1)
++            length[length == 0] = 1.0
++            nindex = (normals / length[:, None]).ravel()
+ 
+             # Face indices.
+-            findex = np.empty(len(topology[1]) * 6, np.int64)
+-            for i in range(len(topology[1])):
+-                f = topology[1][i]
+-                findex[list(range(i * 6, i * 6 + 6))] = (f[0], i, f[1], i, f[2], i)
++            findex = np.repeat(np.arange(len(triangles)), 6)
++            findex[0::6], findex[2::6], findex[4::6] = triangles.T
+ 
+         vert_src = collada.source.FloatSource(f"cubeverts-array{obj_ind}", vindex, ("X", "Y", "Z"))
+         normal_src = collada.source.FloatSource(
+@@ -365,29 +386,28 @@ def export(
+                         target=mat,
+                         inputs=[],
+                     )
+-            elif FreeCAD.GuiUp:
+-                if hasattr(obj.ViewObject, "ShapeColor"):
+-                    kd = obj.ViewObject.ShapeColor[:3]
+-                    effect = collada.material.Effect(
+-                        id=f"effect_{obj.Name}",
+-                        params=[],
+-                        shadingtype="phong",
+-                        diffuse=kd,
+-                        specular=(1, 1, 1),
+-                    )
+-                    mat = collada.material.Material(
+-                        id=f"mat_{obj.Name}",
+-                        name=obj.Name,
+-                        effect=effect,
+-                    )
+-                    col_mesh.effects.append(effect)
+-                    col_mesh.materials.append(mat)
+-                    mat_ref = f"ref_{obj.Name}"
+-                    mat_node = collada.scene.MaterialNode(
+-                        symbol=mat_ref,
+-                        target=mat,
+-                        inputs=[],
+-                    )
++            elif obj.Name in shape_colors:
++                kd = shape_colors[obj.Name]
++                effect = collada.material.Effect(
++                    id=f"effect_{obj.Name}",
++                    params=[],
++                    shadingtype="phong",
++                    diffuse=kd,
++                    specular=(1, 1, 1),
++                )
++                mat = collada.material.Material(
++                    id=f"mat_{obj.Name}",
++                    name=obj.Name,
++                    effect=effect,
++                )
++                col_mesh.effects.append(effect)
++                col_mesh.materials.append(mat)
++                mat_ref = f"ref_{obj.Name}"
++                mat_node = collada.scene.MaterialNode(
++                    symbol=mat_ref,
++                    target=mat,
++                    inputs=[],
++                )
+         if not mat_node:
+             if not default_mat:
+                 effect = collada.material.Effect(
+@@ -419,8 +439,15 @@ def export(
+     scene = collada.scene.Scene("scene", scene_nodes)
+     col_mesh.scenes.append(scene)
+     col_mesh.scene = scene
+-    col_mesh.write(filename)
+-    FreeCAD.Console.PrintMessage(f'file "{filename}" successfully created.\n')
++    check(0.8)
++    # aside first: the file there was is as it was if this is stopped or fails
++    part = filename + ".part"
++    try:
++        col_mesh.write(part)
++        os.replace(part, filename)
++    finally:
++        if os.path.exists(part):
++            os.remove(part)
+ 
+ 
+ @dataclass
+diff --git a/src/Mod/Import/Gui/AppImportGuiPy.cpp b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+index 00cf3c560..3d1eb6b93 100644
+--- a/src/Mod/Import/Gui/AppImportGuiPy.cpp
++++ b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+@@ -113,9 +113,8 @@ private:
+ };
+ 
+ // Reads or writes a file on another thread, the window answering meanwhile (a large STEP file
+-// held it for tens of seconds, reading or writing). Stopped by the user: nothing is imported, no
+-// file is written
+-void workAside(const QString& title, const std::function<void(const Message_ProgressRange&)>& work)
++// held it for tens of seconds, reading or writing). Whether the user stopped it
++bool workAside(const QString& title, const std::function<void(const Message_ProgressRange&)>& work)
+ {
+     bool stopped = false;
+     Gui::BackgroundWork::run(title, [&](Gui::BackgroundWork::Control& control) {
+@@ -123,20 +122,23 @@ void workAside(const QString& title, const std::function<void(const Message_Prog
+         work(Message_ProgressIndicator::Start(progress));
+         stopped = control.stopRequested();
+     });
+-    if (stopped) {
+-        throw Base::AbortException("Stopped by the user");
+-    }
++    return stopped;
+ }
+ 
+ void readAside(const Base::FileInfo& file, const std::function<void(const Message_ProgressRange&)>& read)
+ {
+-    workAside(
++    const bool stopped = workAside(
+         QCoreApplication::translate("Gui::BackgroundWork", "Reading %1")
+             .arg(QString::fromStdString(file.fileName())),
+         read
+     );
++    if (stopped) {
++        throw Base::AbortException("Stopped by the user");
++    }
+ }
+ 
++// The writers throw Base::AbortException themselves, before there is a file. Stopped later than
++// that the file is there, whole: it is no export that was stopped
+ void writeAside(const Base::FileInfo& file, const std::function<void(const Message_ProgressRange&)>& write)
+ {
+     workAside(
+diff --git a/src/Mod/Part/App/AppPartPy.cpp b/src/Mod/Part/App/AppPartPy.cpp
+index 5d49f1a51..2450e0109 100644
+--- a/src/Mod/Part/App/AppPartPy.cpp
++++ b/src/Mod/Part/App/AppPartPy.cpp
+@@ -1162,6 +1162,7 @@ private:
+                     part.deleteFile();
+                     throw Base::FileWriteException(EncodedName.c_str());
+                 }
++                ShapeWork::settle();
+             }
+         );
+ 
+diff --git a/src/Mod/Part/App/ShapeWork.cpp b/src/Mod/Part/App/ShapeWork.cpp
+index aca220ac1..4ec163e04 100644
+--- a/src/Mod/Part/App/ShapeWork.cpp
++++ b/src/Mod/Part/App/ShapeWork.cpp
+@@ -68,6 +68,7 @@ struct Current
+ {
+     std::function<bool()> stopped;
+     Message_ProgressScope* scope;
++    bool settled = false;
+ };
+ thread_local Current* current = nullptr;
+ 
+@@ -115,7 +116,7 @@ void runWith(
+         throw;
+     }
+     // (low memory with the work done is no reason to lose it)
+-    if (stopped()) {
++    if (!here.settled && stopped()) {
+         throwIfStopped(stopped);
+     }
+ }
+@@ -191,6 +192,13 @@ Message_ProgressRange ShapeWork::next()
+     return current ? current->scope->Next() : Message_ProgressRange();
+ }
+ 
++void ShapeWork::settle()
++{
++    if (current) {
++        current->settled = true;
++    }
++}
++
+ void ShapeWork::checkStop()
+ {
+     if (current) {
+diff --git a/src/Mod/Part/App/ShapeWork.h b/src/Mod/Part/App/ShapeWork.h
+index acff0a042..41234e6dc 100644
+--- a/src/Mod/Part/App/ShapeWork.h
++++ b/src/Mod/Part/App/ShapeWork.h
+@@ -50,6 +50,10 @@ public:
+     /// For the steps of an own algorithm: throws Base::AbortException when the user stopped it
+     static void checkStop();
+ 
++    /// The last thing the user could stop is done (a file is there, whole): a stop from now on is
++    /// too late and does not end the work in an exception
++    static void settle();
++
+     /// While one exists on this thread, the boolean operations and checks on it keep to this
+     /// thread: it is one of many that work side by side, and together they take all the processors
+     class PartExport OneOfMany
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 64d344b34..7280e571d 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -2052,9 +2052,89 @@ class ConversionDetailsTest(unittest.TestCase):
+         out = os.path.join(self.tmp, "o.ifc")
+         code, log = convert(src, out)
+         self.assertEqual(code, 0, log)
+-        with open(out, encoding="utf-8") as f:
+-            faces = f.read().upper().count("IFCFACE(")
+-        self.assertGreater(faces, 16, log)
++        import ifcopenshell
++
++        (faces,) = ifcopenshell.open(out).by_type("IfcTriangulatedFaceSet")
++        self.assertGreater(len(faces.CoordIndex), 16, log)
++        self.assertFalse(faces.Closed)  # a side only
++
++    def test_the_triangles_of_an_ifc(self):
++        # in one entity for a solid (IFC4), each point once (IFC2X3): each triangle had three
++        # points and three entities of its own, and an assembly was not written in an hour
++        import ifcopenshell
++        from importers import exportIFC
++
++        doc = App.newDocument("IfcTriangles")
++        self.addCleanup(App.closeDocument, doc.Name)
++        shape = Part.makeBox(40, 30, 10).cut(Part.makeCylinder(6, 10, App.Vector(20, 15, 0)))
++        ob = doc.addObject("Part::Feature", "Plate")
++        ob.Shape = Part.Compound([shape, shape.translated(App.Vector(0, 50, 0))])
++        doc.recompute()
++        prefs = exportIFC.getPreferences()
++        prefs["SERIALIZE"] = False
++        for schema in ("IFC4", "IFC2X3"):
++            prefs["SCHEMA"] = schema
++            out = os.path.join(self.tmp, schema + ".ifc")
++            exportIFC.export([ob], out, preferences=prefs)
++            self.assertFalse(os.path.exists(out + ".part"))
++            ifc = ifcopenshell.open(out)
++            if schema == "IFC4":
++                sets = ifc.by_type("IfcTriangulatedFaceSet")
++                self.assertEqual([x.Closed for x in sets], [True, True])
++                solids = [(x.Coordinates.CoordList, [[i - 1 for i in t] for t in x.CoordIndex])
++                          for x in sets]  # fmt: skip
++                (body,) = [x for x in ifc.by_type("IfcShapeRepresentation") if sets[0] in x.Items]
++                self.assertEqual(body.RepresentationType, "Tessellation")
++            else:
++                solids = []
++                for brep in ifc.by_type("IfcFacetedBrep"):
++                    loops = [f.Bounds[0].Bound.Polygon for f in brep.Outer.CfsFaces]
++                    points = {p.id(): p.Coordinates for loop in loops for p in loop}
++                    number = {k: i for i, k in enumerate(points)}
++                    self.assertLess(len(points), len(loops))
++                    solids.append((list(points.values()), [[number[p.id()] for p in x] for x in loops]))
++            self.assertEqual(len(solids), 2)
++            for points, triangles in solids:
++                self.assertLess(len(triangles), 800)  # 630 of a circle were 2500
++                v = 0.0
++                for t in triangles:
++                    a, b, c = (App.Vector(*points[i]) for i in t)
++                    v += a.dot(b.cross(c)) / 6
++                self.assertAlmostEqual(v * 1e9, shape.Volume, delta=shape.Volume * 2e-3)
++            # what is written one entity at a time is what IfcOpenShell writes
++            again = os.path.join(self.tmp, "again.ifc")
++            ifc.write(again)
++            with open(out, encoding="utf-8") as f, open(again, encoding="utf-8") as g:
++                self.assertEqual(f.read().split("DATA;")[1], g.read().split("DATA;")[1])
++
++    def test_a_group_to_dae(self):
++        # a group has no Placement: the export ended with an error
++        from importers import importDAE
++
++        if not importDAE.import_collada():
++            self.skipTest("pycollada is not there")
++        doc = App.newDocument("DaeGroup")
++        self.addCleanup(App.closeDocument, doc.Name)
++        group = doc.addObject("App::DocumentObjectGroup", "Group")
++        ob = group.newObject("Part::Feature", "Box")
++        ob.Shape = Part.makeBox(1000, 2000, 3000)
++        part = doc.addObject("App::Part", "Assembly")
++        part.Placement.Base.z = 5000
++        part.newObject("Part::Feature", "Bar").Shape = Part.makeCylinder(100, 1000)
++        doc.recompute()
++        out = os.path.join(self.tmp, "g.dae")
++        importDAE.export([group, part], out)
++        import collada
++
++        sets = [p for g in collada.Collada(out).geometries for p in g.primitives]
++        self.assertEqual(len(sets), 2)
++        for s in sets:
++            a, b, c = (s.vertex[s.vertex_index[:, i]] for i in range(3))
++            n = s.normal[s.normal_index[:, 0]]
++            for i in range(len(a)):
++                side, up = App.Vector(*map(float, b[i] - a[i])), App.Vector(*map(float, c[i] - a[i]))
++                flat = side.cross(up).normalize()
++                self.assertAlmostEqual(flat.dot(App.Vector(*map(float, n[i]))), 1.0, places=3)
+ 
+ 
+     def _u3d_expected(self, src):
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 7be8562fa..8c0469f8a 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -711,14 +711,15 @@ class ShapeWorkTest(unittest.TestCase):
+         for ext, module in (
+             ("step", "ImportGui"), ("igs", "ImportGui"), ("glb", "ImportGui"), ("brep", "Part"),
+             ("dxf", "importDXF"), ("obj", "importers.importOBJ"),
++            ("ifc", "importers.exportIFC"), ("dae", "importers.importDAE"),
+         ):  # fmt: skip
+             with self.subTest(ext):
+                 writer = importlib.import_module(module)
+                 path = os.path.join(folder.name, "書き出し." + ext)
+-                with open(path, "wb") as file:
+-                    file.write(b"before")
+-                self.pressed = False
+                 for count in (10, 30, 100, 300, 900):
++                    self.pressed = False
++                    with open(path, "wb") as file:
++                        file.write(b"before")
+                     while len(copies) < count:
+                         copy = self.doc.addObject("Part::Feature", "Copy")
+                         copy.Visibility = False
+@@ -735,8 +736,11 @@ class ShapeWorkTest(unittest.TestCase):
+                         stopped = True
+                     finally:
+                         self.timers.pop().stop()
+-                    if self.pressed:
++                    if stopped:
+                         break
++                    # not pressed, or too late: the file is there, and that is what was said
++                    with open(path, "rb") as file:
++                        self.assertNotEqual(file.read(6), b"before")
+                 self.assertTrue(self.pressed)
+                 self.assertTrue(stopped)
+                 # the file that was there is as it was, with nothing left beside it
+-- 
+2.43.0
+

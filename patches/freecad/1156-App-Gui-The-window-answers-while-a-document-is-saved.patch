@@ -1,0 +1,287 @@
+From 8ff8659fbbc6f898a4b4f8fb2378c586e5f594cf Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 17:59:12 +0900
+Subject: [PATCH 1156/1169] App, Gui: The window answers while a document is
+ saved, and the saving can be stopped
+
+With all shapes new (a STEP file just read, a whole model recomputed) the save of a document of
+320 parts held the window for 5.6 s: the shapes were written on other threads, but the window
+waited for them. It answers meanwhile. When it is stopped the file is as it was and the document
+is still to be saved; a file that is written in place is written to its end.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/Document.cpp                  | 35 ++++++++++++++++++-
+ src/Base/Writer.cpp                   | 24 +++++++++++++
+ src/Base/Writer.h                     | 13 +++++++
+ src/Gui/Document.cpp                  |  9 +++++
+ src/Mod/Unified/TestDesignCheckGui.py | 50 +++++++++++++++++++++++++++
+ 5 files changed, 130 insertions(+), 1 deletion(-)
+
+diff --git a/src/App/Document.cpp b/src/App/Document.cpp
+index 4a4775047..3f5c84a6c 100644
+--- a/src/App/Document.cpp
++++ b/src/App/Document.cpp
+@@ -22,6 +22,7 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <chrono>
+ #include <bitset>
+ #include <stack>
+ #include <deque>
+@@ -86,6 +87,7 @@
+ #include "MergeDocuments.h"
+ #include "StringHasher.h"
+ #include "Transactions.h"
++#include "WorkAside.h"
+ 
+ #ifdef _MSC_VER
+ #include <zipios++/zipios-config.h>
+@@ -2176,8 +2178,11 @@ bool Document::saveToFile(const char* filename) const
+     }
+ 
+ 
++    // Stopped while the shapes were written: nothing is left of it, the file is as it was
++    bool stopped = false;
++
+     // open extra scope to close ZipWriter properly
+-    {
++    try {
+         Base::FileInfo tmp(fn);
+         Base::ofstream file(tmp, std::ios::out | std::ios::binary);
+ 
+@@ -2204,6 +2209,28 @@ bool Document::saveToFile(const char* filename) const
+         // Special handling for Gui document.
+         signalSaveDocument(writer);
+ 
++        // The shapes are written to text on other threads. With all of them new (a STEP file just
++        // read, a whole model recomputed) that held the window for 5 s: it answers meanwhile
++        if (WorkAside::windowWaits()) {
++            writer.setWaiter([&](const Base::ZipWriter::WaitFor& wait) {
++                const auto work = [&](WorkAside::Control& control) {
++                    constexpr std::chrono::milliseconds step {50};
++                    for (double made = wait(step); made < 1.0; made = wait(step)) {
++                        control.setProgress(made);
++                        // (written in place there is no way back: it is written to its end)
++                        if (policy && control.stopRequested()) {
++                            stopped = true;
++                            return;
++                        }
++                    }
++                };
++                WorkAside::run("Writing %1", originalFileInfo.fileName(), work, true);
++                if (stopped) {
++                    throw Base::AbortException("Stopped by the user");
++                }
++            });
++        }
++
+         // write additional files
+         writer.writeFiles();
+         if (writer.hasErrors()) {
+@@ -2216,6 +2243,12 @@ bool Document::saveToFile(const char* filename) const
+ 
+         GetApplication().signalSaveDocument(*this);
+     }
++    catch (const Base::AbortException&) {
++        if (stopped) {
++            Base::FileInfo(fn).deleteFile();
++        }
++        throw;
++    }
+ 
+     if (policy) {
+         // if saving the project data succeeded rename to the actual file name
+diff --git a/src/Base/Writer.cpp b/src/Base/Writer.cpp
+index 172bd522f..9250f5eb6 100644
+--- a/src/Base/Writer.cpp
++++ b/src/Base/Writer.cpp
+@@ -24,6 +24,9 @@
+ 
+ 
+ #include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
+ #include <memory>
+ #include <set>
+ #include <vector>
+@@ -476,6 +479,9 @@ void ZipWriter::writeFiles()
+     // the large ones were made one at a time.) What waits to be written is deflated: little.
+     std::atomic<size_t> next {0};
+     std::atomic<bool> stop {false};
++    std::mutex mutex;
++    std::condition_variable progress;
++    size_t finished = 0;
+     auto work = [&]() {
+         for (size_t k = next++; k < jobs.size() && !stop; k = next++) {
+             Ahead& a = *jobs[k];
+@@ -487,6 +493,11 @@ void ZipWriter::writeFiles()
+             }
+             a.job = nullptr;
+             a.kept = {};
++            {
++                std::lock_guard<std::mutex> lock(mutex);
++                ++finished;
++            }
++            progress.notify_all();
+         }
+     };
+     struct Threads
+@@ -505,6 +516,19 @@ void ZipWriter::writeFiles()
+     for (size_t i = 0; i < std::min(cores, jobs.size()); ++i) {
+         threads.all.emplace_back(work);
+     }
++    if (waiter && !jobs.empty()) {
++        // (all of them, not the one that is written next: what comes after them is drawn and
++        // written on this thread)
++        const WaitFor wait = [&](std::chrono::milliseconds time) {
++            std::unique_lock<std::mutex> lock(mutex);
++            progress.wait_for(lock, time, [&] { return finished == jobs.size(); });
++            return static_cast<double>(finished) / static_cast<double>(jobs.size());
++        };
++        constexpr std::chrono::milliseconds moment {50};
++        if (wait(moment) < 1.0) {
++            waiter(wait);
++        }
++    }
+ 
+     // use a while loop because it is possible that while
+     // processing the files new ones can be added
+diff --git a/src/Base/Writer.h b/src/Base/Writer.h
+index 7c0e4d59f..835bfffff 100644
+--- a/src/Base/Writer.h
++++ b/src/Base/Writer.h
+@@ -25,6 +25,8 @@
+ #pragma once
+ 
+ 
++#include <chrono>
++#include <functional>
+ #include <set>
+ #include <string>
+ #include <sstream>
+@@ -245,6 +247,16 @@ public:
+     }
+     void putNextEntry(const char* filename, const char* objName = nullptr) override;
+ 
++    /// Waits for the files that other threads make, but not longer than this, and tells how much
++    /// of them is made: 1 when all are
++    using WaitFor = std::function<double(std::chrono::milliseconds)>;
++    /// Called by writeFiles when they take more than a moment: whoever saves can have the window
++    /// answer until they are made. What it throws ends the writing.
++    void setWaiter(std::function<void(const WaitFor&)> function)
++    {
++        waiter = std::move(function);
++    }
++
+     ZipWriter(const ZipWriter&) = delete;
+     ZipWriter(ZipWriter&&) = delete;
+     ZipWriter& operator=(const ZipWriter&) = delete;
+@@ -253,6 +265,7 @@ public:
+ private:
+     zipios::ZipOutputStream ZipStream;
+     int level = 6;  // as the stream has it
++    std::function<void(const WaitFor&)> waiter;
+ };
+ 
+ /** The StringWriter class
+diff --git a/src/Gui/Document.cpp b/src/Gui/Document.cpp
+index 9167a5d60..bac45ae96 100644
+--- a/src/Gui/Document.cpp
++++ b/src/Gui/Document.cpp
+@@ -1832,6 +1832,9 @@ bool Document::save()
+                 }
+             }
+         }
++        catch (const Base::AbortException&) {
++            return false;  // stopped by the user: not saved
++        }
+         catch (const Base::FileException& e) {
+             e.reportException();
+             return askIfSavingFailed(QString::fromStdString(e.getTranslatedMessage()));
+@@ -1896,6 +1899,9 @@ bool Document::saveAs()
+             setModified(false);
+             getMainWindow()->appendRecentFile(fi.filePath());
+         }
++        catch (const Base::AbortException&) {
++            return false;  // stopped by the user: not saved
++        }
+         catch (const Base::FileException& e) {
+             e.reportException();
+             return askIfSavingFailed(QString::fromUtf8(e.getTranslatedMessage().c_str()));
+@@ -1975,6 +1981,9 @@ void Document::saveAll()
+             Command::doCommand(Command::Doc, "App.getDocument('%s').save()", doc->getName());
+             gdoc->setModified(false);
+         }
++        catch (const Base::AbortException&) {
++            break;  // stopped by the user: this one and the ones after it are not saved
++        }
+         catch (const Base::Exception& e) {
+             QMessageBox::critical(
+                 getMainWindow(),
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index caf096a41..5a06df3cf 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -699,6 +699,56 @@ class ShapeWorkTest(unittest.TestCase):
+         )
+         self.assertEqual(made.Mesh.Topology, expected.Topology)
+ 
++    def test_a_save_of_new_shapes_answers_and_stops(self):
++        import os
++        import shutil
++        import tempfile
++
++        folder = tempfile.TemporaryDirectory()
++        self.addCleanup(folder.cleanup)
++        path = os.path.join(folder.name, "保存の試験.FCStd")
++        self.doc.saveAs(path)
++        with open(path, "rb") as file:
++            first = file.read()
++        plate = self.plate(0, 20)
++        for count in (64, 256, 1024):
++            # (each a shape of its own: none was written before)
++            for obj in self.doc.findObjects(Name="Copy"):
++                self.doc.removeObject(obj.Name)
++            for i in range(count):
++                copy = self.doc.addObject("Part::Feature", "Copy")
++                copy.Visibility = False  # it is the writing that takes long, not the thumbnail
++                copy.Shape = plate.copy()
++            self.doc.recompute()
++            self.pressed = False
++            self.every(20, self.press_stop)
++            Gui.runCommand("Std_Save")
++            self.timers.pop().stop()
++            if self.pressed:
++                break
++        self.assertTrue(self.pressed)
++        # the file is as it was, with nothing left beside it, and it is still to be saved
++        with open(path, "rb") as file:
++            self.assertEqual(file.read(), first)
++        self.assertEqual(os.listdir(folder.name), [os.path.basename(path)])
++        self.assertTrue(Gui.getDocument(self.doc.Name).Modified)
++        # and another time, the window answering
++        ticks = Ticks()
++        try:
++            Gui.runCommand("Std_Save")
++        finally:
++            ticks.stop()
++        self.assertGreater(ticks.count, 10)
++        self.assertFalse(Gui.getDocument(self.doc.Name).Modified)
++        other = os.path.join(folder.name, "写し.FCStd")
++        shutil.copy(path, other)
++        again = App.openDocument(other, True)
++        self.addCleanup(App.closeDocument, again.Name)
++        self.assertEqual(len(again.Objects), len(self.doc.Objects))
++        for name in ("Copy", "Plate"):
++            faces = [len(doc.getObject(name).Shape.Faces) for doc in (self.doc, again)]
++            self.assertEqual(*faces)
++
+     def test_what_python_put_off_comes_after(self):
+         order = []
+         during = []
+-- 
+2.43.0
+

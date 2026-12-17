@@ -1,0 +1,619 @@
+From 90e9133ffe55bfab33fd3483723ee0f9ef0f300b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 22:33:20 +0900
+Subject: [PATCH 1167/1169] TechDraw, Unified, Draft: A JWW, PDF or SVG of a
+ model of very many faces is drawn, the window answering
+
+The three views made for a 3D model had the exact lines whatever its size: those of 2300 solids
+took more than 6 GB and the program with them, and where the process that writes them died alone,
+the JWW was the plan of every edge from above. With more than 5000 faces the views are coarse ones
+now, as Make Drawing of the GUI makes them: JWW 27 s, PDF 48 s, 2.2 GB. Their lines are found once,
+by the process that writes the file (they were found before as well, for nothing).
+
+- The middle of a view is worked out aside, and the largest flat face in C++ (TechDraw.
+  largestFlatFace: 7 s of Python for 90000 faces).
+- The scale is set before the top and right views, which were worked out at 1:1 first.
+- A page that does not follow its model is written: it was waited for in vain.
+- No faces of a coarse view are looked for without the GUI either.
+- The programs that write a PDF, a video or a Jw_cad file are waited for with the window answering.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Draft/importJWW.py               | 17 +++--
+ src/Mod/TechDraw/App/AppTechDrawPy.cpp   | 29 ++++++++
+ src/Mod/TechDraw/App/DrawViewPart.cpp    | 23 ++++---
+ src/Mod/TechDraw/App/ShapeUtils.cpp      | 79 ++++++++++++++++++++++
+ src/Mod/TechDraw/App/ShapeUtils.h        |  7 ++
+ src/Mod/TechDraw/App/TechDraw.module.pyi |  4 ++
+ src/Mod/Unified/CliWriters.py            | 85 +++++++++++++-----------
+ src/Mod/Unified/DrawingPdf.py            | 12 +++-
+ src/Mod/Unified/MotionVideo.py           |  5 +-
+ src/Mod/Unified/RenderFrames.py          |  5 +-
+ src/Mod/Unified/TestCliExport.py         | 26 ++++++++
+ src/Mod/Unified/TestDesignCheckGui.py    | 12 ++--
+ 12 files changed, 242 insertions(+), 62 deletions(-)
+
+diff --git a/src/Mod/Draft/importJWW.py b/src/Mod/Draft/importJWW.py
+index 69659d17d..14e397732 100644
+--- a/src/Mod/Draft/importJWW.py
++++ b/src/Mod/Draft/importJWW.py
+@@ -78,7 +78,10 @@ def convertToDxf(filename):
+     FCC.PrintMessage(translate("draft", "Converting:") + " " + filename + "\n")
+     # UTF-8 DXF (R2007): FreeCAD's DXF reader reads it without a code page conversion
+     flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW: no console window flashing
+-    proc = subprocess.run([conv, "--utf8", filename, dxf], capture_output=True, creationflags=flags)
++    import importDXF
++
++    proc = importDXF.run_aside([conv, "--utf8", filename, dxf], "Reading %1", filename, stdout=subprocess.PIPE,
++                               stderr=subprocess.PIPE, creationflags=flags)  # fmt: skip
+     err = proc.stderr.decode("utf-8", "replace").strip()
+     if err:
+         FCC.PrintWarning(err + "\n")
+@@ -134,7 +137,7 @@ def _model_drawing(objectslist, dxf):
+               if getattr(o, "Visibility", True) and not o.isDerivedFrom("App::Origin")
+               and not o.isDerivedFrom("App::DatumElement")
+               and hasattr(o, "Shape") and not o.Shape.isNull()]  # fmt: skip
+-    if not shapes or not all(s.Solids for s in shapes):
++    if not shapes or not all(s.countElement("Solid") for s in shapes):
+         return None
+     if FreeCAD.ConfigGet("JwwModelView") == "plan":
+         return None
+@@ -162,7 +165,6 @@ def export(objectslist, filename, paper=None, scale=None, **plan):
+     A3); scale: N for 1/N (default: the smallest usual scale that puts it on the sheet).
+     Raises RuntimeError when nothing could be written or the converter failed."""
+     import shutil
+-    import subprocess
+     import tempfile
+ 
+     global last_report
+@@ -211,10 +213,11 @@ def export(objectslist, filename, paper=None, scale=None, **plan):
+         if scale:
+             args[1:1] = ["--scale", str(scale)]
+         flags = 0x08000000 if os.name == "nt" else 0
+-        proc = subprocess.run(args, capture_output=True, creationflags=flags)
+-        out = (proc.stdout + proc.stderr).decode("utf-8", "replace").strip()
+-        if proc.returncode != 0 or not os.path.isfile(filename):
+-            raise RuntimeError("JWW: dxf2jww failed (exit %d): %s" % (proc.returncode, out))
++        import importDWG
++
++        code, out = importDWG._run_converter(args, title="Writing %1", name=filename, creationflags=flags)
++        if code != 0 or not os.path.isfile(filename):
++            raise RuntimeError("JWW: dxf2jww failed (exit %d): %s" % (code, out))
+         if out:
+             FCC.PrintMessage(out + "\n")
+         if last_report is not None:
+diff --git a/src/Mod/TechDraw/App/AppTechDrawPy.cpp b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+index 2dd288962..f9033e37d 100644
+--- a/src/Mod/TechDraw/App/AppTechDrawPy.cpp
++++ b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+@@ -160,6 +160,11 @@ public:
+             "shape = solidsSeenFrom(shape, direction, xDirection, size): the shape without the solids that are\n"
+             "behind others for one who looks against the direction, told on a grid of squares of the size."
+         );
++        add_varargs_method("largestFlatFace", &Module::largestFlatFace,
++            "vector = largestFlatFace(shapes, preferred): the normal of the largest flat\n"
++            "face of the shapes; of those as large within 1 % the one that looks most along preferred. None\n"
++            "without a flat face. The window answers meanwhile."
++        );
+         add_varargs_method("findCentroid", &Module::findCentroid,
+             "vector = findCentroid(shape, direction): finds geometric centroid of shape looking in direction."
+         );
+@@ -890,6 +895,30 @@ private:
+         }
+     }
+ 
++    Py::Object largestFlatFace(const Py::Tuple& args)
++    {
++        PyObject* pcShapes(nullptr);
++        PyObject* pcPreferred(nullptr);
++        if (!PyArg_ParseTuple(args.ptr(), "OO!", &pcShapes, &(Base::VectorPy::Type), &pcPreferred)) {
++            throw Py::Exception();
++        }
++        std::vector<TopoDS_Shape> shapes;
++        for (const Py::Object& item : Py::Sequence(pcShapes)) {
++            if (!PyObject_TypeCheck(item.ptr(), &(TopoShapePy::Type))) {
++                throw Py::TypeError("expected a sequence of shapes");
++            }
++            shapes.push_back(static_cast<TopoShapePy*>(item.ptr())->getTopoShapePtr()->getShape());
++        }
++        const std::optional<Base::Vector3d> normal = ShapeUtils::largestFlatFace(
++            shapes,
++            static_cast<Base::VectorPy*>(pcPreferred)->value()
++        );
++        if (!normal) {
++            return Py::None();
++        }
++        return Py::asObject(new Base::VectorPy(new Base::Vector3d(*normal)));
++    }
++
+     Py::Object findCentroid(const Py::Tuple& args)
+     {
+         PyObject *pcObjShape(nullptr);
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.cpp b/src/Mod/TechDraw/App/DrawViewPart.cpp
+index c8b3e88a8..91b1d6d99 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPart.cpp
+@@ -71,6 +71,7 @@
+ 
+ #include <App/Document.h>
+ #include <Base/BoundBox.h>
++#include <Mod/Part/App/ShapeWork.h>
+ #include <Mod/Part/App/ViewTools.h>
+ #include <Base/Console.h>
+ #include <Base/Converter.h>
+@@ -350,14 +351,18 @@ GeometryObjectPtr DrawViewPart::makeGeometryForShape(const TopoDS_Shape& shape)
+     // alone took 7 s of the window for each view, and the lines 75 s more.  The copy is made
+     // where the lines are found, in their thread; the shape is only read and moved here.
+     const bool apart = CoarseView.getValue() && DU::isGuiUp() && ShapeUtils::hasManyFaces(shape);
+-    TopoDS_Shape localShape = shape;
+-    if (!apart) {
+-        localShape = Part::ViewTools::withOwnTopology(shape);
+-    }
+-
+-    gp_Pnt gCentroid = ShapeUtils::findCentroid(localShape, getProjectionCS());
+-    m_saveCentroid = Base::convertTo<Base::Vector3d>(gCentroid);
+-    m_saveShape = ShapeUtils::centerShape(localShape, m_saveCentroid);
++    // The middle of a model of 2300 solids takes 3 s for each view: the window answers meanwhile.
++    const gp_Ax2 axes = getProjectionCS();
++    Part::ShapeWork::run("Calculating the shape", Part::ShapeWork::isLong({shape}), [&]() {
++        TopoDS_Shape localShape = shape;
++        if (!apart) {
++            localShape = Part::ViewTools::withOwnTopology(shape);
++        }
++        Part::ShapeWork::checkStop();
++        const gp_Pnt gCentroid = ShapeUtils::findCentroid(localShape, axes);
++        m_saveCentroid = Base::convertTo<Base::Vector3d>(gCentroid);
++        m_saveShape = ShapeUtils::centerShape(localShape, m_saveCentroid);
++    });
+ 
+     // the centered shape is this view's own copy: it is scaled and turned where the lines are
+     // found (getShapeForGeometryBuild() does the same here, in this thread)
+@@ -562,7 +567,7 @@ void DrawViewPart::onHlrFinished()
+     //start face finding in a separate thread.  We don't find faces when using the polygon
+     //HLR method.
+ 
+-    if (handleFaces() && !DU::isGuiUp()) {
++    if (handleFaces() && !CoarseView.getValue() && !DU::isGuiUp()) {
+         extractFaces();
+         onFacesFinished();
+         return;
+diff --git a/src/Mod/TechDraw/App/ShapeUtils.cpp b/src/Mod/TechDraw/App/ShapeUtils.cpp
+index 70e25990e..492227e29 100644
+--- a/src/Mod/TechDraw/App/ShapeUtils.cpp
++++ b/src/Mod/TechDraw/App/ShapeUtils.cpp
+@@ -30,12 +30,14 @@
+ 
+ #include <Adaptor2d_Line2d.hxx>
+ #include <BRepAlgo_NormalProjection.hxx>
++#include <BRepAdaptor_Surface.hxx>
+ #include <BRepBndLib.hxx>
+ #include <BRepBuilderAPI_Copy.hxx>
+ #include <BRepBuilderAPI_MakeEdge.hxx>
+ #include <BRepBuilderAPI_MakeFace.hxx>
+ #include <BRepBuilderAPI_Transform.hxx>
+ #include <BRepClass_FaceClassifier.hxx>
++#include <BRepGProp.hxx>
+ #include <BRepLProp_CLProps.hxx>
+ #include <BRepLib.hxx>
+ #include <BRepMesh_IncrementalMesh.hxx>
+@@ -43,6 +45,7 @@
+ #include <BRep_Builder.hxx>
+ #include <BRep_Tool.hxx>
+ #include <Bnd_Box.hxx>
++#include <GProp_GProps.hxx>
+ #include <Geom_BSplineCurve.hxx>
+ #include <Geom_BSplineSurface.hxx>
+ #include <Geom_BezierCurve.hxx>
+@@ -68,6 +71,7 @@
+ #include <OSD_Parallel.hxx>
+ #include <Poly_Triangulation.hxx>
+ #include <Precision.hxx>
++#include <TopTools_IndexedMapOfShape.hxx>
+ #include <TopExp.hxx>
+ #include <TopExp_Explorer.hxx>
+ #include <TopLoc_Location.hxx>
+@@ -88,6 +92,9 @@
+ #include <Base/Console.h>
+ #include <Base/Tools.h>
+ 
++#include <App/WorkAside.h>
++#include <Mod/Part/App/ShapeWork.h>
++#include <Mod/Part/App/Tools.h>
+ #include "DrawUtil.h"
+ #include "ShapeUtils.h"
+ 
+@@ -515,6 +522,78 @@ Base::Vector3d ShapeUtils::findCentroidVec(const TopoDS_Shape& shape, const gp_A
+     return Base::Vector3d(p.X(), p.Y(), p.Z());
+ }
+ 
++std::optional<Base::Vector3d> ShapeUtils::largestFlatFace(
++    const std::vector<TopoDS_Shape>& shapes,
++    const Base::Vector3d& preferred
++)
++{
++    struct Flat
++    {
++        TopoDS_Face face;
++        double area {0.0};
++        gp_Dir normal;
++        bool known {false};
++    };
++    std::vector<Flat> flats;
++    const bool aside = App::WorkAside::windowWaits() && Part::ShapeWork::isLong(shapes);
++    Part::ShapeWork::run("Calculating the shape", aside, [&]() {
++        for (const TopoDS_Shape& shape : shapes) {
++            if (shape.IsNull()) {
++                continue;
++            }
++            TopTools_IndexedMapOfShape faces;
++            TopExp::MapShapes(shape, TopAbs_FACE, faces);
++            for (int i = 1; i <= faces.Extent(); ++i) {
++                const TopoDS_Face& face = TopoDS::Face(faces(i));
++                if (BRepAdaptor_Surface(face, Standard_False).GetType() == GeomAbs_Plane) {
++                    flats.push_back({face, 0.0, gp_Dir(), false});
++                }
++            }
++            Part::ShapeWork::checkStop();
++        }
++        // (a face is measured by reading it: many at a time)
++        OSD_Parallel::For(
++            0,
++            static_cast<int>(flats.size()),
++            [&flats](int i) {
++                Flat& flat = flats[i];
++                try {
++                    GProp_GProps props;
++                    BRepGProp::SurfaceProperties(flat.face, props);
++                    flat.area = props.Mass();
++                    Standard_Boolean done = Standard_False;
++                    Part::Tools::getNormal(flat.face, 0.0, 0.0, Precision::Confusion(), flat.normal, done);
++                    flat.known = done;
++                }
++                catch (const Standard_Failure&) {
++                    // a broken face is no front
++                }
++            },
++            flats.size() < 256
++        );
++        Part::ShapeWork::checkStop();
++    });
++
++    std::optional<Base::Vector3d> best;
++    double bestArea = 0.0;
++    double bestScore = -2.0;
++    for (const Flat& flat : flats) {
++        if (!flat.known) {
++            continue;
++        }
++        const Base::Vector3d normal(flat.normal.X(), flat.normal.Y(), flat.normal.Z());
++        const double score = normal * preferred;
++        const bool larger = flat.area > bestArea * 1.01;
++        const bool same = !larger && flat.area > bestArea * 0.99;
++        if (larger || (same && score > bestScore)) {
++            bestArea = std::max(flat.area, bestArea);
++            bestScore = score;
++            best = normal;
++        }
++    }
++    return best;
++}
++
+ std::optional<gp_Pnt> ShapeUtils::findPointInsideFace(const TopoDS_Face& face)
+ {
+     if (face.IsNull()) {
+diff --git a/src/Mod/TechDraw/App/ShapeUtils.h b/src/Mod/TechDraw/App/ShapeUtils.h
+index ee82b79fb..566ba91e6 100644
+--- a/src/Mod/TechDraw/App/ShapeUtils.h
++++ b/src/Mod/TechDraw/App/ShapeUtils.h
+@@ -27,6 +27,7 @@
+ #include <Mod/TechDraw/TechDrawGlobal.h>
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <vector>
+ #include <unordered_map>
+@@ -99,6 +100,12 @@ public:
+                                               const Base::Vector3d& direction);
+     static Base::Vector3d findCentroidVec(const TopoDS_Shape& shape, const gp_Ax2& cs);
+ 
++//! The normal of the largest flat face of the shapes; of those as large within 1 % the one that
++//! looks most along preferred. Nothing without a flat face. (Each of the 90000 faces of a machine
++//! was asked from Python: 7 s, the window held.) The window answers meanwhile.
++    static std::optional<Base::Vector3d> largestFlatFace(const std::vector<TopoDS_Shape>& shapes,
++                                                         const Base::Vector3d& preferred);
++
+ //! Tries to find a point inside the given face
+     static std::optional<gp_Pnt> findPointInsideFace(const TopoDS_Face& face);
+ 
+diff --git a/src/Mod/TechDraw/App/TechDraw.module.pyi b/src/Mod/TechDraw/App/TechDraw.module.pyi
+index 5353f71fa..5d87206bb 100644
+--- a/src/Mod/TechDraw/App/TechDraw.module.pyi
++++ b/src/Mod/TechDraw/App/TechDraw.module.pyi
+@@ -50,6 +50,10 @@ def writeDXFPage(page: DrawPage, filename: str, /) -> None:
+     ...
+ 
+ # Geometry and dimension helpers
++def largestFlatFace(shapes: Sequence[Shape], preferred: Vector, /) -> Vector | None:
++    """Return the normal of the largest flat face, the one looking most along preferred of equals."""
++    ...
++
+ def findCentroid(shape: Shape, direction: Vector, /) -> Vector | None:
+     """Return the projected geometric centroid of one shape in one view direction."""
+     ...
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index 80e6c4438..2f43d2122 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -443,25 +443,14 @@ def _template():
+ def front_direction(shapes):
+     """(view direction, X direction) of a front view looking at the largest flat face; from the
+     front (-Y) without one (as Make Drawing in the GUI)"""
++    import TechDraw
++
+     V = App.Vector
+-    best = (V(0, -1, 0), V(1, 0, 0))
+-    best_area, best_score = 0.0, -2.0
+-    preferred = V(0.3, -0.6, 0.9).normalize()
+-    for shape in shapes:
+-        for face in shape.Faces:
+-            if face.Surface.TypeId != "Part::GeomPlane":
+-                continue
+-            area = face.Area
+-            n = face.normalAt(0, 0)
+-            score = n.dot(preferred)
+-            larger = area > best_area * 1.01
+-            same = not larger and area > best_area * 0.99
+-            if larger or (same and score > best_score):
+-                best_area, best_score = max(area, best_area), score
+-                x = V(0, 0, 1).cross(n)
+-                x = V(1, 0, 0) if x.Length < 1e-6 else x.normalize()
+-                best = (V(n), x)
+-    return best
++    n = TechDraw.largestFlatFace(shapes, V(0.3, -0.6, 0.9).normalize())
++    if n is None:
++        return V(0, -1, 0), V(1, 0, 0)
++    x = V(0, 0, 1).cross(n)
++    return n, V(1, 0, 0) if x.Length < 1e-6 else x.normalize()
+ 
+ 
+ SCALES = (10.0, 5.0, 2.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001)
+@@ -544,6 +533,7 @@ def _model_pdf(doc, path, line_width=None, check_layout=False, dimensions=None):
+     shapes = [s for s in shapes if s is not None and (s.countElement("Face") or s.countElement("Edge"))]
+     if not shapes:
+         raise RuntimeError("nothing to draw: no object with a shape or a mesh")
++    coarse = DrawingAuto.many_faces(objs)
+     before = {o.Name for o in doc.Objects}
+     folder = tempfile.mkdtemp(prefix="fc-pdf-")
+     try:
+@@ -551,23 +541,38 @@ def _model_pdf(doc, path, line_width=None, check_layout=False, dimensions=None):
+         tpl = doc.addObject("TechDraw::DrawSVGTemplate", "Template")
+         tpl.Template = _template()
+         page.Template = tpl
+-        group = doc.addObject("TechDraw::DrawProjGroup", "ProjGroup")
+-        page.addView(group)
+-        angle = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/General").GetInt("ProjectionAngle", 1)
+-        group.ProjectionType = "First angle" if angle == 0 else "Third angle"
+-        group.Source = objs
+-        group.addProjection("Front")
+-        d, x = front_direction(shapes)
+-        group.Anchor.Direction = d
+-        group.Anchor.XDirection = x
+-        group.addProjection("Top")
+-        group.addProjection("Right")
+-        group.ScaleType = "Custom"
+-        scale = fitting_scale(shapes, d, x, page.PageWidth, page.PageHeight)
+-        group.Scale = scale
+-        doc.recompute()
+         name = os.path.splitext(os.path.basename(CliExport._sources()[0]))[0] if CliExport._sources() else doc.Label
+-        added = DrawingAuto.complete(page, group, name=name, dimensions=dimensions)
++        if coarse:
++            # a model of very many faces, as Make Drawing of the GUI does it: the exact lines of one of
++            # 2300 solids took more than 6 GB and the program with them
++            box = App.BoundBox()
++            for s in shapes:
++                box.add(s.BoundBox)
++            # the lines are found by the FreeCADCmd that writes the file: here they would be
++            # found for nothing, three views of them, before it begins
++            page.KeepUpdated = False
++            added = DrawingAuto.outline(page, objs, box, name=name)
++            group = added["group"]
++            if group is None:
++                raise RuntimeError("nothing to draw: the model has no size")
++        else:
++            group = doc.addObject("TechDraw::DrawProjGroup", "ProjGroup")
++            page.addView(group)
++            angle = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/General").GetInt("ProjectionAngle", 1)
++            group.ProjectionType = "First angle" if angle == 0 else "Third angle"
++            group.Source = objs
++            group.addProjection("Front")
++            d, x = front_direction(shapes)
++            group.Anchor.Direction = d
++            group.Anchor.XDirection = x
++            # the scale before the other views: they were worked out twice, at 1:1 first
++            group.ScaleType = "Custom"
++            scale = fitting_scale(shapes, d, x, page.PageWidth, page.PageHeight)
++            group.Scale = scale
++            group.addProjection("Top")
++            group.addProjection("Right")
++            doc.recompute()
++            added = DrawingAuto.complete(page, group, name=name, dimensions=dimensions)
+         scale = float(group.Scale)  # smaller when the views and their sizes did not fit
+         global last_model_drawing
+         last_model_drawing = {"scale": scale, "paper": _paper_of(page)}
+@@ -575,10 +580,13 @@ def _model_pdf(doc, path, line_width=None, check_layout=False, dimensions=None):
+     finally:
+         _remove_new(doc, before)
+     try:
+-        written = DrawingPdf.export(source, path, line_width=line_width, check_layout=check_layout)
++        written = DrawingPdf.export(source, path, seconds=1800 if coarse else 120, line_width=line_width,
++                                    check_layout=check_layout)  # fmt: skip
+     finally:
+         shutil.rmtree(folder, ignore_errors=True)
+     sizes = ("%d sizes" % added.get("dimensions", 0)) if dimensions else "no sizes (--no-dimensions)"
++    if coarse:
++        sizes = "no sizes (the model has very many faces: its outlines only)"
+     marks = (", %d hole symbols with the hole table" % added["symbols"]) if added.get("symbols") else ""
+     App.Console.PrintMessage(
+         "%s: a drawing made for the model: front, top and right views at %s, %d center lines, %s%s "
+@@ -666,8 +674,11 @@ def _drawing_pdf(doc, path):
+         script = os.path.join(folder, "svg_to_pdf.py")
+         with open(script, "w", encoding="utf-8") as f:
+             f.write(code)
+-        proc = subprocess.run([DrawingPdf._freecadcmd(), script], env=env, stdout=subprocess.PIPE,
+-                              stderr=subprocess.STDOUT, timeout=300, stdin=subprocess.DEVNULL)  # fmt: skip
++        import importDXF
++
++        proc = importDXF.run_aside([DrawingPdf._freecadcmd(), script], "Writing %1", path, 300, env=env,
++                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
++                                   stdin=subprocess.DEVNULL)  # fmt: skip
+         if not os.path.isfile(path) or os.path.getsize(path) == 0:
+             said = proc.stdout.decode("utf-8", "replace").strip().splitlines()
+             raise RuntimeError("the PDF of the drawing was not written: " + " / ".join(said[-4:]))
+diff --git a/src/Mod/Unified/DrawingPdf.py b/src/Mod/Unified/DrawingPdf.py
+index b4159635c..c58cf305a 100644
+--- a/src/Mod/Unified/DrawingPdf.py
++++ b/src/Mod/Unified/DrawingPdf.py
+@@ -92,9 +92,11 @@ def export(path, out, pages=None, seconds=120, line_width=None, check_layout=Fal
+         env = offscreen_env()
+         env[JOB_ENV] = json.dumps(job)
+         code = "import DrawingPdf\nDrawingPdf._child()\n"
+-        proc = subprocess.run([_freecadcmd(), "-c", code], env=env, stdout=subprocess.PIPE,
+-                              stderr=subprocess.STDOUT, timeout=seconds + 120,
+-                              stdin=subprocess.DEVNULL)  # fmt: skip
++        import importDXF
++
++        proc = importDXF.run_aside([_freecadcmd(), "-c", code], "Writing %1", out, seconds + 120, env=env,
++                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
++                                   stdin=subprocess.DEVNULL)  # fmt: skip
+         try:
+             with open(result, encoding="utf-8") as f:
+                 done = json.load(f)
+@@ -151,6 +153,10 @@ def _child():
+         if not pages:
+             finish(error="No drawing page in " + job["path"]
+                    + (" named " + ", ".join(job["pages"]) if job["pages"] else ""))
++        # the lines are not in the file: a page that does not follow its model was waited for in vain
++        for p in pages:
++            if not p.KeepUpdated:
++                p.KeepUpdated = True
+         # a page without its sheet (no template, or a template without a file) is left out with
+         # a word: one such page stopped all, or gave a blank PDF (company test 0.7.6)
+         usable = []
+diff --git a/src/Mod/Unified/MotionVideo.py b/src/Mod/Unified/MotionVideo.py
+index 53aaea101..e1748ff77 100644
+--- a/src/Mod/Unified/MotionVideo.py
++++ b/src/Mod/Unified/MotionVideo.py
+@@ -110,7 +110,10 @@ def encode(pattern, count, out, fps=24):
+             elif enc in ("libopenh264", "mpeg4"):
+                 cmd += ["-b:v", "4M"]
+             cmd += ["-movflags", "+faststart", out]
+-            proc = subprocess.run(cmd, capture_output=True, text=True)
++            import importDXF
++
++            proc = importDXF.run_aside(cmd, "Writing %1", out, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++                                       text=True)  # fmt: skip
+             if proc.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 0:
+                 return out
+             App.Console.PrintWarning("Motion video: ffmpeg failed: %s\n" % proc.stderr.strip()[-300:])
+diff --git a/src/Mod/Unified/RenderFrames.py b/src/Mod/Unified/RenderFrames.py
+index b32a2364d..ad32092bd 100644
+--- a/src/Mod/Unified/RenderFrames.py
++++ b/src/Mod/Unified/RenderFrames.py
+@@ -247,7 +247,10 @@ def encode_video(pattern, count, out, fps=12, gif_if_smaller=True):
+             elif enc in ("libopenh264", "mpeg4"):
+                 cmd += ["-b:v", "2M"]
+             cmd += ["-movflags", "+faststart", out]
+-            proc = subprocess.run(cmd, capture_output=True, text=True)
++            import importDXF
++
++            proc = importDXF.run_aside(cmd, "Writing %1", out, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++                                       text=True)  # fmt: skip
+             if proc.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 0:
+                 info["video"] = out
+                 info["encoder"] = "ffmpeg (%s)" % enc
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 7280e571d..f90ec2d84 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -2058,6 +2058,32 @@ class ConversionDetailsTest(unittest.TestCase):
+         self.assertGreater(len(faces.CoordIndex), 16, log)
+         self.assertFalse(faces.Closed)  # a side only
+ 
++    def test_a_drawing_of_very_many_faces(self):
++        # its outlines as Make Drawing of the GUI draws them, the lines found once: the exact ones
++        # of a model of 2300 solids took all the memory, and a JWW was the plan from above then
++        import CliWriters
++        import TechDraw
++
++        plate = Part.makeBox(200, 200, 10)
++        holes = [Part.makeCylinder(5, 10, App.Vector(20 + 30 * (i % 6), 20 + 30 * (i // 6), 0)) for i in range(36)]
++        plate = plate.cut(Part.Compound(holes))
++        doc = App.newDocument("ManyFaces")
++        self.addCleanup(App.closeDocument, doc.Name)
++        for i in range(130):
++            ob = doc.addObject("Part::Feature", "Plate")
++            ob.Shape = plate.translated(App.Vector(220 * (i % 10), 220 * (i // 10), 0))
++        doc.recompute()
++        names = [o.Name for o in doc.Objects]
++        out = os.path.join(self.tmp, "m.svg")
++        CliWriters._model_pdf(doc, out)
++        with open(out, encoding="utf-8") as f:
++            self.assertGreater(f.read().count("<path"), 130)
++        self.assertEqual([o.Name for o in doc.Objects], names)
++        # the largest flat face, one of those seen most from above
++        normal = TechDraw.largestFlatFace([plate], App.Vector(0.3, -0.6, 0.9))
++        self.assertAlmostEqual(normal.z, 1.0)
++        self.assertIsNone(TechDraw.largestFlatFace([Part.makeSphere(5)], App.Vector(0, 0, 1)))
++
+     def test_the_triangles_of_an_ifc(self):
+         # in one entity for a solid (IFC4), each point once (IFC2X3): each triangle had three
+         # points and three entities of its own, and an assembly was not written in an hour
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 8c0469f8a..cda255ba6 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -711,10 +711,13 @@ class ShapeWorkTest(unittest.TestCase):
+         for ext, module in (
+             ("step", "ImportGui"), ("igs", "ImportGui"), ("glb", "ImportGui"), ("brep", "Part"),
+             ("dxf", "importDXF"), ("obj", "importers.importOBJ"),
+-            ("ifc", "importers.exportIFC"), ("dae", "importers.importDAE"),
++            ("dae", "importers.importDAE"), ("html", "importers.importWebGL"),
++            ("stpz", "stepZ"), ("ifc", "importers.exportIFC"),
+         ):  # fmt: skip
+             with self.subTest(ext):
+                 writer = importlib.import_module(module)
++                if ext == "ifc":
++                    importlib.import_module("ifcopenshell")  # (loaded once, a second or two)
+                 path = os.path.join(folder.name, "書き出し." + ext)
+                 for count in (10, 30, 100, 300, 900):
+                     self.pressed = False
+@@ -725,13 +728,14 @@ class ShapeWorkTest(unittest.TestCase):
+                         copy.Visibility = False
+                         copy.Shape = plate.copy()
+                         copies.append(copy)
+-                    for copy in copies:  # (without the triangles of the try before)
++                    chosen = copies[:count]
++                    for copy in chosen:  # (without the triangles of the try before)
+                         copy.Shape = copy.Shape.copy(True, False)
+                         copy.Visibility = ext == "obj"  # (this one writes what is shown only)
+                     self.every(20, self.press_stop)
+                     stopped = False
+                     try:
+-                        writer.export(copies, path)
++                        writer.export(chosen, path)
+                     except App.Base.FreeCADAbort:
+                         stopped = True
+                     finally:
+@@ -750,7 +754,7 @@ class ShapeWorkTest(unittest.TestCase):
+                 # and another time, the window answering
+                 ticks = Ticks()
+                 try:
+-                    writer.export(copies, path)
++                    writer.export(chosen, path)
+                 finally:
+                     ticks.stop()
+                 self.assertGreater(ticks.count, 10)
+-- 
+2.43.0
+

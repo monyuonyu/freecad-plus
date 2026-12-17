@@ -1,0 +1,589 @@
+From de01421a9fda2a1169040a0abff41d0aa694d423 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 19:54:19 +0900
+Subject: [PATCH 1163/1169] Part, Draft: The window answers while BREP, DXF and
+ DWG are written, and a DXF of solids ends
+
+The window was held until a BREP, a DXF or a DWG was written: 12 s for a BREP of 120 MB, and the
+DXF of a model of 2311 solids did not end. They are written on another thread now, with the card
+that has Stop, under another name until they are whole: a file that was there stays when it is
+stopped. The DWG converter is waited for in the same way, reading too.
+
+A solid as 3DSOLID: for each edge of each face, the face was asked on which side of the edge its
+points are, though the orientation of the edge in the face says so, and the face was meshed for
+the side of its normal. The text is the same, letter by letter (37 made solids, 87 of a real
+model), in a 28th of the time. The colour of a face was looked for in the faces of the whole
+shape, made again for each of them.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Draft/importDWG.py            | 76 +++++++++++++++++---------
+ src/Mod/Draft/importDXF.py            | 77 ++++++++++++++++++++-------
+ src/Mod/Import/App/AppImportPy.cpp    |  3 ++
+ src/Mod/Part/AcisSat.py               | 33 +++++++++---
+ src/Mod/Part/App/AppPartPy.cpp        | 31 ++++++++++-
+ src/Mod/Part/App/ShapeWork.cpp        |  7 ++-
+ src/Mod/Part/App/ShapeWork.h          |  4 +-
+ src/Mod/Part/App/TopoShape.cpp        |  5 +-
+ src/Mod/Unified/DwgPlan.py            | 15 +++++-
+ src/Mod/Unified/TestDesignCheckGui.py | 15 +++---
+ 10 files changed, 205 insertions(+), 61 deletions(-)
+
+diff --git a/src/Mod/Draft/importDWG.py b/src/Mod/Draft/importDWG.py
+index 56aa9b7d1..78be9c67d 100644
+--- a/src/Mod/Draft/importDWG.py
++++ b/src/Mod/Draft/importDWG.py
+@@ -147,13 +147,22 @@ def export(objectslist, filename, version=None, keep_dxf=None, ask=None, **plan)
+         The same `filename` input.
+     """
+     import importDXF
++    import shutil
++    import tempfile
++
++    outdir = tempfile.mkdtemp()
++    try:
++        return _export(objectslist, filename, version, keep_dxf, ask, plan, outdir)
++    finally:
++        shutil.rmtree(outdir, ignore_errors=True)  # the DXF of a scan is hundreds of MB
++
++
++def _export(objectslist, filename, version, keep_dxf, ask, plan, outdir):
+     import os
+     import re
+-    import tempfile
+ 
+     global last_report
+     last_report = None
+-    outdir = tempfile.mkdtemp()
+     _basename = os.path.splitext(os.path.basename(filename))[0]
+     dxf = outdir + os.sep + _basename + ".dxf"
+     try:
+@@ -183,9 +192,6 @@ def export(objectslist, filename, version=None, keep_dxf=None, ask=None, **plan)
+             FCC.PrintMessage("\n".join(lines) + "\n")
+         if not DwgPlan.entities(report):
+             # an empty DWG written with exit code 0 looked like a success (trial report 2026-12, N8)
+-            import shutil
+-
+-            shutil.rmtree(outdir, ignore_errors=True)
+             raise RuntimeError("DWG: nothing to write (%s); %s was not written" % (
+                 DwgPlan.why_nothing(report), os.path.basename(filename)))
+     else:
+@@ -233,9 +239,6 @@ def export(objectslist, filename, version=None, keep_dxf=None, ask=None, **plan)
+         last_report["dwg_bytes"] = os.path.getsize(filename) if os.path.exists(filename) else 0
+         FCC.PrintMessage("DWG plan: %s, %.1f MB (the DXF %.1f MB), converted in %.1f s\n" % (
+             filename, last_report["dwg_bytes"] / 1e6, last_report["dxf_bytes"] / 1e6, last_report["dwg_seconds"]))
+-    import shutil
+-
+-    shutil.rmtree(outdir, ignore_errors=True)  # the DXF of a scan is hundreds of MB
+     return filename
+ 
+ 
+@@ -422,19 +425,35 @@ def get_qcad_converter():
+     return None
+ 
+ 
+-def _run_converter(cmdline, cwd=None):
+-    """Run a DWG converter: (exit code, what it printed). The command line (temporary paths) and
++def _run_converter(cmdline, cwd=None, title="Reading %1", name=""):
++    """Run a DWG converter: (exit code, what it printed), the window answering meanwhile (title,
++    name: see importDXF.aside). The command line (temporary paths) and
+     the converter's own lines ("Reading DXF file /tmp/tmp.../x.dxf") go to the log only; the
+     caller says them when the conversion fails (trial report 2026-12, P5)"""
+     import subprocess
+ 
+     FCC.PrintLog(translate("draft", "Converting:") + " " + str(cmdline) + "\n")
+-    proc = subprocess.run(cmdline, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+-                          stdin=subprocess.DEVNULL)
+-    out = proc.stdout.decode("utf-8", "replace").strip()
++
++    def run(check):
++        with subprocess.Popen(cmdline, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
++                              stdin=subprocess.DEVNULL) as proc:  # fmt: skip
++            while True:
++                try:
++                    printed, _ = proc.communicate(timeout=0.1)
++                    return proc.returncode, printed.decode("utf-8", "replace").strip()
++                except subprocess.TimeoutExpired:
++                    try:
++                        check()
++                    except BaseException:
++                        proc.kill()
++                        raise
++
++    import importDXF
++
++    code, out = importDXF.aside(title, name or str(cmdline[-1]), run)
+     if out:
+         FCC.PrintLog(out + "\n")
+-    return proc.returncode, out
++    return code, out
+ 
+ 
+ def _failed_run(cmdline, out):
+@@ -481,7 +500,7 @@ or try saving to a lower DWG version.""",
+             basename = os.path.basename(dwgfilename)
+             result = outdir + "/" + os.path.splitext(basename)[0] + ".dxf"
+             cmdline = [libredwg, dwgfilename, "-o", result]
+-            _code, out = _run_converter(cmdline)
++            _code, out = _run_converter(cmdline, name=dwgfilename)
+             if os.path.exists(result):
+                 FCC.PrintLog(translate("draft", "Conversion successful") + "\n")
+                 return result
+@@ -574,15 +593,24 @@ def convertToDwg(dxffilename, dwgfilename, version=None):
+             version = version or FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/Draft").GetString(
+                 "DWGExportVersion", "r2000"
+             )
+-            cmdline = [libredwg, dxffilename, "-y", "--as", version, "-o", dwgfilename]
+-            if os.path.exists(dwgfilename):
+-                os.remove(dwgfilename)  # an old file left there is not a converted one
+-            code, out = _run_converter(cmdline)
+-            if code != 0 or not os.path.exists(dwgfilename):
+-                raise RuntimeError(
+-                    "dxf2dwg failed (exit code %s) writing %s as %s:\n%s"
+-                    % (code, dwgfilename, version, _failed_run(cmdline, out))
+-                )
++            # its name when it is whole: a file that was there stays when it is stopped
++            part = os.path.splitext(dwgfilename)[0] + ".part.dwg"
++            cmdline = [libredwg, dxffilename, "-y", "--as", version, "-o", part]
++            try:
++                if os.path.exists(part):
++                    os.remove(part)  # an old file left there is not a converted one
++                code, out = _run_converter(cmdline, title="Writing %1", name=dwgfilename)
++                if code != 0 or not os.path.exists(part):
++                    if os.path.exists(dwgfilename):
++                        os.remove(dwgfilename)  # nor is the one of another time
++                    raise RuntimeError(
++                        "dxf2dwg failed (exit code %s) writing %s as %s:\n%s"
++                        % (code, dwgfilename, version, _failed_run(cmdline, out))
++                    )
++                os.replace(part, dwgfilename)
++            finally:
++                if os.path.exists(part):
++                    os.remove(part)
+             return dwgfilename
+         elif conv != 0:
+             FCC.PrintError(translate("draft", "LibreDWG converter not found") + "\n")
+diff --git a/src/Mod/Draft/importDXF.py b/src/Mod/Draft/importDXF.py
+index cbb8c1fd4..314989334 100644
+--- a/src/Mod/Draft/importDXF.py
++++ b/src/Mod/Draft/importDXF.py
+@@ -3933,6 +3933,30 @@ def _face_colours(ob):
+     return None
+ 
+ 
++def aside(title, filename, work):
++    """work(check) on another thread, the window answering meanwhile with a card that has a button
++    to stop (a DXF of 2300 solids held it for minutes); here when there is no window or this is not
++    its thread. title: "Writing %1" or "Reading %1". check(done=None) raises FreeCADAbort when it
++    was stopped, and shows how far the work is (0..1). The work leaves the document alone."""
++    import threading
++
++    if not FreeCAD.GuiUp or threading.current_thread() is not threading.main_thread():
++        return work(lambda done=None: None)
++    import FreeCADGui
++
++    def run(control):
++        def check(done=None):
++            if control.stopRequested():
++                raise FreeCAD.Base.FreeCADAbort("Stopped by the user")
++            if done is not None:
++                control.setProgress(done)
++
++        return work(check)
++
++    text = FreeCAD.Qt.translate("Gui::BackgroundWork", title)
++    return FreeCADGui.runAside(text.replace("%1", os.path.basename(filename)), run)
++
++
+ def acis_solids(objectslist):
+     """solids(name, shape) for Import.writeDXFObject: the solids of an object as 3DSOLID entities
+     (ACIS SAT, AcisSat.write) with the colours of their faces, the rest of its shape as lines.
+@@ -3948,14 +3972,11 @@ def acis_solids(objectslist):
+         from DwgPlan import aci
+     except ImportError:
+         return None
+-    by_name = {ob.Name: ob for ob in objectslist}
+-    cache = {}
+-
+-    def colours(name):
+-        if name not in cache:
+-            ob = by_name.get(name)
+-            cache[name] = _face_colours(ob) if ob is not None else None
+-        return cache[name]
++    # the colours now: the solids may be asked for on another thread, the views are of this one
++    known = {}
++    for ob in objectslist:
++        known[ob.Name] = _face_colours(ob)
++    asked = set()
+ 
+     def rest_of(shape):
+         keep = []
+@@ -3975,9 +3996,11 @@ def acis_solids(objectslist):
+         return keep[0] if len(keep) == 1 else Part.Compound(keep)
+ 
+     def solids(name, shape):
++        asked.add(name)
++        solids.check(len(asked) / len(known) if known else None)
+         if not shape.Solids:
+             return None
+-        cols = colours(name)
++        cols = known.get(name)
+         entity = None
+         face_aci = None
+         if cols and len(cols) == 1:
+@@ -3987,13 +4010,15 @@ def acis_solids(objectslist):
+             entity = max(set(face_aci), key=face_aci.count)
+             face_aci = [None if a == entity else a for a in face_aci]
+         out = []
++        places = {}  # hash -> [(face, its colour)] of the faces of the shape
++        for g, colour in zip(shape.Faces, face_aci or []):
++            places.setdefault(g.hashCode(), []).append((g, colour))
+         for so in shape.Solids:
++            solids.check()
+             fa = None
+             if face_aci:
+-                fa = []
+-                for f in so.Faces:
+-                    k = next((i for i, g in enumerate(shape.Faces) if g.isSame(f)), None)
+-                    fa.append(face_aci[k] if k is not None else None)
++                fa = [next((colour for g, colour in places.get(f.hashCode(), []) if g.isSame(f)), None)
++                      for f in so.Faces]
+             try:
+                 text = AcisSat.write(so, face_aci=fa)
+             except Exception as e:  # noqa: BLE001
+@@ -4002,6 +4027,7 @@ def acis_solids(objectslist):
+             out.append((AcisSat.encode_dxf_text(text), entity))
+         return out, rest_of(shape)
+ 
++    solids.check = lambda done=None: None  # see aside()
+     return solids
+ 
+ 
+@@ -4075,16 +4101,31 @@ def export(objectslist, filename, nospline=False, lwPoly=False):
+         version = 14
+         if nospline:
+             version = 12
+-        Import.writeDXFObject(
+-            objectslist, filename, version, lwPoly, "User parameter:BaseApp/Preferences/Mod/Draft",
+-            _layers_for_writer(objectslist), acis_solids(objectslist)
+-        )
++        layers, solids = _layers_for_writer(objectslist), acis_solids(objectslist)
++        part = filename + ".part"  # its name when it is whole: a file that was there stays else
++
++        def write(check):
++            if solids:
++                solids.check = check
++            Import.writeDXFObject(
++                objectslist, part, version, lwPoly, "User parameter:BaseApp/Preferences/Mod/Draft",
++                layers, solids
++            )
++            check()
++            _match_codepage(part)
++            check()
++
+         # The writer says $DWGCODEPAGE ANSI_1252 and writes the texts in UTF-8: Japanese came out
+         # as mojibake in FreeCAD and AutoCAD, or was lost (conversion survey 2026-12-08). Written
+         # again in a codepage that holds them (Shift_JIS for Japanese), as for a DWG
+         from importDWG import _match_codepage
+ 
+-        _match_codepage(filename)
++        try:
++            aside("Writing %1", filename, write)
++            os.replace(part, filename)
++        finally:
++            if os.path.exists(part):
++                os.remove(part)
+         return
+     getDXFlibs()
+     if dxfLibrary:
+diff --git a/src/Mod/Import/App/AppImportPy.cpp b/src/Mod/Import/App/AppImportPy.cpp
+index d51a5f1b7..aaba005d2 100644
+--- a/src/Mod/Import/App/AppImportPy.cpp
++++ b/src/Mod/Import/App/AppImportPy.cpp
+@@ -164,6 +164,9 @@ bool exportAcisSolids(ImpExpDxfWrite& writer, PyObject* solidsObj, App::Document
+         return !rest.IsNull();
+     }
+     catch (Py::Exception& e) {
++        if (PyErr_ExceptionMatches(Base::PyExc_FC_FreeCADAbort)) {
++            throw;  // stopped by the user: not to be written another way
++        }
+         Base::PyException err;
+         Base::Console().warning(
+             "DXF: {}: the solids written as lines, not as 3DSOLID: {}\n",
+diff --git a/src/Mod/Part/AcisSat.py b/src/Mod/Part/AcisSat.py
+index 1f8a6ea60..b8c3af068 100644
+--- a/src/Mod/Part/AcisSat.py
++++ b/src/Mod/Part/AcisSat.py
+@@ -58,7 +58,12 @@ class AcisError(Exception):
+ # --------------------------------------------------------------------------
+ 
+ 
++_CIPHER = {code: 159 - code for code in range(33, 128)}
++
++
+ def _decipher(s):
++    if s.isascii():
++        return s.translate(_CIPHER)
+     return "".join(chr(159 - ord(c)) if ord(c) > 32 else c for c in s)
+ 
+ 
+@@ -1563,13 +1568,16 @@ class _Ptr(int):
+ 
+ 
+ def _sat_field(x):
+-    if isinstance(x, _Ptr):
+-        return "$%d" % int(x)
++    kind = type(x)
++    if kind is _Ptr:
++        return "$%d" % x
+     if x is None:
+         return "$-1"
+-    if isinstance(x, FreeCAD.Vector):
++    if kind is str:
++        return x
++    if kind is FreeCAD.Vector:
+         return "%s %s %s" % (_sat_num(x.x), _sat_num(x.y), _sat_num(x.z))
+-    if isinstance(x, float):
++    if kind is float:
+         return _sat_num(x)
+     return str(x)
+ 
+@@ -1577,7 +1585,7 @@ def _sat_field(x):
+ def _sat_num(v):
+     if v == 0:
+         return "0"
+-    s = repr(float(v))
++    s = repr(v if type(v) is float else float(v))
+     return s[:-2] if s.endswith(".0") else s
+ 
+ 
+@@ -1750,7 +1758,16 @@ def _acis_curve(edge):
+ 
+ 
+ def _face_point(face):
+-    """A point of the face (not of its holes) and its normal as the face has it"""
++    """A point of the surface of the face, inside its range, and the normal as the face has it"""
++    surface = face.Surface
++    u0, u1, v0, v1 = face.ParameterRange
++    try:  # the middle of the range: the normal is on one side of the surface all over the face
++        u, v = (u0 + u1) / 2, (v0 + v1) / 2
++        n = face.normalAt(u, v)
++        if n.Length > 0.5:
++            return surface.value(u, v), n, (u, v)
++    except (Part.OCCError, ValueError, RuntimeError):
++        pass  # no normal there (the tip of a cone): at a point of the face
+     try:
+         verts, tris = face.tessellate(0.1 * max(face.BoundBox.DiagonalLength, 1e-6) / 10)
+     except Part.OCCError:
+@@ -1793,6 +1810,10 @@ def _on_face(face, p, tol):
+ def _coedge_forward(face, edge, size):
+     """True if the face is on the left of the edge as it runs (from its first
+     parameter), seen from the side of the face normal"""
++    # that is what the orientation of the edge in the face says; asking the face on which side
++    # of the edge its points are took 9/10 of the time of a DXF of solids
++    if edge.Orientation in ("Forward", "Reversed"):
++        return edge.Orientation == "Forward"
+     a, b = edge.ParameterRange
+     votes = 0
+     for frac in (0.5, 0.37, 0.63):
+diff --git a/src/Mod/Part/App/AppPartPy.cpp b/src/Mod/Part/App/AppPartPy.cpp
+index f18ba1346..5d49f1a51 100644
+--- a/src/Mod/Part/App/AppPartPy.cpp
++++ b/src/Mod/Part/App/AppPartPy.cpp
+@@ -102,6 +102,7 @@
+ #include "PartFeature.h"
+ #include "PartPyCXX.h"
+ #include "PyException.h"
++#include "ShapeWork.h"
+ #include "Tools.h"
+ #include "TopoShapeCompoundPy.h"
+ #include "TopoShapePy.h"
+@@ -1135,8 +1136,34 @@ private:
+             throw Py::ValueError("export: nothing to export, no non-empty shape was given");
+         }
+ 
+-        TopoShape shape(comp);
+-        shape.write(EncodedName.c_str());
++        // aside: the window was held for 12 s by a BREP of 120 MB. A BREP has another name until
++        // it is whole: a file that was there stays when it is stopped
++        const TopoShape shape(comp);
++        Base::FileInfo file(EncodedName);
++        ShapeWork::run(
++            "Writing %1",
++            file.fileName(),
++            true,
++            [&]() {
++                if (!file.hasExtension({"brp", "brep"})) {
++                    shape.write(EncodedName.c_str());
++                    return;
++                }
++                Base::FileInfo part(EncodedName + ".part");
++                try {
++                    shape.exportBrep(part.filePath().c_str());
++                    ShapeWork::checkStop();
++                }
++                catch (...) {
++                    part.deleteFile();
++                    throw;
++                }
++                if (!part.renameFile(EncodedName.c_str())) {
++                    part.deleteFile();
++                    throw Base::FileWriteException(EncodedName.c_str());
++                }
++            }
++        );
+ 
+         return Py::None();
+     }
+diff --git a/src/Mod/Part/App/ShapeWork.cpp b/src/Mod/Part/App/ShapeWork.cpp
+index 9580bb952..aca220ac1 100644
+--- a/src/Mod/Part/App/ShapeWork.cpp
++++ b/src/Mod/Part/App/ShapeWork.cpp
+@@ -155,12 +155,17 @@ bool ShapeWork::isLong(const std::vector<TopoDS_Shape>& shapes)
+ }
+ 
+ void ShapeWork::run(const char* what, bool aside, const Work& work)
++{
++    run(what, std::string(), aside, work);
++}
++
++void ShapeWork::run(const char* what, const std::string& subject, bool aside, const Work& work)
+ {
+     if (!aside) {
+         work();
+         return;
+     }
+-    App::WorkAside::run(what, std::string(), [&work](App::WorkAside::Control& control) {
++    App::WorkAside::run(what, subject, [&work](App::WorkAside::Control& control) {
+         if (App::MainThreadSignalConfig::isMainThread()) {
+             // it was not the time for another thread after all
+             work();
+diff --git a/src/Mod/Part/App/ShapeWork.h b/src/Mod/Part/App/ShapeWork.h
+index 981b78deb..acff0a042 100644
+--- a/src/Mod/Part/App/ShapeWork.h
++++ b/src/Mod/Part/App/ShapeWork.h
+@@ -9,6 +9,7 @@
+ 
+ #include <atomic>
+ #include <functional>
++#include <string>
+ #include <vector>
+ 
+ #include <Message_ProgressRange.hxx>
+@@ -34,9 +35,10 @@ public:
+     static bool isLong(const std::vector<TopoDS_Shape>& shapes);
+ 
+     /// Runs the work (aside: on another thread) and returns when it is done, rethrowing what it
+-    /// threw. what: the title of the card, see App::WorkAside.
++    /// threw. what: the title of the card, subject: what it is done to, see App::WorkAside.
+     /// Throws Base::AbortException when the user stopped it.
+     static void run(const char* what, bool aside, const Work& work);
++    static void run(const char* what, const std::string& subject, bool aside, const Work& work);
+ 
+     /// Runs the work on this very thread, a thread of one's own, as one that ends early once stop
+     /// is set: the boolean operations in it ask for it, and checkStop().
+diff --git a/src/Mod/Part/App/TopoShape.cpp b/src/Mod/Part/App/TopoShape.cpp
+index cfc6bc608..246a6a30e 100644
+--- a/src/Mod/Part/App/TopoShape.cpp
++++ b/src/Mod/Part/App/TopoShape.cpp
+@@ -188,6 +188,7 @@
+ #include "modelRefine.h"
+ #include "PartPyCXX.h"
+ #include "ProgressIndicator.h"
++#include "ShapeWork.h"
+ #include "Tools.h"
+ #include "TopoShape.h"
+ #include "TopoShapeCache.h"
+@@ -1016,8 +1017,10 @@ void TopoShape::exportBrep(const char* filename) const
+             encodeFilename(filename).c_str(),
+             Standard_False,
+             Standard_False,
+-            TopTools_FormatVersion_VERSION_1
++            TopTools_FormatVersion_VERSION_1,
++            ShapeWork::next()
+         )) {
++        ShapeWork::checkStop();
+         throw Base::FileWriteException(filename);
+     }
+ #else
+diff --git a/src/Mod/Unified/DwgPlan.py b/src/Mod/Unified/DwgPlan.py
+index 42be099e6..c476fe177 100644
+--- a/src/Mod/Unified/DwgPlan.py
++++ b/src/Mod/Unified/DwgPlan.py
+@@ -1347,8 +1347,19 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+             App.Console.PrintMessage(
+                 "%s: %d 3D solid%s drawn by %s %d edges (a Jw_cad drawing has no 3D solids)\n"
+                 % (os.path.basename(str(dwg_path)), n, "" if n == 1 else "s", "its" if n == 1 else "their", edges))  # fmt: skip
+-    Import.writeDXFObject(rest, dxf_path, 14, False, "User parameter:BaseApp/Preferences/Mod/Draft", None, solids)
+-    layers, by_obj = merge_dxf(dxf_path, out, remap)
++    def write(check):
++        if solids:
++            solids.check = check
++        Import.writeDXFObject(rest, dxf_path, 14, False, "User parameter:BaseApp/Preferences/Mod/Draft", None, solids)
++        check()
++        return merge_dxf(dxf_path, out, remap)
++
++    try:
++        from importDXF import aside
++    except ImportError:
++        layers, by_obj = write(lambda done=None: None)
++    else:
++        layers, by_obj = aside("Writing %1", str(dwg_path or dxf_path), write)
+     report["layers"] = layers
+     for o in rest:
+         if by_obj.get(o.Name, 0) == 0:
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 7d0abafaa..f39e273a3 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -700,22 +700,25 @@ class ShapeWorkTest(unittest.TestCase):
+         self.assertEqual(made.Mesh.Topology, expected.Topology)
+ 
+     def test_an_export_answers_and_stops(self):
++        import importlib
+         import os
+         import tempfile
+ 
+-        import ImportGui
+-
+         folder = tempfile.TemporaryDirectory()
+         self.addCleanup(folder.cleanup)
+         plate = self.plate(0, 20)
+         copies = []
+-        for ext in ("step", "igs", "glb"):
++        for ext, module in (
++            ("step", "ImportGui"), ("igs", "ImportGui"), ("glb", "ImportGui"), ("brep", "Part"),
++            ("dxf", "importDXF"),
++        ):  # fmt: skip
+             with self.subTest(ext):
++                writer = importlib.import_module(module)
+                 path = os.path.join(folder.name, "書き出し." + ext)
+                 with open(path, "wb") as file:
+                     file.write(b"before")
+                 self.pressed = False
+-                for count in (30, 100, 300, 900):
++                for count in (10, 30, 100, 300, 900):
+                     while len(copies) < count:
+                         copy = self.doc.addObject("Part::Feature", "Copy")
+                         copy.Visibility = False
+@@ -726,7 +729,7 @@ class ShapeWorkTest(unittest.TestCase):
+                     self.every(20, self.press_stop)
+                     stopped = False
+                     try:
+-                        ImportGui.export(copies, path)
++                        writer.export(copies, path)
+                     except App.Base.FreeCADAbort:
+                         stopped = True
+                     finally:
+@@ -742,7 +745,7 @@ class ShapeWorkTest(unittest.TestCase):
+                 # and another time, the window answering
+                 ticks = Ticks()
+                 try:
+-                    ImportGui.export(copies, path)
++                    writer.export(copies, path)
+                 finally:
+                     ticks.stop()
+                 self.assertGreater(ticks.count, 10)
+-- 
+2.43.0
+

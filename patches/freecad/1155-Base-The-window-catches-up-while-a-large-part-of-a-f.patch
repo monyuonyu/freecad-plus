@@ -1,0 +1,70 @@
+From b56561dbb809aea280f707fbbaedb863098ebfd2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 17:59:12 +0900
+Subject: [PATCH 1155/1169] Base: The window catches up while a large part of a
+ file is waited for
+
+The shapes of a document are read on other threads. While the window waited for a large one it did
+not answer (0.7 s, now 0.5 s at most, the pace of the progress bar).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Base/Reader.cpp | 20 ++++++++++++++------
+ 1 file changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/src/Base/Reader.cpp b/src/Base/Reader.cpp
+index c53095c36..1b24a1146 100644
+--- a/src/Base/Reader.cpp
++++ b/src/Base/Reader.cpp
+@@ -22,9 +22,9 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
+-#include <algorithm>
++#include <algorithm>
+ #include <chrono>
+-#include <condition_variable>
++#include <condition_variable>
+ #include <functional>
+ #include <map>
+ #include <mutex>
+@@ -515,8 +515,9 @@ public:
+     FilesAhead& operator=(FilesAhead&&) = delete;
+ 
+     /// It is the turn of the file at this place: waits until it is read if a thread is at it. From
+-    /// here on no thread begins with it or with one before it
+-    void turnOf(std::size_t place)
++    /// here on no thread begins with it or with one before it. meanwhile is called now and then
++    /// while it waits
++    void turnOf(std::size_t place, const std::function<void()>& meanwhile)
+     {
+         std::unique_lock<std::mutex> lock(mutex);
+         while (turn < files.size() && files[turn].place < place) {
+@@ -530,7 +531,13 @@ public:
+             next = turn + 1;  // not begun: it is read by the caller
+             return;
+         }
+-        done.wait(lock, [&file] { return file.read; });
++        // (one large part can take a second)
++        constexpr std::chrono::milliseconds moment {50};
++        while (!done.wait_for(lock, moment, [&file] { return file.read; })) {
++            lock.unlock();
++            meanwhile();
++            lock.lock();
++        }
+     }
+ 
+ private:
+@@ -636,7 +643,8 @@ void Base::XMLReader::readFiles(zipios::ZipInputStream& zipstream) const
+                     const ZipDirectory::Entry* packed = directory->next(name);
+                     return packed ? directory->packed(*packed) : nullptr;
+                 });
+-                ahead.turnOf(static_cast<std::size_t>(jt - FileList.begin()));
++                const auto place = static_cast<std::size_t>(jt - FileList.begin());
++                ahead.turnOf(place, [&seq, place] { seq.setProgress(place); });
+                 jt->Object->RestoreDocFile(reader);
+                 if (reader.getLocalReader()) {
+                     reader.getLocalReader()->readFiles(zipstream);
+-- 
+2.43.0
+

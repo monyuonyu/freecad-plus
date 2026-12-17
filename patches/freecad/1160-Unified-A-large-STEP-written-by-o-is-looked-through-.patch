@@ -1,0 +1,114 @@
+From a59511256db9ce04f347b1d88fa6cef83e43d644 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 18:51:03 +0900
+Subject: [PATCH 1160/1169] Unified: A large STEP written by -o is looked
+ through as text
+
+To see that nothing was lost, the file was read back into shapes: as long as the export again
+for one just below 100 MB, and none of one above was looked at. The solids, faces and edges are
+now counted in the text (0.45 s for 138 MB); the file is read when what was given is not found.
+A file cut off before its end is told also above 100 MB.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CliExport.py     | 30 ++++++++++++++++++++++++++++++
+ src/Mod/Unified/TestCliExport.py | 28 ++++++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+)
+
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index f9a72b1f1..173b32fb7 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -980,6 +980,7 @@ def _dxf_entity_count(path):
+ 
+ 
+ READ_BACK_LIMIT = 100 * 1024 * 1024  # bytes
++STEP_READ_LIMIT = 1024 * 1024  # a larger STEP is looked through as text first
+ 
+ 
+ def _amf_triangles(path):
+@@ -1023,6 +1024,29 @@ def _gltf_triangles(path):
+         return None
+ 
+ 
++def _step_counts(path):
++    """(solids, faces, edges) of a STEP file counted in its text, without making the shapes of
++    them (0.3 s where reading 140 MB takes a minute); None when it is cut off"""
++    found = {"solids": 0, "faces": 0, "edges": 0}
++    names = {"solids": (b"MANIFOLD_SOLID_BREP(", b"BREP_WITH_VOIDS(", b"FACETED_BREP("),
++             "faces": (b"ADVANCED_FACE(", b"FACE_SURFACE("),
++             "edges": (b"EDGE_CURVE(", b"CURVE_SET(")}  # fmt: skip
++    longest, tail = 32, b""
++    with open(path, "rb") as f:
++        while True:
++            block = f.read(1 << 22)
++            if not block:
++                break
++            data = tail + block
++            for what, words in names.items():
++                # those in the kept end alone were counted with the block before
++                found[what] += sum(data.count(w) - tail.count(w) for w in words)
++            tail = data[-longest:]
++    if b"END-ISO-10303-21;" not in tail:
++        return None
++    return found["solids"], found["faces"], found["edges"]
++
++
+ def check(path, given):
+     """What the file written at path lost of the objects given (a sentence), or None"""
+     ext = os.path.splitext(path)[1].lower().lstrip(".")
+@@ -1031,6 +1055,12 @@ def check(path, given):
+         if kind(path) == "mesh" and not (faces or tris):
+             return "it was written without triangles: the objects have no faces (lines, texts) to make them from"
+         return "it was written empty"
++    if ext in ("step", "stp") and os.path.getsize(path) > STEP_READ_LIMIT:
++        there = _step_counts(path)
++        if there and all(n or not asked for n, asked in zip(there, (solids, faces, edges))):
++            return None  # what was given is in it; when in doubt it is read, below
++        if there is None and os.path.getsize(path) > READ_BACK_LIMIT:
++            return "it was written without its end"
+     if os.path.getsize(path) > READ_BACK_LIMIT:
+         return None  # reading it again would take as long as writing it: only the size is checked
+     if ext in ("step", "stp", "iges", "igs", "brep", "brp"):
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 2b8feefcb..c9f95a9f1 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -492,6 +492,34 @@ class LossTest(unittest.TestCase):
+         self.doc.saveAs(path)
+         return path
+ 
++    def test_a_large_step_is_looked_through_as_text(self):
++        """Not made into shapes again to see that they are there; when in doubt it is"""
++        doc = App.newDocument("Large", hidden=True)
++        self.addCleanup(App.closeDocument, doc.Name)
++        box = doc.addObject("Part::Feature", "Box")
++        box.Shape = Part.makeBox(10, 10, 10)
++        good, shell = os.path.join(self.tmp, "good.step"), os.path.join(self.tmp, "shell.step")
++        box.Shape.exportStep(good)
++        box.Shape.Shells[0].exportStep(shell)
++        self.assertEqual(CliExport._step_counts(good), (1, 6, 12))
++        self.assertEqual(CliExport._step_counts(shell)[:2], (0, 6))
++        read, limit = [], CliExport.STEP_READ_LIMIT
++        kept = Part.read
++        self.addCleanup(setattr, Part, "read", kept)
++        self.addCleanup(setattr, CliExport, "STEP_READ_LIMIT", limit)
++        Part.read = lambda path: read.append(path) or kept(path)
++        CliExport.STEP_READ_LIMIT = 100
++        self.assertIsNone(CliExport.check(good, [box]))
++        self.assertEqual(read, [])
++        self.assertIn("without solids", CliExport.check(shell, [box]))
++        self.assertEqual(read, [shell])
++        # cut off in the middle (a full disk)
++        with open(good, "rb") as f:
++            data = f.read()
++        with open(good, "wb") as f:
++            f.write(data[: len(data) // 2])
++        self.assertIsNone(CliExport._step_counts(good))
++
+     def test_lines_to_stl_and_a_mesh_to_dxf_fail(self):
+         # both were written empty with exit code 0 (conversion survey: 84 bytes, 0 entities)
+         line = self.doc.addObject("Part::Feature", "Line")
+-- 
+2.43.0
+

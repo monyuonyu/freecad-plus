@@ -1,0 +1,296 @@
+From 9acb4c08704516b0d30e1723d3060ed13451832d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 23:22:40 +0900
+Subject: [PATCH 1169/1169] BIM, Unified: A large DAE is written without
+ holding the window; a drawing made without the window has its words in the
+ language of the user
+
+pycollada hands lxml an open file, and lxml then keeps Python to itself
+until the last byte (4 s for a file of 1 GB). It is given the name now.
+
+"Assembly drawing", "Part drawing", "drill" and "slot width" were in
+English in a drawing made by freecadcmd: the translations read there are
+those of the wording too, and the drawing asks for them.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/BIM/importers/importDAE.py    | 18 +++++++++-
+ src/Mod/Unified/DesignCheck.py        | 49 ++++++++++++++-------------
+ src/Mod/Unified/DrawingAuto.py        |  2 +-
+ src/Mod/Unified/Gui/CMakeLists.txt    |  5 +--
+ src/Mod/Unified/TestDesignCheckGui.py |  6 ++--
+ src/Mod/Unified/TestDrawingAuto.py    | 23 +++++++++++--
+ src/Mod/Unified/TestWords.py          | 10 +++---
+ 7 files changed, 74 insertions(+), 39 deletions(-)
+
+diff --git a/src/Mod/BIM/importers/importDAE.py b/src/Mod/BIM/importers/importDAE.py
+index cfd9da322..4f3af5db9 100644
+--- a/src/Mod/BIM/importers/importDAE.py
++++ b/src/Mod/BIM/importers/importDAE.py
+@@ -33,6 +33,7 @@ __url__ = "https://www.freecad.org"
+ #  This module provides tools to import and export Collada (.dae) files.
+ 
+ from dataclasses import dataclass
++import builtins
+ import os
+ import string
+ from typing import Optional
+@@ -443,13 +444,28 @@ def _export(objects, filename, colors, shape_colors, check):
+     # aside first: the file there was is as it was if this is stopped or fails
+     part = filename + ".part"
+     try:
+-        col_mesh.write(part)
++        _write(col_mesh, part)
+         os.replace(part, filename)
+     finally:
+         if os.path.exists(part):
+             os.remove(part)
+ 
+ 
++def _write(col_mesh, path):
++    """col_mesh.write(path), the other threads of Python running meanwhile: lxml keeps Python to
++    itself until the last byte when it is given an open file, as pycollada does, and not when it is
++    given a name."""
++    if not collada.xmlutil.HAVE_LXML:
++        col_mesh.write(path)
++        return
++    col_mesh.save()
++    try:
++        col_mesh.xmlnode.write(path, pretty_print=True)
++    except OSError:  # (a name that libxml2 cannot open)
++        with builtins.open(path, "wb") as file:
++            col_mesh.xmlnode.write(file, pretty_print=True)
++
++
+ @dataclass
+ class _TriangleSet:
+     """The result of the processing of BoundTriangleSet and BoundPolylist."""
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 9ffaa8b72..5fce3fc34 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -16,43 +16,46 @@ def translate(context, text):
+     Mod/Unified/translations の .qm（ビルドで作られる）を直接読む"""
+     r = App.Qt.translate(context, text)
+     if r == text and not App.GuiUp:
+-        t = _cli_translator()
+-        if t is not None:
+-            return t.translate(context, text) or text
++        for t in _cli_translators():
++            r = t.translate(context, text)
++            if r:
++                return r
++        return text
+     return r
+ 
+ 
+-_translator = []
++_translators = None
+ 
+ 
+-def _cli_translator():
+-    """利用者の言語の Unified_<言語>.qm。無ければ None（英語のまま）"""
+-    if _translator:
+-        return _translator[0]
++def _cli_translators():
++    """利用者の言語の Unified_<言語>.qm と UnifiedWording_<言語>.qm。無ければ空（英語のまま）"""
++    global _translators
++    if _translators is not None:
++        return _translators
+     import os
+-    t = None
++    _translators = []
+     # the language chosen in the preferences (General > Language, saved as "Japanese"); if none was
+     # chosen, the system's, in the order of gettext: LC_ALL, LC_MESSAGES, LANG (LANG=C with
+     # LC_ALL=ja_JP.UTF-8 stayed in English)
+     lang = App.ParamGet("User parameter:BaseApp/Preferences/General").GetString("Language", "")
+     env = next((os.environ[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if os.environ.get(k)), "")
+     code = {"Japanese": "ja"}.get(lang) or (env[:2] if not lang else "")
+-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "translations", "Unified_%s.qm" % code)
+-    if code and os.path.exists(path):
++    if not code:
++        return _translators
++    try:
++        from PySide6 import QtCore
++    except ImportError:
+         try:
+-            from PySide6 import QtCore
++            from PySide2 import QtCore
+         except ImportError:
+-            try:
+-                from PySide2 import QtCore
+-            except ImportError:
+-                QtCore = None
+-        if QtCore is not None:
+-            t = QtCore.QTranslator()
+-            if not t.load(path):
+-                t = None
+-    _translator.append(t)
+-    return t
+-
++            return _translators
++    here = os.path.dirname(os.path.abspath(__file__))
++    for name in ("UnifiedWording", "Unified"):  # (in the order of the window: the wording wins)
++        path = os.path.join(here, "translations", "%s_%s.qm" % (name, code))
++        t = QtCore.QTranslator()
++        if os.path.exists(path) and t.load(path):
++            _translators.append(t)
++    return _translators
+ 
+ 
+ ERROR, WARNING, INFO = "error", "warning", "info"
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index 41cb0df51..581a9f55c 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -11,7 +11,7 @@ import time
+ import FreeCAD as App
+ import Part
+ 
+-translate = App.Qt.translate
++from DesignCheck import translate  # (in the language of the user without the window too)
+ 
+ CENTER_LINE_STYLE = 4  # dash-dot
+ THIN = 0.18
+diff --git a/src/Mod/Unified/Gui/CMakeLists.txt b/src/Mod/Unified/Gui/CMakeLists.txt
+index 501b48c8c..433e36081 100644
+--- a/src/Mod/Unified/Gui/CMakeLists.txt
++++ b/src/Mod/Unified/Gui/CMakeLists.txt
+@@ -14,11 +14,12 @@ qt_create_resource_file(${Unified_TR_QRC} ${QM_SRCS})
+ qt_add_resources(UnifiedGui_QRC_SRCS ${Unified_TR_QRC} OPTIONS ${FREECAD_RCC_OPTIONS})
+ 
+ # The design check also runs without the GUI (FreeCADCmd, fcad drc), where the translations in
+-# the resources are not loaded: it reads Unified_<lang>.qm from Mod/Unified/translations
++# the resources are not loaded: it reads Unified_<lang>.qm
++# and UnifiedWording_<lang>.qm from Mod/Unified/translations (the words of a drawing too)
+ set(Unified_CLI_QM)
+ foreach(qm ${QM_SRCS})
+     get_filename_component(qmname ${qm} NAME)
+-    if(qmname MATCHES "^Unified_")
++    if(qmname MATCHES "^Unified(Wording)?_")
+         list(APPEND Unified_CLI_QM ${qm})
+     endif()
+ endforeach()
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index cda255ba6..fcf01ef2d 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -704,8 +704,6 @@ class ShapeWorkTest(unittest.TestCase):
+         import os
+         import tempfile
+ 
+-        folder = tempfile.TemporaryDirectory()
+-        self.addCleanup(folder.cleanup)
+         plate = self.plate(0, 20)
+         copies = []
+         for ext, module in (
+@@ -718,6 +716,8 @@ class ShapeWorkTest(unittest.TestCase):
+                 writer = importlib.import_module(module)
+                 if ext == "ifc":
+                     importlib.import_module("ifcopenshell")  # (loaded once, a second or two)
++                folder = tempfile.TemporaryDirectory()  # (its own: nothing of a format that failed)
++                self.addCleanup(folder.cleanup)
+                 path = os.path.join(folder.name, "書き出し." + ext)
+                 for count in (10, 30, 100, 300, 900):
+                     self.pressed = False
+@@ -760,8 +760,6 @@ class ShapeWorkTest(unittest.TestCase):
+                 self.assertGreater(ticks.count, 10)
+                 self.assertLess(ticks.longest, 2000)
+                 self.assertGreater(os.path.getsize(path), 100000)
+-                for name in os.listdir(folder.name):  # (an OBJ has its materials beside it)
+-                    os.remove(os.path.join(folder.name, name))
+ 
+     def test_a_save_of_new_shapes_answers_and_stops(self):
+         import os
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 27ac33c66..643525adb 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -1109,11 +1109,11 @@ class TestDrawingCommandLine(unittest.TestCase):
+     def tearDownClass(cls):
+         shutil.rmtree(cls.folder, ignore_errors=True)
+ 
+-    def run_cmd(self, *args):
++    def run_cmd(self, *args, env=None):
+         import DrawingPdf
+ 
+         proc = subprocess.run([DrawingPdf._freecadcmd(), self.model] + list(args), capture_output=True,
+-                              timeout=300, stdin=subprocess.DEVNULL)  # fmt: skip
++                              timeout=300, stdin=subprocess.DEVNULL, env=env)  # fmt: skip
+         return proc.returncode, proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
+ 
+     def check_words(self, pdf):
+@@ -1125,7 +1125,10 @@ class TestDrawingCommandLine(unittest.TestCase):
+         for i, p in enumerate(words):
+             for q in words[i + 1:]:
+                 s = 0.3
+-                if p[5] != q[5] and p[0] + s < q[2] and q[0] + s < p[2] and p[1] + s < q[3] and q[1] + s < p[3]:
++                # (the box of a word is that of its font: a Japanese letter leaves a sixth of it
++                # empty above and below)
++                t = s + (p[3] - p[1] + q[3] - q[1]) * 0.15
++                if p[5] != q[5] and p[0] + s < q[2] and q[0] + s < p[2] and p[1] + t < q[3] and q[1] + t < p[3]:
+                     clash.append((p[4], q[4]))
+         self.assertEqual(clash, [])
+         return [w[4] for w in words]
+@@ -1164,6 +1167,20 @@ class TestDrawingCommandLine(unittest.TestCase):
+         for w in ("80", "50", "70", "40", "A1", "A4"):
+             self.assertIn(w, words)
+ 
++    def test_the_words_of_a_drawing_are_in_the_language_of_the_user(self):
++        """Without the window too: "Assembly drawing" and "4×⌀6 drill" were in the PDF"""
++        pdf = os.path.join(self.folder, "日本語.pdf")
++        env = dict(os.environ, LC_ALL="ja_JP.UTF-8")
++        code, out = self.run_cmd("-o", pdf, env=env)
++        self.assertEqual(code, 0, out)
++        if not shutil.which("pdftotext"):
++            self.skipTest("no pdftotext")
++        text = "".join(w[4] for w in _pdf_words(pdf))
++        self.assertIn("キリ", text)
++        self.assertIn("図", text)
++        for word in ("drill", "drawing"):
++            self.assertNotIn(word, text)
++
+     def test_export_drawings_without_pages_and_no_dimensions(self):
+         pdf = os.path.join(self.folder, "sheet.pdf")
+         code, out = self.run_cmd("--export-drawings", pdf, "--no-dimensions")
+diff --git a/src/Mod/Unified/TestWords.py b/src/Mod/Unified/TestWords.py
+index cb0991308..ceaed8d48 100644
+--- a/src/Mod/Unified/TestWords.py
++++ b/src/Mod/Unified/TestWords.py
+@@ -24,7 +24,7 @@ _saved = []
+ 
+ def english():
+     """The English words from here on: in this process, and in those started from it"""
+-    state = {"env": {k: os.environ.get(k) for k in _KEYS}, "gui": None, "cli": None}
++    state = {"env": {k: os.environ.get(k) for k in _KEYS}, "gui": None}
+     # the encoding of the names of files stays UTF-8; only the words are English
+     ctype = os.environ.get("LC_ALL") or os.environ.get("LC_CTYPE") or os.environ.get("LANG") or ""
+     os.environ.pop("LC_ALL", None)
+@@ -35,8 +35,8 @@ def english():
+     try:
+         import DesignCheck
+ 
+-        state["cli"] = list(DesignCheck._translator)
+-        DesignCheck._translator[:] = [None]
++        state["cli"] = DesignCheck._translators
++        DesignCheck._translators = []
+     except Exception:
+         pass
+     if App.GuiUp:
+@@ -61,11 +61,11 @@ def restore():
+             os.environ.pop(key, None)
+         else:
+             os.environ[key] = value
+-    if state["cli"] is not None:
++    if "cli" in state:  # (None: not read yet)
+         try:
+             import DesignCheck
+ 
+-            DesignCheck._translator[:] = state["cli"]
++            DesignCheck._translators = state["cli"]
+         except Exception:
+             pass
+     if state["gui"] and state["gui"] != "English":
+-- 
+2.43.0
+

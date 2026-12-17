@@ -1,0 +1,546 @@
+From c7cff3dba63f0bf274916bfd3d6700defb39bb2b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 20:30:49 +0900
+Subject: [PATCH 1164/1169] Gui, BIM: The card of a work aside leaves the
+ processor to the work, and the OBJ of BIM is written aside
+
+The card had a QProgressBar: while it is not known how far the work is, that is an animation, and
+each frame of it had the whole window put together again, by the processor where there is no
+graphics card. Writing a large STL, 89 % of a processor went there and 194 % into the work; now 8
+and 251. The card draws a strip of its own, twice a second at most. The panel of the design check
+shows its progress three times a second at most and has no such animation either.
+
+The OBJ exporter of BIM made the list of all the vertices of a shape again for each corner of each
+face (a plate with 36 holes 3.7 s, now 0.09 s, the file the same), and held the window.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/BackgroundWork.cpp            |  82 +++++++++---
+ src/Mod/BIM/importers/importOBJ.py    | 178 ++++++++++++++++----------
+ src/Mod/Unified/DesignCheckGui.py     |  19 ++-
+ src/Mod/Unified/TestDesignCheckGui.py |   6 +-
+ 4 files changed, 196 insertions(+), 89 deletions(-)
+
+diff --git a/src/Gui/BackgroundWork.cpp b/src/Gui/BackgroundWork.cpp
+index 4f3a9dc45..3c516e0e9 100644
+--- a/src/Gui/BackgroundWork.cpp
++++ b/src/Gui/BackgroundWork.cpp
+@@ -13,13 +13,14 @@
+ #include <QKeyEvent>
+ #include <QLabel>
+ #include <QMouseEvent>
++#include <QPainter>
+ #include <QPointer>
+-#include <QProgressBar>
+ #include <QPushButton>
+ #include <QThread>
+ #include <QTimer>
+ #include <QVBoxLayout>
+ 
++#include <algorithm>
+ #include <cstring>
+ #include <deque>
+ #include <exception>
+@@ -48,6 +49,55 @@ QString words(const char* text)
+     return QCoreApplication::translate("Gui::BackgroundWork", text);
+ }
+ 
++// How far the work is, or, when that is not known, a piece that goes on by a step each time it is
++// looked at. Not a QProgressBar: its unknown progress is an animation, and each frame of it had
++// the whole window put together again, by the processor where there is no graphics card: a fifth
++// of a processor of four cores, taken from the work that was waited for
++class Strip: public QWidget
++{
++public:
++    explicit Strip(QWidget* parent)
++        : QWidget(parent)
++    {
++        setFixedHeight(4);
++    }
++
++    /// 0..1, or below 0 when it is not known
++    void show(double progress)
++    {
++        done = progress;
++        ++step;
++        update();
++    }
++
++protected:
++    void paintEvent(QPaintEvent* /*event*/) override
++    {
++        constexpr int steps = 8;
++        QPainter painter(this);
++        painter.setRenderHint(QPainter::Antialiasing);
++        painter.setPen(Qt::NoPen);
++        const double radius = height() / 2.0;
++        painter.setBrush(QColor(0xec, 0xec, 0xec));
++        painter.drawRoundedRect(QRectF(rect()), radius, radius);
++        QRectF piece(rect());
++        if (done < 0) {
++            const double wide = piece.width() / (steps / 2);
++            piece.setLeft((piece.width() - wide) * (step % steps) / (steps - 1));
++            piece.setWidth(wide);
++        }
++        else {
++            piece.setWidth(piece.width() * std::min(1.0, done));
++        }
++        painter.setBrush(QColor(0x0a, 0x66, 0xd8));
++        painter.drawRoundedRect(piece, radius, radius);
++    }
++
++private:
++    double done {-1};
++    int step {0};
++};
++
+ // The card that says what is being done, how long it has taken, and stops it
+ class Card: public QFrame
+ {
+@@ -60,8 +110,6 @@ public:
+         setStyleSheet(QStringLiteral(
+             "#BackgroundWorkCard { background: #ffffff; border: 1px solid #d6d6d6; border-radius: 8px; }"
+             "#BackgroundWorkCard QLabel { background: transparent; border: none; }"
+-            "#BackgroundWorkCard QProgressBar { border: none; background: #ececec; border-radius: 2px; }"
+-            "#BackgroundWorkCard QProgressBar::chunk { background: #0a66d8; border-radius: 2px; }"
+             "#BackgroundWorkCard QPushButton { border: 1px solid #d0d0d0; border-radius: 6px; "
+             "padding: 3px 12px; background: #fafafa; }"
+             "#BackgroundWorkCard QPushButton:hover { background: #f0f0f0; }"
+@@ -87,14 +135,11 @@ public:
+         QObject::connect(button, &QPushButton::clicked, [this]() { stop(); });
+         top->addWidget(button, 0, Qt::AlignTop);
+         outer->addLayout(top);
+-        bar = new QProgressBar(this);
+-        bar->setTextVisible(false);
+-        bar->setFixedHeight(4);
+-        bar->setRange(0, 0);
++        bar = new Strip(this);
+         outer->addWidget(bar);
+         setMinimumWidth(360);
+         clock.start();
+-        update();
++        refresh();
+     }
+ 
+     void stop()
+@@ -104,16 +149,16 @@ public:
+         button->setText(words("Stopping…"));
+     }
+ 
+-    void update()
++    // (the whole window is put together again for each change of the card: not more often than
++    // it helps the one who waits)
++    void refresh()
+     {
+-        double p = control.progress();
+-        if (p < 0) {
+-            bar->setRange(0, 0);
+-        }
+-        else {
+-            bar->setRange(0, 1000);
+-            bar->setValue(int(std::min(1.0, p) * 1000));
++        constexpr int often = 500;
++        if (shown.isValid() && shown.elapsed() < often) {
++            return;
+         }
++        shown.start();
++        bar->show(control.progress());
+         QString seconds = words("%1 s").arg(clock.elapsed() / 1000);
+         QString step = control.step();
+         stepLabel->setText(step.isEmpty() ? seconds : step + QStringLiteral(" · ") + seconds);
+@@ -137,8 +182,9 @@ private:
+     BackgroundWork::Control& control;
+     QLabel* titleLabel;
+     QLabel* stepLabel;
+-    QProgressBar* bar;
++    Strip* bar;
+     QElapsedTimer clock;
++    QElapsedTimer shown;
+ };
+ 
+ // The keys that were typed while a recompute or a command waited for its shapes (the digits of a length whose
+@@ -424,7 +470,7 @@ void BackgroundWork::run(
+                 card->show();
+             }
+             if (card) {
+-                card->update();
++                card->refresh();
+             }
+         });
+         tick.start();
+diff --git a/src/Mod/BIM/importers/importOBJ.py b/src/Mod/BIM/importers/importOBJ.py
+index d112f5efe..4ac6ce3fa 100644
+--- a/src/Mod/BIM/importers/importOBJ.py
++++ b/src/Mod/BIM/importers/importOBJ.py
+@@ -66,8 +66,9 @@ def findVert(aVertex, aList):
+     return None
+ 
+ 
+-def getIndices(obj, shape, offsetv, offsetvn):
+-    "returns a list with 2 lists: vertices and face indexes, offset with the given amount"
++def getIndices(obj, shape, offsetv, offsetvn, check=lambda: None):
++    """returns a list with 2 lists: vertices and face indexes, offset with the given amount
++    check: called from time to time, raises when the export was stopped"""
+     p = Draft.precision()
+     vlist = []
+     vnlist = []
+@@ -95,11 +96,13 @@ def getIndices(obj, shape, offsetv, offsetvn):
+         mesh = shape
+ 
+     if mesh:
+-        for v in mesh.Topology[0]:
++        points, triangles = mesh.Topology
++        for v in points:
+             vlist.append(
+                 " " + str(round(v[0], p)) + " " + str(round(v[1], p)) + " " + str(round(v[2], p))
+             )
+ 
++        check()
+         for vn in mesh.Facets:
+             vnlist.append(
+                 " "
+@@ -110,7 +113,8 @@ def getIndices(obj, shape, offsetv, offsetvn):
+                 + str(round(vn.Normal[2], p))
+             )
+ 
+-        for i, vn in enumerate(mesh.Topology[1]):
++        check()
++        for i, vn in enumerate(triangles):
+             flist.append(
+                 " "
+                 + str(vn[0] + offsetv)
+@@ -127,17 +131,25 @@ def getIndices(obj, shape, offsetv, offsetvn):
+                 + " "
+             )
+     else:
+-        for v in shape.Vertexes:
+-            vlist.append(
+-                " " + str(round(v.X, p)) + " " + str(round(v.Y, p)) + " " + str(round(v.Z, p))
+-            )
++        # the first vertex at each place: looking through all of them for each corner of each
++        # face took minutes with a shape of a few thousand faces
++        places = {}
++        for i, v in enumerate(shape.Vertexes):
++            x, y, z = round(v.X, p), round(v.Y, p), round(v.Z, p)
++            places.setdefault((x, y, z), i)
++            vlist.append(" " + str(x) + " " + str(y) + " " + str(z))
++
++        def find(vertex):
++            return places.get((round(vertex.X, p), round(vertex.Y, p), round(vertex.Z, p)))
++
+         if not shape.Faces:
+             for e in shape.Edges:
+                 if DraftGeomUtils.geomType(e) == "Line":
+-                    ei = " " + str(findVert(e.Vertexes[0], shape.Vertexes) + offsetv)
+-                    ei += " " + str(findVert(e.Vertexes[-1], shape.Vertexes) + offsetv)
++                    ei = " " + str(find(e.Vertexes[0]) + offsetv)
++                    ei += " " + str(find(e.Vertexes[-1]) + offsetv)
+                     elist.append(ei)
+         for f in shape.Faces:
++            check()
+             if len(f.Wires) > 1:
+                 # if we have holes, we triangulate
+                 tris = f.tessellate(1)
+@@ -145,7 +157,7 @@ def getIndices(obj, shape, offsetv, offsetvn):
+                     fi = ""
+                     for vi in fdata:
+                         vdata = Part.Vertex(tris[0][vi])
+-                        fi += " " + str(findVert(vdata, shape.Vertexes) + offsetv)
++                        fi += " " + str(find(vdata) + offsetv)
+                     flist.append(fi)
+             else:
+                 fi = ""
+@@ -154,7 +166,7 @@ def getIndices(obj, shape, offsetv, offsetvn):
+                 if f.Orientation == "Reversed":
+                     verts.reverse()
+                 for vert in verts:
+-                    ind = findVert(vert, shape.Vertexes)
++                    ind = find(vert)
+                     if ind is None:
+                         return None, None, None, None
+                     fi += " " + str(ind + offsetv)
+@@ -171,19 +183,52 @@ def export(exportList, filename, colors=None):
+     optionally colors can be a dict containing ["objectName:colorTuple"]
+     pairs for use in non-GUI mode."""
+ 
+-    outfile = pyopen(filename, "w", encoding="utf8")
++    from importDXF import aside
++
++    objectslist = Draft.get_group_contents(exportList, walls=True, addgroups=True)
++    objectslist = Arch.pruneIncluded(objectslist, strict=True)
++    # what the views say, now: they are of this thread
++    views = {obj: _viewOf(obj) for obj in objectslist} if FreeCAD.GuiUp else {}
++    part = filename + ".part"  # its name when it is whole: a file that was there stays else
++    try:
++        aside("Writing %1", filename, lambda check: _export(objectslist, views, filename, colors, part, check))
++    finally:
++        if os.path.exists(part):
++            os.remove(part)
++
++
++def _viewOf(obj):
++    "(shown as HiRes, (colour, transparency) or None)"
++    view = obj.ViewObject
++    look = None
++    if hasattr(view, "ShapeAppearance") and hasattr(view, "Transparency"):
++        look = (view.ShapeColor, view.Transparency)
++    return getattr(view, "DisplayMode", None) == "HiRes", look
++
++
++def _export(objectslist, views, filename, colors, part, check):
++    with pyopen(part, "w", encoding="utf8") as outfile:
++        materials = _writeObjects(outfile, objectslist, views, filename, colors, check)
++    check()
++    os.replace(part, filename)
++    FreeCAD.Console.PrintMessage(translate("Arch", "Successfully written") + " " + filename + "\n")
++    if materials:
++        _writeMaterials(filename[:-4] + ".mtl", materials)
++
++
++def _writeObjects(outfile, objectslist, views, filename, colors, check):
++    """writes the objects, returns their materials"""
+     ver = FreeCAD.Version()
+     outfile.write("# FreeCAD v" + ver[0] + "." + ver[1] + " build" + ver[2] + " Arch module\n")
+     outfile.write("# https://www.freecad.org\n")
+     offsetv = 1
+     offsetvn = 1
+-    objectslist = Draft.get_group_contents(exportList, walls=True, addgroups=True)
+-    objectslist = Arch.pruneIncluded(objectslist, strict=True)
+     filenamemtl = filename[:-4] + ".mtl"
+     materials = []
+     outfile.write("mtllib " + os.path.basename(filenamemtl) + "\n")
+ 
+-    for obj in objectslist:
++    for number, obj in enumerate(objectslist):
++        check(number / len(objectslist))
+         if FreeCAD.GuiUp:
+             visible = obj.Visibility
+         else:
+@@ -215,7 +260,7 @@ def export(exportList, filename, colors=None):
+ 
+         hires = None
+         if FreeCAD.GuiUp:
+-            if obj.ViewObject.DisplayMode == "HiRes":
++            if views[obj][0]:
+                 # check if high-resolution object is available
+                 if hasattr(obj, "HiRes") and obj.HiRes:
+                     if obj.HiRes.isDerivedFrom("Mesh::Feature"):
+@@ -239,15 +284,15 @@ def export(exportList, filename, colors=None):
+                     )
+ 
+         if hires:
+-            vlist, vnlist, elist, flist = getIndices(obj, hires, offsetv, offsetvn)
++            vlist, vnlist, elist, flist = getIndices(obj, hires, offsetv, offsetvn, check)
+         elif hasattr(obj, "Shape") and obj.Shape:
+             shape = obj.Shape.copy(False, True)
+             shape.Placement = obj_place
+-            vlist, vnlist, elist, flist = getIndices(obj, shape, offsetv, offsetvn)
++            vlist, vnlist, elist, flist = getIndices(obj, shape, offsetv, offsetvn, check)
+         elif hasattr(obj, "Mesh") and obj.Mesh:
+             mesh = obj.Mesh.copy()
+             mesh.Placement = obj_place
+-            vlist, vnlist, elist, flist = getIndices(obj, mesh, offsetv, offsetvn)
++            vlist, vnlist, elist, flist = getIndices(obj, mesh, offsetv, offsetvn, check)
+ 
+         if vlist is None:
+             FreeCAD.Console.PrintError("Unable to export object " + obj.Label + ". Skipping.\n")
+@@ -277,14 +322,11 @@ def export(exportList, filename, colors=None):
+                             outfile.write("usemtl color_" + mn + "\n")
+                             materials.append(("color_" + mn, color, 0))
+                 elif FreeCAD.GuiUp:
+-                    if hasattr(obj.ViewObject, "ShapeAppearance") and hasattr(
+-                        obj.ViewObject, "Transparency"
+-                    ):
+-                        mn = Draft.getrgb(obj.ViewObject.ShapeColor, testbw=False)[1:]
++                    if views[obj][1]:
++                        color, transparency = views[obj][1]
++                        mn = Draft.getrgb(color, testbw=False)[1:]
+                         outfile.write("usemtl color_" + mn + "\n")
+-                        materials.append(
+-                            ("color_" + mn, obj.ViewObject.ShapeColor, obj.ViewObject.Transparency)
+-                        )
++                        materials.append(("color_" + mn, color, transparency))
+ 
+             # write geometry
+             for v in vlist:
+@@ -296,47 +338,49 @@ def export(exportList, filename, colors=None):
+             for f in flist:
+                 outfile.write("f" + f + "\n")
+ 
++    return materials
++
++
++def _writeMaterials(filenamemtl, materials):
++    ver = FreeCAD.Version()
++    outfile = pyopen(filenamemtl, "w")
++    outfile.write("# FreeCAD v" + ver[0] + "." + ver[1] + " build" + ver[2] + " Arch module\n")
++    outfile.write("# https://www.freecad.org\n")
++    kinds = {
++        "AmbientColor": "Ka ",
++        "DiffuseColor": "Kd ",
++        "SpecularColor": "Ks ",
++        "EmissiveColor": "Ke ",
++        "Transparency": "Tr ",
++        "Dissolve": "d ",
++    }
++    done = []  # store names to avoid duplicates
++    for mat in materials:
++        if isinstance(mat, tuple):
++            if not mat[0] in done:
++                outfile.write("newmtl " + mat[0] + "\n")
++                outfile.write(
++                    "Kd " + str(mat[1][0]) + " " + str(mat[1][1]) + " " + str(mat[1][2]) + "\n"
++                )
++                outfile.write("Tr " + str(mat[2] / 100) + "\n")
++                outfile.write("d " + str(1 - mat[2] / 100) + "\n")
++                done.append(mat[0])
++        else:
++            if not mat.Name in done:
++                outfile.write("newmtl " + mat.Name + "\n")
++                for prop in kinds:
++                    if prop in mat.Material:
++                        outfile.write(
++                            kinds[prop]
++                            + mat.Material[prop].strip("()").replace(",", " ")
++                            + "\n"
++                        )
++                done.append(mat.Name)
++    outfile.write("# Material Count: " + str(len(materials)))
+     outfile.close()
+-    FreeCAD.Console.PrintMessage(translate("Arch", "Successfully written") + " " + filename + "\n")
+-    if materials:
+-        outfile = pyopen(filenamemtl, "w")
+-        outfile.write("# FreeCAD v" + ver[0] + "." + ver[1] + " build" + ver[2] + " Arch module\n")
+-        outfile.write("# https://www.freecad.org\n")
+-        kinds = {
+-            "AmbientColor": "Ka ",
+-            "DiffuseColor": "Kd ",
+-            "SpecularColor": "Ks ",
+-            "EmissiveColor": "Ke ",
+-            "Transparency": "Tr ",
+-            "Dissolve": "d ",
+-        }
+-        done = []  # store names to avoid duplicates
+-        for mat in materials:
+-            if isinstance(mat, tuple):
+-                if not mat[0] in done:
+-                    outfile.write("newmtl " + mat[0] + "\n")
+-                    outfile.write(
+-                        "Kd " + str(mat[1][0]) + " " + str(mat[1][1]) + " " + str(mat[1][2]) + "\n"
+-                    )
+-                    outfile.write("Tr " + str(mat[2] / 100) + "\n")
+-                    outfile.write("d " + str(1 - mat[2] / 100) + "\n")
+-                    done.append(mat[0])
+-            else:
+-                if not mat.Name in done:
+-                    outfile.write("newmtl " + mat.Name + "\n")
+-                    for prop in kinds:
+-                        if prop in mat.Material:
+-                            outfile.write(
+-                                kinds[prop]
+-                                + mat.Material[prop].strip("()").replace(",", " ")
+-                                + "\n"
+-                            )
+-                    done.append(mat.Name)
+-        outfile.write("# Material Count: " + str(len(materials)))
+-        outfile.close()
+-        FreeCAD.Console.PrintMessage(
+-            translate("Arch", "Successfully written") + " " + filenamemtl + "\n"
+-        )
++    FreeCAD.Console.PrintMessage(
++        translate("Arch", "Successfully written") + " " + filenamemtl + "\n"
++    )
+ 
+ 
+ # return entry after given index from an array or None on array end
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index dfaed5ae1..307633c1a 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+ """形の検査の画面: 一覧（作業パネル）と、ステータスバーの常時表示。"""
+ 
++import time
++
+ import FreeCAD as App
+ import FreeCADGui as Gui
+ from PySide import QtCore, QtGui, QtWidgets
+@@ -425,6 +427,7 @@ class Panel:
+         busy.addWidget(self.busy_text)
+         brow = QtWidgets.QHBoxLayout()
+         self.busy_bar = QtWidgets.QProgressBar()
++        self._shown_at = 0.0
+         brow.addWidget(self.busy_bar, 1)
+         self.cancel_btn = QtWidgets.QPushButton(translate("DesignCheck", "Cancel"))
+         self.cancel_btn.clicked.connect(self.on_cancel)
+@@ -591,13 +594,18 @@ class Panel:
+         self._timer.start(30 if r.waiting else 0)
+ 
+     def _show_progress(self, p):
++        # 1 回の描き直しで窓全体が合成し直される（GPU の無い機械では計算の時間を食う）ので間引く
++        now = time.monotonic()
++        if now - self._shown_at < 0.3:
++            return
++        self._shown_at = now
+         self.busy_text.setText(p.message)
+         if p.total:
+             self.busy_bar.setRange(0, p.total)
+             self.busy_bar.setValue(p.done)
+             self.busy_bar.setFormat(translate("DesignCheck", "%v / %m pairs"))
+         else:
+-            self.busy_bar.setRange(0, 0)  # まだ数が分からない: 動いていることだけ示す
++            self._busy_unknown()
+ 
+     def _set_busy(self, busy):
+         self.busy_box.setVisible(busy)
+@@ -609,7 +617,14 @@ class Panel:
+         self.tree.setEnabled(not busy)
+         if busy:
+             self.busy_text.setText(translate("DesignCheck", "Checking…"))
+-            self.busy_bar.setRange(0, 0)
++            self._shown_at = 0.0
++            self._busy_unknown()
++
++    def _busy_unknown(self):
++        """まだ数が分からない: 空の棒（setRange(0, 0) は動き続けて、そのあいだ窓を描き直し続ける）"""
++        self.busy_bar.setRange(0, 1)
++        self.busy_bar.setValue(0)
++        self.busy_bar.setFormat("")
+ 
+     def _close_steps(self):
+         if self._steps is not None:
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index f39e273a3..7be8562fa 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -710,7 +710,7 @@ class ShapeWorkTest(unittest.TestCase):
+         copies = []
+         for ext, module in (
+             ("step", "ImportGui"), ("igs", "ImportGui"), ("glb", "ImportGui"), ("brep", "Part"),
+-            ("dxf", "importDXF"),
++            ("dxf", "importDXF"), ("obj", "importers.importOBJ"),
+         ):  # fmt: skip
+             with self.subTest(ext):
+                 writer = importlib.import_module(module)
+@@ -726,6 +726,7 @@ class ShapeWorkTest(unittest.TestCase):
+                         copies.append(copy)
+                     for copy in copies:  # (without the triangles of the try before)
+                         copy.Shape = copy.Shape.copy(True, False)
++                        copy.Visibility = ext == "obj"  # (this one writes what is shown only)
+                     self.every(20, self.press_stop)
+                     stopped = False
+                     try:
+@@ -751,7 +752,8 @@ class ShapeWorkTest(unittest.TestCase):
+                 self.assertGreater(ticks.count, 10)
+                 self.assertLess(ticks.longest, 2000)
+                 self.assertGreater(os.path.getsize(path), 100000)
+-                os.remove(path)
++                for name in os.listdir(folder.name):  # (an OBJ has its materials beside it)
++                    os.remove(os.path.join(folder.name, name))
+ 
+     def test_a_save_of_new_shapes_answers_and_stops(self):
+         import os
+-- 
+2.43.0
+

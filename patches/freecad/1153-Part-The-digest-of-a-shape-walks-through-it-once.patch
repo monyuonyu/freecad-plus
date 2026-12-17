@@ -1,0 +1,224 @@
+From 6e60b50e236269a7b0c827a465131cae5b6d67a0 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 17:41:25 +0900
+Subject: [PATCH 1153/1169] Part: The digest of a shape walks through it once
+
+Each save asks of every shape whether it is still the one that was written. The digest went
+through the shape three times to number its vertices, edges and faces, and once more through each
+face and each edge; for a document of 320 parts it took 0.85 s of processor time at each save,
+now 0.47 s. The save of it holds the window for 0.6 s instead of 0.7 s.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/ShapeDigest.cpp | 138 ++++++++++++++++++++++++++-----
+ 1 file changed, 116 insertions(+), 22 deletions(-)
+
+diff --git a/src/Mod/Part/App/ShapeDigest.cpp b/src/Mod/Part/App/ShapeDigest.cpp
+index 271b5bf02..d0fa9aa8f 100644
+--- a/src/Mod/Part/App/ShapeDigest.cpp
++++ b/src/Mod/Part/App/ShapeDigest.cpp
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
+ 
++#include <array>
+ #include <cmath>
+ #include <cstring>
++#include <vector>
+ 
+ #include <BRep_CurveRepresentation.hxx>
+ #include <BRep_ListOfCurveRepresentation.hxx>
+@@ -35,10 +37,9 @@
+ #include <Geom_ToroidalSurface.hxx>
+ #include <Geom_TrimmedCurve.hxx>
+ #include <Standard_Failure.hxx>
+-#include <TopExp.hxx>
+-#include <TopExp_Explorer.hxx>
+ #include <TopLoc_Location.hxx>
+ #include <TopTools_IndexedMapOfShape.hxx>
++#include <TopTools_MapOfShape.hxx>
+ #include <TopoDS.hxx>
+ #include <TopoDS_Edge.hxx>
+ #include <TopoDS_Face.hxx>
+@@ -68,9 +69,9 @@ class Digest
+ public:
+     void word(std::uint64_t v)
+     {
+-        for (int i = 0; i < 8; ++i) {
+-            a = (a ^ ((v >> (8 * i)) & 0xff)) * 1099511628211ULL;
+-        }
++        // (a word at a time: each step can be undone, so two words never end in the same value)
++        a = (a ^ v) * 0x9ddfea08eb382d69ULL;
++        a ^= a >> 32;
+         b ^= v + 0x9e3779b97f4a7c15ULL + (b << 6) + (b >> 2);
+         b *= 0xff51afd7ed558ccdULL;
+         b ^= b >> 33;
+@@ -385,17 +386,107 @@ void Digest::surface(const Handle(Geom_Surface)& s)
+     }
+ }
+ 
++// The vertices, edges and faces as TopExp::MapShapes numbers them, and what the digest asks of
++// them, in one walk through the shape.  (A walk for each of the three, and one more through each
++// face and each edge, was most of the digest: 0.5 s of the 0.8 s for a document of 320 parts, at
++// each save.)
+ struct Maps
+ {
++    struct FaceEdge
++    {
++        TopoDS_Edge edge;
++        int index;
++    };
+     TopTools_IndexedMapOfShape vertices, edges, faces;
++    std::vector<std::array<int, 2>> ends;         // of each edge: its first and last vertex
++    std::vector<std::vector<FaceEdge>> edgesOf;  // of each face, in their order
++
+     explicit Maps(const TopoDS_Shape& shape)
+     {
+-        TopExp::MapShapes(shape, TopAbs_VERTEX, vertices);
+-        TopExp::MapShapes(shape, TopAbs_EDGE, edges);
+-        TopExp::MapShapes(shape, TopAbs_FACE, faces);
++        walk(shape, -1);
++    }
++
++private:
++    // what was met already was walked through at that time: the same shapes are in it
++    void walk(const TopoDS_Shape& shape, int face)
++    {
++        switch (shape.ShapeType()) {
++            case TopAbs_VERTEX:
++                vertices.Add(shape);
++                return;
++            case TopAbs_EDGE:
++                edge(shape, face);
++                return;
++            case TopAbs_FACE: {
++                const int known = faces.Extent();
++                face = faces.Add(shape) - 1;
++                if (faces.Extent() == known) {
++                    return;
++                }
++                edgesOf.emplace_back();
++                break;
++            }
++            case TopAbs_WIRE:  // (one of two faces: the edges belong to both)
++                break;
++            default:
++                if (!above.Add(shape)) {
++                    return;
++                }
++                break;
++        }
++        for (TopoDS_Iterator it(shape); it.More(); it.Next()) {
++            walk(it.Value(), face);
++        }
+     }
++
++    void edge(const TopoDS_Shape& shape, int face)
++    {
++        const int known = edges.Extent();
++        const int index = edges.Add(shape);
++        if (face >= 0) {
++            edgesOf[face].push_back({TopoDS::Edge(shape), index});
++        }
++        if (edges.Extent() == known) {
++            return;
++        }
++        // (the ends as TopExp::Vertices tells them: by how they lie in the edge itself)
++        std::array<int, 2> end {0, 0};
++        for (TopoDS_Iterator it(shape, Standard_False); it.More(); it.Next()) {
++            const TopoDS_Shape& part = it.Value();
++            if (part.ShapeType() != TopAbs_VERTEX) {
++                continue;
++            }
++            const int vertex = vertices.Add(part);
++            if (part.Orientation() == TopAbs_FORWARD) {
++                end[0] = vertex;
++            }
++            else if (part.Orientation() == TopAbs_REVERSED) {
++                end[1] = vertex;
++            }
++        }
++        ends.push_back(end);
++    }
++
++    TopTools_MapOfShape above;  // the compounds, solids and shells met
+ };
+ 
++// Is there a curve of the edge on the surface? BRep_Tool::CurveOnSurface works one out for a plane
++// when there is none, only to tell that it is not stored.
++bool hasCurveOn(const TopoDS_Edge& edge, const Handle(Geom_Surface)& surface, const TopLoc_Location& loc)
++{
++    const auto tedge = Handle(BRep_TEdge)::DownCast(edge.TShape());
++    if (tedge.IsNull()) {
++        return false;
++    }
++    const TopLoc_Location here = loc.Predivided(edge.Location());
++    for (BRep_ListOfCurveRepresentation::Iterator it(tedge->Curves()); it.More(); it.Next()) {
++        if (it.Value()->IsCurveOnSurface(surface, here)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ Part::ShapeDigest digestAll(const TopoDS_Shape& placed, bool whole)
+ {
+     const TopoDS_Shape shape = placed.Located(TopLoc_Location());
+@@ -440,10 +531,8 @@ Part::ShapeDigest digestAll(const TopoDS_Shape& placed, bool whole)
+                 }
+             }
+         }
+-        TopoDS_Vertex v1, v2;
+-        TopExp::Vertices(edge, v1, v2);
+-        digest.count(v1.IsNull() ? 0 : maps.vertices.FindIndex(v1));
+-        digest.count(v2.IsNull() ? 0 : maps.vertices.FindIndex(v2));
++        digest.count(maps.ends[i - 1][0]);
++        digest.count(maps.ends[i - 1][1]);
+     }
+     for (int i = 1; i <= maps.faces.Extent(); ++i) {
+         const TopoDS_Face& face = TopoDS::Face(maps.faces(i));
+@@ -457,27 +546,32 @@ Part::ShapeDigest digestAll(const TopoDS_Shape& placed, bool whole)
+         if (whole) {
+             digest.number(BRep_Tool::Tolerance(face));
+         }
+-        int edges = 0;
+-        for (TopExp_Explorer xp(face, TopAbs_EDGE); xp.More(); xp.Next()) {
+-            digest.count(maps.edges.FindIndex(xp.Current()));
+-            digest.count(static_cast<int>(xp.Current().Orientation()));
++        for (const auto& [edge, index] : maps.edgesOf[i - 1]) {
++            digest.count(index);
++            digest.count(static_cast<int>(edge.Orientation()));
+             if (whole) {
+                 double first = 0;
+                 double last = 0;
+                 Standard_Boolean stored = Standard_False;
+-                const auto onSurface = BRep_Tool::CurveOnSurface(
+-                    TopoDS::Edge(xp.Current()), face, first, last, &stored
+-                );
++                Handle(Geom2d_Curve) onSurface;
++                if (hasCurveOn(edge, surface, loc)) {
++                    // (the curve for the face as it lies: of a seam there are two)
++                    const TopoDS_Shape side = face.Orientation() == TopAbs_REVERSED
++                        ? edge.Reversed()
++                        : TopoDS_Shape(edge);
++                    onSurface = BRep_Tool::CurveOnSurface(
++                        TopoDS::Edge(side), surface, loc, first, last, &stored
++                    );
++                }
+                 digest.count(stored ? 1 : 0);
+-                if (stored) {  // (that of a plane is worked out when it is asked for)
++                if (stored) {
+                     digest.number(first);
+                     digest.number(last);
+                     digest.curve(onSurface);
+                 }
+             }
+-            ++edges;
+         }
+-        digest.count(edges);
++        digest.count(static_cast<long long>(maps.edgesOf[i - 1].size()));
+     }
+     if (whole) {
+         // what is made of the faces: the solids and shells, and what is in which
+-- 
+2.43.0
+

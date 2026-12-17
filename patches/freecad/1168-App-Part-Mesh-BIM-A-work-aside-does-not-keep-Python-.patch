@@ -1,0 +1,209 @@
+From eb4b2a8ede339260e3f381b67f2a2a2629eabb77 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 22:48:14 +0900
+Subject: [PATCH 1168/1169] App, Part, Mesh, BIM: A work aside does not keep
+ Python to itself while it triangulates
+
+An exporter that runs on another thread held the window all the same while a shape was triangulated
+(Shape.tessellate, Shape.getFaces) and a mesh was put together (Mesh.addFacets): 5 s at a time for
+the OBJ of an assembly. They let go of Python there now, off the thread of the window only. The
+texts of the OBJ are made in fewer steps, and are the same.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/CMakeLists.txt              |  1 +
+ src/App/ComplexGeoDataPyImp.cpp     |  2 ++
+ src/App/WithoutPython.h             | 35 +++++++++++++++++++++++++++++
+ src/Mod/BIM/importers/importOBJ.py  | 34 +++++-----------------------
+ src/Mod/Mesh/App/MeshPyImp.cpp      | 13 +++++++++--
+ src/Mod/Part/App/TopoShapePyImp.cpp |  6 +++--
+ 6 files changed, 59 insertions(+), 32 deletions(-)
+ create mode 100644 src/App/WithoutPython.h
+
+diff --git a/src/App/CMakeLists.txt b/src/App/CMakeLists.txt
+index da325b917..1729a1e14 100644
+--- a/src/App/CMakeLists.txt
++++ b/src/App/CMakeLists.txt
+@@ -371,6 +371,7 @@ SET(FreeCADApp_HPP_SRCS
+     DocumentFile.h
+     StringHasher.h
+     MainThreadSignal.h
++    WithoutPython.h
+     WorkAside.h
+ )
+ 
+diff --git a/src/App/ComplexGeoDataPyImp.cpp b/src/App/ComplexGeoDataPyImp.cpp
+index 33fb29352..13b60d522 100644
+--- a/src/App/ComplexGeoDataPyImp.cpp
++++ b/src/App/ComplexGeoDataPyImp.cpp
+@@ -26,6 +26,7 @@
+ 
+ #include "ComplexGeoData.h"
+ #include "StringHasher.h"
++#include "WithoutPython.h"
+ 
+ // inclusion of the generated files (generated out of ComplexGeoDataPy.xml)
+ #include <App/ComplexGeoDataPy.h>
+@@ -229,6 +230,7 @@ PyObject* ComplexGeoDataPy::getFaces(PyObject* args) const
+     std::vector<Base::Vector3d> points;
+     std::vector<Data::ComplexGeoData::Facet> facets;
+     try {
++        App::WithoutPython free;
+         getComplexGeoDataPtr()->getFaces(points, facets, accuracy);
+     }
+     catch (...) {
+diff --git a/src/App/WithoutPython.h b/src/App/WithoutPython.h
+new file mode 100644
+index 000000000..c48bc08ba
+--- /dev/null
++++ b/src/App/WithoutPython.h
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// SPDX-FileNotice: Part of the FreeCAD project.
++
++#pragma once
++
++#include <optional>
++
++#include <Base/Interpreter.h>
++
++#include "MainThreadSignal.h"
++
++namespace App
++{
++
++/** While one exists on a thread other than that of the window, Python may run on the others: for a
++ *  long computation in C++ called from Python (an exporter in Gui.runAside()). The window needs
++ *  Python to answer, and stood still for as long as the computation held it. On the thread of the
++ *  window nothing is changed. Nothing of Python may be touched in its scope.
++ *  (For the shapes of Part: Part::letGoOffMain().)
++ */
++class WithoutPython
++{
++public:
++    WithoutPython()
++    {
++        if (!MainThreadSignalConfig::isMainThread()) {
++            release.emplace();
++        }
++    }
++
++private:
++    std::optional<Base::PyGILStateRelease> release;
++};
++
++}  // namespace App
+diff --git a/src/Mod/BIM/importers/importOBJ.py b/src/Mod/BIM/importers/importOBJ.py
+index 4ac6ce3fa..24b6af2a4 100644
+--- a/src/Mod/BIM/importers/importOBJ.py
++++ b/src/Mod/BIM/importers/importOBJ.py
+@@ -98,38 +98,16 @@ def getIndices(obj, shape, offsetv, offsetvn, check=lambda: None):
+     if mesh:
+         points, triangles = mesh.Topology
+         for v in points:
+-            vlist.append(
+-                " " + str(round(v[0], p)) + " " + str(round(v[1], p)) + " " + str(round(v[2], p))
+-            )
++            vlist.append(" %s %s %s" % (round(v.x, p), round(v.y, p), round(v.z, p)))
+ 
+         check()
+-        for vn in mesh.Facets:
+-            vnlist.append(
+-                " "
+-                + str(round(vn.Normal[0], p))
+-                + " "
+-                + str(round(vn.Normal[1], p))
+-                + " "
+-                + str(round(vn.Normal[2], p))
+-            )
++        for facet in mesh.Facets:
++            n = facet.Normal  # (worked out each time it is asked for)
++            vnlist.append(" %s %s %s" % (round(n.x, p), round(n.y, p), round(n.z, p)))
+ 
+         check()
+-        for i, vn in enumerate(triangles):
+-            flist.append(
+-                " "
+-                + str(vn[0] + offsetv)
+-                + "//"
+-                + str(i + offsetvn)
+-                + " "
+-                + str(vn[1] + offsetv)
+-                + "//"
+-                + str(i + offsetvn)
+-                + " "
+-                + str(vn[2] + offsetv)
+-                + "//"
+-                + str(i + offsetvn)
+-                + " "
+-            )
++        for n, (a, b, c) in enumerate(triangles, offsetvn):
++            flist.append(" %d//%d %d//%d %d//%d " % (a + offsetv, n, b + offsetv, n, c + offsetv, n))
+     else:
+         # the first vertex at each place: looking through all of them for each corner of each
+         # face took minutes with a shape of a few thousand faces
+diff --git a/src/Mod/Mesh/App/MeshPyImp.cpp b/src/Mod/Mesh/App/MeshPyImp.cpp
+index 55bd3f0e7..92fafa41f 100644
+--- a/src/Mod/Mesh/App/MeshPyImp.cpp
++++ b/src/Mod/Mesh/App/MeshPyImp.cpp
+@@ -34,6 +34,8 @@
+ 
+ #include <boost/algorithm/string.hpp>
+ 
++#include <App/WithoutPython.h>
++
+ #include "Core/Degeneration.h"
+ #include "Core/Segmentation.h"
+ #include "Core/Smoothing.h"
+@@ -786,7 +788,10 @@ PyObject* MeshPy::addFacets(PyObject* args)
+             }  // sequence
+         }
+ 
+-        getMeshObjectPtr()->addFacets(facets);
++        {
++            App::WithoutPython free;
++            getMeshObjectPtr()->addFacets(facets);
++        }
+         Py_Return;
+     }
+ 
+@@ -821,7 +826,11 @@ PyObject* MeshPy::addFacets(PyObject* args)
+         }
+ 
+         const unsigned long before = getMeshObjectPtr()->countFacets();
+-        getMeshObjectPtr()->addFacets(faces, vertices, Base::asBoolean(check));
++        {
++            const bool manifolds = Base::asBoolean(check);
++            App::WithoutPython free;
++            getMeshObjectPtr()->addFacets(faces, vertices, manifolds);
++        }
+         const unsigned long added = getMeshObjectPtr()->countFacets() - before;
+         if (added < faces.size()) {
+             Base::Console().warning(
+diff --git a/src/Mod/Part/App/TopoShapePyImp.cpp b/src/Mod/Part/App/TopoShapePyImp.cpp
+index 3e9c3d488..3f1bb28b1 100644
+--- a/src/Mod/Part/App/TopoShapePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapePyImp.cpp
+@@ -1838,7 +1838,9 @@ PyObject* TopoShapePy::hashCode(PyObject* args) const
+ // Surface.parameter and normalAt for each point: minutes for a room; reported on 0.7.9)
+ static PyObject* tessellateWithNormals(const TopoDS_Shape& shape, double tolerance)
+ {
+-    BRepMesh_IncrementalMesh mesh(shape, tolerance, Standard_False, 0.5, Standard_True);
++    letGoOffMain([&] {
++        BRepMesh_IncrementalMesh mesh(shape, tolerance, Standard_False, 0.5, Standard_True);
++    });
+     Py::List vertex, facet, normal;
+     long base = 0;
+     for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More(); xp.Next()) {
+@@ -1904,7 +1906,7 @@ PyObject* TopoShapePy::tessellate(PyObject* args, PyObject* kwds) const
+         if (Base::asBoolean(ok)) {
+             BRepTools::Clean(getTopoShapePtr()->getShape());
+         }
+-        getTopoShapePtr()->getFaces(Points, Facets, tolerance);
++        letGoOffMain([&] { getTopoShapePtr()->getFaces(Points, Facets, tolerance); });
+         Py::Tuple tuple(2);
+         Py::List vertex;
+         for (const auto& Point : Points) {
+-- 
+2.43.0
+

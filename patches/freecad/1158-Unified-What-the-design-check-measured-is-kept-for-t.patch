@@ -1,0 +1,514 @@
+From 16720c6579643ac92bd5cbc63bea0e5d96f3db7e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 18:19:17 +0900
+Subject: [PATCH 1158/1169] Unified: What the design check measured is kept for
+ the next run of the program
+
+Each FreeCADCmd that saves a model checks it, and measured everything anew: 60 s for a model of
+330 parts though nothing or one part had changed. The numbers are kept in the user's cache folder
+under all of what they were measured of (the shapes bit for bit, their places, the tolerances,
+this build): the next run takes 5 s and says the same. The preference
+Mod/DesignCheck/KeepMeasured switches it off.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt     |   3 +
+ src/Mod/Unified/CheckMemory.py     | 220 +++++++++++++++++++++++++++++
+ src/Mod/Unified/DesignCheck.py     |  61 ++++++++
+ src/Mod/Unified/TestCheckMemory.py | 122 ++++++++++++++++
+ 4 files changed, 406 insertions(+)
+ create mode 100644 src/Mod/Unified/CheckMemory.py
+ create mode 100644 src/Mod/Unified/TestCheckMemory.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index aff6779f3..416edbdc8 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -182,6 +182,9 @@ list(APPEND Unified_Scripts TestLowMemory.py)
+ list(APPEND Unified_Scripts HelpPages.py TestHelp.py help-index.md board.md mass.md fasteners.md
+     parts-shelf.md step-place-fit.md conversion.md update.md rebuild-watch.md)
+ 
++# What the design check measured, kept for the next run: "FreeCADCmd -t TestCheckMemory"
++list(APPEND Unified_Scripts CheckMemory.py TestCheckMemory.py)
++
+ # Only the outputs that changed (--outputs-cache: what each output is made of, recorded in
+ # .freecad-plus/outputs.json beside the model) and the window that follows its files and the
+ # script that builds the model (変更を見張る, --watch): "FreeCADCmd -t TestOutputsCache",
+diff --git a/src/Mod/Unified/CheckMemory.py b/src/Mod/Unified/CheckMemory.py
+new file mode 100644
+index 000000000..bf9e41a9f
+--- /dev/null
++++ b/src/Mod/Unified/CheckMemory.py
+@@ -0,0 +1,220 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""What the design check measured, kept for the next run of the program.
++
++Each FreeCADCmd that saves a model checks it, and starts with nothing in memory: the overlaps of a
++model of 330 parts were measured anew at each save, for a minute, though one part had changed. Kept
++here, in the user's cache folder, a file for each document: the numbers only (volumes, places,
++whether two parts touch, whether a shape is valid), each under all of what it was measured of - the
++shapes bit for bit (Part.shapeDigest), where they lie, the tolerances. What differs in anything is
++measured again; a check finds and says the same as one that measured everything.
++
++Off: the preference Mod/DesignCheck/KeepMeasured (a boolean) set to false.
++"FreeCADCmd -t TestCheckMemory"
++"""
++
++import hashlib
++import json
++import os
++import time
++
++import FreeCAD as App
++import Part
++
++FORMAT = 1
++MIN_SECONDS = 1.0  # a check that takes less is as fast without
++MOST_FILES = 100
++MOST_DAYS = 90
++
++
++def folder():
++    return os.path.join(App.getUserCachePath(), "design-check")
++
++
++def program():
++    """What the numbers depend on besides the shapes: this build and the code of the check"""
++    import DesignCheck
++
++    out = [FORMAT, list(App.Version()), getattr(Part, "OCC_VERSION", "")]
++    for path in (DesignCheck.__file__, getattr(Part, "__file__", None)):
++        try:
++            at = os.stat(path)
++            out.append([at.st_size, at.st_mtime_ns])
++        except (OSError, TypeError):
++            out.append(None)
++    return out
++
++
++def encoded(value):
++    """value as JSON keeps it, told apart again by decoded(). TypeError when there is more in it
++    than numbers, texts and points"""
++    if value is None or isinstance(value, (bool, int, float, str)):
++        return value
++    if isinstance(value, App.Vector):
++        return {"point": [value.x, value.y, value.z]}
++    if isinstance(value, tuple):
++        return {"tuple": [encoded(v) for v in value]}
++    if isinstance(value, list):
++        return [encoded(v) for v in value]
++    if isinstance(value, dict) and all(isinstance(k, str) for k in value):
++        return {"dict": {k: encoded(v) for k, v in value.items()}}
++    raise TypeError("not kept: %r" % type(value))
++
++
++def decoded(value):
++    if isinstance(value, list):
++        return [decoded(v) for v in value]
++    if isinstance(value, dict):
++        ((kind, inner),) = value.items()
++        if kind == "point":
++            return App.Vector(*inner)
++        if kind == "tuple":
++            return tuple(decoded(v) for v in inner)
++        return {k: decoded(v) for k, v in inner.items()}
++    return value
++
++
++class Memory:
++    """Of one document. Nothing of it is needed: what cannot be read or written is left"""
++
++    def __init__(self, doc):
++        self.path = None
++        self.known = {"valid": {}, "touch": {}, "pairs": {}, "details": {}}
++        self.pairs = {}  # what this check went through
++        self.details = {}
++        self._places = {}
++        param = App.ParamGet("User parameter:BaseApp/Preferences/Mod/DesignCheck")
++        if not doc.FileName or not param.GetBool("KeepMeasured", True):
++            return
++        name = os.path.normcase(os.path.abspath(doc.FileName))
++        self.path = os.path.join(folder(), hashlib.blake2b(name.encode(), digest_size=16).hexdigest() + ".json")
++        try:
++            with open(self.path, encoding="utf-8") as f:
++                data = json.load(f)
++            if data["program"] == json.loads(json.dumps(program())):
++                known = {k: dict(data[k]) for k in self.known}
++                self.known = known
++        except Exception:  # noqa: BLE001  not there, cut off, of another format: as with nothing kept
++            pass
++
++    def give(self, valid, touch):
++        """What is known by the shapes alone, into the caches of the check"""
++        try:
++            for k, v in self.known["valid"].items():
++                valid.setdefault(bytes.fromhex(k), bool(v))
++            for k, (tol, kind, v) in self.known["touch"].items():
++                touch.setdefault((bytes.fromhex(k.split("/")[0]), tol, kind), bool(v))
++        except Exception:  # noqa: BLE001
++            self.known["valid"], self.known["touch"] = {}, {}
++
++    def _pair_key(self, shapes, digests, told):
++        digest = hashlib.blake2b(digest_size=16)
++        for shape, own in zip(shapes, digests):
++            if own is None:
++                return None
++            place = self._places.get(id(shape))
++            if place is None or place[0] is not shape:
++                place = self._places[id(shape)] = (shape, repr(shape.Placement.toMatrix().A).encode())
++            digest.update(own)
++            digest.update(place[1])
++        digest.update(repr(told).encode())
++        return digest.hexdigest()
++
++    def pair(self, names, shapes, digests, told):
++        """(result, fits, lengths, evals) of two parts as DesignCheck._MEASURED has them, or None"""
++        if self.path is None:
++            return None
++        key = self._pair_key(shapes, digests, told)
++        kept = self.known["pairs"].get(key) if key else None
++        if kept is None:
++            return None
++        try:
++            result, fits, lengths, evals = decoded(kept)
++            evals = [dict(e, screw=names[e["screw"]]) for e in evals] if evals else evals
++        except Exception:  # noqa: BLE001
++            return None
++        self.pairs[key] = kept
++        return result, fits, lengths, evals
++
++    def keep_pair(self, names, shapes, digests, told, found):
++        """found: None when it was measured in an earlier check of this run"""
++        if self.path is None:
++            return
++        key = self._pair_key(shapes, digests, told)
++        if key is None or key in self.pairs:
++            return
++        if found is None:
++            if key in self.known["pairs"]:
++                self.pairs[key] = self.known["pairs"][key]
++            return
++        result, fits, lengths, evals = found
++        if result is None:
++            return  # it could not be measured
++        try:
++            evals = [dict(e, screw=list(names).index(e["screw"])) for e in evals] if evals else evals
++            self.pairs[key] = encoded([result, fits, lengths, evals])
++        except (TypeError, ValueError, KeyError):
++            pass
++
++    def detail(self, names, shapes, digests, told, hints):
++        """The numbers of an overlap as DesignCheck._overlap_detail has them, without its shapes"""
++        key = self._pair_key(shapes, digests, (told, hints)) if self.path else None
++        kept = self.known["details"].get(key) if key else None
++        try:
++            return None if kept is None else decoded(kept)
++        except Exception:  # noqa: BLE001
++            return None
++
++    def keep_detail(self, names, shapes, digests, told, hints, detail):
++        key = self._pair_key(shapes, digests, (told, hints)) if self.path and detail is not None else None
++        if key is None:
++            return
++        try:
++            self.details[key] = encoded({k: v for k, v in detail.items() if k != "pieces"})
++        except TypeError:
++            pass
++
++    def write(self, digests, valid, touch, seconds):
++        """digests: of the parts checked; valid, touch: the caches of the check"""
++        if self.path is None or (seconds < MIN_SECONDS and not any(self.known.values())):
++            return
++        here = {d for d in digests if d is not None}
++        new = {"valid": {d.hex(): valid[d] for d in here if d in valid}, "touch": {}, "pairs": self.pairs,
++               # (behind the window they are not asked for: those of the last run without it stay)
++               "details": dict(self.known["details"]) if App.GuiUp else self.details}  # fmt: skip
++        for key, value in list(touch.items()):
++            # (the first 32 bytes of Part.pairDigest are the digests of the two)
++            if len(key) == 3 and isinstance(key[0], bytes) and key[0][:16] in here and key[0][16:32] in here:
++                new["touch"]["%s/%r/%s" % (key[0].hex(), key[1], key[2])] = [key[1], key[2], value]
++        if new == self.known:
++            return
++        temporary = "%s.%d" % (self.path, os.getpid())
++        try:
++            os.makedirs(folder(), exist_ok=True)
++            with open(temporary, "w", encoding="utf-8") as f:
++                json.dump(dict(new, program=program()), f)
++            os.replace(temporary, self.path)
++            self.known = new
++            _sweep()
++        except OSError:
++            try:
++                os.remove(temporary)
++            except OSError:
++                pass
++
++
++def _sweep():
++    """The files of documents not checked for long are removed"""
++    files = []
++    for name in os.listdir(folder()):
++        path = os.path.join(folder(), name)
++        try:
++            files.append((os.path.getmtime(path), path))
++        except OSError:
++            pass
++    files.sort(reverse=True)
++    for k, (at, path) in enumerate(files):
++        if k >= MOST_FILES or time.time() - at > MOST_DAYS * 86400:
++            try:
++                os.remove(path)
++            except OSError:
++                pass
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 9d5ceb339..9ffaa8b72 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -1795,6 +1795,21 @@ def iter_interference(doc, issues, opt, shapes):
+         # what the measure of a pair depends on besides the two shapes
+         return ((na, nb), na in said, nb in said, bool(opt.get("screws_by_shape")))
+ 
++    # what was measured in an earlier run of the program (CheckMemory), as if it was just measured
++    memory = opt.get("memory")
++
++    def remembering(na, nb):
++        return ((na, nb), (shapes[na], shapes[nb]), (_digest(shapes[na], fp[na]), _digest(shapes[nb], fp[nb])),
++                told(na, nb)[1:] + (opt["interference_mm3"],))  # fmt: skip
++
++    if memory is not None:
++        for pair in todo:
++            if due():
++                yield waiting
++            known = memory.pair(*remembering(*pair))
++            if known is not None:
++                _MEASURED[key(*pair)] = (told(*pair),) + known
++
+     def take():
+         # what a measure found of the pairs still to do: the one of this check, or the one of a
+         # check that was dropped before it had gone through its pairs
+@@ -1803,6 +1818,8 @@ def iter_interference(doc, issues, opt, shapes):
+             if got is None or got[0] != told(*pair):
+                 continue
+             _, result, fits, lengths, evals = got
++            if memory is not None:
++                memory.keep_pair(*remembering(*pair), got[1:])
+             measured[pair] = result
+             if fits:
+                 opt.setdefault("thread_fits", {})[pair] = fits
+@@ -1851,6 +1868,13 @@ def iter_interference(doc, issues, opt, shapes):
+         p.waiting = True
+         yield p
+         _wait_a_little(running, opt)
++    if memory is not None:
++        for (na, _), (nb, _) in pairs:
++            if due():
++                yield waiting
++            if not one[na] & one[nb]:
++                memory.keep_pair(*remembering(na, nb), None)  # (of an earlier check)
++
+     def excluded(start, where):
+         # what this pair's check found is excluded (the note of a thread that fits is not a problem)
+         if where:
+@@ -1919,6 +1943,14 @@ def iter_interference(doc, issues, opt, shapes):
+             # thread in the hole of the other part, the regions allowed for the pair)
+             regions = in_regions(na, nb)
+             pair_hints = ((hints[na], shanks.get(na)), (hints[nb], shanks.get(nb)))
++            # (behind the window its shapes are drawn: they are made here, not when they are asked
++            # for; a region allowed is written in the document, not kept beside it)
++            by_memory = memory is not None and not regions and not App.GuiUp
++            if by_memory and not _detail_known(k_ab, regions, pair_hints):
++                known = memory.detail(*remembering(na, nb), pair_hints)
++                if known is not None:
++                    known["pieces"] = _PiecesLater(a, b, pair_hints)
++                    _DETAIL_CACHE[_detail_sig(k_ab, regions, pair_hints)] = known
+             if _detail_known(k_ab, regions, pair_hints):
+                 detail = _detail(k_ab, a, b, regions, pair_hints, (fp[na], fp[nb]))
+             else:
+@@ -1948,6 +1980,8 @@ def iter_interference(doc, issues, opt, shapes):
+                 if "e" in box:
+                     raise box["e"]
+                 detail = box.get("r")
++            if by_memory:
++                memory.keep_detail(*remembering(na, nb), pair_hints, detail)
+             if detail is not None and detail["allowed"]:
+                 t = True
+                 v, center = detail["volume"], detail["center"] or center
+@@ -4438,6 +4472,27 @@ def _extent_along(shape, axis):
+ _DETAIL_CACHE = {}
+ 
+ 
++class _PiecesLater:
++    """The shapes of an overlap whose numbers are known from an earlier run (CheckMemory): made
++    when they are asked for (--highlight-interference), which most checks do not"""
++
++    def __init__(self, *pair):
++        self.pair = pair
++        self.made = None
++
++    def _all(self):
++        if self.made is None:
++            a, b, hints = self.pair
++            self.made = (_overlap_detail(a, b, [], hints) or {"pieces": []})["pieces"]
++        return self.made
++
++    def __iter__(self):
++        return iter(self._all())
++
++    def __len__(self):
++        return len(self._all())
++
++
+ def _overlap_detail(a, b, regions, hints):
+     """The overlap of shapes a and b solid by solid, with what is allowed taken out: the thread of
+     a screw in a hole of the other (hints: screw_hint of a's and b's parts) and the regions
+@@ -5663,6 +5718,11 @@ def iter_run(doc=None, **options):
+     _FINGERPRINTS.clear()  # (of the shapes of the check before)
+     for _ in iter_parts(doc, shapes):
+         yield Progress(0, 0, translate("DesignCheck", "Checking the steps, shapes, sketches and drawings"))
++    import CheckMemory
++
++    begin = time.perf_counter()
++    memory = opt["memory"] = CheckMemory.Memory(doc)
++    memory.give(_VALID_CACHE, _TOUCH_CACHE)
+     for name, check in (("loaded", check_loaded), ("features", check_features), ("bodies", check_bodies),
+                         ("hidden", check_hidden), ("shapes", None),
+                         ("sketches", check_sketches), ("drawings", check_drawings),
+@@ -5694,6 +5754,7 @@ def iter_run(doc=None, **options):
+         issues, merged = merge_floating(issues)
+     else:
+         merged = []
++    memory.write({_digest(s) for s in shapes.values()}, _VALID_CACHE, _TOUCH_CACHE, time.perf_counter() - begin)
+     for i in issues:
+         _mark_ignored(doc, i, opt)
+     kept = Issues(i for i in issues if not i.excluded)
+diff --git a/src/Mod/Unified/TestCheckMemory.py b/src/Mod/Unified/TestCheckMemory.py
+new file mode 100644
+index 000000000..934d428c4
+--- /dev/null
++++ b/src/Mod/Unified/TestCheckMemory.py
+@@ -0,0 +1,122 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""What the design check keeps for the next run (CheckMemory): "FreeCADCmd -t TestCheckMemory" """
++
++import json
++import os
++import tempfile
++import unittest
++from unittest import mock
++
++import FreeCAD as App
++import Part
++
++import CheckMemory
++import CheckOnSave
++import DesignCheck
++
++
++class CheckMemoryTest(unittest.TestCase):
++    def setUp(self):
++        self.folder = tempfile.TemporaryDirectory()
++        self.addCleanup(self.folder.cleanup)
++        kept = os.path.join(self.folder.name, "記録")
++        for patch in (mock.patch.object(CheckMemory, "folder", lambda: kept),
++                      mock.patch.object(CheckMemory, "MIN_SECONDS", 0.0)):  # fmt: skip
++            patch.start()
++            self.addCleanup(patch.stop)
++        self.kept = kept
++        self.doc = App.newDocument("CheckMemory")
++        self.addCleanup(App.closeDocument, self.doc.Name)
++        plate = Part.makeBox(40, 40, 10).cut(Part.makeCylinder(2.1, 10, App.Vector(20, 20, 0)))
++        screw = Part.makeCylinder(2.5, 12, App.Vector(20, 20, 0)).fuse(
++            Part.makeCylinder(4.25, 5, App.Vector(20, 20, 12))).removeSplitter()  # fmt: skip
++        for label, shape in (("板", plate), ("M5ねじ", screw), ("箱", Part.makeBox(10, 10, 10, App.Vector(35, 0, 0))),
++                             ("離れた箱", Part.makeBox(5, 5, 5, App.Vector(100, 0, 50)))):  # fmt: skip
++            self.doc.addObject("Part::Feature", "Part").Shape = shape
++            self.doc.Objects[-1].Label = label
++        with CheckOnSave.silent():
++            self.doc.saveAs(os.path.join(self.folder.name, "記録の試験.FCStd"))
++
++    def check(self):
++        """As the first check of a run of the program: [the issues], the pairs measured"""
++        for cache in (DesignCheck._PAIR_CACHE, DesignCheck._FIT_CACHE, DesignCheck._TOUCH_CACHE, DesignCheck._MEASURED,
++                      DesignCheck._VALID_CACHE, DesignCheck._DETAIL_CACHE, DesignCheck._DIGESTS):  # fmt: skip
++            cache.clear()
++        measured = []
++        measure = DesignCheck._measure_overlaps
++
++        def counted(items, wanted, opt):
++            measured.extend(wanted)
++            return measure(items, wanted, opt)
++
++        with mock.patch.object(DesignCheck, "_measure_overlaps", counted):
++            issues = DesignCheck.run(self.doc)
++        return [i.as_dict(self.doc) for i in issues], sorted(measured)
++
++    def file(self):
++        (name,) = os.listdir(self.kept)
++        return os.path.join(self.kept, name)
++
++    def test_the_same_is_said_without_measuring(self):
++        first, measured = self.check()
++        self.assertEqual(len(measured), 2)
++        rules = {i["rule"] for i in first}
++        self.assertLessEqual({"interference", "thread_fit", "contact_floating"}, rules)
++        again, measured = self.check()
++        self.assertEqual(measured, [])
++        self.assertEqual(again, first)
++        # the shapes of an overlap are there when they are asked for
++        (overlap,) = [i for i in DesignCheck.run(self.doc) if i.rule == "interference"]
++        self.assertEqual(isinstance(overlap.shapes, DesignCheck._PiecesLater), not App.GuiUp)
++        self.assertAlmostEqual(sum(s.Volume for s in overlap.shapes), 500.0, 6)
++        # (and what was kept is still there after a check that measured nothing)
++        self.assertEqual(self.check(), (first, []))
++
++    def test_what_changed_is_measured_again(self):
++        first, _ = self.check()
++        box = self.doc.Objects[2]
++        box.Placement.Base = App.Vector(1e-9, 0, 0)
++        _, measured = self.check()
++        self.assertEqual(measured, [("Part", box.Name)])
++        box.Shape = Part.makeBox(10, 10, 9, App.Vector(35, 0, 0))
++        changed, measured = self.check()
++        self.assertEqual(measured, [("Part", box.Name)])
++        volumes = [[i["volume"] for i in x if i["rule"] == "interference"] for x in (first, changed)]
++        self.assertAlmostEqual(volumes[0][0], 500.0, 6)
++        self.assertAlmostEqual(volumes[1][0], 450.0, 6)
++        # what says that a part is a screw counts as well
++        self.doc.Objects[1].Label = "ピン"
++        _, measured = self.check()
++        self.assertEqual(measured, [("Part", self.doc.Objects[1].Name)])
++
++    def test_of_another_program_or_broken_it_is_not_taken(self):
++        first, _ = self.check()
++        with open(self.file(), encoding="utf-8") as f:
++            data = json.load(f)
++        with open(self.file(), "w", encoding="utf-8") as f:
++            json.dump(dict(data, program=["another"]), f)
++        self.assertEqual(len(self.check()[1]), 2)
++        for text in ("", "{", "[]", json.dumps(dict(data, pairs={k: {"point": 1} for k in data["pairs"]}, valid={"x": 1}))):
++            with open(self.file(), "w", encoding="utf-8") as f:
++                f.write(text)
++            again, measured = self.check()
++            self.assertEqual(again, first)
++            self.assertEqual(len(measured), 2)
++
++    def test_it_can_be_switched_off(self):
++        param = App.ParamGet("User parameter:BaseApp/Preferences/Mod/DesignCheck")
++        param.SetBool("KeepMeasured", False)
++        self.addCleanup(param.RemBool, "KeepMeasured")
++        self.check()
++        self.assertFalse(os.path.exists(self.kept))
++        self.assertEqual(len(self.check()[1]), 2)
++
++    def test_old_files_go(self):
++        self.check()
++        old = os.path.join(self.kept, "old.json")
++        with open(old, "w", encoding="utf-8") as f:
++            f.write("{}")
++        os.utime(old, (0, 0))
++        self.doc.Objects[2].Placement.Base = App.Vector(1, 0, 0)
++        self.check()
++        self.assertFalse(os.path.exists(old))
+-- 
+2.43.0
+
