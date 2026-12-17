@@ -1,0 +1,436 @@
+From 2f086a28ba818d1ff27b89097a564d6efb8b8ea6 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 09:48:11 +0900
+Subject: [PATCH 1133/1148] TechDraw: A view that is gone is not waited for
+
+The lines of a view are found in a thread from copies of all that is needed, yet
+its destructor waited for the thread: closing the file, or the first command
+after an undo of a drawing of 330 parts, did not answer for 19 s. The thread is
+now told that nobody waits for its lines, ends at its next step, and is left
+alone. The finding of faces is asked to stop.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/DrawViewPart.cpp   | 59 +++++++++++++------
+ src/Mod/TechDraw/App/GeometryObject.cpp | 77 +++++++++++++++++++------
+ src/Mod/TechDraw/App/GeometryObject.h   | 37 ++++++++++++
+ src/Mod/Unified/TestDrawingAuto.py      | 64 ++++++++++++++++++++
+ 4 files changed, 203 insertions(+), 34 deletions(-)
+
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.cpp b/src/Mod/TechDraw/App/DrawViewPart.cpp
+index e9d66fc33..199355a31 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPart.cpp
+@@ -50,6 +50,7 @@
+ #include <BRep_Tool.hxx>
+ #include <Bnd_Box.hxx>
+ #include <HLRAlgo_Projector.hxx>
++#include <QCoreApplication>
+ #include <QThreadPool>
+ #include <QtConcurrentRun>
+ #include <ShapeAnalysis.hxx>
+@@ -165,17 +166,18 @@ DrawViewPart::~DrawViewPart()
+     //don't delete this object while it still has dependent threads running
+     // an exception from a task is rethrown by waitForFinished(): it must not leave the
+     // destructor (#33900)
+-    try {
+-        if (m_hlrFuture.isRunning()) {
+-            Base::Console().message("{} is waiting for HLR to finish\n", Label.getValue());
+-            m_hlrFuture.waitForFinished();
+-        }
+-    }
+-    catch (...) {
++    // The lines are found from copies of all that is needed: that thread is told that nobody
++    // waits for them and left to end by itself. It was waited for: the first command after an
++    // undo of a drawing of 330 parts did not answer for 19 s.
++    if (m_tempGeometryObject) {
++        m_tempGeometryObject->abandon();
+     }
+     try {
+         if (m_faceFuture.isRunning()) {
+-            Base::Console().message("{} is waiting for face finding to finish\n", Label.getValue());
++            // the faces are found in this very view: asked to stop, it does soon
++            if (geometryObject) {
++                geometryObject->abandon();
++            }
+             m_faceFuture.waitForFinished();
+         }
+     }
+@@ -411,6 +413,23 @@ TopoDS_Shape DrawViewPart::getShapeForGeometryBuild() const
+     return scaleAndRotate(m_saveShape);
+ }
+ 
++namespace
++{
++//! The thread the lines of models of many parts are found in, one view after the other
++QThreadPool* oneAtATime()
++{
++    static QThreadPool* pool = [] {
++        auto* made = new QThreadPool;
++        made->setMaxThreadCount(1);
++        // a view that is gone leaves its thread to end by itself: before the program does (Qt
++        // waits for its own threads at that time)
++        qAddPostRoutine([] { oneAtATime()->waitForDone(); });
++        return made;
++    }();
++    return pool;
++}
++}  // namespace
++
+ //! create a geometry object and trigger the HLR process in another thread
+ TechDraw::GeometryObjectPtr DrawViewPart::buildGeometryObject(const TopoDS_Shape& shape,
+                                                               const gp_Ax2& viewAxis)
+@@ -462,22 +481,24 @@ DrawViewPart::buildGeometryObject(std::function<TopoDS_Shape()> makeShape, const
+     // This is important because those variables might be local to the calling
+     // function and might get destructed before the parallel processing finishes.
+     auto lambda = [go, makeShape = std::move(makeShape), viewAxis, coarse] {
++        if (go->isAbandoned()) {
++            return;
++        }
++        const TopoDS_Shape shape = makeShape();
++        if (go->isAbandoned()) {
++            return;
++        }
+         if (coarse) {
+-            go->projectShapeWithPolygonAlgo(makeShape(), viewAxis);
++            go->projectShapeWithPolygonAlgo(shape, viewAxis);
+         }
+         else {
+-            go->projectShape(makeShape(), viewAxis);
++            go->projectShape(shape, viewAxis);
+         }
+     };
+     if (apart) {
+         // one at a time: each view of a model of many parts takes a copy of it and its mesh,
+         // and three at once took more memory than there was
+-        static QThreadPool* oneAtATime = [] {
+-            auto* pool = new QThreadPool;
+-            pool->setMaxThreadCount(1);
+-            return pool;
+-        }();
+-        m_hlrFuture = QtConcurrent::run(oneAtATime, std::move(lambda));
++        m_hlrFuture = QtConcurrent::run(oneAtATime(), std::move(lambda));
+     }
+     else {
+         m_hlrFuture = QtConcurrent::run(std::move(lambda));
+@@ -704,7 +725,11 @@ void DrawViewPart::findFacesV26_3(const std::vector<BaseGeomPtr> &goEdges)
+         builder.AddArgument(edge->getOCCEdge());
+     }
+ 
+-    builder.Perform();
++    Handle(AbandonedCheck) check = geometryObject->abandonedCheck();
++    builder.Perform(check->Start());
++    if (geometryObject->isAbandoned()) {
++        return;
++    }
+     if (builder.HasErrors()) {
+         Standard_SStream errStream;
+         builder.DumpErrors(errStream);
+diff --git a/src/Mod/TechDraw/App/GeometryObject.cpp b/src/Mod/TechDraw/App/GeometryObject.cpp
+index 25b5766c2..e5ffae78c 100644
+--- a/src/Mod/TechDraw/App/GeometryObject.cpp
++++ b/src/Mod/TechDraw/App/GeometryObject.cpp
+@@ -80,11 +80,34 @@ using namespace std;
+ 
+ using DU = DrawUtil;
+ 
++AbandonedCheck::AbandonedCheck(const std::atomic<bool>& abandoned)
++    : abandoned(abandoned)
++{}
++
++bool AbandonedCheck::UserBreak()
++{
++    return abandoned;
++}
++
++void AbandonedCheck::Show(const Message_ProgressScope& /*scope*/, const bool /*isForce*/)
++{}
++
+ GeometryObject::GeometryObject(const string& parent, TechDraw::DrawView* parentObj)
+     : m_parentName(parent), m_parent(parentObj), m_isoCount(0), m_isPersp(false), m_focus(100.0),
+       m_usePolygonHLR(false), m_scrubCount(0)
+ 
+-{}
++{
++    if (auto* dvp = dynamic_cast<const DrawViewPart*>(parentObj)) {
++        m_shown.any = true;
++        m_shown.smoothVisible = dvp->SmoothVisible.getValue();
++        m_shown.seamVisible = dvp->SeamVisible.getValue();
++        m_shown.isoVisible = dvp->IsoVisible.getValue() && dvp->IsoCount.getValue() > 0;
++        m_shown.hardHidden = dvp->HardHidden.getValue();
++        m_shown.smoothHidden = dvp->SmoothHidden.getValue();
++        m_shown.seamHidden = dvp->SeamHidden.getValue();
++        m_shown.isoHidden = dvp->IsoHidden.getValue() && dvp->IsoCount.getValue() > 0;
++    }
++}
+ 
+ GeometryObject::~GeometryObject() { clear(); }
+ 
+@@ -160,6 +183,9 @@ void GeometryObject::projectShape(const TopoDS_Shape& inShape, const gp_Ax2& vie
+         brep_hlr->Add(inShape, m_isoCount);
+         brep_hlr->Projector(getProjector(viewAxis));
+         brep_hlr->Update();
++        if (isAbandoned()) {
++            return;
++        }
+         brep_hlr->Hide();
+     }
+     catch (const Standard_Failure& e) {
+@@ -245,6 +271,9 @@ void GeometryObject::projectShape(const TopoDS_Shape& inShape, const gp_Ax2& vie
+             "GeometryObject::projectShape - unknown error occurred while extracting edges");
+     }
+ 
++    if (isAbandoned()) {
++        return;
++    }
+     makeTDGeometry();
+ }
+ 
+@@ -257,31 +286,30 @@ void GeometryObject::makeTDGeometry()
+     extractGeometry(EdgeClass::OUTLINE,
+                         true);
+ 
+-    const DrawViewPart* dvp = static_cast<const DrawViewPart*>(m_parent);
+-    if (!dvp) {
++    if (!m_shown.any) {
+         return;//some routines do not have a dvp (ex shape outline)
+     }
+ 
+-    if (dvp->SmoothVisible.getValue()) {
++    if (m_shown.smoothVisible) {
+         extractGeometry(EdgeClass::SMOOTH, true);
+     }
+-    if (dvp->SeamVisible.getValue()) {
++    if (m_shown.seamVisible) {
+         extractGeometry(EdgeClass::SEAM, true);
+     }
+-    if ((dvp->IsoVisible.getValue()) && (dvp->IsoCount.getValue() > 0)) {
++    if (m_shown.isoVisible) {
+         extractGeometry(EdgeClass::UVISO, true);
+     }
+-    if (dvp->HardHidden.getValue()) {
++    if (m_shown.hardHidden) {
+         extractGeometry(EdgeClass::HARD, false);
+         extractGeometry(EdgeClass::OUTLINE, false);
+     }
+-    if (dvp->SmoothHidden.getValue()) {
++    if (m_shown.smoothHidden) {
+         extractGeometry(EdgeClass::SMOOTH, false);
+     }
+-    if (dvp->SeamHidden.getValue()) {
++    if (m_shown.seamHidden) {
+         extractGeometry(EdgeClass::SEAM, false);
+     }
+-    if (dvp->IsoHidden.getValue() && (dvp->IsoCount.getValue() > 0)) {
++    if (m_shown.isoHidden) {
+         extractGeometry(EdgeClass::UVISO, false);
+     }
+ }
+@@ -312,12 +340,12 @@ void GeometryObject::projectShapeWithPolygonAlgo(const TopoDS_Shape& input, cons
+     // makeTDGeometry() takes them): the hidden lines of every part inside were most of the time
+     // and of the memory, for lines that are not drawn.
+     const bool manyFaces = ShapeUtils::hasManyFaces(inCopy);
+-    const auto* shown = manyFaces ? static_cast<const DrawViewPart*>(m_parent) : nullptr;
+-    const bool smoothVisible = !shown || shown->SmoothVisible.getValue();
+-    const bool seamVisible = !shown || shown->SeamVisible.getValue();
+-    const bool hardHidden = !shown || shown->HardHidden.getValue();
+-    const bool smoothHidden = !shown || shown->SmoothHidden.getValue();
+-    const bool seamHidden = !shown || shown->SeamHidden.getValue();
++    const bool all = !manyFaces || !m_shown.any;
++    const bool smoothVisible = all || m_shown.smoothVisible;
++    const bool seamVisible = all || m_shown.seamVisible;
++    const bool hardHidden = all || m_shown.hardHidden;
++    const bool smoothHidden = all || m_shown.smoothHidden;
++    const bool seamHidden = all || m_shown.seamHidden;
+ 
+     try {
+         // HLRBRep_PolyAlgo will fail if the whole input shape has not been meshed.
+@@ -329,12 +357,21 @@ void GeometryObject::projectShapeWithPolygonAlgo(const TopoDS_Shape& input, cons
+             // and 3 GB for 90 000 faces.  The angle is left wide and the faces are meshed side
+             // by side.
+             const double wideAngle = 1.0;
+-            BRepMesh_IncrementalMesh(inCopy, 0.10, false, wideAngle, true);
++            IMeshTools_Parameters fine;
++            fine.Deflection = 0.10;
++            fine.Angle = wideAngle;
++            fine.Relative = false;
++            fine.InParallel = true;
++            Handle(AbandonedCheck) check = new AbandonedCheck(m_abandoned);
++            BRepMesh_IncrementalMesh(inCopy, fine, check->Start());
+         }
+         else {
+             BRepMesh_IncrementalMesh(inCopy, 0.10);
+         }
+ 
++        if (isAbandoned()) {
++            return;
++        }
+         brep_hlrPoly = new HLRBRep_PolyAlgo();
+         brep_hlrPoly->Load(inCopy);
+ 
+@@ -347,7 +384,13 @@ void GeometryObject::projectShapeWithPolygonAlgo(const TopoDS_Shape& input, cons
+             HLRAlgo_Projector projector(viewAxis);
+             brep_hlrPoly->Projector(projector);
+         }
++        if (isAbandoned()) {
++            return;
++        }
+         brep_hlrPoly->Update();
++        if (isAbandoned()) {
++            return;
++        }
+     }
+     catch (const Standard_Failure& e) {
+         Base::Console().error(
+diff --git a/src/Mod/TechDraw/App/GeometryObject.h b/src/Mod/TechDraw/App/GeometryObject.h
+index 6344625aa..71222696c 100644
+--- a/src/Mod/TechDraw/App/GeometryObject.h
++++ b/src/Mod/TechDraw/App/GeometryObject.h
+@@ -30,11 +30,13 @@
+ 
+ #include <Mod/TechDraw/TechDrawGlobal.h>
+ 
++#include <atomic>
+ #include <memory>
+ #include <string>
+ #include <vector>
+ 
+ #include <HLRAlgo_Projector.hxx>
++#include <Message_ProgressIndicator.hxx>
+ #include <TopoDS_Shape.hxx>
+ #include <gp_Ax2.hxx>
+ #include <gp_Pnt.hxx>
+@@ -62,6 +64,18 @@ class Vector;
+ class Face;
+ class Vertex;
+ 
++//! Stops a calculation of OCC when the geometry it is for was abandoned
++class TechDrawExport AbandonedCheck: public Message_ProgressIndicator
++{
++public:
++    explicit AbandonedCheck(const std::atomic<bool>& abandoned);
++    bool UserBreak() override;
++    void Show(const Message_ProgressScope& scope, bool isForce) override;
++
++private:
++    const std::atomic<bool>& abandoned;
++};
++
+ class TechDrawExport GeometryObject
+ {
+ public:
+@@ -71,6 +85,13 @@ public:
+ 
+     void clear();
+ 
++    //! Nobody waits for this geometry any more (its view is gone): finding it ends at the next
++    //! step, and nothing is made of it
++    void abandon() { m_abandoned = true; }
++    bool isAbandoned() const { return m_abandoned; }
++    //! Asks, in a calculation of OCC, whether the geometry was abandoned
++    opencascade::handle<AbandonedCheck> abandonedCheck() const { return new AbandonedCheck(m_abandoned); }
++
+     //! Returns 2D bounding box
+     Base::BoundBox3d calcBoundingBox() const;
+ 
+@@ -168,6 +189,22 @@ protected:
+     double m_focus;
+     bool m_usePolygonHLR;
+     int m_scrubCount;
++
++    //! The kinds of line the view shows. They are read when the geometry is begun: the lines are
++    //! found in a thread, and the view may be gone before they are
++    struct ShownLines
++    {
++        bool any {false};  //!< made for a view at all
++        bool smoothVisible {true};
++        bool seamVisible {true};
++        bool isoVisible {false};
++        bool hardHidden {true};
++        bool smoothHidden {true};
++        bool seamHidden {true};
++        bool isoHidden {false};
++    };
++    ShownLines m_shown;
++    std::atomic<bool> m_abandoned {false};
+ };
+ 
+ using GeometryObjectPtr = std::shared_ptr<GeometryObject>;
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 85aab65df..4c581edff 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -344,6 +344,70 @@ class TestDrawingAuto(unittest.TestCase):
+             App.closeDocument(doc.Name)
+             shutil.rmtree(tmp, ignore_errors=True)
+ 
++    def test_a_view_that_goes_is_not_waited_for(self):
++        """The lines of a view that is gone are wanted by nobody: closing its file, or the first
++        command after an undo of the drawing, waited until they were found (19 s for 330 parts)"""
++        if not App.GuiUp:
++            self.skipTest("the lines come in a thread only with the window")
++        import time
++
++        import Part
++        from PySide import QtWidgets
++
++        shape = Part.makeBox(400, 400, 20).cut(
++            Part.makeCompound(
++                [
++                    Part.makeCylinder(2, 30, App.Vector(10 + 12 * i, 10 + 12 * j, -2))
++                    for i in range(18)
++                    for j in range(18)
++                ]
++            )
++        )
++
++        def begin(name):
++            doc = App.newDocument(name)
++            part = doc.addObject("Part::Feature", "Plate")
++            part.Shape = shape
++            page = _page(doc)
++            view = doc.addObject("TechDraw::DrawViewPart", "View")
++            page.addView(view)
++            view.Source = [part]
++            view.Direction = App.Vector(1, 2, 1)
++            doc.recompute()
++            return doc, view
++
++        def pump(until, seconds=120.0):
++            end = time.time() + seconds
++            while time.time() < end and not until():
++                QtWidgets.QApplication.processEvents()
++                time.sleep(0.002)
++            return until()
++
++        doc, view = begin("DrawingAutoGone")
++        try:
++            begun = time.time()
++            if not view.isComputing():
++                self.skipTest("the lines came at once")
++            self.assertTrue(pump(lambda: bool(view.getVisibleEdges())))
++            whole = time.time() - begun
++            edges = len(view.getVisibleEdges())
++        finally:
++            App.closeDocument(doc.Name)
++        if whole < 1.0:
++            self.skipTest("the lines came too soon to tell (%.2f s)" % whole)
++        doc, view = begin("DrawingAutoGone")
++        self.assertTrue(view.isComputing())
++        begun = time.time()
++        App.closeDocument(doc.Name)
++        self.assertLess(time.time() - begun, whole / 2)
++        # the next one is made as ever while the thread of the one before may still run
++        doc, view = begin("DrawingAutoGone")
++        try:
++            self.assertTrue(pump(lambda: not view.isComputing() and bool(view.getVisibleEdges())))
++            self.assertEqual(len(view.getVisibleEdges()), edges)
++        finally:
++            App.closeDocument(doc.Name)
++
+     @unittest.skipUnless(App.GuiUp, "the command of the window")
+     def test_the_command_lets_nothing_through_before_it_finishes_the_drawing(self):
+         # the command let the events through between making the views and finishing them: the
+-- 
+2.43.0
+

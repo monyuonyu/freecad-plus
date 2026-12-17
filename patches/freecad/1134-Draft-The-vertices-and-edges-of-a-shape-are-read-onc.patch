@@ -1,0 +1,322 @@
+From 0228a51f0a6ba1a4658ace0d2941a57aced9e157 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 09:49:48 +0900
+Subject: [PATCH 1134/1148] Draft: The vertices and edges of a shape are read
+ once for a tracker and a snap
+
+Offset drew the outline of the selection by reading every vertex again for each
+vertex: it did not come back for a part of some thousand faces. It now says at
+once that a solid is not offset. A hatch of many faces shows how far it is and
+can be ended with Esc. The warnings about an invalid shape in a boolean
+operation end their line.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Draft/TestDraftGui.py                 |  2 +
+ src/Mod/Draft/draftgeoutils/geometry.py       |  6 +-
+ src/Mod/Draft/draftguitools/gui_dimensions.py |  7 ++-
+ src/Mod/Draft/draftguitools/gui_offset.py     |  6 +-
+ src/Mod/Draft/draftguitools/gui_trackers.py   | 20 ++----
+ src/Mod/Draft/draftobjects/hatch.py           | 15 ++++-
+ src/Mod/Draft/drafttests/test_creation.py     | 19 ++++++
+ src/Mod/Draft/drafttests/test_lines_gui.py    | 61 +++++++++++++++++++
+ src/Mod/Draft/draftutils/utils.py             |  8 +--
+ .../App/FCBRepAlgoAPI_BooleanOperation.cpp    |  4 +-
+ 10 files changed, 119 insertions(+), 29 deletions(-)
+
+diff --git a/src/Mod/Draft/TestDraftGui.py b/src/Mod/Draft/TestDraftGui.py
+index b7a6d26db..6d41d3338 100644
+--- a/src/Mod/Draft/TestDraftGui.py
++++ b/src/Mod/Draft/TestDraftGui.py
+@@ -105,6 +105,7 @@ from drafttests.test_manual_input_gui import DraftGuiManualInput as DraftTestGui
+ from drafttests.test_lines_gui import DraftGuiLines as DraftTestGui06
+ from drafttests.test_dxf_gui import DraftGuiDXF as DraftTestGui07
+ from drafttests.test_autogroup_gui import DraftGuiAutoGroup as DraftTestGui08
++from drafttests.test_lines_gui import DraftGuiTrackers as DraftTestGui09
+ 
+ # Use the modules so that code checkers don't complain (flake8)
+ True if DraftTestGui01 else False
+@@ -115,3 +116,4 @@ True if DraftTestGui05 else False
+ True if DraftTestGui06 else False
+ True if DraftTestGui07 else False
+ True if DraftTestGui08 else False
++True if DraftTestGui09 else False
+diff --git a/src/Mod/Draft/draftgeoutils/geometry.py b/src/Mod/Draft/draftgeoutils/geometry.py
+index 1dd5e49ad..04298f9e8 100644
+--- a/src/Mod/Draft/draftgeoutils/geometry.py
++++ b/src/Mod/Draft/draftgeoutils/geometry.py
+@@ -69,14 +69,14 @@ def findPerpendicular(point, edgeslist, force=None):
+ 
+     if force is None:
+         valid = None
+-        for edge in edgeslist:
++        for index, edge in enumerate(edgeslist):
+             dist = findDistance(point, edge, strict=True)
+             if dist:
+                 if not valid:
+-                    valid = [dist, edgeslist.index(edge)]
++                    valid = [dist, index]
+                 else:
+                     if dist.Length < valid[0].Length:
+-                        valid = [dist, edgeslist.index(edge)]
++                        valid = [dist, index]
+         return valid
+     else:
+         edge = edgeslist[force]
+diff --git a/src/Mod/Draft/draftguitools/gui_dimensions.py b/src/Mod/Draft/draftguitools/gui_dimensions.py
+index 355dbc1bf..316e8330f 100644
+--- a/src/Mod/Draft/draftguitools/gui_dimensions.py
++++ b/src/Mod/Draft/draftguitools/gui_dimensions.py
+@@ -441,10 +441,11 @@ class Dimension(gui_base_original.Creator):
+                                 v1 = ed.Vertexes[0].Point
+                                 v2 = ed.Vertexes[-1].Point
+                                 i1 = i2 = None
+-                                for i in range(len(ob.Shape.Vertexes)):
+-                                    if v1 == ob.Shape.Vertexes[i].Point:
++                                for i, vertex in enumerate(ob.Shape.Vertexes):
++                                    point = vertex.Point
++                                    if v1 == point:
+                                         i1 = i
+-                                    if v2 == ob.Shape.Vertexes[i].Point:
++                                    if v2 == point:
+                                         i2 = i
+                                 if (i1 is not None) and (i2 is not None):
+                                     self.indices.append(num)
+diff --git a/src/Mod/Draft/draftguitools/gui_offset.py b/src/Mod/Draft/draftguitools/gui_offset.py
+index f6fd9d542..9583e491c 100644
+--- a/src/Mod/Draft/draftguitools/gui_offset.py
++++ b/src/Mod/Draft/draftguitools/gui_offset.py
+@@ -98,7 +98,11 @@ class Offset(gui_base_original.Modifier):
+         if self.call:
+             self.view.removeEventCallback("SoEvent", self.call)
+         self.sel = Gui.Selection.getSelection()[0]
+-        if not self.sel.isDerivedFrom("Part::Feature"):
++        if (
++            not self.sel.isDerivedFrom("Part::Feature")
++            or self.sel.Shape.isNull()
++            or self.sel.Shape.countElement("Solid") > 0  # only wires and flat faces are offset
++        ):
+             _wrn(translate("draft", "Cannot offset this object type"))
+             self.finish()
+         else:
+diff --git a/src/Mod/Draft/draftguitools/gui_trackers.py b/src/Mod/Draft/draftguitools/gui_trackers.py
+index 2b65eb963..f08add9e6 100644
+--- a/src/Mod/Draft/draftguitools/gui_trackers.py
++++ b/src/Mod/Draft/draftguitools/gui_trackers.py
+@@ -1113,10 +1113,6 @@ class wireTracker(Tracker):
+     def __init__(self, wire):
+         self.line = coin.SoLineSet()
+         self.closed = geo_wires.isReallyClosed(wire)
+-        if self.closed:
+-            self.line.numVertices.setValue(len(wire.Vertexes) + 1)
+-        else:
+-            self.line.numVertices.setValue(len(wire.Vertexes))
+         self.coords = coin.SoCoordinate3()
+         self.update(wire)
+         super().__init__(children=[self.coords, self.line], name="wireTracker")
+@@ -1124,17 +1120,11 @@ class wireTracker(Tracker):
+     def update(self, wire, forceclosed=False):
+         """Update the tracker."""
+         if wire:
+-            if self.closed or forceclosed:
+-                self.line.numVertices.setValue(len(wire.Vertexes) + 1)
+-            else:
+-                self.line.numVertices.setValue(len(wire.Vertexes))
+-            for i in range(len(wire.Vertexes)):
+-                p = wire.Vertexes[i].Point
+-                self.coords.point.set1Value(i, [p.x, p.y, p.z])
+-            if self.closed or forceclosed:
+-                t = len(wire.Vertexes)
+-                p = wire.Vertexes[0].Point
+-                self.coords.point.set1Value(t, [p.x, p.y, p.z])
++            points = [v.Point for v in wire.Vertexes]  # the vertices are read once
++            if points and (self.closed or forceclosed):
++                points.append(points[0])
++            self.line.numVertices.setValue(len(points))
++            self.updateFromPointlist(points)
+ 
+     def updateFromPointlist(self, points, forceclosed=False):
+         """Update the tracker from points."""
+diff --git a/src/Mod/Draft/draftobjects/hatch.py b/src/Mod/Draft/draftobjects/hatch.py
+index 8a2ef628f..cc9ad5d28 100644
+--- a/src/Mod/Draft/draftobjects/hatch.py
++++ b/src/Mod/Draft/draftobjects/hatch.py
+@@ -191,7 +191,18 @@ class Hatch(DraftObject):
+         param_grp.SetBool("allowCrazyEdge", True)
+ 
+         shapes = []
++        # Many faces take a while: how far it is is shown, the window answers and Esc ends it.
++        progress = App.Base.ProgressIndicator() if len(faces) > 20 else None
++        if progress:
++            progress.start(obj.Label, len(faces))
++        canceled = False
+         for face in faces:
++            if progress:
++                try:
++                    progress.next(True)
++                except RuntimeError:
++                    canceled = True
++                    break
+             if face.findPlane():  # Only planar faces.
+                 face = face.copy()
+                 if obj.Translate:
+@@ -230,13 +241,15 @@ class Hatch(DraftObject):
+                 if obj.Translate:
+                     shape = shape.transformShape(mtx)
+                 shapes.append(shape)
++        if progress and not canceled:
++            progress.stop()
+ 
+         if old_allow_crazy_edge is None:
+             param_grp.RemBool("allowCrazyEdge")
+         else:
+             param_grp.SetBool("allowCrazyEdge", old_allow_crazy_edge)
+ 
+-        if shapes:
++        if shapes and not canceled:
+             obj.Shape = Part.makeCompound(shapes)
+ 
+     def _report_face_error(self, obj):
+diff --git a/src/Mod/Draft/drafttests/test_creation.py b/src/Mod/Draft/drafttests/test_creation.py
+index 8fb0ffd14..a846c96b9 100644
+--- a/src/Mod/Draft/drafttests/test_creation.py
++++ b/src/Mod/Draft/drafttests/test_creation.py
+@@ -387,6 +387,25 @@ class DraftCreation(test_base.DraftTestCaseDoc):
+         )
+         self.assertTrue(obj_is_ok, "'{}' failed".format(operation))
+ 
++    def test_hatch_of_many_faces(self):
++        """The faces of a solid are hatched one after the other, showing how far it is."""
++        import Part
++
++        holes = [
++            Part.makeBox(1, 1, 9, Vector(2 + 4 * i, 2 + 4 * j, -2)) for i in range(3) for j in range(3)
++        ]
++        plate = self.doc.addObject("Part::Feature", "Plate")
++        plate.Shape = Part.makeBox(14, 14, 5).cut(Part.makeCompound(holes))
++        self.assertGreater(plate.Shape.countElement("Face"), 20)
++        patfile = App.getResourceDir() + "Mod/TechDraw/PAT/FCPAT.pat"
++        obj = Draft.make_hatch(plate, patfile, "Horizontal5", scale=0.2, rotation=0)
++        self.doc.recompute()
++        self.assertTrue(obj.isValid())
++        box = obj.Shape.BoundBox
++        self.assertAlmostEqual(box.XLength, 14, 5)
++        self.assertAlmostEqual(box.YLength, 14, 5)
++        self.assertGreater(box.ZLength, 3)
++
+     def test_hatch_ignores_trailing_eof_marker(self):
+         """A trailing DOS EOF marker must not change hatch geometry."""
+         operation = "Draft Hatch EOF Marker"
+diff --git a/src/Mod/Draft/drafttests/test_lines_gui.py b/src/Mod/Draft/drafttests/test_lines_gui.py
+index 6fbb089d5..5d4721efe 100644
+--- a/src/Mod/Draft/drafttests/test_lines_gui.py
++++ b/src/Mod/Draft/drafttests/test_lines_gui.py
+@@ -159,3 +159,64 @@ class DraftGuiLines(unittest.TestCase):
+         draw_update.assert_called_once_with(first)
+         undolast.assert_called_once_with()
+         finish.assert_called_once_with(cont=None, closed=True)
++
++
++class DraftGuiTrackers(unittest.TestCase):
++    """Tests for the lines drawn while a command runs."""
++
++    def test_wire_tracker_reads_the_vertices_once(self):
++        """They were read again for each vertex: minutes for a part of thousands of them."""
++        import Part
++        from draftguitools import gui_trackers
++
++        points = [App.Vector(i, i % 2, 0) for i in range(6)]
++        wire = Part.makePolygon(points)
++        square = Part.makePolygon([App.Vector(*p) for p in ((0, 0), (2, 0), (2, 2), (0, 0))])
++        reads = []
++
++        class Counted:
++            def __init__(self, shape):
++                self.shape = shape
++
++            def __getattr__(self, name):
++                if name == "Vertexes":
++                    reads.append(name)
++                return getattr(self.shape, name)
++
++        def drawn(tracker):
++            count = tracker.line.numVertices[0]
++            return [tuple(tracker.coords.point[i].getValue()) for i in range(count)]
++
++        with mock.patch.object(gui_trackers.geo_wires, "isReallyClosed", return_value=False):
++            tracker = gui_trackers.wireTracker(Counted(wire))
++        try:
++            self.assertEqual(len(reads), 1)
++            self.assertEqual(drawn(tracker), [tuple(p) for p in points])
++            tracker.update(wire, forceclosed=True)
++            self.assertEqual(drawn(tracker), [tuple(p) for p in points + points[:1]])
++        finally:
++            tracker.finalize()
++        tracker = gui_trackers.wireTracker(square)
++        try:
++            self.assertEqual(drawn(tracker), [(0, 0, 0), (2, 0, 0), (2, 2, 0), (0, 0, 0)])
++        finally:
++            tracker.finalize()
++
++    def test_offset_says_at_once_that_a_solid_is_not_offset(self):
++        """A solid was taken, its edges measured at every move of the mouse, for nothing."""
++        import Part
++        from draftguitools import gui_offset
++
++        command = gui_offset.Offset()
++        command.call = None
++        box = SimpleNamespace(isDerivedFrom=lambda kind: True, Shape=Part.makeBox(1, 1, 1))
++        with (
++            mock.patch.object(gui_offset.Gui.Selection, "getSelection", return_value=[box]),
++            mock.patch.object(gui_offset, "_wrn") as warning,
++            mock.patch.object(command, "finish") as finish,
++        ):
++            command.proceed()
++        warning.assert_called_once_with(
++            gui_offset.translate("draft", "Cannot offset this object type")
++        )
++        finish.assert_called_once_with()
+diff --git a/src/Mod/Draft/draftutils/utils.py b/src/Mod/Draft/draftutils/utils.py
+index 5713a62c3..61f038d18 100644
+--- a/src/Mod/Draft/draftutils/utils.py
++++ b/src/Mod/Draft/draftutils/utils.py
+@@ -633,14 +633,14 @@ def print_shape(shape):
+     _msg(translate("draft", "Vertices:") + " {}".format(len(shape.Vertexes)))
+ 
+     if shape.Faces:
+-        for f in range(len(shape.Faces)):
++        for f, face in enumerate(shape.Faces):
+             _msg(translate("draft", "Face") + " {}:".format(f))
+-            for v in shape.Faces[f].Vertexes:
++            for v in face.Vertexes:
+                 _msg("    {}".format(v.Point))
+     elif shape.Wires:
+-        for w in range(len(shape.Wires)):
++        for w, wire in enumerate(shape.Wires):
+             _msg(translate("draft", "Wire") + " {}:".format(w))
+-            for v in shape.Wires[w].Vertexes:
++            for v in wire.Vertexes:
+                 _msg("    {}".format(v.Point))
+     else:
+         for v in shape.Vertexes:
+diff --git a/src/Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.cpp b/src/Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.cpp
+index 1a360ca1c..1fd379b51 100644
+--- a/src/Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.cpp
++++ b/src/Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.cpp
+@@ -53,11 +53,11 @@ FCBRepAlgoAPI_BooleanOperation::FCBRepAlgoAPI_BooleanOperation(
+     : BRepAlgoAPI_BooleanOperation(theS1, theS2, theOperation)
+ {
+     if (!BRepCheck_Analyzer(theS1).IsValid()) {
+-        Base::Console().warning("Base shape is not valid for boolean operation");
++        Base::Console().warning("Base shape is not valid for boolean operation\n");
+     }
+ 
+     if (!BRepCheck_Analyzer(theS2).IsValid()) {
+-        Base::Console().warning("Tool shape is not valid for boolean operation");
++        Base::Console().warning("Tool shape is not valid for boolean operation\n");
+     }
+ 
+     setAutoFuzzy();
+-- 
+2.43.0
+

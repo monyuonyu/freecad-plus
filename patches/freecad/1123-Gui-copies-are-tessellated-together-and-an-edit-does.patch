@@ -1,0 +1,259 @@
+From 2fd33b6f433fee1005128cc742a2d75c481dae5b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 07:07:51 +0900
+Subject: [PATCH 1123/1148] Gui: copies are tessellated together, and an edit
+ does not return to a deleted assembly
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Document.cpp        | 68 +++++++++++++++++++++++++++++++----
+ src/Gui/Document.h          |  2 ++
+ src/Mod/Test/GuiDocument.py | 70 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 133 insertions(+), 7 deletions(-)
+
+diff --git a/src/Gui/Document.cpp b/src/Gui/Document.cpp
+index 78ecdeee5..9167a5d60 100644
+--- a/src/Gui/Document.cpp
++++ b/src/Gui/Document.cpp
+@@ -150,6 +150,7 @@ struct DocumentP
+     Connection connectFinishRestoreObject;
+     Connection connectExportObjects;
+     Connection connectImportObjects;
++    Connection connectStartImportObjects;
+     Connection connectFinishImportObjects;
+     Connection connectUndoDocument;
+     Connection connectRedoDocument;
+@@ -596,6 +597,9 @@ Document::Document(App::Document* pcDocument, Application* app)
+     d->connectImportObjects = pcDocument->signalImportViewObjects.connect(
+         std::bind(&Gui::Document::importObjects, this, sp::_1, sp::_2, sp::_3)
+     );
++    d->connectStartImportObjects = pcDocument->signalImportObjects.connect(
++        std::bind(&Gui::Document::slotImportObjects, this, sp::_1, sp::_2)
++    );
+     d->connectFinishImportObjects = pcDocument->signalFinishImportObjects.connect(
+         std::bind(&Gui::Document::slotFinishImportObjects, this, sp::_1)
+     );
+@@ -656,6 +660,7 @@ Document::~Document()
+     d->connectFinishRestoreObject.disconnect();
+     d->connectExportObjects.disconnect();
+     d->connectImportObjects.disconnect();
++    d->connectStartImportObjects.disconnect();
+     d->connectFinishImportObjects.disconnect();
+     d->connectUndoDocument.disconnect();
+     d->connectRedoDocument.disconnect();
+@@ -824,7 +829,23 @@ void Document::resetEdit()
+ 
+     Application::Instance->unsetEditDocument(this);
+ 
+-    if (vpIsNotNull && vpHasChanged && shouldRestorePrevious) {
++    // what is gone back to may have been deleted by the end of the edit
++    auto isStillThere = [](const Gui::ViewProvider* vp) {
++        for (auto* doc : App::GetApplication().getDocuments()) {
++            auto* guiDoc = Application::Instance->getDocument(doc);
++            if (!guiDoc) {
++                continue;
++            }
++            for (const auto& entry : guiDoc->d->_ViewProviderMap) {
++                if (entry.second == vp) {
++                    return true;
++                }
++            }
++        }
++        return false;
++    };
++
++    if (vpIsNotNull && vpHasChanged && shouldRestorePrevious && isStillThere(vpToRestore)) {
+         setEdit(vpToRestore, modeToRestore);
+     }
+ }
+@@ -1173,6 +1194,13 @@ void Document::slotDeletedObject(const App::DocumentObject& Obj)
+         });
+     }
+ 
++    // An assembly asks to be edited again after the edit of one of its parts. When it was undone or
++    // deleted, the end of the next edit went back to it: a crash, or a window that hung for good.
++    if (d->_editViewProviderPrevious == viewProvider) {
++        d->_editViewProviderPrevious = nullptr;
++        d->_editWantsRestorePrevious = false;
++    }
++
+     handleChildren3D(viewProvider, true);
+ 
+     if (viewProvider && viewProvider->isDerivedFrom(ViewProviderDocumentObject::getClassTypeId())) {
+@@ -2185,6 +2213,16 @@ void Document::workAhead()
+     d->workedAheadFor.insert(d->workedAheadFor.end(), taken.begin(), taken.end());
+ }
+ 
++void Document::endWorkAhead()
++{
++    for (auto* vpd : d->workedAheadFor) {
++        vpd->workAheadDone();
++    }
++    d->workedAheadFor.clear();
++    d->workedAhead = true;
++    d->caughtUp.invalidate();
++}
++
+ void Document::catchUp()
+ {
+     // putting the faces and edges of some hundred parts together takes seconds too: the window
+@@ -2233,12 +2271,7 @@ void Document::slotFinishRestoreDocument(const App::Document& doc)
+     }
+     d->rememberDiskFile(doc.FileName.getStrValue());
+     d->connectActObjectBlocker.unblock();
+-    for (auto* vpd : d->workedAheadFor) {
+-        vpd->workAheadDone();
+-    }
+-    d->workedAheadFor.clear();
+-    d->workedAhead = true;
+-    d->caughtUp.invalidate();
++    endWorkAhead();
+     App::DocumentObject* act = doc.getActiveObject();
+     if (act) {
+         ViewProvider* viewProvider = getViewProvider(act);
+@@ -2419,6 +2452,14 @@ void Document::importObjects(
+         // read the viewproviders itself
+         localreader->readElement("ViewProviderData");
+         int Cnt = localreader->getAttribute<long>("Count");
++        // All of them are being restored, before the first is read: a group that is shown shows
++        // what is in it, and each part whose turn had not come was meshed there and then (a copy
++        // of a model of 330 parts: half a minute). Taken back in slotFinishRestoreObject().
++        for (auto* imported : obj) {
++            if (auto* viewProvider = getViewProvider(imported)) {
++                viewProvider->setStatus(Gui::isRestoring, true);
++            }
++        }
+         auto it = obj.begin();
+         for (int i = 0; i < Cnt && it != obj.end(); ++i, ++it) {
+             // The stored name usually doesn't match with the current name anymore
+@@ -2465,9 +2506,22 @@ void Document::importObjects(
+     }
+ }
+ 
++void Document::slotImportObjects(const std::vector<App::DocumentObject*>& objs, Base::XMLReader& reader)
++{
++    (void)objs;
++    (void)reader;
++    // the copies of a duplicated or pasted model are meshed together, as those of a file that is
++    // opened: 330 parts were meshed one after the other, one minute without an answer
++    if (d->workedAhead) {
++        d->workedAhead = false;
++        d->workedAheadFor.clear();
++    }
++}
++
+ void Document::slotFinishImportObjects(const std::vector<App::DocumentObject*>& objs)
+ {
+     (void)objs;
++    endWorkAhead();
+     // finishRestoring() is now triggered by signalFinishRestoreObject
+     //
+     // for(auto obj : objs) {
+diff --git a/src/Gui/Document.h b/src/Gui/Document.h
+index c9bfd1747..110ffe9d6 100644
+--- a/src/Gui/Document.h
++++ b/src/Gui/Document.h
+@@ -96,10 +96,12 @@ protected:
+     void slotUndoDocument(const App::Document&);
+     void slotRedoDocument(const App::Document&);
+     void slotShowHidden(const App::Document&);
++    void slotImportObjects(const std::vector<App::DocumentObject*>&, Base::XMLReader&);
+     void slotFinishImportObjects(const std::vector<App::DocumentObject*>&);
+     void slotFinishRestoreObject(const App::DocumentObject& obj);
+     /// The view providers' work ahead (meshes) on all the cores, once the document has been read
+     void workAhead();
++    void endWorkAhead();
+     /// Draws the window while a document is being restored, if it has not been for a while
+     void catchUp();
+     void slotRecomputed(const App::Document&);
+diff --git a/src/Mod/Test/GuiDocument.py b/src/Mod/Test/GuiDocument.py
+index c0ba7477c..ae711c1c7 100644
+--- a/src/Mod/Test/GuiDocument.py
++++ b/src/Mod/Test/GuiDocument.py
+@@ -31,6 +31,7 @@ import zipfile
+ 
+ import FreeCAD
+ import FreeCADGui
++from pivy import coin
+ from PySide6 import QtCore, QtGui, QtWidgets
+ 
+ # ---------------------------------------------------------------------------
+@@ -660,6 +661,75 @@ class TestGuiDocument(unittest.TestCase):
+             # the macro is written and the document is left untouched
+             self.assertEqual(doc_mtime_after, doc_mtime_before)
+ 
++    def testCopiesInAGroupAreDrawnLikeTheOriginals(self):
++        """The shapes of a copy are prepared together. All of them must be there afterwards, and
++        what is hidden must stay hidden."""
++        group = self.doc.addObject("App::DocumentObjectGroup", "Group")
++        for i in range(6):
++            part = self.doc.addObject("Part::Cylinder", "Part")
++            part.Radius = i + 1
++            group.addObject(part)
++        self.doc.recompute()
++        group.Group[2].ViewObject.Visibility = False
++        FreeCADGui.updateGui()
++
++        def drawn(parts):
++            result = []
++            for part in parts:
++                action = coin.SoGetPrimitiveCountAction()
++                action.apply(part.ViewObject.RootNode)
++                result.append((part.ViewObject.Visibility, action.getTriangleCount()))
++            return result
++
++        before = drawn(group.Group)
++        self.assertEqual([count > 0 for _, count in before], [i != 2 for i in range(6)])
++        copy = self.doc.copyObject([group] + group.Group, False)[0]
++        FreeCADGui.updateGui()
++        self.assertEqual(len(copy.Group), 6)
++        # the first shape may be drawn a little finer the second time
++        for (seen, count), (seenBefore, countBefore) in zip(drawn(copy.Group), before):
++            self.assertEqual(seen, seenBefore)
++            self.assertAlmostEqual(count, countBefore, delta=0.05 * countBefore)
++        hidden = copy.Group[2]
++        hidden.ViewObject.Visibility = True
++        FreeCADGui.updateGui()
++        self.assertGreater(drawn([hidden])[0][1], 0)
++
++    def testEndOfAnEditDoesNotGoBackToWhatIsGone(self):
++        """An assembly asks to be edited again after the edit of one of its parts. Deleted or
++        undone meanwhile, the end of the edit went back to it: a crash, or a window that hung."""
++        try:
++            import AssemblyGui  # noqa: F401
++        except ImportError:
++            self.skipTest("no Assembly")
++        self.doc.UndoMode = 1
++        guiDoc = FreeCADGui.getDocument(self.doc.Name)
++        box = self.doc.addObject("Part::Box", "Box")
++        for way in ("there", "deleted", "undone"):
++            self.doc.openTransaction("Assembly")
++            assembly = self.doc.addObject("Assembly::AssemblyObject", "Assembly")
++            self.doc.commitTransaction()
++            self.doc.recompute()
++            self.assertTrue(guiDoc.setEdit(assembly.Name))
++            self.assertTrue(guiDoc.setEdit(box.Name))
++            if way == "deleted":
++                self.doc.removeObject(assembly.Name)
++            elif way == "undone":
++                self.doc.undo()
++                self.doc.clearUndos()
++            # what is made now may take the place in the memory that the assembly had
++            others = [self.doc.addObject("App::FeaturePython", "Other") for _ in range(50)]
++            guiDoc.resetEdit()
++            edited = guiDoc.getInEdit()
++            if way == "there":
++                self.assertEqual(edited, assembly.ViewObject)
++                guiDoc.resetEdit()
++                self.doc.removeObject(assembly.Name)
++            else:
++                self.assertIsNone(edited, way)
++            for other in others:
++                self.doc.removeObject(other.Name)
++
+     @unittest.skipIf(os.name == "nt", "the stand-in for Graphviz is a shell script")
+     def testDependencyGraphDoesNotHoldUpTheWork(self):
+         """The graph comes when Graphviz is done; a recompute does not wait for it"""
+-- 
+2.43.0
+

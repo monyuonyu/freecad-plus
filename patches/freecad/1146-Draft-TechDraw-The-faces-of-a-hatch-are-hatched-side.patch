@@ -1,0 +1,396 @@
+From 1a1bb8509dfcda098f7b49e8cd5675c984fc5bd4 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 12:20:10 +0900
+Subject: [PATCH 1146/1148] Draft, TechDraw: The faces of a hatch are hatched
+ side by side, and the window answers
+
+makeGeomHatch() takes a list of faces as well: each is trimmed on a processor of its own, on
+another thread while the window waits, and Stop ends it. The hatch of a part of 6560 faces took
+14 seconds with a dead window, now under 5 with an answering one. A stopped hatch is left to be
+computed another time, as the other shapes are. The lines are the same as before.
+
+The name and the file of the pattern are optional, as documented (leaving them out was an error).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Draft/draftobjects/hatch.py      |  49 +++----
+ src/Mod/TechDraw/App/AppTechDrawPy.cpp   | 165 ++++++++++++++++-------
+ src/Mod/TechDraw/TDTest/DrawHatchTest.py |  24 ++++
+ src/Mod/Unified/TestDesignCheckGui.py    |  26 ++++
+ 4 files changed, 191 insertions(+), 73 deletions(-)
+
+diff --git a/src/Mod/Draft/draftobjects/hatch.py b/src/Mod/Draft/draftobjects/hatch.py
+index cc9ad5d28..91b631ffa 100644
+--- a/src/Mod/Draft/draftobjects/hatch.py
++++ b/src/Mod/Draft/draftobjects/hatch.py
+@@ -190,23 +190,13 @@ class Hatch(DraftObject):
+             old_allow_crazy_edge = param_grp.GetBool("allowCrazyEdge")
+         param_grp.SetBool("allowCrazyEdge", True)
+ 
+-        shapes = []
+-        # Many faces take a while: how far it is is shown, the window answers and Esc ends it.
+-        progress = App.Base.ProgressIndicator() if len(faces) > 20 else None
+-        if progress:
+-            progress.start(obj.Label, len(faces))
+-        canceled = False
++        flat_faces = []
++        matrices = []
+         for face in faces:
+-            if progress:
+-                try:
+-                    progress.next(True)
+-                except RuntimeError:
+-                    canceled = True
+-                    break
+             if face.findPlane():  # Only planar faces.
++                mtx = None
+                 face = face.copy()
+                 if obj.Translate:
+-                    mtx = None
+                     w = face.normalAt(0, 0)
+                     # Try to base a matrix on the first straight edge with
+                     # a reasonable length (> 0.001):
+@@ -234,24 +224,35 @@ class Hatch(DraftObject):
+                 if obj.Rotation.Value:
+                     face.rotate(App.Vector(), App.Vector(0, 0, 1), -obj.Rotation)
+ 
+-                shape = TechDraw.makeGeomHatch(face, obj.Scale, obj.Pattern, pat_file)
++                flat_faces.append(face)
++                matrices.append(mtx)
+ 
+-                if obj.Rotation.Value:
+-                    shape.rotate(App.Vector(), App.Vector(0, 0, 1), obj.Rotation)
+-                if obj.Translate:
+-                    shape = shape.transformShape(mtx)
+-                shapes.append(shape)
+-        if progress and not canceled:
+-            progress.stop()
++        # All the faces at once: they are hatched side by side, how far it is is shown, the window
++        # answers and it can be stopped (the hatch is then left to be computed another time).
++        try:
++            hatches = TechDraw.makeGeomHatch(flat_faces, obj.Scale, obj.Pattern, pat_file)
++        finally:
++            self._restore_crazy_edge(param_grp, old_allow_crazy_edge)
+ 
++        shapes = []
++        for shape, mtx in zip(hatches, matrices):
++            if shape is None:  # Nothing of the pattern on this face.
++                continue
++            if obj.Rotation.Value:
++                shape.rotate(App.Vector(), App.Vector(0, 0, 1), obj.Rotation)
++            if mtx:
++                shape = shape.transformShape(mtx)
++            shapes.append(shape)
++
++        if shapes:
++            obj.Shape = Part.makeCompound(shapes)
++
++    def _restore_crazy_edge(self, param_grp, old_allow_crazy_edge):
+         if old_allow_crazy_edge is None:
+             param_grp.RemBool("allowCrazyEdge")
+         else:
+             param_grp.SetBool("allowCrazyEdge", old_allow_crazy_edge)
+ 
+-        if shapes and not canceled:
+-            obj.Shape = Part.makeCompound(shapes)
+-
+     def _report_face_error(self, obj):
+         _wrn(obj.Label + ": " + translate("draft", "No valid faces for hatch"))
+ 
+diff --git a/src/Mod/TechDraw/App/AppTechDrawPy.cpp b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+index 7606c46c9..ec61f704d 100644
+--- a/src/Mod/TechDraw/App/AppTechDrawPy.cpp
++++ b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+@@ -25,6 +25,8 @@
+ 
+ # include <BRep_Builder.hxx>
+ # include <BRepBuilderAPI_Transform.hxx>
++# include <Message_ProgressScope.hxx>
++# include <OSD_Parallel.hxx>
+ # include <gp_Trsf.hxx>
+ # include <gp_Vec.hxx>
+ # include <TopoDS.hxx>
+@@ -34,10 +36,15 @@
+ # include <TopoDS_Wire.hxx>
+ 
+ 
++#include <atomic>
++#include <exception>
++#include <mutex>
++
+ #include <boost_regex.hpp>
+ 
+ #include <App/DocumentObject.h>
+ #include <App/DocumentObjectPy.h>
++#include <App/WorkAside.h>
+ #include <Base/Console.h>
+ #include <Base/Exception.h>
+ #include <Base/PyWrapParseTupleAndKeywords.h>
+@@ -165,7 +172,7 @@ public:
+             "makeDistanceDim(DrawViewPart, dimType, 3dFromPoint, 3dToPoint) -- draw a Length dimension between fromPoint to toPoint.  FromPoint and toPoint are unscaled 3d model points. dimType is one of ['Distance', 'DistanceX', 'DistanceY'."
+         );
+         add_varargs_method("makeGeomHatch", &Module::makeGeomHatch,
+-            "makeGeomHatch(face, [patScale], [patName], [patFile]) -- draw a geom hatch on a given face, using optionally the given scale (default 1) and a given pattern name (ex. Diamond) and .pat file (the default pattern name and/or .pat files set in preferences are used if none are given). Returns a Part compound shape."
++            "makeGeomHatch(face, [patScale], [patName], [patFile]) -- draw a geom hatch on a given face, using optionally the given scale (default 1) and a given pattern name (ex. Diamond) and .pat file (the default pattern name and/or .pat files set in preferences are used if none are given). Returns a Part compound shape. Given a list of faces, it returns a list with the compound (or None) of each: they are hatched side by side, and the window goes on answering."
+         );
+         add_varargs_method("project", &Module::project,
+             "[visiblyG0, visiblyG1, hiddenG0, hiddenG1] = project(TopoShape[, App.Vector Direction, string type])\n"
+@@ -1041,28 +1048,107 @@ private:
+     }
+ 
+ 
++    // The hatch of one face: a compound, null when there is nothing in it
++    static TopoDS_Shape hatchOfFace(const TopoDS_Face& face, const std::vector<LineSet>& lineSets, double scale)
++    {
++        std::vector<LineSet> trimmed = TechDraw::DrawGeomHatch::getTrimmedLines(nullptr, lineSets, face, scale);
++        if (trimmed.empty()) {
++            return {};
++        }
++        BRep_Builder builder;
++        TopoDS_Compound comp;
++        builder.MakeCompound(comp);
++        for (auto& lineSet : trimmed) {
++            for (const auto& edge : lineSet.getEdges()) {
++                if (!edge.IsNull()) {
++                    builder.Add(comp, edge);
++                }
++            }
++        }
++        return comp;
++    }
++
++    // The hatches of the faces, each face on a processor of its own. The window answers meanwhile,
++    // and Stop ends it.
++    static std::vector<TopoDS_Shape> hatchOfFaces(const std::vector<TopoDS_Face>& faces,
++                                                  const std::vector<LineSet>& lineSets, double scale)
++    {
++        std::vector<TopoDS_Shape> hatches(faces.size());
++        const int count = static_cast<int>(faces.size());
++        // (one face can take long as well, with a fine pattern: it is not the faces that count)
++        const bool aside = count > 0 && App::WorkAside::windowWaits();
++        Part::ShapeWork::run("Calculating the shape", aside, [&]() {
++            Message_ProgressScope scope(Part::ShapeWork::next(), nullptr, std::max(count, 1));
++            std::vector<Message_ProgressRange> ranges;
++            ranges.reserve(count);
++            for (int i = 0; i < count; ++i) {
++                ranges.push_back(scope.Next());
++            }
++            std::mutex guard;
++            std::exception_ptr failure;
++            std::atomic<bool> ended {false};
++            OSD_Parallel::For(0, count, [&](int i) {
++                Message_ProgressScope step(ranges[i], nullptr, 1);
++                if (ended || !step.More()) {
++                    return;
++                }
++                try {
++                    hatches[i] = hatchOfFace(faces[i], lineSets, scale);
++                }
++                catch (...) {
++                    std::lock_guard<std::mutex> lock(guard);
++                    if (!failure) {
++                        failure = std::current_exception();
++                    }
++                    ended = true;
++                }
++            }, count == 1);
++            if (failure) {
++                std::rethrow_exception(failure);
++            }
++            Part::ShapeWork::checkStop();
++        });
++        return hatches;
++    }
++
+     Py::Object makeGeomHatch(const Py::Tuple& args)
+     {
+         PyObject* pFace(nullptr);
+         double scale = 1.0;
+         const char* pPatName = {nullptr};
+         const char* pPatFile = {nullptr};
+-        TechDraw::DrawViewPart* source = nullptr;
+-        TopoDS_Face face;
++        std::vector<TopoDS_Face> faces;
+ 
+         if (!PyArg_ParseTuple(args.ptr(), "O|dss", &pFace, &scale, &pPatName, &pPatFile)) {
+             throw Py::TypeError("expected (face, [scale], [patName], [patFile])");
+         }
+ 
+-        std::string patName = std::string(pPatName);
+-        std::string patFile = std::string(pPatFile);
++        // (the name and the file are optional, as documented)
++        std::string patName = pPatName ? pPatName : "";
++        std::string patFile = pPatFile ? pPatFile : "";
+ 
+-        if (PyObject_TypeCheck(pFace, &(TopoShapeFacePy::Type))) {
+-            const TopoDS_Shape& shape = static_cast<TopoShapePy*>(pFace)->getTopoShapePtr()->getShape();
+-            face = TopoDS::Face(shape);
+-        }
+-        else {
+-            throw Py::TypeError("first argument must be a Part.Face instance");
++        auto addFace = [&faces](PyObject* object) {
++            if (!PyObject_TypeCheck(object, &(TopoShapeFacePy::Type))) {
++                return false;
++            }
++            const TopoDS_Shape& shape = static_cast<TopoShapePy*>(object)->getTopoShapePtr()->getShape();
++            if (shape.IsNull()) {
++                throw Py::ValueError("the face is null");
++            }
++            faces.push_back(TopoDS::Face(shape));
++            return true;
++        };
++        const bool single = addFace(pFace);
++        if (!single) {
++            if (!PySequence_Check(pFace)) {
++                throw Py::TypeError("first argument must be a Part.Face instance or a list of them");
++            }
++            Py::Sequence sequence(pFace);
++            for (const auto& item : sequence) {
++                if (!addFace(Py::Object(item).ptr())) {
++                    throw Py::TypeError("first argument must be a Part.Face instance or a list of them");
++                }
++            }
+         }
+         if (patName.empty()) {
+             patName = TechDraw::DrawGeomHatch::prefGeomHatchName();
+@@ -1082,46 +1168,27 @@ private:
+             lSet.setPATLineSpec(hLine);
+             lineSets.push_back(lSet);
+         }
+-        std::vector<LineSet> lsresult = TechDraw::DrawGeomHatch::getTrimmedLines(source, lineSets, face, scale);
+-        if (!lsresult.empty()) {
+-            /* below code returns a list of edges, but probably slower to handle
+-            Py::List result;
+-            try {
+-                for (auto& lsr:lsresult) {
+-                    std::vector<TopoDS_Edge> edgeList = lsr.getEdges();
+-                    for (auto& edge:edgeList) {
+-                        PyObject* pyedge = new TopoShapeEdgePy(new TopoShape(edge));
+-                        result.append(Py::asObject(pyedge));
+-                    }
+-                }
+-            }
+-            catch (Base::Exception &e) {
+-                e.setPyException();
+-                throw Py::Exception();
+-            }
+-            return result;
+-            */
+-            BRep_Builder builder;
+-            TopoDS_Compound comp;
+-            builder.MakeCompound(comp);
+-            try {
+-                for (auto& lsr : lsresult) {
+-                    std::vector<TopoDS_Edge> edgeList = lsr.getEdges();
+-                    for (auto& edge : edgeList) {
+-                        if (!edge.IsNull()) {
+-                            builder.Add(comp, edge);
+-                        }
+-                    }
+-                }
+-            }
+-            catch (Base::Exception &e) {
+-                e.setPyException();
+-                throw Py::Exception();
++        std::vector<TopoDS_Shape> hatches;
++        try {
++            hatches = hatchOfFaces(faces, lineSets, scale);
++        }
++        catch (const Base::AbortException&) {
++            throw Py::Exception(Base::PyExc_FC_FreeCADAbort, "User aborted");
++        }
++        auto toPython = [](const TopoDS_Shape& hatch) -> Py::Object {
++            if (hatch.IsNull()) {
++                return Py::None();
+             }
+-            PyObject* pycomp = new TopoShapeCompoundPy(new TopoShape(comp));
+-            return Py::asObject(pycomp);
++            return Py::asObject(new TopoShapeCompoundPy(new TopoShape(hatch)));
++        };
++        if (single) {
++            return toPython(hatches.front());
+         }
+-        return Py::None();
++        Py::List result;
++        for (const auto& hatch : hatches) {
++            result.append(toPython(hatch));
++        }
++        return result;
+     }
+ 
+     Py::Object project(const Py::Tuple& args)
+diff --git a/src/Mod/TechDraw/TDTest/DrawHatchTest.py b/src/Mod/TechDraw/TDTest/DrawHatchTest.py
+index c8ec3e5e7..9e5f38a3c 100644
+--- a/src/Mod/TechDraw/TDTest/DrawHatchTest.py
++++ b/src/Mod/TechDraw/TDTest/DrawHatchTest.py
+@@ -52,6 +52,30 @@ class DrawHatchTest(unittest.TestCase):
+ 
+         self.assertTrue("Up-to-date" in hatch.State)
+ 
++    def testFacesAtOnceLikeOneByOne(self):
++        """The faces given in a list are hatched as they are one by one, in their order"""
++        import Part
++        import TechDraw
++
++        pattern = FreeCAD.getResourceDir() + "Mod/TechDraw/PAT/FCPAT.pat"
++        faces = [Part.makePlane(4 + i, 9, FreeCAD.Vector(i * 0.3, 0, 0)).Face1 for i in range(40)]
++        faces.insert(3, Part.Face(Part.Wire(Part.makeCircle(3))))
++
++        def lines(shape):
++            return [[tuple(v.Point) for v in edge.Vertexes] for edge in shape.Edges]
++
++        at_once = TechDraw.makeGeomHatch(faces, 0.5, "Diamond", pattern)
++        one_by_one = [TechDraw.makeGeomHatch(face, 0.5, "Diamond", pattern) for face in faces]
++        self.assertEqual(len(at_once), len(faces))
++        for a, b in zip(at_once, one_by_one):
++            self.assertGreater(len(a.Edges), 0)
++            self.assertEqual(lines(a), lines(b))
++        self.assertEqual(TechDraw.makeGeomHatch([], 1.0, "Diamond", pattern), [])
++        with self.assertRaises(TypeError):
++            TechDraw.makeGeomHatch([faces[0], 1], 1.0, "Diamond", pattern)
++        # the name and the file are optional
++        self.assertIsNotNone(TechDraw.makeGeomHatch(faces[0], 1.0))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 10a773a2c..338a3ad6d 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -586,6 +586,32 @@ class ShapeWorkTest(unittest.TestCase):
+                 self.assertLess(took, time.perf_counter() - start)
+                 self.doc.removeObject(fuse.Name)
+ 
++    def test_a_hatch_of_many_faces_answers_and_stops(self):
++        import Draft
++
++        holder = self.doc.addObject("Part::Feature", "Faces")
++        holder.Shape = Part.makeCompound(
++            [Part.makeBox(9, 9, 9, App.Vector(10 * i, 0, 0)) for i in range(60)]
++        )
++        pattern = App.getResourceDir() + "Mod/TechDraw/PAT/FCPAT.pat"
++        hatch = Draft.make_hatch(holder, pattern, "Diamond", 0.3, 0)
++        self.pressed = False
++        self.every(20, self.press_stop)
++        self.doc.recompute()
++        self.timers.pop().stop()
++        self.assertTrue(self.pressed)
++        self.assertTrue(hatch.Shape.isNull())
++        self.assertIn("Touched", hatch.State)
++        # and it can be computed another time, the window answering
++        ticks = Ticks()
++        try:
++            self.doc.recompute()
++        finally:
++            ticks.stop()
++        self.assertTrue(hatch.isValid())
++        self.assertGreater(ticks.count, 10)
++        self.assertEqual(len(hatch.Shape.SubShapes), 360)
++
+     def test_what_python_put_off_comes_after(self):
+         order = []
+         during = []
+-- 
+2.43.0
+

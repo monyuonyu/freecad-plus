@@ -1,0 +1,148 @@
+From 0b71acc658bbfea2bd4b85b2f49b6085e7444bb5 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 11:51:10 +0900
+Subject: [PATCH 1143/1148] Part: A copy has as many elements as its original,
+ and a compound is counted ahead
+
+The elements of each copy in an array were counted again, and those of the array one kind
+after the other on the main thread: 3 s for five copies of a part of 6500 faces, now 0.7 s.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/TopoShape.h            |  2 ++
+ src/Mod/Part/App/TopoShapeCache.cpp     |  4 ++--
+ src/Mod/Part/App/TopoShapeCache.h       |  4 ++--
+ src/Mod/Part/App/TopoShapeExpansion.cpp | 32 +++++++++++++++++++++++++
+ src/Mod/Part/parttests/TopoShapeTest.py | 15 ++++++++++++
+ 5 files changed, 53 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/Part/App/TopoShape.h b/src/Mod/Part/App/TopoShape.h
+index 6574ce591..0304e776c 100644
+--- a/src/Mod/Part/App/TopoShape.h
++++ b/src/Mod/Part/App/TopoShape.h
+@@ -1665,6 +1665,8 @@ public:
+      */
+     //@{
+     void initCache(int reset = 0) const;
++    /// Counts the elements of a big compound and of what it was made of ahead, in other threads
++    static void countAside(const std::vector<TopoShape>& shapes, const TopoShape& whole);
+     int findShape(const TopoDS_Shape& subshape) const;
+     TopoDS_Shape findShape(const char* name) const;
+     TopoDS_Shape findShape(TopAbs_ShapeEnum type, int idx) const;
+diff --git a/src/Mod/Part/App/TopoShapeCache.cpp b/src/Mod/Part/App/TopoShapeCache.cpp
+index 75154b4ea..648d8c540 100644
+--- a/src/Mod/Part/App/TopoShapeCache.cpp
++++ b/src/Mod/Part/App/TopoShapeCache.cpp
+@@ -226,9 +226,9 @@ int TopoShapeCache::countOnly(TopAbs_ShapeEnum type)
+     return count;
+ }
+ 
+-void TopoShapeCache::takeCounts(const TopoShapeCache& other)
++void TopoShapeCache::takeCounts(const TopoShapeCache& other, bool isCopy)
+ {
+-    if (!shape.IsPartner(other.shape)) {
++    if (!isCopy && !shape.IsPartner(other.shape)) {
+         return;
+     }
+     for (std::size_t i = 0; i < counts.size(); ++i) {
+diff --git a/src/Mod/Part/App/TopoShapeCache.h b/src/Mod/Part/App/TopoShapeCache.h
+index f8e3d868f..ffcdc7906 100644
+--- a/src/Mod/Part/App/TopoShapeCache.h
++++ b/src/Mod/Part/App/TopoShapeCache.h
+@@ -128,8 +128,8 @@ public:
+     /// The number of sub-shapes of a type, counted once and kept without the map of them (any
+     /// thread: several are asked of a shape that is shared)
+     int countOnly(TopAbs_ShapeEnum type);
+-    /// Takes over what the cache of the same shape has counted
+-    void takeCounts(const TopoShapeCache& other);
++    /// Takes over what the cache of the same shape, or of the one this is a copy of, has counted
++    void takeCounts(const TopoShapeCache& other, bool isCopy = false);
+     int findShape(const TopoDS_Shape& parent, const TopoDS_Shape& subShape);
+     TopoDS_Shape findShape(const TopoDS_Shape& parent, TopAbs_ShapeEnum type, int index);
+ 
+diff --git a/src/Mod/Part/App/TopoShapeExpansion.cpp b/src/Mod/Part/App/TopoShapeExpansion.cpp
+index b8d2dcc64..33e146645 100644
+--- a/src/Mod/Part/App/TopoShapeExpansion.cpp
++++ b/src/Mod/Part/App/TopoShapeExpansion.cpp
+@@ -1085,6 +1085,33 @@ void TopoShape::mapCompoundSubElements(const std::vector<TopoShape>& shapes, con
+     setMappedChildElements(children);
+ }
+ 
++void TopoShape::countAside(const std::vector<TopoShape>& shapes, const TopoShape& whole)
++{
++    if (!ShapeWork::isLong({whole.getShape()})) {
++        return;
++    }
++    static constexpr std::array types = {TopAbs_VERTEX, TopAbs_EDGE, TopAbs_FACE};
++    std::vector<std::pair<const TopoShape*, TopAbs_ShapeEnum>> work;
++    auto add = [&work](const TopoShape& shape) {
++        if (shape.isNull()) {
++            return;
++        }
++        shape.initCache();
++        for (auto type : types) {
++            work.emplace_back(&shape, type);
++        }
++    };
++    add(whole);
++    for (const auto& shape : shapes) {
++        add(shape);
++    }
++    ShapeWork::run("Calculating the shape", true, [&work]() {
++        OSD_Parallel::For(0, static_cast<int>(work.size()), [&work](int i) {
++            work[i].first->countSubShapes(work[i].second);
++        });
++    });
++}
++
+ void TopoShape::mapSubElement(const std::vector<TopoShape>& shapes, const char* op)
+ {
+     if (shapes.empty()) {
+@@ -1103,6 +1130,7 @@ void TopoShape::mapSubElement(const std::vector<TopoShape>& shapes, const char*
+             }
+         }
+         if (count) {
++            countAside(shapes, *this);
+             // The offsets below number each child's elements after the previous children's.
+             // That is only right when the children share no elements: faces of one solid share
+             // edges and vertices, and then the sums exceed the compound's own counts and the
+@@ -3707,6 +3735,10 @@ TopoShape& TopoShape::makeElementCopy(
+ 
+     TopoShape tmp(shape);
+     tmp.setShape(BRepBuilderAPI_Copy(shape.getShape(), copyGeom, copyMesh).Shape(), false);
++    if (shape._cache && !shape._cache->isTouched(shape._Shape)) {
++        tmp.initCache();
++        tmp._cache->takeCounts(*shape._cache, true);
++    }
+ 
+     if (elementMapPolicy == ElementMapPolicy::Drop) {
+         setShape(tmp._Shape);
+diff --git a/src/Mod/Part/parttests/TopoShapeTest.py b/src/Mod/Part/parttests/TopoShapeTest.py
+index 7c96d3739..e6fa9eea8 100644
+--- a/src/Mod/Part/parttests/TopoShapeTest.py
++++ b/src/Mod/Part/parttests/TopoShapeTest.py
+@@ -1363,6 +1363,21 @@ class CountedOnceTest(unittest.TestCase):
+         finally:
+             App.closeDocument(doc.Name)
+ 
++    def testACopyHasAsMany(self):
++        shape = Part.makeBox(1, 1, 1).fuse(Part.makeCylinder(0.2, 3, App.Vector(0.5, 0.5, 0)))
++        kinds = ("Vertex", "Edge", "Wire", "Face", "Shell", "Solid")
++        counted = [shape.countElement(kind) for kind in kinds]
++        copy = shape.copy()
++        self.assertEqual([copy.countElement(kind) for kind in kinds], counted)
++        self.assertEqual(len(copy.Faces), counted[3])
++        # what is done to the copy counts for the copy alone
++        shell = Part.Shell(shape.Faces[:3])
++        shell.countElement("Face")
++        other = shell.copy()
++        other.add(shape.Faces[3])
++        self.assertEqual(other.countElement("Face"), 4)
++        self.assertEqual(shell.countElement("Face"), 3)
++
+ 
+ class SliceOfManyTest(unittest.TestCase):
+     """A plane through a compound cuts the solids it meets, and only those."""
+-- 
+2.43.0
+

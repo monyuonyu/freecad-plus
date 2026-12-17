@@ -80,6 +80,7 @@ def tick():
 
 
 timer = QtCore.QTimer()
+timer.setProperty("runsWhileHeld", True)  # it measures how long the window does not answer
 timer.setInterval(20)
 timer.timeout.connect(tick)
 timer.start()

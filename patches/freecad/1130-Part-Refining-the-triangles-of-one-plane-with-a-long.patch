@@ -1,0 +1,104 @@
+From 9fefcc1827698647d7943c060e74f39a7003e9d8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 09:01:18 +0900
+Subject: [PATCH 1130/1148] Part: Refining the triangles of one plane with a
+ long outline does not take minutes
+
+Looking for crossings of the outline with itself took 1.5 minutes for 6000
+triangles (a glTF of a drawing was not open after 5 minutes). It is left out from
+500 edges on: the borders of faces lying side by side do not cross.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/modelRefine.cpp        | 13 ++++++++++
+ src/Mod/Part/TestPartApp.py             |  1 +
+ src/Mod/Part/parttests/TopoShapeTest.py | 33 +++++++++++++++++++++++++
+ 3 files changed, 47 insertions(+)
+
+diff --git a/src/Mod/Part/App/modelRefine.cpp b/src/Mod/Part/App/modelRefine.cpp
+index f83fe7fae..09345396d 100644
+--- a/src/Mod/Part/App/modelRefine.cpp
++++ b/src/Mod/Part/App/modelRefine.cpp
+@@ -56,6 +56,7 @@
+ #include <ShapeAnalysis_Shell.hxx>
+ #include <ShapeBuild_ReShape.hxx>
+ #include <ShapeFix_Face.hxx>
++#include <ShapeFix_Wire.hxx>
+ #include <Standard_Version.hxx>
+ #include <TColgp_Array2OfPnt.hxx>
+ #include <TColgp_SequenceOfPnt.hxx>
+@@ -455,6 +456,18 @@ TopoDS_Face FaceTypedPlane::buildFace(const FaceVectorType& faces) const
+         for (size_t index(1); index < wires.size(); ++index) {
+             faceFix.Add(wires.at(index));
+         }
++        // Looking for crossings compares every edge with every other, and finds each by counting
++        // from the first: 1.5 minutes for the outline of 6000 triangles of a mesh. The edges are
++        // the borders of faces that lie side by side, which do not cross.
++        constexpr size_t manyEdges = 500;
++        size_t edges = 0;
++        for (const auto& split : splitEdges) {
++            edges += split.size();
++        }
++        if (edges > manyEdges) {
++            faceFix.FixWireTool()->FixSelfIntersectionMode() = 0;
++            faceFix.FixIntersectingWiresMode() = 0;
++        }
+         faceFix.Perform();
+         if (faceFix.Status(ShapeExtend_FAIL)) {
+             return {};
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index 2ad2f2a4f..748cac241 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -39,6 +39,7 @@ from parttests.TopoShapeTest import TopoShapeTest
+ from parttests.TopoShapeTest import DistToShapeSupportTest
+ from parttests.TopoShapeTest import MassOffMainTest
+ from parttests.TopoShapeTest import BooleanOffMainTest
++from parttests.TopoShapeTest import RefineLongOutlineTest
+ from parttests.TestLinkArrayCircular import TestLinkArrayCircular
+ from parttests.TestLinkArrayLinear import TestLinkArrayLinear
+ from parttests.TestLinkArrayPath import TestLinkArrayPath
+diff --git a/src/Mod/Part/parttests/TopoShapeTest.py b/src/Mod/Part/parttests/TopoShapeTest.py
+index 341711a56..ecd7bd3de 100644
+--- a/src/Mod/Part/parttests/TopoShapeTest.py
++++ b/src/Mod/Part/parttests/TopoShapeTest.py
+@@ -1279,3 +1279,36 @@ class BooleanOffMainTest(unittest.TestCase):
+             worker.join()
+         self.assertGreater(found["n"], 0)
+         self.assertTrue(self.cut.isValid())
++
++
++class RefineLongOutlineTest(unittest.TestCase):
++    """The triangles of one plane with a long outline and a hole, made into one face: 6000 of them
++    took 1.5 minutes, looking for crossings of the outline with itself"""
++
++    def testManyTrianglesOfOnePlane(self):
++        import time
++
++        V = App.Vector
++        n = 1000  # teeth
++        points, facets = [], []
++        # three rows of cells, a sawtooth on the last, a hole in every tenth cell of the middle one
++        for i in range(n + 1):
++            points += [V(i, y, 0) for y in (0, 1, 2, 3)] + [V(i + 0.5, 4, 0)]
++        for i in range(n):
++            a, b = 5 * i, 5 * (i + 1)
++            for row in range(3):
++                if row != 1 or i % 10 != 5:
++                    facets += [(a + row, b + row, b + row + 1), (a + row, b + row + 1, a + row + 1)]
++            facets.append((a + 3, b + 3, a + 4))
++        shape = Part.Shape()
++        shape.makeShapeFromMesh((points, facets), 0.1)
++        shape.sewShape()
++        area = shape.Area
++        start = time.perf_counter()
++        refined = shape.removeSplitter()
++        taken = time.perf_counter() - start
++        self.assertEqual(len(refined.Faces), 1)
++        self.assertEqual(len(refined.Faces[0].Wires), 1 + n // 10)
++        self.assertTrue(refined.isValid())
++        self.assertAlmostEqual(refined.Area, area, delta=1e-6 * area)
++        self.assertLess(taken, 30)
+-- 
+2.43.0
+

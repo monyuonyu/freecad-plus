@@ -1,0 +1,2571 @@
+From 2cc160367139d9ceebea7ba0cfede4fb51dd03ee Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 11:11:03 +0900
+Subject: [PATCH 1136/1148] Part, Gui: The window answers while a big shape is
+ computed, and Stop ends it
+
+Booleans, refinement, sewing, the check of a shape, its triangles, its area and volume
+and the projection of its lines run in another thread when the shape has some hundred
+faces and a recompute, a command or the button of a task panel waits for them. The 3D view
+can be turned meanwhile; what is typed comes after it, and so does what Python put off
+with a timer. The Stop of the card and of the progress bar could not be pressed in a
+recompute: the wait cursor and the bar took the click.
+
+The elements of a shape are counted once and the number is kept with it; the tables of its
+ancestors are made when asked for (some 90 of them were made for nothing in a Connect).
+The check of a shape indexes it once, not for each fault it finds (12 s, now 4 s).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/WorkAside.cpp                         |  20 +-
+ src/App/WorkAside.h                           |  20 +-
+ src/Gui/Application.cpp                       |  12 +-
+ src/Gui/BackgroundWork.cpp                    | 132 +++++++++-
+ src/Gui/BackgroundWork.h                      |   9 +-
+ src/Gui/FreezeMeter.cpp                       |   9 +-
+ src/Gui/ProgressBar.cpp                       |   6 +-
+ src/Gui/TaskView/TaskView.cpp                 |   4 +
+ src/Gui/WaitCursor.cpp                        |  12 +
+ src/Mod/Part/App/CMakeLists.txt               |   2 +
+ .../App/FCBRepAlgoAPI_BooleanOperation.cpp    |  10 +-
+ src/Mod/Part/App/FeaturePartBoolean.cpp       |  13 +-
+ src/Mod/Part/App/FeaturePartFuse.cpp          |  16 +-
+ src/Mod/Part/App/OffMainThread.h              |  10 +
+ src/Mod/Part/App/PartFeature.cpp              |  28 ++-
+ src/Mod/Part/App/ShapeWork.cpp                | 221 +++++++++++++++++
+ src/Mod/Part/App/ShapeWork.h                  |  55 ++++
+ src/Mod/Part/App/TopoShape.cpp                |   5 +
+ src/Mod/Part/App/TopoShapeCache.cpp           |  42 +++-
+ src/Mod/Part/App/TopoShapeCache.h             |  19 +-
+ src/Mod/Part/App/TopoShapeExpansion.cpp       |  74 ++++--
+ src/Mod/Part/App/TopoShapeFacePyImp.cpp       |  11 +-
+ src/Mod/Part/App/TopoShapePyImp.cpp           |   8 +-
+ src/Mod/Part/App/TopoShapeShellPyImp.cpp      |  12 +-
+ src/Mod/Part/App/TopoShapeSolidPyImp.cpp      |  14 +-
+ src/Mod/Part/App/modelRefine.cpp              |   2 +
+ src/Mod/Part/BasicShapes/ShapeContent.py      |  82 +++---
+ src/Mod/Part/Gui/TaskCheckGeometry.cpp        |  88 +++++--
+ src/Mod/Part/Gui/ViewProviderExt.cpp          |  11 +-
+ src/Mod/Part/TestPartApp.py                   |   2 +
+ src/Mod/Part/parttests/TopoShapeTest.py       |  98 ++++++++
+ src/Mod/TechDraw/App/AppTechDrawPy.cpp        |   6 +-
+ src/Mod/TechDraw/App/ProjectionAlgos.cpp      |  10 +
+ src/Mod/TechDraw/App/ProjectionAlgos.h        |   1 +
+ .../translations/UnifiedWording_ja.ts         |  12 +
+ src/Mod/Unified/Later.py                      |  46 +++-
+ src/Mod/Unified/TestDesignCheckGui.py         | 234 ++++++++++++++++++
+ 37 files changed, 1197 insertions(+), 159 deletions(-)
+ create mode 100644 src/Mod/Part/App/ShapeWork.cpp
+ create mode 100644 src/Mod/Part/App/ShapeWork.h
+
+diff --git a/src/App/WorkAside.cpp b/src/App/WorkAside.cpp
+index 184a37cd1..82c0c251a 100644
+--- a/src/App/WorkAside.cpp
++++ b/src/App/WorkAside.cpp
+@@ -16,6 +16,12 @@ WorkAside::Runner& runnerSet()
+     static WorkAside::Runner runner;
+     return runner;
+ }
++
++std::function<bool()>& waitsSet()
++{
++    static std::function<bool()> waits;
++    return waits;
++}
+ }  // namespace
+ 
+ void WorkAside::Control::setProgress(double)
+@@ -26,11 +32,11 @@ bool WorkAside::Control::stopRequested() const
+     return false;
+ }
+ 
+-void WorkAside::run(const char* what, const std::string& subject, const Work& work)
++void WorkAside::run(const char* what, const std::string& subject, const Work& work, bool held)
+ {
+     const Runner& runner = runnerSet();
+     if (runner) {
+-        runner(what, subject, work);
++        runner(what, subject, work, held);
+         return;
+     }
+     Control control;
+@@ -41,3 +47,13 @@ void WorkAside::setRunner(Runner runner)
+ {
+     runnerSet() = std::move(runner);
+ }
++
++bool WorkAside::windowWaits()
++{
++    return runnerSet() && waitsSet() && waitsSet()();
++}
++
++void WorkAside::setWindowWaits(std::function<bool()> waits)
++{
++    waitsSet() = std::move(waits);
++}
+diff --git a/src/App/WorkAside.h b/src/App/WorkAside.h
+index 7ef1ba013..6bf0d3654 100644
+--- a/src/App/WorkAside.h
++++ b/src/App/WorkAside.h
+@@ -38,13 +38,23 @@ public:
+     using Work = std::function<void(Control&)>;
+     /// what: the title in English with %1 for the subject, translated in the context
+     /// "Gui::BackgroundWork" (e.g. "Writing %1"); subject: what it is done to (a file name)
+-    using Runner =
+-        std::function<void(const char* what, const std::string& subject, const Work& work)>;
+-
+-    /// Runs the work and returns when it is done, rethrowing what it threw
+-    static void run(const char* what, const std::string& subject, const Work& work);
++    using Runner = std::function<
++        void(const char* what, const std::string& subject, const Work& work, bool held)>;
++
++    /// Runs the work and returns when it is done, rethrowing what it threw. held: it is done in
++    /// the middle of a change of a document (a recompute, a command), so nothing may be picked
++    /// meanwhile and what is typed has to wait.
++    static void
++    run(const char* what, const std::string& subject, const Work& work, bool held = false);
+     /// Set by the GUI. Without one the work runs straight away.
+     static void setRunner(Runner runner);
++
++    /// Is there a window that waits now for a recompute or a command, and can go on answering?
++    /// For work that is called from everywhere, also from scripts that count on nothing else
++    /// happening meanwhile.
++    static bool windowWaits();
++    /// Set by the GUI
++    static void setWindowWaits(std::function<bool()> waits);
+ };
+ 
+ }  // namespace App
+diff --git a/src/Gui/Application.cpp b/src/Gui/Application.cpp
+index a11a23ad1..ec0e6f3c8 100644
+--- a/src/Gui/Application.cpp
++++ b/src/Gui/Application.cpp
+@@ -527,9 +527,12 @@ Application::Application(bool GUIenabled)
+         // long work of the App modules runs aside while the window answers
+         App::WorkAside::setRunner([](const char* what,
+                                        const std::string& subject,
+-                                       const App::WorkAside::Work& work) {
+-            QString title = QCoreApplication::translate("Gui::BackgroundWork", what)
+-                                .arg(QString::fromStdString(subject));
++                                       const App::WorkAside::Work& work,
++                                       bool held) {
++            QString title = QCoreApplication::translate("Gui::BackgroundWork", what);
++            if (!subject.empty()) {
++                title = title.arg(QString::fromStdString(subject));
++            }
+             BackgroundWork::run(title, [&](BackgroundWork::Control& control) {
+                 struct Bridge: App::WorkAside::Control
+                 {
+@@ -547,8 +550,9 @@ Application::Application(bool GUIenabled)
+                     BackgroundWork::Control& c;
+                 } bridge(control);
+                 work(bridge);
+-            });
++            }, held);
+         });
++        App::WorkAside::setWindowWaits(&BackgroundWork::windowWaits);
+ 
+         // NOLINTBEGIN
+         App::GetApplication().signalNewDocument.connect(
+diff --git a/src/Gui/BackgroundWork.cpp b/src/Gui/BackgroundWork.cpp
+index f1305f9c3..4f3a9dc45 100644
+--- a/src/Gui/BackgroundWork.cpp
++++ b/src/Gui/BackgroundWork.cpp
+@@ -20,8 +20,16 @@
+ #include <QTimer>
+ #include <QVBoxLayout>
+ 
++#include <cstring>
++#include <deque>
+ #include <exception>
++#include <memory>
+ #include <thread>
++#include <typeinfo>
++#include <vector>
++
++
++#include <App/Application.h>
+ 
+ #include "BackgroundWork.h"
+ #include "FreezeMeter.h"
+@@ -133,20 +141,83 @@ private:
+     QElapsedTimer clock;
+ };
+ 
++// The keys that were typed while a recompute or a command waited for its shapes (the digits of a length whose
++// first digit had the model computed): they go on to where they were typed when that is
++// over, as they do when the window does not answer meanwhile
++class Typed
++{
++public:
++    static void keep(QObject* to, const QKeyEvent* key)
++    {
++        constexpr std::size_t most = 200;
++        if (key->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) {
++            return;  // a shortcut is for what was on the screen then
++        }
++        if (kept().size() < most) {
++            kept().push_back({to, std::unique_ptr<QEvent>(key->clone())});
++        }
++        if (kept().size() == 1) {
++            later();
++        }
++    }
++
++private:
++    struct Key
++    {
++        QPointer<QObject> to;
++        std::unique_ptr<QEvent> event;
++    };
++
++    static std::deque<Key>& kept()
++    {
++        static std::deque<Key> keys;
++        return keys;
++    }
++
++    static void later()
++    {
++        constexpr int wait = 20;
++        QTimer::singleShot(wait, qApp, []() {
++            if (depth > 0 || !FreezeMeter::busy().empty()) {
++                later();
++                return;
++            }
++            // (a key may start the next recompute, which keeps the ones after it again)
++            auto keys = std::move(kept());
++            kept().clear();
++            for (auto& key : keys) {
++                if (key.to) {
++                    QCoreApplication::postEvent(key.to, key.event.release());
++                }
++            }
++        });
++    }
++};
++
+ // Holds the input that could change a document until the work is done: the 3D views can be
+-// turned and zoomed, the card can be pressed, Esc stops the work
++// turned and zoomed, the card can be pressed, Esc stops the work. In the middle of a change
++// of a document also nothing can be picked in the 3D views, as the panels write what is picked into the
++// document; what is typed comes after it.
+ class Gate: public QObject
+ {
+ public:
+-    Gate(Card*& card, BackgroundWork::Control& control)
++    Gate(Card*& card, BackgroundWork::Control& control, bool held)
+         : card(card)
+         , control(control)
++        , held(held)
+     {
+         qApp->installEventFilter(this);
++        qApp->setProperty(heldProperty, held);
+     }
+     ~Gate() override
+     {
+         qApp->removeEventFilter(this);
++        qApp->setProperty(heldProperty, false);
++        for (const auto& timer : stopped) {
++            if (timer && !timer->isActive()) {
++                timer->start();
++            }
++        }
+     }
+ 
+ protected:
+@@ -162,9 +233,20 @@ protected:
+                         control.requestStop();
+                     }
+                 }
++                else if (held) {
++                    Typed::keep(watched, static_cast<QKeyEvent*>(event));
++                }
+                 return true;
+             case QEvent::KeyRelease:
++                if (held && static_cast<QKeyEvent*>(event)->key() != Qt::Key_Escape) {
++                    Typed::keep(watched, static_cast<QKeyEvent*>(event));
++                }
++                return true;
+             case QEvent::ShortcutOverride:
++                // no shortcut is looked for: the key comes as a key (the digits of a length are
++                // also shortcuts of the standard views)
++                event->accept();
++                return true;
+             case QEvent::Shortcut:
+             case QEvent::ContextMenu:
+                 return true;
+@@ -178,21 +260,44 @@ protected:
+             case QEvent::MouseButtonPress:
+             case QEvent::MouseButtonRelease:
+             case QEvent::MouseButtonDblClick: {
++                if (watched->isWindowType()) {
++                    return false;  // it hands it on to the widget, which comes here again
++                }
+                 auto widget = qobject_cast<QWidget*>(watched);
+                 if (onCard(widget)) {
+                     return false;
+                 }
+                 auto mouse = static_cast<QMouseEvent*>(event);
+                 bool turning = event->type() != QEvent::MouseButtonDblClick
+-                    && mouse->button() != Qt::RightButton;
++                    && (held ? mouse->button() == Qt::MiddleButton
++                                  : mouse->button() != Qt::RightButton);
+                 return !(turning && in3DView(widget));
+             }
++            case QEvent::Timer:
++                return held && keepForLater(qobject_cast<QTimer*>(watched));
+             default:
+                 return false;
+         }
+     }
+ 
+ private:
++    // Read by Later.py, for what Python put off by 0 ms (which is no timer)
++    static constexpr const char* heldProperty = "documentHeld";
++
++    // What Python put off (the next command of a tool, a preview, a poll) does not come into the
++    // middle of a recompute: the timer goes on after it. One with the property "runsWhileHeld"
++    // goes on (it only looks at the window).
++    bool keepForLater(QTimer* timer)
++    {
++        if (!timer || timer->property("runsWhileHeld").toBool()
++            || !std::strstr(typeid(*timer).name(), "Wrapper")) {
++            return false;
++        }
++        timer->stop();
++        stopped.emplace_back(timer);
++        return true;
++    }
++
+     bool onCard(QWidget* widget) const
+     {
+         for (QWidget* w = widget; w; w = w->parentWidget()) {
+@@ -215,6 +320,8 @@ private:
+ 
+     Card*& card;
+     BackgroundWork::Control& control;
++    bool held;
++    std::vector<QPointer<QTimer>> stopped;
+ };
+ 
+ }  // namespace
+@@ -256,7 +363,21 @@ bool BackgroundWork::isRunning()
+     return depth > 0;
+ }
+ 
+-void BackgroundWork::run(const QString& title, const std::function<void(Control&)>& work)
++bool BackgroundWork::windowWaits()
++{
++    // (while something is dragged, what is held must not get lost; a document that is being read
++    // is not to be seen half read)
++    auto* app = QCoreApplication::instance();
++    return app && QThread::currentThread() == app->thread() && getMainWindow() && depth == 0
++        && QGuiApplication::mouseButtons() == Qt::NoButton && !FreezeMeter::busy().empty()
++        && !App::GetApplication().isRestoring();
++}
++
++void BackgroundWork::run(
++    const QString& title,
++    const std::function<void(Control&)>& work,
++    bool held
++)
+ {
+     Control control;
+     QCoreApplication* app = QCoreApplication::instance();
+@@ -265,7 +386,6 @@ void BackgroundWork::run(const QString& title, const std::function<void(Control&
+         work(control);
+         return;
+     }
+-
+     ++depth;
+     QElapsedTimer clock;
+     clock.start();
+@@ -290,7 +410,7 @@ void BackgroundWork::run(const QString& title, const std::function<void(Control&
+ 
+     Card* card = nullptr;
+     {
+-        Gate gate(card, control);
++        Gate gate(card, control, held);
+         QTimer tick;
+         tick.setInterval(100);
+         QObject::connect(&tick, &QTimer::timeout, [&]() {
+diff --git a/src/Gui/BackgroundWork.h b/src/Gui/BackgroundWork.h
+index 821c2b57f..7bd961f0d 100644
+--- a/src/Gui/BackgroundWork.h
++++ b/src/Gui/BackgroundWork.h
+@@ -50,10 +50,17 @@ public:
+ 
+     /// Runs work on another thread and returns when it is done, rethrowing what it threw. Off
+     /// the main thread, or without a main window, the work is run straight away instead.
+-    static void run(const QString& title, const std::function<void(Control&)>& work);
++    /// held: in the middle of a change of a document, so the 3D views cannot be picked in and
++    /// what is typed is not lost but comes after it.
++    static void
++    run(const QString& title, const std::function<void(Control&)>& work, bool held = false);
+ 
+     /// Whether run() is waiting for its work now
+     static bool isRunning();
++
++    /// Whether the window is held now by a recompute or a command and could answer instead: on
++    /// the main thread, with nothing being dragged and no other work waited for
++    static bool windowWaits();
+ };
+ 
+ }  // namespace Gui
+diff --git a/src/Gui/FreezeMeter.cpp b/src/Gui/FreezeMeter.cpp
+index 04cce1f3a..28c49163f 100644
+--- a/src/Gui/FreezeMeter.cpp
++++ b/src/Gui/FreezeMeter.cpp
+@@ -82,7 +82,9 @@ void popTo(std::size_t depth)
+             continue;
+         }
+         if (running.empty()) {
+-            FreezeMeter::note(e.kind.c_str(), e.what, ms, e.inner);
++            if (enabled()) {
++                FreezeMeter::note(e.kind.c_str(), e.what, ms, e.inner);
++            }
+             lastScopeEnd = Clock::now();
+         }
+         else {
+@@ -184,7 +186,8 @@ void FreezeMeter::start()
+     // closes whatever was left above it
+     auto& app = App::GetApplication();
+     app.signalBeforeRecomputeDocument.connect([](const App::Document& doc) {
+-        if (onMainThread() && enabled()) {
++        // (also when nothing is to be written: busy() is asked by others)
++        if (onMainThread()) {
+             push("recompute", doc.Label.getStrValue());
+         }
+     });
+@@ -204,7 +207,7 @@ void FreezeMeter::start()
+ FreezeMeter::Scope::Scope(const char* kind, const std::string& what)
+     : depth(std::size_t(-1))
+ {
+-    if (!onMainThread() || !enabled()) {
++    if (!onMainThread()) {
+         return;
+     }
+     depth = running.size();
+diff --git a/src/Gui/ProgressBar.cpp b/src/Gui/ProgressBar.cpp
+index ab6c14746..c3a253957 100644
+--- a/src/Gui/ProgressBar.cpp
++++ b/src/Gui/ProgressBar.cpp
+@@ -36,6 +36,7 @@
+ 
+ 
+ #include "ProgressBar.h"
++#include "BackgroundWork.h"
+ #include "MainWindow.h"
+ #include "ProgressDialog.h"
+ #include "WaitCursor.h"
+@@ -677,7 +678,8 @@ void ProgressBar::setupTaskBarProgress()
+ 
+ bool ProgressBar::eventFilter(QObject* o, QEvent* e)
+ {
+-    if (sequencer->isRunning() && e) {
++    // (while a work in the background is waited for, what may go through is decided there)
++    if (sequencer->isRunning() && e && !BackgroundWork::isRunning()) {
+         QThread* currentThread = QThread::currentThread();
+         QThread* thr = this->thread();  // this is the main thread
+         if (thr != currentThread) {
+@@ -742,7 +744,7 @@ bool ProgressBar::eventFilter(QObject* o, QEvent* e)
+ 
+             // do a system beep and ignore the event
+             case QEvent::MouseButtonPress: {
+-                if (!d->isModalDialog(o)) {
++                if (!d->isModalDialog(o) && !WaitCursor::allowsInputWhileBusy(o)) {
+                     QApplication::beep();
+                     return true;
+                 }
+diff --git a/src/Gui/TaskView/TaskView.cpp b/src/Gui/TaskView/TaskView.cpp
+index 89be2c959..e3802e24c 100644
+--- a/src/Gui/TaskView/TaskView.cpp
++++ b/src/Gui/TaskView/TaskView.cpp
+@@ -40,6 +40,7 @@
+ #include <Gui/ActionFunction.h>
+ #include <Gui/Application.h>
+ #include <Gui/Document.h>
++#include <Gui/FreezeMeter.h>
+ #include <Gui/MainWindow.h>
+ #include <Gui/ViewProviderDocumentObject.h>
+ #include <Gui/OverlayManager.h>
+@@ -1063,6 +1064,8 @@ void TaskView::acceptOrReject(App::Document* doc, bool accept)
+     // Make sure that if the dialog calls 'closeDialog' the deletion is postponed
+     // until it leaves the accept/reject method
+     dialog->setProperty("taskview_accept_or_reject", true);
++    // (what is computed here runs aside like that of a command: the window answers)
++    FreezeMeter::Scope freeze("panel", dialog->metaObject()->className());
+     bool success = accept ? dialog->accept() : dialog->reject();
+ 
+     if (!dialog) {
+@@ -1100,6 +1103,7 @@ void TaskView::clicked(QAbstractButton* button, App::Document* doc)
+     auto foundTaskInfo = std::ranges::find(taskInfos, doc, &TaskInfo::Document);
+     if (foundTaskInfo != taskInfos.end() && foundTaskInfo->ActiveCtrl && foundTaskInfo->ActiveDialog) {
+         int id = foundTaskInfo->ActiveCtrl->buttonBox->standardButton(button);
++        FreezeMeter::Scope freeze("panel", foundTaskInfo->ActiveDialog->metaObject()->className());
+         foundTaskInfo->ActiveDialog->clicked(id);
+     }
+ }
+diff --git a/src/Gui/WaitCursor.cpp b/src/Gui/WaitCursor.cpp
+index c568d43ce..75c68e0b1 100644
+--- a/src/Gui/WaitCursor.cpp
++++ b/src/Gui/WaitCursor.cpp
+@@ -23,14 +23,17 @@
+ #include <FCConfig.h>
+ 
+ #include <QApplication>
++#include <QCursor>
+ #include <QMessageBox>
+ #include <QProgressDialog>
++#include <QWidget>
+ #include <QWindow>
+ #ifdef FC_OS_WIN32
+ # include <windows.h>
+ #endif
+ 
+ #include "WaitCursor.h"
++#include "BackgroundWork.h"
+ 
+ using namespace Gui;
+ 
+@@ -126,6 +129,9 @@ bool WaitCursorP::eventFilter(QObject* o, QEvent* e)
+ {
+     // Note: This might cause problems when we want to open a modal dialog at the lifetime
+     // of a WaitCursor instance because the incoming events are still filtered.
++    if (BackgroundWork::isRunning()) {
++        return false;  // the window answers: what may go through is decided there
++    }
+     if (e->type() == QEvent::KeyPress || e->type() == QEvent::KeyRelease) {
+         if (isModalDialog(o)) {
+             return false;
+@@ -150,6 +156,12 @@ int WaitCursor::instances = 0;
+ 
+ bool WaitCursor::allowsInputWhileBusy(QObject* object)
+ {
++    if (auto window = qobject_cast<QWindow*>(object)) {
++        // the press of a button comes to the window first
++        QWidget* top = QWidget::find(window->winId());
++        QWidget* under = top ? top->childAt(top->mapFromGlobal(QCursor::pos())) : nullptr;
++        object = under ? under : top;
++    }
+     for (QObject* o = object; o; o = o->parent()) {
+         if (o->property("allowInputWhileBusy").toBool()) {
+             return true;
+diff --git a/src/Mod/Part/App/CMakeLists.txt b/src/Mod/Part/App/CMakeLists.txt
+index 32b5352fa..7c7946bd8 100644
+--- a/src/Mod/Part/App/CMakeLists.txt
++++ b/src/Mod/Part/App/CMakeLists.txt
+@@ -603,6 +603,8 @@ SET(Part_SRCS
+     PreCompiled.h
+     ProgressIndicator.cpp
+     ProgressIndicator.h
++    ShapeWork.cpp
++    ShapeWork.h
+     Services.cpp
+     Services.h
+     SignalException.cpp
+diff --git a/src/Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.cpp b/src/Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.cpp
+index 1fd379b51..b2ec7497b 100644
+--- a/src/Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.cpp
++++ b/src/Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.cpp
+@@ -29,7 +29,6 @@
+ #include <FCBRepAlgoAPI_BooleanOperation.h>
+ #include <BRepBndLib.hxx>
+ #include <Bnd_Box.hxx>
+-#include <BRepCheck_Analyzer.hxx>
+ #include <BRep_Builder.hxx>
+ #include <TopoDS_Shape.hxx>
+ #include <TopoDS_Iterator.hxx>
+@@ -37,6 +36,7 @@
+ #include <FuzzyHelper.h>
+ #include <SignalException.h>
+ #include <Base/Console.h>
++#include "ShapeWork.h"
+ 
+ FCBRepAlgoAPI_BooleanOperation::FCBRepAlgoAPI_BooleanOperation()
+ {
+@@ -52,11 +52,11 @@ FCBRepAlgoAPI_BooleanOperation::FCBRepAlgoAPI_BooleanOperation(
+ )
+     : BRepAlgoAPI_BooleanOperation(theS1, theS2, theOperation)
+ {
+-    if (!BRepCheck_Analyzer(theS1).IsValid()) {
++    if (!Part::ShapeWork::isValid(theS1)) {
+         Base::Console().warning("Base shape is not valid for boolean operation\n");
+     }
+ 
+-    if (!BRepCheck_Analyzer(theS2).IsValid()) {
++    if (!Part::ShapeWork::isValid(theS2)) {
+         Base::Console().warning("Tool shape is not valid for boolean operation\n");
+     }
+ 
+@@ -98,8 +98,8 @@ void FCBRepAlgoAPIHelper::setAutoFuzzy(BRepAlgoAPI_BuilderAlgo* op)
+ 
+ void FCBRepAlgoAPI_BooleanOperation::Build()
+ {
+-    Message_ProgressRange progressRange;
+-    Build(progressRange);
++    // (the progress and the Stop of the work that runs aside, if any)
++    Build(Part::ShapeWork::next());
+ }
+ 
+ void FCBRepAlgoAPI_BooleanOperation::Build(const Message_ProgressRange& progressRange)
+diff --git a/src/Mod/Part/App/FeaturePartBoolean.cpp b/src/Mod/Part/App/FeaturePartBoolean.cpp
+index 58f057d9d..69dc738ba 100644
+--- a/src/Mod/Part/App/FeaturePartBoolean.cpp
++++ b/src/Mod/Part/App/FeaturePartBoolean.cpp
+@@ -27,7 +27,6 @@
+ #include <memory>
+ 
+ #include <Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.h>
+-#include <BRepCheck_Analyzer.hxx>
+ #include <Standard_Failure.hxx>
+ 
+ #include <App/Application.h>
+@@ -36,6 +35,7 @@
+ #include <Base/ProgramVersion.h>
+ 
+ #include "FeaturePartBoolean.h"
++#include "ShapeWork.h"
+ #include "TopoShapeOpCode.h"
+ #include "modelRefine.h"
+ 
+@@ -53,8 +53,7 @@ void throwIfInvalidIfCheckModel(const TopoDS_Shape& shape)
+                                              ->GetGroup("Mod/Part/Boolean");
+ 
+     if (hGrp->GetBool("CheckModel", true)) {
+-        BRepCheck_Analyzer aChecker(shape);
+-        if (!aChecker.IsValid()) {
++        if (!ShapeWork::isValid(shape)) {
+             throw Base::RuntimeError("Resulting shape is invalid");
+         }
+     }
+@@ -147,7 +146,10 @@ App::DocumentObjectExecReturn* Boolean::execute()
+             throw NullShapeException("Tool shape is null");
+         }
+ 
+-        std::unique_ptr<BRepAlgoAPI_BooleanOperation> mkBool(makeOperation(BaseShape, ToolShape));
++        std::unique_ptr<BRepAlgoAPI_BooleanOperation> mkBool;
++        ShapeWork::run("Calculating the shape", ShapeWork::isLong({BaseShape, ToolShape}), [&]() {
++            mkBool.reset(makeOperation(BaseShape, ToolShape));
++        });
+         if (!mkBool->IsDone()) {
+             std::stringstream error;
+             error << "Boolean operation failed";
+@@ -175,6 +177,9 @@ App::DocumentObjectExecReturn* Boolean::execute()
+         copyMaterial(base);
+         return Part::Feature::execute();
+     }
++    catch (const Base::AbortException&) {
++        throw;  // stopped by the user: the recompute ends here
++    }
+     catch (const Base::Exception& e) {
+         return new App::DocumentObjectExecReturn(e.what());
+     }
+diff --git a/src/Mod/Part/App/FeaturePartFuse.cpp b/src/Mod/Part/App/FeaturePartFuse.cpp
+index 81dd571ef..3a865e515 100644
+--- a/src/Mod/Part/App/FeaturePartFuse.cpp
++++ b/src/Mod/Part/App/FeaturePartFuse.cpp
+@@ -23,7 +23,6 @@
+  ***************************************************************************/
+ 
+ #include <Mod/Part/App/FCBRepAlgoAPI_Fuse.h>
+-#include <BRepCheck_Analyzer.hxx>
+ #include <Standard_Failure.hxx>
+ #include <TopoDS_Iterator.hxx>
+ #include <TopExp.hxx>
+@@ -33,6 +32,7 @@
+ #include "FeaturePartFuse.h"
+ #include "TopoShape.h"
+ #include "modelRefine.h"
++#include "ShapeWork.h"
+ #include "TopoShapeOpCode.h"
+ 
+ #include <Base/ProgramVersion.h>
+@@ -151,7 +151,13 @@ App::DocumentObjectExecReturn* MultiFuse::execute()
+             mkFuse.SetArguments(shapeArguments);
+             mkFuse.SetTools(shapeTools);
+             mkFuse.setAutoFuzzy();
+-            mkFuse.Build();
++            std::vector<TopoDS_Shape> inputs;
++            for (const auto& it2 : shapes) {
++                inputs.push_back(it2.getShape());
++            }
++            ShapeWork::run("Calculating the shape", ShapeWork::isLong(inputs), [&]() {
++                mkFuse.Build();
++            });
+ 
+             if (!mkFuse.IsDone()) {
+                 throw Base::RuntimeError("MultiFusion failed");
+@@ -171,7 +177,11 @@ App::DocumentObjectExecReturn* MultiFuse::execute()
+             if (this->Refine.getValue()) {
+                 try {
+                     TopoDS_Shape oldShape = res.getShape();
+-                    BRepBuilderAPI_RefineModel mkRefine(oldShape);
++                    std::unique_ptr<BRepBuilderAPI_RefineModel> refine;
++                    ShapeWork::run("Calculating the shape", ShapeWork::isLong({oldShape}), [&]() {
++                        refine = std::make_unique<BRepBuilderAPI_RefineModel>(oldShape);
++                    });
++                    BRepBuilderAPI_RefineModel& mkRefine = *refine;
+                     // We just built an element map above for the fuse, don't erase it for a refine.
+                     TopoShape refined(res);
+                     refined.setShape(mkRefine.Shape(), false);
+diff --git a/src/Mod/Part/App/OffMainThread.h b/src/Mod/Part/App/OffMainThread.h
+index 53c3a5dce..4259054a3 100644
+--- a/src/Mod/Part/App/OffMainThread.h
++++ b/src/Mod/Part/App/OffMainThread.h
+@@ -2,6 +2,10 @@
+ 
+ #pragma once
+ 
++#include <functional>
++
++#include <TopoDS_Shape.hxx>
++
+ #include <Base/Interpreter.h>
+ #include <Mod/Part/PartGlobal.h>
+ 
+@@ -27,4 +31,10 @@ void letGoOffMain(Work&& work)
+     work();
+ }
+ 
++/** Runs what works out the area, the volume... of shape for Python: off the main thread like
++ * letGoOffMain(), and on it in another thread while the window answers when the shape is a big
++ * one and a tool is running (see ShapeWork; a second and more for some thousand faces). Stopped by
++ * the user, it ends in the Python exception FreeCADAbort. */
++PartExport void measureAside(const TopoDS_Shape& shape, const std::function<void()>& work);
++
+ }  // namespace Part
+diff --git a/src/Mod/Part/App/PartFeature.cpp b/src/Mod/Part/App/PartFeature.cpp
+index f713a7f15..d20d35d38 100644
+--- a/src/Mod/Part/App/PartFeature.cpp
++++ b/src/Mod/Part/App/PartFeature.cpp
+@@ -1211,6 +1211,8 @@ static TopoShape _getTopoShape(
+     else {
+         // Construct a compound of sub objects
+         std::vector<TopoShape> shapes;
++        const bool unnamed = options.testFlag(ShapeOption::NoElementMap);
++        const ShapeOptions withoutMap = unnamed ? ShapeOption::NoElementMap : ShapeOption::NoFlag;
+ 
+         // Acceleration for link array. Unlike non-array link, a link array does
+         // not return the linked object when calling getLinkedObject().
+@@ -1284,7 +1286,7 @@ static TopoShape _getTopoShape(
+             if (doGetShape) {
+                 shape = _getTopoShape(
+                     owner,
+-                    ShapeOption::NeedSubElement,
++                    withoutMap | ShapeOption::NeedSubElement,
+                     sub.c_str(),
+                     nullptr,
+                     &subObj,
+@@ -1319,7 +1321,15 @@ static TopoShape _getTopoShape(
+         }
+         shape.Tag = tag;
+         shape.Hasher = hasher;
+-        shape.makeElementCompound(shapes);
++        // (the names of a whole assembly took seconds, also for those who only ask whether there
++        // is a shape)
++        shape.makeElementCompound(
++            shapes,
++            nullptr,
++            TopoShape::SingleShapeCompoundCreationPolicy::forceCompound,
++            unnamed ? ElementMapPolicy::Drop : ElementMapPolicy::Propagate
++        );
++        cacheable = cacheable && !unnamed;
+     }
+ 
+     if (cacheable && canCache(owner)) {
+@@ -1332,7 +1342,7 @@ static TopoShape _getTopoShape(
+             shape.reTagElementMap(obj->getID(), obj->getDocument()->getStringHasher());
+             scaled = true;  // force cache
+         }
+-        if (canCache(obj) && scaled) {
++        if (cacheable && canCache(obj) && scaled) {
+             PropertyShapeCache::setShape(obj, shape, subname);
+         }
+     }
+@@ -1437,8 +1447,18 @@ TopoShape Feature::simplifyCompound(TopoShape compoundShape, bool keepAll)
+         TopAbs_VERTEX
+     };
+ 
++    // (an assembly is told by its second solid, not by counting all there is in it)
+     auto foundSimplification = std::ranges::find_if(simplificationOrder, [&](TopAbs_ShapeEnum topType) {
+-        return compoundShape.countSubShapes(topType) == 1;
++        TopoDS_Shape first;
++        for (TopExp_Explorer xp(compoundShape.getShape(), topType); xp.More(); xp.Next()) {
++            if (first.IsNull()) {
++                first = xp.Current();
++            }
++            else if (!xp.Current().IsSame(first)) {
++                return false;
++            }
++        }
++        return !first.IsNull();
+     });
+     if (foundSimplification != simplificationOrder.end()) {
+         TopoShape simplified = compoundShape.getSubTopoShape(*foundSimplification, 1);
+diff --git a/src/Mod/Part/App/ShapeWork.cpp b/src/Mod/Part/App/ShapeWork.cpp
+new file mode 100644
+index 000000000..de63844cd
+--- /dev/null
++++ b/src/Mod/Part/App/ShapeWork.cpp
+@@ -0,0 +1,221 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++/****************************************************************************
++ *                                                                          *
++ *   This file is part of the FreeCAD CAx development system.               *
++ *                                                                          *
++ ****************************************************************************/
++
++#include <BRepCheck_Analyzer.hxx>
++#include <BRep_Tool.hxx>
++#include <Geom_BSplineSurface.hxx>
++#include <Geom_BezierSurface.hxx>
++#include <Message_ProgressIndicator.hxx>
++#include <Message_ProgressScope.hxx>
++#include <Standard_Version.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopLoc_Location.hxx>
++#include <TopoDS.hxx>
++
++#include <App/MainThreadSignal.h>
++#include <App/WorkAside.h>
++#include <Base/Exception.h>
++#include <Base/MemoryGuard.h>
++#include <Base/PyObjectBase.h>
++
++#include "OffMainThread.h"
++#include "ShapeWork.h"
++
++using namespace Part;
++
++namespace
++{
++
++// The shapes from which on the work is long enough to be worth a thread: about 150 flat faces
++constexpr int longWork = 600;
++constexpr int flatFace = 4;
++constexpr int freeFormFace = 100;
++constexpr int loneEdge = 1;
++
++// Hands the progress of OCC to the card and the Stop of the card to OCC. Show() and UserBreak()
++// come from any of the threads of the algorithm.
++class AsideIndicator: public Message_ProgressIndicator
++{
++public:
++    AsideIndicator(std::function<bool()> stopped, std::function<void(double)> show)
++        : stopped(std::move(stopped))
++        , show(std::move(show))
++    {}
++
++    void Show(const Message_ProgressScope& /*scope*/, const Standard_Boolean /*force*/) override
++    {
++        if (show) {
++            show(GetPosition());
++        }
++    }
++
++    Standard_Boolean UserBreak() override
++    {
++        return stopped() || Base::MemoryGuard::stopAsked();
++    }
++
++private:
++    std::function<bool()> stopped;
++    std::function<void(double)> show;
++};
++
++// The work that runs aside on this thread
++struct Current
++{
++    std::function<bool()> stopped;
++    Message_ProgressScope* scope;
++};
++thread_local Current* current = nullptr;
++
++void throwIfStopped(const std::function<bool()>& stopped)
++{
++    if (stopped()) {
++        throw Base::AbortException("User aborted");
++    }
++    if (Base::MemoryGuard::stopAsked()) {
++        throw Base::LowMemoryException(Base::MemoryGuard::lastWords());
++    }
++}
++
++// Runs the work on this thread, its OCC algorithms asking stopped() whether to go on
++void runWith(
++    const std::function<bool()>& stopped,
++    const std::function<void(double)>& show,
++    const ShapeWork::Work& work
++)
++{
++    Handle(AsideIndicator) indicator = new AsideIndicator(stopped, show);
++    Message_ProgressScope scope(indicator->Start(), nullptr, 1.0);
++    Current here {stopped, &scope};
++    struct Set
++    {
++        explicit Set(Current* here)
++            : before(current)
++        {
++            current = here;
++        }
++        ~Set()
++        {
++            current = before;
++        }
++        Set(const Set&) = delete;
++        Set& operator=(const Set&) = delete;
++        Current* before;
++    } set(&here);
++    try {
++        work();
++    }
++    catch (...) {
++        // (a stopped algorithm of OCC ends in an error of its own)
++        throwIfStopped(stopped);
++        throw;
++    }
++    // (low memory with the work done is no reason to lose it)
++    if (stopped()) {
++        throwIfStopped(stopped);
++    }
++}
++
++}  // namespace
++
++bool ShapeWork::isLong(const std::vector<TopoDS_Shape>& shapes)
++{
++    if (!App::WorkAside::windowWaits()) {
++        return false;
++    }
++    int size = 0;
++    for (const auto& shape : shapes) {
++        if (shape.IsNull()) {
++            continue;
++        }
++        for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More(); xp.Next()) {
++            TopLoc_Location loc;
++            const Handle(Geom_Surface)& surface
++                = BRep_Tool::Surface(TopoDS::Face(xp.Current()), loc);
++            bool free = !surface.IsNull()
++                && (surface->IsKind(STANDARD_TYPE(Geom_BSplineSurface))
++                    || surface->IsKind(STANDARD_TYPE(Geom_BezierSurface)));
++            size += free ? freeFormFace : flatFace;
++            if (size >= longWork) {
++                return true;
++            }
++        }
++        for (TopExp_Explorer xp(shape, TopAbs_EDGE, TopAbs_FACE); xp.More(); xp.Next()) {
++            size += loneEdge;
++            if (size >= longWork) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++void ShapeWork::run(const char* what, bool aside, const Work& work)
++{
++    if (!aside) {
++        work();
++        return;
++    }
++    App::WorkAside::run(what, std::string(), [&work](App::WorkAside::Control& control) {
++        if (App::MainThreadSignalConfig::isMainThread()) {
++            // it was not the time for another thread after all
++            work();
++            return;
++        }
++        runWith(
++            [&control]() { return control.stopRequested(); },
++            [&control](double position) { control.setProgress(position); },
++            work
++        );
++    }, true);
++}
++
++void ShapeWork::runStoppable(const std::atomic<bool>& stop, const Work& work)
++{
++    runWith([&stop]() { return stop.load(); }, {}, work);
++}
++
++Message_ProgressRange ShapeWork::next()
++{
++    // (after the first, which has the whole of the bar, the ranges have no length; they still
++    // tell of the Stop)
++    return current ? current->scope->Next() : Message_ProgressRange();
++}
++
++void ShapeWork::checkStop()
++{
++    if (current) {
++        throwIfStopped(current->stopped);
++    }
++}
++
++bool ShapeWork::isValid(const TopoDS_Shape& shape)
++{
++    bool valid = false;
++    run("Checking the shape", isLong({shape}), [&]() {
++#if OCC_VERSION_HEX >= 0x070700
++        valid = BRepCheck_Analyzer(shape, Standard_True, Standard_True).IsValid();
++#else
++        valid = BRepCheck_Analyzer(shape).IsValid();
++#endif
++    });
++    return valid;
++}
++
++void Part::measureAside(const TopoDS_Shape& shape, const std::function<void()>& work)
++{
++    if (offMainThread()) {
++        letGoOffMain(work);
++        return;
++    }
++    try {
++        ShapeWork::run("Calculating the shape", ShapeWork::isLong({shape}), work);
++    }
++    catch (const Base::AbortException&) {
++        throw Py::Exception(Base::PyExc_FC_FreeCADAbort, "User aborted");
++    }
++}
+diff --git a/src/Mod/Part/App/ShapeWork.h b/src/Mod/Part/App/ShapeWork.h
+new file mode 100644
+index 000000000..f478b899c
+--- /dev/null
++++ b/src/Mod/Part/App/ShapeWork.h
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++/****************************************************************************
++ *                                                                          *
++ *   This file is part of the FreeCAD CAx development system.               *
++ *                                                                          *
++ ****************************************************************************/
++
++#pragma once
++
++#include <atomic>
++#include <functional>
++#include <vector>
++
++#include <Message_ProgressRange.hxx>
++#include <TopoDS_Shape.hxx>
++
++#include <Mod/Part/PartGlobal.h>
++
++namespace Part
++{
++
++/** Long OCC work of a recompute or a command, run on another thread while the window answers.
++ *
++ * Only what is pure OCC goes in here: no Python, no documents, no element maps (the string
++ * hasher of a document belongs to the main thread). With small shapes, in scripts and without a
++ * window the work runs straight away, as ever.
++ */
++class PartExport ShapeWork
++{
++public:
++    using Work = std::function<void()>;
++
++    /// Is it worth another thread? Yes with big shapes, while the window waits for it.
++    static bool isLong(const std::vector<TopoDS_Shape>& shapes);
++
++    /// Runs the work (aside: on another thread) and returns when it is done, rethrowing what it
++    /// threw. what: the title of the card, see App::WorkAside.
++    /// Throws Base::AbortException when the user stopped it.
++    static void run(const char* what, bool aside, const Work& work);
++
++    /// Runs the work on this very thread, a thread of one's own, as one that ends early once stop
++    /// is set: the boolean operations in it ask for it, and checkStop().
++    static void runStoppable(const std::atomic<bool>& stop, const Work& work);
++
++    /// The progress for an OCC algorithm in a work that runs aside. Not active elsewhere.
++    static Message_ProgressRange next();
++
++    /// For the steps of an own algorithm: throws Base::AbortException when the user stopped it
++    static void checkStop();
++
++    /// BRepCheck_Analyzer with all the processors, aside when the shape is big
++    static bool isValid(const TopoDS_Shape& shape);
++};
++
++}  // namespace Part
+diff --git a/src/Mod/Part/App/TopoShape.cpp b/src/Mod/Part/App/TopoShape.cpp
+index 09494683d..cfc6bc608 100644
+--- a/src/Mod/Part/App/TopoShape.cpp
++++ b/src/Mod/Part/App/TopoShape.cpp
+@@ -190,6 +190,7 @@
+ #include "ProgressIndicator.h"
+ #include "Tools.h"
+ #include "TopoShape.h"
++#include "TopoShapeCache.h"
+ #include "TopoShapeCompoundPy.h"
+ #include "TopoShapeCompSolidPy.h"
+ #include "TopoShapeEdgePy.h"
+@@ -379,6 +380,10 @@ unsigned long TopoShape::countSubShapes(TopAbs_ShapeEnum Type) const
+         }
+         return count;
+     }
++    // (an assembly was counted again at every question: half of the time a large array took)
++    if (_cache && !_Shape.IsNull() && !_cache->isTouched(_Shape)) {
++        return _cache->countOnly(Type);
++    }
+     TopTools_IndexedMapOfShape anIndices;
+     TopExp::MapShapes(this->_Shape, Type, anIndices);
+     return anIndices.Extent();
+diff --git a/src/Mod/Part/App/TopoShapeCache.cpp b/src/Mod/Part/App/TopoShapeCache.cpp
+index 6ab232b8a..75154b4ea 100644
+--- a/src/Mod/Part/App/TopoShapeCache.cpp
++++ b/src/Mod/Part/App/TopoShapeCache.cpp
+@@ -180,8 +180,13 @@ bool TopoShapeCache::isTouched(const TopoDS_Shape& tds) const
+ 
+ TopoShapeCache::Ancestry& TopoShapeCache::getAncestry(TopAbs_ShapeEnum type)
+ {
+-    auto& ancestry = shapeAncestryCache.at(type);
+-    if (!ancestry.owner) {
++    auto& made = shapeAncestryCache.at(type);
++    if (made) {
++        return *made;
++    }
++    made = std::make_unique<Ancestry>();
++    Ancestry& ancestry = *made;
++    {
+         ancestry.owner = this;
+         if (!shape.IsNull()) {
+             if (type == TopAbs_SHAPE) {
+@@ -205,6 +210,34 @@ int TopoShapeCache::countShape(TopAbs_ShapeEnum type)
+     return getAncestry(type).count();
+ }
+ 
++int TopoShapeCache::countOnly(TopAbs_ShapeEnum type)
++{
++    if (shape.IsNull()) {
++        return 0;
++    }
++    auto& known = counts.at(type);
++    int count = known - 1;
++    if (count < 0) {
++        TopTools_IndexedMapOfShape found;
++        TopExp::MapShapes(shape, type, found);
++        count = found.Extent();
++        known = count + 1;
++    }
++    return count;
++}
++
++void TopoShapeCache::takeCounts(const TopoShapeCache& other)
++{
++    if (!shape.IsPartner(other.shape)) {
++        return;
++    }
++    for (std::size_t i = 0; i < counts.size(); ++i) {
++        if (int count = other.counts[i]) {
++            counts[i] = count;
++        }
++    }
++}
++
+ int TopoShapeCache::findShape(const TopoDS_Shape& parent, const TopoDS_Shape& subShape)
+ {
+     if (shape.IsNull() || subShape.IsNull()) {
+@@ -235,7 +268,10 @@ TopoDS_Shape TopoShapeCache::findAncestor(
+ 
+     auto& info = getAncestry(type);
+ 
+-    auto& ancestorInfo = info.ancestors.at(subShape.ShapeType());
++    if (!info.ancestors) {
++        info.ancestors = std::make_shared<std::array<AncestorInfo, TopAbs_SHAPE + 1>>();
++    }
++    auto& ancestorInfo = info.ancestors->at(subShape.ShapeType());
+     if (!ancestorInfo.initialized) {
+         ancestorInfo.initialized = true;
+         // ancestorInfo.shapes is the output variable here, storing (and caching) the actual map
+diff --git a/src/Mod/Part/App/TopoShapeCache.h b/src/Mod/Part/App/TopoShapeCache.h
+index ae3cbf10f..f8e3d868f 100644
+--- a/src/Mod/Part/App/TopoShapeCache.h
++++ b/src/Mod/Part/App/TopoShapeCache.h
+@@ -33,6 +33,9 @@
+ #include <TopExp_Explorer.hxx>
+ #include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
+ #include <TopTools_IndexedMapOfShape.hxx>
++#include <array>
++#include <atomic>
++#include <memory>
+ #include <utility>
+ 
+ #include <App/ElementMap.h>
+@@ -99,7 +102,8 @@ public:
+         ///     Cache::shapeAncestryCache[TopAbs_FACE].ancestors[TopAbs_EDGE]
+         /// stores an OCCT TopTools_IndexedDataMapOfShapeListOfShape that can return a list of
+         /// faces containing a given edge.
+-        std::array<AncestorInfo, TopAbs_SHAPE + 1> ancestors;
++        /// Made when they are first asked for (a copy shares them: they say the same for it).
++        std::shared_ptr<std::array<AncestorInfo, TopAbs_SHAPE + 1>> ancestors;
+ 
+         TopoShape _getTopoShape(const TopoShape& parent, int index);
+ 
+@@ -121,6 +125,11 @@ public:
+     bool isTouched(const TopoDS_Shape& tds) const;
+     Ancestry& getAncestry(TopAbs_ShapeEnum type);
+     int countShape(TopAbs_ShapeEnum type);
++    /// The number of sub-shapes of a type, counted once and kept without the map of them (any
++    /// thread: several are asked of a shape that is shared)
++    int countOnly(TopAbs_ShapeEnum type);
++    /// Takes over what the cache of the same shape has counted
++    void takeCounts(const TopoShapeCache& other);
+     int findShape(const TopoDS_Shape& parent, const TopoDS_Shape& subShape);
+     TopoDS_Shape findShape(const TopoDS_Shape& parent, TopAbs_ShapeEnum type, int index);
+ 
+@@ -138,9 +147,15 @@ public:
+     /// Ancestor and children shape caches of all shape types. Note that
+     /// shapeAncestryCache[TopAbs_SHAPE] is also valid and stores the direct children of a
+     /// compound shape.
+-    std::array<Ancestry, TopAbs_SHAPE + 1> shapeAncestryCache;
++    /// Each is made when it is first asked for: every sub-shape that is handed out has a cache, and
++    /// of the 90 maps here hardly any are ever used (they took most of the time of Shape.Faces).
++    std::array<std::unique_ptr<Ancestry>, TopAbs_SHAPE + 1> shapeAncestryCache;
+ 
+     std::map<ShapeRelationKey, QVector<Data::MappedElement>> relations;
++
++private:
++    /// What countOnly() found, one more than that; 0: not counted yet
++    std::array<std::atomic<int>, TopAbs_SHAPE + 1> counts {};
+ };
+ 
+ }  // namespace Part
+diff --git a/src/Mod/Part/App/TopoShapeExpansion.cpp b/src/Mod/Part/App/TopoShapeExpansion.cpp
+index 7d17f89ca..b8d2dcc64 100644
+--- a/src/Mod/Part/App/TopoShapeExpansion.cpp
++++ b/src/Mod/Part/App/TopoShapeExpansion.cpp
+@@ -42,7 +42,6 @@
+ #include <BRepAlgoAPI_Defeaturing.hxx>
+ #include <BRepBndLib.hxx>
+ #include <BRepBuilderAPI_MakeWire.hxx>
+-#include <BRepCheck_Analyzer.hxx>
+ #include <BRepFill.hxx>
+ #include <BRepFill_Generator.hxx>
+ #include <BRepTools.hxx>
+@@ -108,6 +107,7 @@
+ #include "Geometry.h"
+ #include "BRepOffsetAPI_MakeOffsetFix.h"
+ #include "ProgressIndicator.h"
++#include "ShapeWork.h"
+ #include "ShapeAnalysis_FreeBoundsFix.h"
+ 
+ #include <App/ElementMap.h>
+@@ -162,7 +162,9 @@ Data::ElementMapPtr TopoShape::resetElementMap(Data::ElementMapPtr elementMap)
+ {
+     if (_cache && elementMap != this->elementMap(false)) {
+         for (auto& info : _cache->shapeAncestryCache) {
+-            info.clear();
++            if (info) {
++                info->clear();
++            }
+         }
+     }
+     else {
+@@ -812,6 +814,10 @@ void TopoShape::copyElementMap(const TopoShape& topoShape, const char* op)
+     if (topoShape.isNull() || isNull()) {
+         return;
+     }
++    initCache();
++    if (topoShape._cache && !topoShape._cache->isTouched(topoShape._Shape)) {
++        _cache->takeCounts(*topoShape._cache);
++    }
+     std::vector<Data::ElementMap::MappedChildElements> children;
+     std::array<TopAbs_ShapeEnum, 3> elementTypes = {TopAbs_VERTEX, TopAbs_EDGE, TopAbs_FACE};
+     for (const auto elementType : elementTypes) {
+@@ -4497,6 +4503,32 @@ TopoShape& TopoShape::makeElementDefeaturing(
+     return makeElementShape(mkDefeaturing, shape, op, elementMapPolicy);
+ }
+ 
++namespace
++{
++// Builds a boolean operation: aside with big shapes in a recompute, else with the progress bar
++void buildAside(BRepAlgoAPI_BuilderAlgo& maker, const std::vector<TopoShape>& shapes)
++{
++    std::vector<TopoDS_Shape> inputs;
++    inputs.reserve(shapes.size());
++    for (const auto& shape : shapes) {
++        inputs.push_back(shape.getShape());
++    }
++    ShapeWork::run("Calculating the shape", ShapeWork::isLong(inputs), [&maker]() {
++#if OCC_VERSION_HEX >= 0x070600
++        Message_ProgressRange range = ShapeWork::next();
++        if (range.IsActive()) {
++            maker.Build(range);
++        }
++        else {
++            maker.Build(std::make_unique<Part::ProgressIndicator>()->Start());
++        }
++#else
++        maker.Build();
++#endif
++    });
++}
++}  // namespace
++
+ TopoShape& TopoShape::makeElementGeneralFuse(
+     const std::vector<TopoShape>& _shapes,
+     std::vector<std::vector<TopoShape>>& modifies,
+@@ -4531,11 +4563,7 @@ TopoShape& TopoShape::makeElementGeneralFuse(
+         FCBRepAlgoAPIHelper::setAutoFuzzy(&mkGFA);
+     }
+     mkGFA.SetNonDestructive(Standard_True);
+-#if OCC_VERSION_HEX >= 0x070600
+-    mkGFA.Build(std::make_unique<Part::ProgressIndicator>()->Start());
+-#else
+-    mkGFA.Build();
+-#endif
++    buildAside(mkGFA, shapes);
+     if (!mkGFA.IsDone()) {
+         FC_THROWM(Base::CADKernelError, "GeneralFuse failed");
+     }
+@@ -5306,7 +5334,11 @@ TopoShape& TopoShape::makeElementRefine(const TopoShape& shape, const char* op,
+     }
+     bool closed = shape.isClosed();
+     try {
+-        MyRefineMaker mkRefine(shape.getShape());
++        std::unique_ptr<MyRefineMaker> refine;
++        ShapeWork::run("Calculating the shape", ShapeWork::isLong({shape.getShape()}), [&]() {
++            refine = std::make_unique<MyRefineMaker>(shape.getShape());
++        });
++        MyRefineMaker& mkRefine = *refine;
+         GenericShapeMapper mapper;
+         mkRefine.populate(mapper);
+         mapper.init(shape, mkRefine.Shape());
+@@ -6116,10 +6148,11 @@ TopoShape& TopoShape::makeElementShell(bool silent, const char* op, ElementMapPo
+         }
+ 
+         shape = shell;
+-        BRepCheck_Analyzer check(shell);
+-        if (!check.IsValid()) {
+-            ShapeUpgrade_ShellSewing sewShell;
+-            shape = sewShell.ApplySewing(shell);
++        if (!ShapeWork::isValid(shell)) {
++            ShapeWork::run("Calculating the shape", ShapeWork::isLong({shell}), [&]() {
++                ShapeUpgrade_ShellSewing sewShell;
++                shape = sewShell.ApplySewing(shell);
++            });
+             // TODO confirm the above won't change OCCT topological naming
+         }
+ 
+@@ -6385,10 +6418,13 @@ TopoShape& TopoShape::makeElementBoolean(
+         else {
+             mapSubElement(shapes, op);
+         }
+-        BRepCheck_Analyzer check(shell);
+-        if (!check.IsValid()) {
+-            ShapeUpgrade_ShellSewing sewShell;
+-            setShape(sewShell.ApplySewing(shell), false);
++        if (!ShapeWork::isValid(shell)) {
++            TopoDS_Shape sewn;
++            ShapeWork::run("Calculating the shape", ShapeWork::isLong({shell}), [&]() {
++                ShapeUpgrade_ShellSewing sewShell;
++                sewn = sewShell.ApplySewing(shell);
++            });
++            setShape(sewn, false);
+             // TODO: confirm the above won't change OCCT topological naming
+             if (elementMapPolicy == ElementMapPolicy::Drop) {
+                 dropElementNaming();
+@@ -6523,11 +6559,7 @@ TopoShape& TopoShape::makeElementBoolean(
+     else if (tolerance < 0.0) {
+         FCBRepAlgoAPIHelper::setAutoFuzzy(mk.get());
+     }
+-#if OCC_VERSION_HEX >= 0x070600
+-    mk->Build(std::make_unique<Part::ProgressIndicator>()->Start());
+-#else
+-    mk->Build();
+-#endif
++    buildAside(*mk, inputs);
+     if (Base::Sequencer().wasCanceled()) {
+         FC_THROWM(Base::CADKernelError, "User aborted");
+     }
+diff --git a/src/Mod/Part/App/TopoShapeFacePyImp.cpp b/src/Mod/Part/App/TopoShapeFacePyImp.cpp
+index bec755b80..92c29347e 100644
+--- a/src/Mod/Part/App/TopoShapeFacePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapeFacePyImp.cpp
+@@ -425,6 +425,7 @@ PyObject* TopoShapeFacePy::addWire(PyObject* args)
+     const TopoDS_Shape& shape = static_cast<TopoShapeWirePy*>(wire)->getTopoShapePtr()->getShape();
+     aBuilder.Add(face, shape);
+     getTopoShapePtr()->setShape(face);
++    getTopoShapePtr()->initCache(1);  // it grew in place: what was counted of it is no more so
+     Py_Return;
+ }
+ 
+@@ -1056,7 +1057,7 @@ Py::Object TopoShapeFacePy::getMass() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::SurfaceProperties(shape, props); });
+     }
+     double c = props.Mass();
+     return Py::Float(c);
+@@ -1067,7 +1068,7 @@ Py::Object TopoShapeFacePy::getCenterOfMass() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::SurfaceProperties(shape, props); });
+     }
+     gp_Pnt c = props.CentreOfMass();
+     return Py::Vector(Base::Vector3d(c.X(), c.Y(), c.Z()));
+@@ -1078,7 +1079,7 @@ Py::Object TopoShapeFacePy::getMatrixOfInertia() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::SurfaceProperties(shape, props); });
+     }
+     gp_Mat m = props.MatrixOfInertia();
+     Base::Matrix4D mat;
+@@ -1095,7 +1096,7 @@ Py::Object TopoShapeFacePy::getStaticMoments() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::SurfaceProperties(shape, props); });
+     }
+     Standard_Real lx, ly, lz;
+     props.StaticMoments(lx, ly, lz);
+@@ -1111,7 +1112,7 @@ Py::Dict TopoShapeFacePy::getPrincipalProperties() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::SurfaceProperties(shape, props); });
+     }
+     GProp_PrincipalProps pprops = props.PrincipalProperties();
+ 
+diff --git a/src/Mod/Part/App/TopoShapePyImp.cpp b/src/Mod/Part/App/TopoShapePyImp.cpp
+index 6995f84f5..3e9c3d488 100644
+--- a/src/Mod/Part/App/TopoShapePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapePyImp.cpp
+@@ -3071,12 +3071,12 @@ Py::List TopoShapePy::getCompounds() const
+ 
+ Py::Float TopoShapePy::getLength() const
+ {
+-    const TopoDS_Shape& shape = getTopoShapePtr()->getShape();
++    const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+     if (shape.IsNull()) {
+         throw Py::RuntimeError("shape is invalid");
+     }
+     GProp_GProps props;
+-    BRepGProp::LinearProperties(shape, props);
++    measureAside(shape, [&] { BRepGProp::LinearProperties(shape, props); });
+     return Py::Float(props.Mass());
+ }
+ 
+@@ -3087,7 +3087,7 @@ Py::Float TopoShapePy::getArea() const
+         throw Py::RuntimeError("shape is invalid");
+     }
+     GProp_GProps props;
+-    letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++    measureAside(shape, [&] { BRepGProp::SurfaceProperties(shape, props); });
+     return Py::Float(props.Mass());
+ }
+ 
+@@ -3098,7 +3098,7 @@ Py::Float TopoShapePy::getVolume() const
+         throw Py::RuntimeError("shape is invalid");
+     }
+     GProp_GProps props;
+-    letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++    measureAside(shape, [&] { BRepGProp::VolumeProperties(shape, props); });
+     return Py::Float(props.Mass());
+ }
+ 
+diff --git a/src/Mod/Part/App/TopoShapeShellPyImp.cpp b/src/Mod/Part/App/TopoShapeShellPyImp.cpp
+index 9cdc6704d..9aec68cc0 100644
+--- a/src/Mod/Part/App/TopoShapeShellPyImp.cpp
++++ b/src/Mod/Part/App/TopoShapeShellPyImp.cpp
+@@ -113,6 +113,8 @@ PyObject* TopoShapeShellPy::add(PyObject* args)
+         const auto& sh = shape.getShape();
+         if (!sh.IsNull()) {
+             builder.Add(shell, sh);
++            // it grew in place: what was counted of it is no more so
++            getTopoShapePtr()->initCache(1);
+             BRepCheck_Analyzer check(shell);
+             getTopoShapePtr()->mapSubElement(shape);
+             if (!check.IsValid()) {
+@@ -192,7 +194,7 @@ Py::Object TopoShapeShellPy::getMass() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::SurfaceProperties(shape, props); });
+     }
+     double c = props.Mass();
+     return Py::Float(c);
+@@ -203,7 +205,7 @@ Py::Object TopoShapeShellPy::getCenterOfMass() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::SurfaceProperties(shape, props); });
+     }
+     gp_Pnt c = props.CentreOfMass();
+     return Py::Vector(Base::Vector3d(c.X(), c.Y(), c.Z()));
+@@ -214,7 +216,7 @@ Py::Object TopoShapeShellPy::getMatrixOfInertia() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::SurfaceProperties(shape, props); });
+     }
+     gp_Mat m = props.MatrixOfInertia();
+     Base::Matrix4D mat;
+@@ -231,7 +233,7 @@ Py::Object TopoShapeShellPy::getStaticMoments() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::SurfaceProperties(shape, props); });
+     }
+     Standard_Real lx, ly, lz;
+     props.StaticMoments(lx, ly, lz);
+@@ -247,7 +249,7 @@ Py::Dict TopoShapeShellPy::getPrincipalProperties() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::SurfaceProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::SurfaceProperties(shape, props); });
+     }
+     GProp_PrincipalProps pprops = props.PrincipalProperties();
+ 
+diff --git a/src/Mod/Part/App/TopoShapeSolidPyImp.cpp b/src/Mod/Part/App/TopoShapeSolidPyImp.cpp
+index 2cf54d6c6..b8be0468e 100644
+--- a/src/Mod/Part/App/TopoShapeSolidPyImp.cpp
++++ b/src/Mod/Part/App/TopoShapeSolidPyImp.cpp
+@@ -107,7 +107,7 @@ Py::Float TopoShapeSolidPy::getMass() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::VolumeProperties(shape, props); });
+     }
+     double c = props.Mass();
+     return Py::Float(c);
+@@ -118,7 +118,7 @@ Py::Object TopoShapeSolidPy::getCenterOfMass() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::VolumeProperties(shape, props); });
+     }
+     gp_Pnt c = props.CentreOfMass();
+     return Py::Vector(Base::Vector3d(c.X(), c.Y(), c.Z()));
+@@ -129,7 +129,7 @@ Py::Object TopoShapeSolidPy::getMatrixOfInertia() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::VolumeProperties(shape, props); });
+     }
+     gp_Mat m = props.MatrixOfInertia();
+     Base::Matrix4D mat;
+@@ -146,7 +146,7 @@ Py::Object TopoShapeSolidPy::getStaticMoments() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::VolumeProperties(shape, props); });
+     }
+     Standard_Real lx, ly, lz;
+     props.StaticMoments(lx, ly, lz);
+@@ -162,7 +162,7 @@ Py::Dict TopoShapeSolidPy::getPrincipalProperties() const
+     GProp_GProps props;
+     {
+         const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-        letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++        measureAside(shape, [&] { BRepGProp::VolumeProperties(shape, props); });
+     }
+     GProp_PrincipalProps pprops = props.PrincipalProperties();
+ 
+@@ -225,7 +225,7 @@ PyObject* TopoShapeSolidPy::getMomentOfInertia(PyObject* args) const
+         GProp_GProps props;
+         {
+             const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-            letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++            measureAside(shape, [&] { BRepGProp::VolumeProperties(shape, props); });
+         }
+         double r = props.MomentOfInertia(
+             gp_Ax1(Base::convertTo<gp_Pnt>(pnt), Base::convertTo<gp_Dir>(dir))
+@@ -252,7 +252,7 @@ PyObject* TopoShapeSolidPy::getRadiusOfGyration(PyObject* args) const
+         GProp_GProps props;
+         {
+             const TopoDS_Shape shape = getTopoShapePtr()->getShape();
+-            letGoOffMain([&] { BRepGProp::VolumeProperties(shape, props); });
++            measureAside(shape, [&] { BRepGProp::VolumeProperties(shape, props); });
+         }
+         double r = props.RadiusOfGyration(
+             gp_Ax1(Base::convertTo<gp_Pnt>(pnt), Base::convertTo<gp_Dir>(dir))
+diff --git a/src/Mod/Part/App/modelRefine.cpp b/src/Mod/Part/App/modelRefine.cpp
+index 09345396d..56a07d085 100644
+--- a/src/Mod/Part/App/modelRefine.cpp
++++ b/src/Mod/Part/App/modelRefine.cpp
+@@ -75,6 +75,7 @@
+ #include <Base/Console.h>
+ 
+ #include "modelRefine.h"
++#include "ShapeWork.h"
+ 
+ 
+ using namespace ModelRefine;
+@@ -1293,6 +1294,7 @@ bool FaceUniter::process()
+         ModelRefine::FaceVectorType typedFaces = splitter.getTypedFaceVector((*typeIt)->getType());
+         auto faceEqualityGroups = (*typeIt)->splitEqual(typedFaces);
+         for (auto& faceEqualityGroup : faceEqualityGroups) {
++            Part::ShapeWork::checkStop();
+             adjacencySplitter.split(faceEqualityGroup);
+             //            std::cout << "      adjacency group count: " <<
+             //            adjacencySplitter.getGroupCount() << std::endl;
+diff --git a/src/Mod/Part/BasicShapes/ShapeContent.py b/src/Mod/Part/BasicShapes/ShapeContent.py
+index b97c2acef..02efd360a 100644
+--- a/src/Mod/Part/BasicShapes/ShapeContent.py
++++ b/src/Mod/Part/BasicShapes/ShapeContent.py
+@@ -25,47 +25,49 @@ def buildShapeContent(objArg, decimals=2, advancedShapeContent=True):
+     obj = objArg
+     shp = Part.getShape(objArg)
+     typeStr = str(shp.ShapeType)
++    # (counted, not made into lists of shapes, and each value worked out once: the content of a large
++    # compound took several seconds)
++    kinds = ("Vertex", "Edge", "Wire", "Face", "Shell", "Solid", "CompSolid", "Compound")
++    count = {kind: shp.countElement(kind) for kind in kinds}
++    known = {}
++
++    def value(name):
++        if name not in known:
++            known[name] = getattr(shp, name, None)
++        return known[name]
++
+     lbl = "" if obj.Name == obj.Label else " (" + obj.Label + ")"
+     result = linkName + obj.Name + lbl + "\n"
+     result += translate("TaskCheckGeometryResults", "Shape type") + ":  " + typeStr + "\n"
+     result += (
+-        translate("TaskCheckGeometryResults", "Vertices") + ":  " + str(len(shp.Vertexes)) + "\n"
++        translate("TaskCheckGeometryResults", "Vertices") + ":  " + str(count["Vertex"]) + "\n"
+     )
+-    result += translate("TaskCheckGeometryResults", "Edges") + ":  " + str(len(shp.Edges)) + "\n"
+-    result += translate("TaskCheckGeometryResults", "Wires") + ":  " + str(len(shp.Wires)) + "\n"
+-    result += translate("TaskCheckGeometryResults", "Faces") + ":  " + str(len(shp.Faces)) + "\n"
+-    result += translate("TaskCheckGeometryResults", "Shells") + ":  " + str(len(shp.Shells)) + "\n"
+-    result += translate("TaskCheckGeometryResults", "Solids") + ":  " + str(len(shp.Solids)) + "\n"
++    result += translate("TaskCheckGeometryResults", "Edges") + ":  " + str(count["Edge"]) + "\n"
++    result += translate("TaskCheckGeometryResults", "Wires") + ":  " + str(count["Wire"]) + "\n"
++    result += translate("TaskCheckGeometryResults", "Faces") + ":  " + str(count["Face"]) + "\n"
++    result += translate("TaskCheckGeometryResults", "Shells") + ":  " + str(count["Shell"]) + "\n"
++    result += translate("TaskCheckGeometryResults", "Solids") + ":  " + str(count["Solid"]) + "\n"
+     result += (
+         translate("TaskCheckGeometryResults", "CompSolids")
+         + ":  "
+-        + str(len(shp.CompSolids))
++        + str(count["CompSolid"])
+         + "\n"
+     )
+     result += (
+-        translate("TaskCheckGeometryResults", "Compounds") + ":  " + str(len(shp.Compounds)) + "\n"
++        translate("TaskCheckGeometryResults", "Compounds") + ":  " + str(count["Compound"]) + "\n"
+     )
+     result += (
+         translate("TaskCheckGeometryResults", "Shapes")
+         + ":  "
+         + str(
+-            len(
+-                shp.Vertexes
+-                + shp.Edges
+-                + shp.Wires
+-                + shp.Faces
+-                + shp.Shells
+-                + shp.Solids
+-                + shp.CompSolids
+-                + shp.Compounds
+-            )
++            sum(count.values())
+         )
+         + "\n"
+     )
+     if advancedShapeContent:
+         result += "----------\n"
+         if (
+-            hasattr(shp, "Area")
++            value("Area") is not None
+             and not "Wire" in typeStr
+             and not "Edge" in typeStr
+             and not "Vertex" in typeStr
+@@ -73,11 +75,11 @@ def buildShapeContent(objArg, decimals=2, advancedShapeContent=True):
+             result += (
+                 translate("TaskCheckGeometryResults", "Area")
+                 + ":  "
+-                + str(round(shp.Area, decimals))
++                + str(round(value("Area"), decimals))
+                 + "\n"
+             )
+         if (
+-            hasattr(shp, "Volume")
++            value("Volume") is not None
+             and not "Wire" in typeStr
+             and not "Edge" in typeStr
+             and not "Vertex" in typeStr
+@@ -86,49 +88,49 @@ def buildShapeContent(objArg, decimals=2, advancedShapeContent=True):
+             result += (
+                 translate("TaskCheckGeometryResults", "Volume")
+                 + ":  "
+-                + str(round(shp.Volume, decimals))
++                + str(round(value("Volume"), decimals))
+                 + "\n"
+             )
+-        if hasattr(shp, "Mass"):
++        if value("Mass") is not None:
+             result += (
+                 translate("TaskCheckGeometryResults", "Mass")
+                 + ":  "
+-                + str(round(shp.Mass, decimals))
++                + str(round(value("Mass"), decimals))
+                 + "\n"
+             )
+-        if hasattr(shp, "Length"):
++        if value("Length") is not None:
+             result += (
+                 translate("TaskCheckGeometryResults", "Length")
+                 + ":  "
+-                + str(round(shp.Length, decimals))
++                + str(round(value("Length"), decimals))
+                 + "\n"
+             )
+-        if hasattr(shp, "Curve") and hasattr(shp.Curve, "Radius"):
++        if value("Curve") is not None and hasattr(value("Curve"), "Radius"):
+             result += (
+                 translate("TaskCheckGeometryResults", "Radius")
+                 + ":  "
+-                + str(round(shp.Curve.Radius, decimals))
++                + str(round(value("Curve").Radius, decimals))
+                 + "\n"
+             )
+-        if hasattr(shp, "Curve") and hasattr(shp.Curve, "Center"):
++        if value("Curve") is not None and hasattr(value("Curve"), "Center"):
+             result += (
+                 translate("TaskCheckGeometryResults", "Curve center")
+                 + ":  "
+-                + str([round(vv, decimals) for vv in shp.Curve.Center])
++                + str([round(vv, decimals) for vv in value("Curve").Center])
+                 + "\n"
+             )
+-        if hasattr(shp, "Curve") and hasattr(shp.Curve, "Continuity"):
++        if value("Curve") is not None and hasattr(value("Curve"), "Continuity"):
+             result += (
+                 translate("TaskCheckGeometryResults", "Continuity")
+                 + ":  "
+-                + str(shp.Curve.Continuity)
++                + str(value("Curve").Continuity)
+                 + "\n"
+             )
+-        if hasattr(shp, "CenterOfMass"):
++        if value("CenterOfMass") is not None:
+             result += (
+                 translate("TaskCheckGeometryResults", "Center of mass")
+                 + ":  "
+-                + roundVector(shp.CenterOfMass, decimals)
++                + roundVector(value("CenterOfMass"), decimals)
+                 + "\n"
+             )
+         if hasattr(shp, "normalAt"):
+@@ -159,8 +161,8 @@ def buildShapeContent(objArg, decimals=2, advancedShapeContent=True):
+                 + str(shp.Orientation)
+                 + "\n"
+             )
+-        if hasattr(shp, "PrincipalProperties"):
+-            props = shp.PrincipalProperties
++        if value("PrincipalProperties") is not None:
++            props = value("PrincipalProperties")
+             for p in props:
+                 if isinstance(props[p], App.Vector) or isinstance(props[p], tuple):
+                     result += str(p) + ":  " + roundVector(props[p], decimals) + "\n"
+@@ -170,15 +172,15 @@ def buildShapeContent(objArg, decimals=2, advancedShapeContent=True):
+             if obj.getGlobalPlacement() != obj.Placement:
+                 rpl = obj.getGlobalPlacement() * obj.Placement.inverse()
+                 rot = rpl.Rotation
+-                if hasattr(shp, "CenterOfMass"):
++                if value("CenterOfMass") is not None:
+                     result += (
+                         translate("TaskCheckGeometryResults", "Global center of mass")
+                         + ":  "
+-                        + roundVector(rpl.multVec(shp.CenterOfMass), decimals)
++                        + roundVector(rpl.multVec(value("CenterOfMass")), decimals)
+                         + "\n"
+                     )
+-                if hasattr(shp, "PrincipalProperties"):
+-                    props = shp.PrincipalProperties
++                if value("PrincipalProperties") is not None:
++                    props = value("PrincipalProperties")
+                     for p in props:
+                         if "AxisOfInertia" in p:
+                             result += (
+diff --git a/src/Mod/Part/Gui/TaskCheckGeometry.cpp b/src/Mod/Part/Gui/TaskCheckGeometry.cpp
+index c63364ea2..f702dac7f 100644
+--- a/src/Mod/Part/Gui/TaskCheckGeometry.cpp
++++ b/src/Mod/Part/Gui/TaskCheckGeometry.cpp
+@@ -22,6 +22,9 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <map>
++#include <memory>
++
+ #include <QCheckBox>
+ #include <QCoreApplication>
+ #include <QHeaderView>
+@@ -66,6 +69,7 @@
+ #include <Gui/ViewProvider.h>
+ #include <Gui/WaitCursor.h>
+ #include <Mod/Part/App/PartFeature.h>
++#include <Mod/Part/App/ShapeWork.h>
+ 
+ #include "TaskCheckGeometry.h"
+ 
+@@ -215,6 +219,57 @@ ResultEntry::~ResultEntry()
+     qDeleteAll(children);
+ }
+ 
++namespace
++{
++// The indexed elements of the shape that is checked, made once for a whole check (not anew for
++// every fault found: a compound with many of them took seconds)
++class ElementIndex
++{
++public:
++    ElementIndex()
++        : before(current)
++    {
++        current = this;
++    }
++    ~ElementIndex()
++    {
++        current = before;
++    }
++    ElementIndex(const ElementIndex&) = delete;
++    ElementIndex& operator=(const ElementIndex&) = delete;
++
++    int find(const TopoDS_Shape& whole, const TopoDS_Shape& element)
++    {
++        if (!whole.IsEqual(of)) {
++            of = whole;
++            maps.clear();
++        }
++        auto [it, isNew] = maps.try_emplace(element.ShapeType());
++        if (isNew) {
++            TopExp::MapShapes(whole, element.ShapeType(), it->second);
++        }
++        return it->second.FindIndex(element);
++    }
++
++    static ElementIndex* current;
++
++private:
++    ElementIndex* before;
++    TopoDS_Shape of;
++    std::map<TopAbs_ShapeEnum, TopTools_IndexedMapOfShape> maps;
++};
++
++ElementIndex* ElementIndex::current = nullptr;
++
++int indexIn(const TopoDS_Shape& whole, const TopoDS_Shape& element)
++{
++    if (ElementIndex::current) {
++        return ElementIndex::current->find(whole, element);
++    }
++    return ElementIndex().find(whole, element);
++}
++}  // namespace
++
+ void ResultEntry::buildEntryName()
+ {
+     ResultEntry* parentEntry = this;
+@@ -228,40 +283,30 @@ void ResultEntry::buildEntryName()
+ 
+     QString stringOut;
+     QTextStream stream(&stringOut);
+-    TopTools_IndexedMapOfShape shapeMap;
+-    int index(-1);
+ 
+     switch (this->shape.ShapeType()) {
+         case TopAbs_COMPOUND:
+-            TopExp::MapShapes(parentEntry->shape, TopAbs_COMPOUND, shapeMap);
+             stream << "Compound";
+             break;
+         case TopAbs_COMPSOLID:
+-            TopExp::MapShapes(parentEntry->shape, TopAbs_COMPSOLID, shapeMap);
+             stream << "CompSolid";
+             break;
+         case TopAbs_SOLID:
+-            TopExp::MapShapes(parentEntry->shape, TopAbs_SOLID, shapeMap);
+             stream << "Solid";
+             break;
+         case TopAbs_SHELL:
+-            TopExp::MapShapes(parentEntry->shape, TopAbs_SHELL, shapeMap);
+             stream << "Shell";
+             break;
+         case TopAbs_WIRE:
+-            TopExp::MapShapes(parentEntry->shape, TopAbs_WIRE, shapeMap);
+             stream << "Wire";
+             break;
+         case TopAbs_FACE:
+-            TopExp::MapShapes(parentEntry->shape, TopAbs_FACE, shapeMap);
+             stream << "Face";
+             break;
+         case TopAbs_EDGE:
+-            TopExp::MapShapes(parentEntry->shape, TopAbs_EDGE, shapeMap);
+             stream << "Edge";
+             break;
+         case TopAbs_VERTEX:
+-            TopExp::MapShapes(parentEntry->shape, TopAbs_VERTEX, shapeMap);
+             stream << "Vertex";
+             break;
+         default:
+@@ -269,8 +314,7 @@ void ResultEntry::buildEntryName()
+             break;
+     }
+ 
+-    index = shapeMap.FindIndex(this->shape);
+-    stream << index;
++    stream << indexIn(parentEntry->shape, this->shape);
+     this->name = stringOut;
+ }
+ 
+@@ -445,6 +489,7 @@ void TaskCheckGeometryResults::setupInterface()
+ void TaskCheckGeometryResults::goCheck()
+ {
+     Gui::WaitCursor wc;
++    ElementIndex elementIndex;
+     auto selection = Gui::Selection().getSelection();
+ 
+     int selectedCount(0), checkedCount(0), invalidShapes(0);
+@@ -517,7 +562,16 @@ void TaskCheckGeometryResults::goCheck()
+ 
+         buildShapeContent(sel.pObject, baseName, shape);
+ 
+-        BRepCheck_Analyzer shapeCheck(shape);
++        std::unique_ptr<BRepCheck_Analyzer> check;
++        try {
++            Part::ShapeWork::run("Checking the shape", Part::ShapeWork::isLong({shape}), [&]() {
++                check = std::make_unique<BRepCheck_Analyzer>(shape, Standard_True, Standard_True);
++            });
++        }
++        catch (const Base::AbortException&) {
++            break;  // stopped: what was found up to here is shown
++        }
++        const BRepCheck_Analyzer& shapeCheck = *check;
+         if (!shapeCheck.IsValid()) {
+             invalidShapes++;
+             localInvalidShapeCount++;
+@@ -1020,20 +1074,15 @@ QString PartGui::buildSelectionName(const ResultEntry* entry, const TopoDS_Shape
+     QTextStream stream(&stringOut);
+     stream << parentEntry->name;
+     stream << '.';
+-    TopTools_IndexedMapOfShape shapeMap;
+-    int index(-1);
+ 
+     switch (shape.ShapeType()) {
+         case TopAbs_FACE:
+-            TopExp::MapShapes(parentEntry->shape, TopAbs_FACE, shapeMap);
+             stream << "Face";
+             break;
+         case TopAbs_EDGE:
+-            TopExp::MapShapes(parentEntry->shape, TopAbs_EDGE, shapeMap);
+             stream << "Edge";
+             break;
+         case TopAbs_VERTEX:
+-            TopExp::MapShapes(parentEntry->shape, TopAbs_VERTEX, shapeMap);
+             stream << "Vertex";
+             break;
+         default:
+@@ -1041,8 +1090,7 @@ QString PartGui::buildSelectionName(const ResultEntry* entry, const TopoDS_Shape
+             break;
+     }
+ 
+-    index = shapeMap.FindIndex(shape);
+-    stream << index;
++    stream << indexIn(parentEntry->shape, shape);
+     return stringOut;
+ }
+ 
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index f3f16d20c..4b45b27b6 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -99,6 +99,7 @@
+ #include <Gui/WorkAhead.h>
+ 
+ #include <Mod/Part/App/ShapeMapHasher.h>
++#include <Mod/Part/App/ShapeWork.h>
+ #include <Mod/Part/App/Tools.h>
+ 
+ #include "HoldVisuals.h"
+@@ -1459,7 +1460,15 @@ void ViewProviderPartExt::setupCoinGeometry(
+     // the mesh of the faces: made already on another thread when the document was read
+     // (workAhead), else here
+     if (!takeMeshedAhead(shape, deviation, angularDeflection)) {
+-        meshForView(shape, deviation, angularDeflection);
++        try {
++            Part::ShapeWork::run("Preparing the view", Part::ShapeWork::isLong({shape}), [&]() {
++                meshForView(shape, deviation, angularDeflection);
++            });
++        }
++        catch (const Base::AbortException&) {
++            // Stop was pressed while it was cut into triangles, which went on to its end: the
++            // shape is there, and is shown
++        }
+     }
+ 
+     // We must reset the location here because the transformation data
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index d824738e8..527f514cc 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -40,6 +40,8 @@ from parttests.TopoShapeTest import DistToShapeSupportTest
+ from parttests.TopoShapeTest import MassOffMainTest
+ from parttests.TopoShapeTest import BooleanOffMainTest
+ from parttests.TopoShapeTest import RefineLongOutlineTest
++from parttests.TopoShapeTest import CountedOnceTest
++from parttests.TopoShapeTest import SliceOfManyTest
+ from parttests.TestLinkArrayCircular import TestLinkArrayCircular
+ from parttests.TestLinkArrayLinear import TestLinkArrayLinear
+ from parttests.TestLinkArrayPath import TestLinkArrayPath
+diff --git a/src/Mod/Part/parttests/TopoShapeTest.py b/src/Mod/Part/parttests/TopoShapeTest.py
+index ecd7bd3de..7c96d3739 100644
+--- a/src/Mod/Part/parttests/TopoShapeTest.py
++++ b/src/Mod/Part/parttests/TopoShapeTest.py
+@@ -1312,3 +1312,101 @@ class RefineLongOutlineTest(unittest.TestCase):
+         self.assertTrue(refined.isValid())
+         self.assertAlmostEqual(refined.Area, area, delta=1e-6 * area)
+         self.assertLess(taken, 30)
++
++
++class CountedOnceTest(unittest.TestCase):
++    """The elements of a shape are counted once and the number is kept: it has to follow the shape"""
++
++    def testShellGrowsInPlace(self):
++        box = Part.makeBox(1, 1, 1)
++        shell = Part.Shell(box.Faces[:3])
++        self.assertEqual(shell.countElement("Face"), 3)
++        edges = shell.countElement("Edge")
++        shell.add(box.Faces[3])
++        self.assertEqual(shell.countElement("Face"), 4)
++        self.assertEqual(len(shell.Faces), 4)
++        self.assertGreater(shell.countElement("Edge"), edges)
++
++    def testFaceGetsAHole(self):
++        face = Part.makePlane(10, 10)
++        self.assertEqual((face.countElement("Wire"), face.countElement("Edge")), (1, 4))
++        hole = Part.Wire(Part.makeCircle(2, App.Vector(5, 5, 0)))
++        hole.reverse()
++        face.addWire(hole)
++        self.assertEqual((face.countElement("Wire"), face.countElement("Edge")), (2, 5))
++
++    def testCopiesAndCompounds(self):
++        box = Part.makeBox(1, 1, 1)
++        self.assertEqual(box.countElement("Vertex"), 8)
++        moved = box.translated(App.Vector(3, 0, 0))
++        self.assertEqual(moved.countElement("Vertex"), 8)
++        both = Part.makeCompound([box, moved])
++        self.assertEqual([both.countElement(t) for t in ("Solid", "Face", "Edge", "Vertex")], [2, 12, 24, 16])
++        twice = Part.makeCompound([box, box])
++        self.assertEqual([twice.countElement(t) for t in ("Solid", "Face", "Edge", "Vertex")], [1, 6, 12, 8])
++        both.add(Part.makeSphere(1))
++        self.assertEqual(both.countElement("Solid"), 3)
++
++    def testSameNamesAsBefore(self):
++        """A property takes over the counts of the shape it is given"""
++        doc = App.newDocument("Counted")
++        try:
++            box = doc.addObject("Part::Box", "Box")
++            doc.recompute()
++            other = doc.addObject("Part::Feature", "Other")
++            other.Shape = Part.makeCompound([box.Shape, box.Shape.translated(App.Vector(20, 0, 0))])
++            self.assertEqual(other.Shape.countElement("Face"), 12)
++            self.assertEqual(other.Shape.ElementMapSize, 2 * (6 + 12 + 8))
++            other.Shape = box.Shape
++            self.assertEqual(other.Shape.countElement("Face"), 6)
++            self.assertEqual(other.Shape.ElementMapSize, 6 + 12 + 8)
++        finally:
++            App.closeDocument(doc.Name)
++
++
++class SliceOfManyTest(unittest.TestCase):
++    """A plane through a compound cuts the solids it meets, and only those."""
++
++    @staticmethod
++    def _length(wires):
++        return sum(wire.Length for wire in wires)
++
++    def setUp(self):
++        boxes = [Part.makeBox(10, 10, 10, App.Vector(0, 0, 20 * i)) for i in range(5)]
++        torus = Part.makeTorus(20, 5, App.Vector(60, 0, 0))
++        self.shape = Part.makeCompound(boxes + [torus])
++
++    def testOnlyWhatIsMet(self):
++        for height, boxes in ((5, 1), (15, 0), (45, 1), (85, 1), (200, 0)):
++            wires = self.shape.slice(App.Vector(0, 0, 1), height)
++            self.assertEqual(len([w for w in wires if abs(w.Length - 40) < 1e-6]), boxes, height)
++
++    def testAllAtOnce(self):
++        wires = self.shape.slice(App.Vector(1, 0, 0), 5)
++        self.assertEqual(len(wires), 5)
++        self.assertAlmostEqual(self._length(wires), 200, 5)
++
++    def testTorus(self):
++        wires = self.shape.slice(App.Vector(0, 0, 1), 0.5)
++        # the box, and the inner and the outer circle of the ring
++        self.assertEqual(len(wires), 3)
++        wires = self.shape.slice(App.Vector(0, 0, 1), 4.9)
++        self.assertEqual(len(wires), 3)
++
++    def testPlaneInAFaceIsWhatEachSolidSays(self):
++        for normal in (App.Vector(0, 0, 1), App.Vector(0, 0, -1), App.Vector(0, 0, 2)):
++            for height in (0, 10, 20, 30):
++                distance = height * normal.z / abs(normal.z)
++                together = self.shape.slice(normal, distance)
++                alone = [w for s in self.shape.Solids for w in s.slice(normal, distance)]
++                self.assertEqual(len(together), len(alone))
++                self.assertAlmostEqual(self._length(together), self._length(alone), 5)
++
++    def testSlanted(self):
++        normal = App.Vector(1, 1, 1)
++        alone = [w for s in self.shape.Solids for w in s.slice(normal, 30)]
++        together = self.shape.slice(normal, 30)
++        self.assertEqual(len(together), len(alone))
++        self.assertAlmostEqual(self._length(together), self._length(alone), 5)
++        many = self.shape.slices(normal, [30])
++        self.assertAlmostEqual(self._length(many.Wires), self._length(alone), 5)
+diff --git a/src/Mod/TechDraw/App/AppTechDrawPy.cpp b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+index 027b2634b..7606c46c9 100644
+--- a/src/Mod/TechDraw/App/AppTechDrawPy.cpp
++++ b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+@@ -45,6 +45,7 @@
+ #include <Base/VectorPy.h>
+ 
+ #include <Mod/Import/App/dxf/ImpExpDxf.h>
++#include <Mod/Part/App/ShapeWork.h>
+ #include <Mod/Part/App/OCCError.h>
+ #include <Mod/Part/App/TopoShape.h>
+ #include <Mod/Part/App/TopoShapeCompoundPy.h>
+@@ -1448,7 +1449,10 @@ private:
+         }
+ 
+         std::vector<TopoDS_Edge> closedEdges;
+-        edgeList = DrawProjectSplit::scrubEdges(edgeList, closedEdges);
++        const bool aside = Part::ShapeWork::isLong({edgeList.begin(), edgeList.end()});
++        Part::ShapeWork::run("Calculating the shape", aside, [&]() {
++            edgeList = DrawProjectSplit::scrubEdges(edgeList, closedEdges);
++        });
+         // Need to also check closed edges, since that may be the outline
+         edgeList.insert( edgeList.end(), closedEdges.begin(), closedEdges.end() );
+ 
+diff --git a/src/Mod/TechDraw/App/ProjectionAlgos.cpp b/src/Mod/TechDraw/App/ProjectionAlgos.cpp
+index a38393a6d..37183f143 100644
+--- a/src/Mod/TechDraw/App/ProjectionAlgos.cpp
++++ b/src/Mod/TechDraw/App/ProjectionAlgos.cpp
+@@ -39,6 +39,8 @@
+ # include <TopoDS_Shape.hxx>
+ 
+ 
++#include <Mod/Part/App/ShapeWork.h>
++
+ #include "ProjectionAlgos.h"
+ #include "TechDrawExport.h"
+ 
+@@ -75,6 +77,14 @@ ProjectionAlgos::~ProjectionAlgos()
+ 
+ 
+ void ProjectionAlgos::execute()
++{
++    // the lines of a big part take seconds: the window answers meanwhile
++    Part::ShapeWork::run("Calculating the shape", Part::ShapeWork::isLong({Input}), [this]() {
++        project();
++    });
++}
++
++void ProjectionAlgos::project()
+ {
+     Handle( HLRBRep_Algo ) brep_hlr = new HLRBRep_Algo;
+     brep_hlr->Add(Input);
+diff --git a/src/Mod/TechDraw/App/ProjectionAlgos.h b/src/Mod/TechDraw/App/ProjectionAlgos.h
+index 937d06709..f249369bb 100644
+--- a/src/Mod/TechDraw/App/ProjectionAlgos.h
++++ b/src/Mod/TechDraw/App/ProjectionAlgos.h
+@@ -51,6 +51,7 @@ public:
+     virtual ~ProjectionAlgos();
+ 
+     void execute();
++    void project();
+ 
+     enum ExtractionType {
+         Plain = 0,
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 3888becf6..8270e04fa 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13545,6 +13545,18 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <source>Writing %1</source>
+         <translation>%1 を書き出し中</translation>
+     </message>
++    <message>
++        <source>Calculating the shape</source>
++        <translation>形を計算中</translation>
++    </message>
++    <message>
++        <source>Checking the shape</source>
++        <translation>形を確認中</translation>
++    </message>
++    <message>
++        <source>Preparing the view</source>
++        <translation>表示を準備中</translation>
++    </message>
+ </context>
+ <context>
+     <name>Gui::Dialog::AboutApplication</name>
+diff --git a/src/Mod/Unified/Later.py b/src/Mod/Unified/Later.py
+index e6ad30dfa..0c75790c7 100644
+--- a/src/Mod/Unified/Later.py
++++ b/src/Mod/Unified/Later.py
+@@ -45,20 +45,33 @@ def _arm():
+         _timer.start(max(0, int((_due[0][0] - time.monotonic()) * 1000) + 1))
+ 
+ 
++def _call(function, context):
++    # as a connection of Qt: what was to receive it is gone, so nothing is called
++    owner = getattr(function, "__self__", None)
++    if (context is not None and not _alive(context)) or (owner is not None and not _alive(owner)):
++        return
++    try:
++        function()
++    except Exception:  # noqa: BLE001 - one that fails does not keep the others from running
++        traceback.print_exc()
++
++
++def _held():
++    """In the middle of a recompute that waits for its shapes, with the window answering
++    (Gui::BackgroundWork): nothing that was put off may come now. The timer is kept there."""
++    from PySide import QtWidgets
++
++    app = QtWidgets.QApplication.instance()
++    return app is not None and bool(app.property("documentHeld"))
++
++
+ def _fire():
+     now = time.monotonic()
+     ready = []
+     while _due and _due[0][0] <= now:
+         ready.append(heapq.heappop(_due))
+     for _when, _n, function, context in ready:
+-        # as a connection of Qt: what was to receive it is gone, so nothing is called
+-        owner = getattr(function, "__self__", None)
+-        if (context is not None and not _alive(context)) or (owner is not None and not _alive(owner)):
+-            continue
+-        try:
+-            function()
+-        except Exception:  # noqa: BLE001 - one that fails does not keep the others from running
+-            traceback.print_exc()
++        _call(function, context)
+     _arm()
+ 
+ 
+@@ -86,7 +99,8 @@ _original = None
+ def install():
+     """QTimer.singleShot(ms, function) of every module, also of those that are not ours (BIM, CAM,
+     Draft, add-ons, macros), goes through later(): they wrote the same call that made the timer
+-    the sweep crashed on. Left to PySide as they are: 0 ms (it makes no QTimer of Python), a slot
++    the sweep crashed on. 0 ms goes to PySide (it makes no QTimer of Python), and to later() only
++    when it comes into the middle of a recompute. Left to PySide as they are: a slot
+     given by its name, a timer type, and a call from a thread that is not the one of the GUI (the
+     timer of PySide then belongs to that thread)."""
+     global _original
+@@ -103,12 +117,22 @@ def install():
+             not kwargs
+             and len(args) in (2, 3)
+             and type(args[0]) is int
+-            and args[0] != 0
+             and callable(args[-1])
+             and (len(args) == 2 or isinstance(args[1], QtCore.QObject))
+             and threading.current_thread() is threading.main_thread()
+         ):
+-            later(args[0], args[-1], args[1] if len(args) == 3 else None)
++            function = args[-1]
++            context = args[1] if len(args) == 3 else None
++            if args[0] == 0:
++
++                def now():
++                    if _held():
++                        later(1, function, context)
++                    else:
++                        _call(function, context)
++
++                return _original(0, now)
++            later(args[0], function, context)
+             return None
+         return _original(*args, **kwargs)
+ 
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 084e87717..d6173ffb0 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -8,6 +8,9 @@ import unittest
+ import FreeCAD as App
+ import FreeCADGui as Gui
+ from PySide import QtCore, QtGui, QtWidgets
++from PySide6 import QtTest
++
++import Part
+ 
+ import DesignCheck
+ import DesignCheckGui
+@@ -370,6 +373,7 @@ class Ticks:
+         self.clock = QtCore.QElapsedTimer()
+         self.clock.start()
+         self.timer = QtCore.QTimer()
++        self.timer.setProperty("runsWhileHeld", True)
+         self.timer.setInterval(20)
+         self.timer.timeout.connect(self.tick)
+         self.timer.start()
+@@ -451,6 +455,236 @@ class RunAsideTest(unittest.TestCase):
+             presser.stop()
+ 
+ 
++class _FusedByPython:
++    """A feature that fuses its two sources as the BOPTools do"""
++
++    def __init__(self, obj):
++        obj.Proxy = self
++        obj.addProperty("App::PropertyLinkList", "Sources")
++
++    def execute(self, obj):
++        first, *rest = [o.Shape for o in obj.Sources]
++        obj.Shape = first.generalFuse(rest)[0]
++
++
++class ShapeWorkTest(unittest.TestCase):
++    """The long shapes of a recompute are computed on another thread: the window answers, the
++    work can be stopped and what is typed meanwhile is not lost"""
++
++    def setUp(self):
++        self.doc = App.newDocument("ShapeWork")
++        self.plates = []
++        for z in (0, 1):
++            self.plates.append(self.doc.addObject("Part::Feature", "Plate"))
++            self.plates[-1].Shape = self.plate(z)
++        self.doc.recompute()
++        self.timers = []
++
++    def tearDown(self):
++        for timer in self.timers:
++            timer.stop()
++        App.closeDocument(self.doc.Name)
++
++    @staticmethod
++    def plate(z, n=10):
++        holes = [
++            Part.makeCylinder(3, 4, App.Vector(5 + 10 * i + z, 5 + 10 * j + z, z - 1))
++            for i in range(n)
++            for j in range(n)
++        ]
++        return Part.makeBox(10 * n + 2, 10 * n + 2, 2, App.Vector(0, 0, z)).cut(holes)
++
++    def every(self, ms, function):
++        timer = QtCore.QTimer()
++        timer.setProperty("runsWhileHeld", True)
++        timer.setInterval(ms)
++        timer.timeout.connect(function)
++        timer.start()
++        self.timers.append(timer)
++
++    def press_stop(self):
++        for card in Gui.getMainWindow().findChildren(QtWidgets.QFrame, "BackgroundWorkCard"):
++            for button in card.findChildren(QtWidgets.QPushButton):
++                if button.isEnabled():
++                    self.pressed = True
++                    # as a real click comes, by the window: the wait cursor and the progress bar of
++                    # the recompute have to let it through
++                    top = button.window()
++                    QtTest.QTest.mouseClick(
++                        top.windowHandle(),
++                        QtCore.Qt.LeftButton,
++                        QtCore.Qt.NoModifier,
++                        button.mapTo(top, button.rect().center()),
++                    )
++
++    def fuse(self, kind="Part::MultiFuse"):
++        if kind == "python":
++            fuse = self.doc.addObject("Part::FeaturePython", "Fuse")
++            _FusedByPython(fuse)
++            fuse.Sources = self.plates
++        elif kind == "Part::MultiFuse":
++            fuse = self.doc.addObject(kind, "Fuse")
++            fuse.Shapes = self.plates
++        else:
++            fuse = self.doc.addObject(kind, "Fuse")
++            fuse.Base, fuse.Tool = self.plates
++        return fuse
++
++    def test_the_window_answers_while_the_shape_is_computed(self):
++        for kind in ("Part::MultiFuse", "Part::Fuse", "python"):
++            with self.subTest(kind):
++                fuse = self.fuse(kind)
++                cards = set()
++
++                def look():
++                    for card in Gui.getMainWindow().findChildren(
++                        QtWidgets.QFrame, "BackgroundWorkCard"
++                    ):
++                        cards.update(x.text() for x in card.findChildren(QtWidgets.QLabel))
++
++                self.every(20, look)
++                ticks = Ticks()
++                try:
++                    self.doc.recompute()
++                finally:
++                    ticks.stop()
++                self.assertTrue(fuse.isValid())
++                self.assertGreater(ticks.count, 10)
++                self.assertIn(
++                    App.Qt.translate("Gui::BackgroundWork", "Calculating the shape"), cards
++                )
++                one, two = [plate.Shape for plate in self.plates]
++                expected = one.generalFuse([two])[0] if kind == "python" else one.fuse(two)
++                self.assertAlmostEqual(fuse.Shape.Volume, expected.Volume, 3)
++                self.doc.removeObject(fuse.Name)
++
++    def test_stop_ends_the_recompute(self):
++        import time
++
++        for kind in ("Part::MultiFuse", "Part::Fuse", "python"):
++            with self.subTest(kind):
++                fuse = self.fuse(kind)
++                after = self.doc.addObject("Part::Offset", "After")
++                after.Source = fuse
++                self.pressed = False
++                self.every(20, self.press_stop)
++                start = time.perf_counter()
++                self.doc.recompute()
++                took = time.perf_counter() - start
++                self.timers.pop().stop()
++                self.assertTrue(self.pressed)
++                self.assertTrue(fuse.Shape.isNull())
++                self.assertIn("Touched", fuse.State)
++                # what comes after it was not tried
++                self.assertTrue(after.Shape.isNull())
++                self.doc.removeObject(after.Name)
++                # and it can be computed another time
++                start = time.perf_counter()
++                self.doc.recompute()
++                self.assertTrue(fuse.isValid())
++                self.assertFalse(fuse.Shape.isNull())
++                self.assertLess(took, time.perf_counter() - start)
++                self.doc.removeObject(fuse.Name)
++
++    def test_what_python_put_off_comes_after(self):
++        order = []
++        during = []
++
++        def look():
++            if Gui.getMainWindow().findChildren(QtWidgets.QFrame, "BackgroundWorkCard"):
++                during.append(len(order))
++
++        poll = QtCore.QTimer()
++        poll.setInterval(5)
++        poll.timeout.connect(lambda: order.append("poll"))
++        poll.start()
++        self.timers.append(poll)
++
++        self.every(20, look)
++        fuse = self.fuse("Part::Fuse")  # (its one work is the first of the recompute)
++        QtCore.QTimer.singleShot(0, lambda: order.append("zero"))
++        QtCore.QTimer.singleShot(30, lambda: order.append("thirty"))
++        self.doc.recompute()
++        self.assertFalse(fuse.Shape.isNull())
++        self.assertGreater(len(during), 3)
++        self.assertEqual(during[0], 0)  # nothing came before the shapes were there
++        self.assertTrue(wait_for(lambda: {"zero", "thirty", "poll"} <= set(order), 5000))
++        self.assertEqual(order.count("zero"), 1)
++        self.assertEqual(order.count("thirty"), 1)
++
++    def test_what_is_typed_meanwhile_comes_after(self):
++        field = QtWidgets.QLineEdit(Gui.getMainWindow())
++        field.show()
++        left = list("123")
++        seen = []
++
++        def type_them():
++            if left and Gui.getMainWindow().findChildren(QtWidgets.QFrame, "BackgroundWorkCard"):
++                while left:
++                    QtTest.QTest.keyClick(field, left.pop(0))
++                    seen.append(field.text())
++
++        try:
++            self.fuse()
++            self.every(20, type_them)
++            self.doc.recompute()
++            self.assertEqual(seen, ["", "", ""])
++            end = QtCore.QDeadlineTimer(5000)
++            while field.text() != "123" and not end.hasExpired():
++                QtWidgets.QApplication.processEvents()
++            self.assertEqual(field.text(), "123")
++        finally:
++            field.deleteLater()
++
++    def measured_in_a_panel(self):
++        """A panel whose OK works out the volume of many faces; what it saw"""
++        import UnifiedGui
++
++        pieces = [self.plates[0].Shape.translated(App.Vector(0, 0, 5 * i)) for i in range(60)]
++        shape = Part.makeCompound(pieces)
++        expected = 60 * self.plates[0].Shape.Volume
++        saw = {}
++
++        class Panel:
++            def __init__(self):
++                self.form = QtWidgets.QWidget()
++
++            def accept(self):
++                saw["busy"] = UnifiedGui.busy()
++                ticks = Ticks()
++                try:
++                    saw["volume"] = shape.Volume
++                finally:
++                    ticks.stop()
++                saw["ticks"] = ticks.count
++                Gui.Control.closeDialog()
++                return True
++
++        Gui.Control.showDialog(Panel())
++        boxes = Gui.getMainWindow().findChildren(QtWidgets.QDialogButtonBox)
++        button = [box.button(QtWidgets.QDialogButtonBox.Ok) for box in boxes if box.isVisible()]
++        button = [b for b in button if b is not None]
++        self.assertTrue(button)
++        button[0].click()
++        self.assertIsNone(Gui.Control.activeTaskDialog())
++        self.assertAlmostEqual(saw["volume"], expected, 3)
++        self.assertEqual(UnifiedGui.busy(), "")
++        return saw
++
++    def test_the_window_answers_while_the_ok_of_a_panel_computes(self):
++        saw = self.measured_in_a_panel()
++        self.assertTrue(saw["busy"].startswith("panel"), saw)
++        self.assertGreater(saw["ticks"], 5)
++
++    def test_it_answers_also_when_no_freezes_are_written(self):
++        meter = App.ParamGet("User parameter:BaseApp/Preferences/General/FreezeMeter")
++        meter.SetBool("Enabled", False)
++        try:
++            self.assertGreater(self.measured_in_a_panel()["ticks"], 5)
++        finally:
++            meter.RemBool("Enabled")
++
++
+ class FilterAppEventsTest(unittest.TestCase):
+     """A Python filter of the application's events is asked only for the kinds it names"""
+ 
+-- 
+2.43.0
+

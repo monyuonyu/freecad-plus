@@ -14,7 +14,7 @@ The aim being worked on: **large assemblies that stay responsive on a laptop wit
 
 ![Click a face and the next actions appear next to it](docs/images/08_face_actions.png)
 
-**→ [Download](#download) (Windows, Linux)**  What changed in each version is listed in the [Japanese README](README.md#01043-の変更).
+**→ [Download](#download) (Windows, Linux)**  What changed in each version is listed in the [Japanese README](README.md#01044-の変更).
 
 Not affiliated with the FreeCAD project; the FreeCAD name and logo belong to it. Please report problems here, not upstream. The build is kept as
 patches on top of FreeCAD ([source](https://github.com/FreeCAD/FreeCAD)), and some of the fixes have been [sent back upstream](README.md#本家に返した修正).

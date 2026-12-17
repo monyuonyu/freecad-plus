@@ -1,0 +1,105 @@
+From 83db4da3606444f43c57d325b90494e9a4023dde Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 11:51:11 +0900
+Subject: [PATCH 1145/1148] Unified: The tests of works that run aside do not
+ depend on how fast the machine is
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/TestDesignCheckGui.py | 36 ++++++++++++++++++++++++---
+ src/Mod/Unified/TestDrawingAuto.py    |  3 ++-
+ 2 files changed, 34 insertions(+), 5 deletions(-)
+
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index d6173ffb0..10a773a2c 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -619,7 +619,8 @@ class ShapeWorkTest(unittest.TestCase):
+         seen = []
+ 
+         def type_them():
+-            if left and Gui.getMainWindow().findChildren(QtWidgets.QFrame, "BackgroundWorkCard"):
++            # (the card comes only when it takes a while)
++            if left and QtWidgets.QApplication.instance().property("documentHeld"):
+                 while left:
+                     QtTest.QTest.keyClick(field, left.pop(0))
+                     seen.append(field.text())
+@@ -640,9 +641,9 @@ class ShapeWorkTest(unittest.TestCase):
+         """A panel whose OK works out the volume of many faces; what it saw"""
+         import UnifiedGui
+ 
+-        pieces = [self.plates[0].Shape.translated(App.Vector(0, 0, 5 * i)) for i in range(60)]
++        pieces = [self.plates[0].Shape.translated(App.Vector(0, 0, 5 * i)) for i in range(6000)]
+         shape = Part.makeCompound(pieces)
+-        expected = 60 * self.plates[0].Shape.Volume
++        expected = 6000 * self.plates[0].Shape.Volume
+         saw = {}
+ 
+         class Panel:
+@@ -667,7 +668,7 @@ class ShapeWorkTest(unittest.TestCase):
+         self.assertTrue(button)
+         button[0].click()
+         self.assertIsNone(Gui.Control.activeTaskDialog())
+-        self.assertAlmostEqual(saw["volume"], expected, 3)
++        self.assertAlmostEqual(saw["volume"] / expected, 1, 6)
+         self.assertEqual(UnifiedGui.busy(), "")
+         return saw
+ 
+@@ -684,6 +685,33 @@ class ShapeWorkTest(unittest.TestCase):
+         finally:
+             meter.RemBool("Enabled")
+ 
++    def test_the_work_of_a_tool_begun_by_a_timer(self):
++        import UnifiedGui
++
++        shape = Part.makeCompound(
++            [self.plates[0].Shape.translated(App.Vector(0, 0, 5 * i)) for i in range(6000)]
++        )
++        saw = []
++
++        def work():
++            saw.append(UnifiedGui.busy())
++            ticks = Ticks()
++            try:
++                return shape.Volume
++            finally:
++                ticks.stop()
++                saw.append(ticks.count)
++
++        volume = Gui.runAsTool("Weigh", work)
++        self.assertAlmostEqual(volume / (6000 * self.plates[0].Shape.Volume), 1, 6)
++        self.assertEqual(saw[0], "tool Weigh")
++        self.assertGreater(saw[1], 5)
++        with self.assertRaises(ZeroDivisionError):
++            Gui.runAsTool("Wrong", lambda: 1 / 0)
++        self.assertEqual(UnifiedGui.busy(), "")
++        with self.assertRaises(TypeError):
++            Gui.runAsTool("None", None)
++
+ 
+ class FilterAppEventsTest(unittest.TestCase):
+     """A Python filter of the application's events is asked only for the kinds it names"""
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 5200ec63f..27ac33c66 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -416,6 +416,7 @@ class TestDrawingAuto(unittest.TestCase):
+         view.Source = [source]
+         view.Direction = App.Vector(0, 0, 1)
+         view.ScaleType = "Page"
++        view.CoarseView = True  # (its lines are of no interest here and took two minutes)
+         doc.recompute()
+         self.assertTrue(wait(view))
+         cut = doc.addObject("TechDraw::DrawViewSection" if kind == "section"
+@@ -448,7 +449,7 @@ class TestDrawingAuto(unittest.TestCase):
+         box = Part.makeBox(10, 10, 10).cut(Part.makeCylinder(3, 10, App.Vector(5, 5, 0)))
+         box = box.makeFillet(1, box.Edges[:4])
+         boxes = [
+-            box.translated(App.Vector(12 * i, 12 * j, 0)) for i in range(20) for j in range(20)
++            box.translated(App.Vector(12 * i, 12 * j, 0)) for i in range(4) for j in range(60)
+         ]
+ 
+         def wait(view, seconds=120.0):
+-- 
+2.43.0
+

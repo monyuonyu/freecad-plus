@@ -1,0 +1,279 @@
+From 7de54c72ef5bba3056c4c81181bbb5840ec78244 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 11:34:31 +0900
+Subject: [PATCH 1141/1148] Part: Parts picked are drawn with fewer triangles
+ too when they are small on the screen
+
+To select all parts of a model drew every triangle there is, and Coin sorted them first:
+0.8 s for each change of the selection in a model of 600 parts, now 0.2 s as without a
+selection. What was built for the size in the window is kept when a smaller picture is
+drawn: each save had all of it built for the thumbnail and then once more for the window.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/Gui/FarFaces.cpp      | 10 +++--
+ src/Mod/Part/Gui/FarFaces.h        |  5 ++-
+ src/Mod/Part/Gui/SoBrepEdgeSet.cpp | 66 +++++++++++++++++++-----------
+ src/Mod/Part/Gui/SoBrepEdgeSet.h   |  2 +
+ src/Mod/Part/Gui/SoBrepFaceSet.cpp |  9 +++-
+ src/Mod/Part/TestPartGui.py        | 28 +++++++++++--
+ 6 files changed, 88 insertions(+), 32 deletions(-)
+
+diff --git a/src/Mod/Part/Gui/FarFaces.cpp b/src/Mod/Part/Gui/FarFaces.cpp
+index de97a8418..849833646 100644
+--- a/src/Mod/Part/Gui/FarFaces.cpp
++++ b/src/Mod/Part/Gui/FarFaces.cpp
+@@ -243,10 +243,14 @@ bool FarShape::ready(SoState* state, const int32_t* coordIndex, int coordIndexCo
+     }
+     const int level = static_cast<int>(std::floor(std::log2(cell)));
+     // one built a little finer does as well (not built again at every step of a zoom)
+-    if (built != none && built <= level && built >= level - 1) {
+-        return true;
++    if (built != none && built <= level) {
++        constexpr int enough = 5;
++        coarser = built >= level - 1 ? 0 : coarser + 1;
++        if (coarser < enough) {
++            return true;
++        }
+     }
+-    built = none;
++    coarser = 0;
+     if (level <= useless) {
+         return false;
+     }
+diff --git a/src/Mod/Part/Gui/FarFaces.h b/src/Mod/Part/Gui/FarFaces.h
+index 04055ae7c..4403e0fd6 100644
+--- a/src/Mod/Part/Gui/FarFaces.h
++++ b/src/Mod/Part/Gui/FarFaces.h
+@@ -54,7 +54,9 @@ protected:
+     };
+ 
+     /** Whether what is built for the size the part has now on the screen can be drawn (built here
+-     * if need be). */
++     * if need be). One built finer than needed is drawn until a coarser one was wanted some times
++     * in a row: the small picture that goes into a file had all of them built anew, and the next
++     * picture in the window once more. */
+     bool ready(SoState* state, const int32_t* coordIndex, int coordIndexCount, bool withNormals);
+     /// Builds it with the points joined in cells of this size; false: not worth it
+     virtual bool build(double cell) = 0;
+@@ -75,6 +77,7 @@ private:
+     static constexpr int none = -10000;
+     int built = none;
+     int useless = none;
++    int coarser = 0;  // how many times in a row a coarser one would have done
+ };
+ 
+ /// The faces: the points made one are so for all of them (no gaps), each keeps its own normals
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+index a583b8daf..eb74ed0ea 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+@@ -106,13 +106,37 @@ static void renderOverlayLines(
+     const int32_t* indices,
+     int numIndices,
+     const Base::Color& color,
+-    OverlayDepthMode depthMode
++    OverlayDepthMode depthMode,
++    FarLines* far = nullptr  // draws them when they are small on the screen
+ )
+ {
+     if (!action || !lineSet || !indices || numIndices <= 0) {
+         return;
+     }
+ 
++    auto state = action->getState();
++    state->push();
++
++    applyOverlayPrimitiveState(state, lineSet);
++    applyOverlayDepthState(state, depthMode);
++
++    const SbColor sbColor(color.r, color.g, color.b);
++    const float transparency = std::max(0.0f, 1.0f - color.a);
++    const bool hasTransparency = transparency > 0.0f;
++    if (hasTransparency) {
++        SoShapeStyleElement::setTransparencyType(state, SoGLRenderAction::BLEND);
++        SoLazyElement::setTransparencyType(state, SoGLRenderAction::BLEND);
++    }
++
++    SoLazyElement::setEmissive(state, &sbColor);
++    uint32_t packedColor = sbColor.getPackedValue(transparency);
++    SoLazyElement::setPacked(state, lineSet, 1, &packedColor, hasTransparency);
++
++    if (far && far->render(action, indices, numIndices)) {
++        state->pop();
++        return;
++    }
++
+     // Match the legacy GL path by drawing each edge segment independently.
+     std::vector<int32_t> lineIndices;
+     lineIndices.reserve(static_cast<size_t>(numIndices) * 3);
+@@ -133,27 +157,10 @@ static void renderOverlayLines(
+     }
+ 
+     if (lineIndices.empty()) {
++        state->pop();
+         return;
+     }
+ 
+-    auto state = action->getState();
+-    state->push();
+-
+-    applyOverlayPrimitiveState(state, lineSet);
+-    applyOverlayDepthState(state, depthMode);
+-
+-    const SbColor sbColor(color.r, color.g, color.b);
+-    const float transparency = std::max(0.0f, 1.0f - color.a);
+-    const bool hasTransparency = transparency > 0.0f;
+-    if (hasTransparency) {
+-        SoShapeStyleElement::setTransparencyType(state, SoGLRenderAction::BLEND);
+-        SoLazyElement::setTransparencyType(state, SoGLRenderAction::BLEND);
+-    }
+-
+-    SoLazyElement::setEmissive(state, &sbColor);
+-    uint32_t packedColor = sbColor.getPackedValue(transparency);
+-    SoLazyElement::setPacked(state, lineSet, 1, &packedColor, hasTransparency);
+-
+     // setValues() does not shrink the field, so rewrite the overlay index
+     // array to the exact size to avoid stale segments from the previous
+     // highlight.
+@@ -172,7 +179,8 @@ static void renderOverlayLines(
+     const int32_t* indices,
+     int numIndices,
+     const SbColor& color,
+-    OverlayDepthMode depthMode
++    OverlayDepthMode depthMode,
++    FarLines* far = nullptr
+ )
+ {
+     renderOverlayLines(
+@@ -181,7 +189,8 @@ static void renderOverlayLines(
+         indices,
+         numIndices,
+         Base::Color(color[0], color[1], color[2], 1.0f),
+-        depthMode
++        depthMode,
++        far
+     );
+ }
+ 
+@@ -279,6 +288,15 @@ SoBrepEdgeSet::~SoBrepEdgeSet()
+     }
+ }
+ 
++FarLines* SoBrepEdgeSet::farPicked()
++{
++    // its own: these lines are not lit, the others are
++    if (!farOverlay) {
++        farOverlay = std::make_unique<FarLines>();
++    }
++    return farOverlay.get();
++}
++
+ bool SoBrepEdgeSet::drawFar(SoGLRenderAction* action)
+ {
+     SoState* state = action->getState();
+@@ -530,7 +548,8 @@ void SoBrepEdgeSet::renderHighlight(SoGLRenderAction* action, SelContextPtr ctx)
+                 this->coordIndex.getValues(0),
+                 this->coordIndex.getNum(),
+                 outlineColor(ctx->highlightColor),
+-                OverlayDepthMode::DrawOnTop
++                OverlayDepthMode::DrawOnTop,
++                farPicked()
+             );
+         }
+         else {
+@@ -574,7 +593,8 @@ void SoBrepEdgeSet::renderSelection(SoGLRenderAction* action, SelContextPtr ctx,
+                 this->coordIndex.getValues(0),
+                 this->coordIndex.getNum(),
+                 outlineColor(ctx->selectionColor),
+-                OverlayDepthMode::RespectDepth
++                OverlayDepthMode::RespectDepth,
++                farPicked()
+             );
+         }
+         else {
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.h b/src/Mod/Part/Gui/SoBrepEdgeSet.h
+index 32a7c8c6e..6fb88bbdb 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.h
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.h
+@@ -126,7 +126,9 @@ private:
+ 
+     // drawn instead when small on the screen (false: not drawn)
+     bool drawFar(SoGLRenderAction* action);
++    FarLines* farPicked();
+     std::unique_ptr<FarLines> farLines;
++    std::unique_ptr<FarLines> farOverlay;  // when it is picked or under the cursor as a whole
+ };
+ 
+ }  // namespace PartGui
+diff --git a/src/Mod/Part/Gui/SoBrepFaceSet.cpp b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+index 79233ef77..e26af2629 100644
+--- a/src/Mod/Part/Gui/SoBrepFaceSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+@@ -521,7 +521,8 @@ bool SoBrepFaceSet::overrideMaterialBinding(SoGLRenderAction* action, SelContext
+     }
+     else if (ctx && ctx->isSelectAll()) {
+         diffuseColor = ctx->selectionColor.getPackedValue(trans0);
+-        singleColor = ctx->isHighlighted() ? -1 : 1;
++        // (highlighted as a whole it has the one colour too)
++        singleColor = ctx->isHighlighted() && !ctx->isHighlightAll() ? -1 : 1;
+     }
+     else if (ctx2 && ctx2->isSingleColor(diffuseColor, hasBaseTransparency)) {
+         singleColor = ctx ? -1 : 1;
+@@ -721,7 +722,11 @@ void SoBrepFaceSet::GLRender(SoGLRenderAction* action)
+     }
+ 
+     // plain and small on the screen: with the triangles that can be told apart there
+-    const bool drawnSmall = !pushed && !ctx && !ctx2 && !hasOverlayFields && drawFar(action);
++    // (picked as a whole too: to select all parts of a big model drew every triangle there is)
++    const bool oneColor = pushed ? ctx
++            && (ctx->isHighlightAll() || (ctx->isSelectAll() && !ctx->isHighlighted()))
++                                 : !ctx;
++    const bool drawnSmall = oneColor && !ctx2 && !hasOverlayFields && drawFar(action);
+     if (!drawnSmall) {
+         inherited::GLRender(action);
+     }
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index f05487e33..19553c274 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -727,11 +727,33 @@ class SmallOnTheScreenTestCases(unittest.TestCase):
+     def testNearIsDrawnWhole(self):
+         self.assertEqual(self.spared(0.2 * self.near), 0)
+ 
+-    def testPickedIsDrawnWhole(self):
+-        self.spared(12 * self.near)
++    def testPickedLooksTheSame(self):
++        """Picked as a whole too (all parts of a model were drawn with every triangle then)"""
++        far = 12 * self.near
+         FreeCADGui.Selection.addSelection(self.part)
+         self.events()
+-        self.assertEqual(self.spared(12.001 * self.near), 0)
++        self.assertGreater(self.spared(far), 10000)
++        fewer = self.picture()
++        self.view.SetBool("SmallPartsWithFewerTriangles", False)
++        self.assertEqual(self.spared(1.0001 * far), 0)
++        self.gui.getCameraNode().height.setValue(far)
++        whole = self.picture()
++        differ, drawn = self.different(whole, fewer)
++        self.assertGreater(drawn, 200)
++        self.assertLess(differ, 0.05 * drawn)
++        FreeCADGui.Selection.clearSelection()
++        plain = self.picture()
++        self.assertGreater(self.different(whole, plain)[0], 0.2 * drawn)  # it has its colour
++
++    def testAFacePickedIsDrawnWhole(self):
++        self.spared(12 * self.near)
++        FreeCADGui.Selection.addSelection(self.part, "Face1")
++        self.events()
++        before = PartGui.sparedWhenSmall()
++        self.gui.getCameraNode().height.setValue(12.001 * self.near)
++        self.events()
++        # (its edges, of which none is picked, may be drawn with fewer lines)
++        self.assertLess(PartGui.sparedWhenSmall() - before, 10000)
+ 
+     def testAnotherShapeIsDrawn(self):
+         """The shape changed while it is small: the new one is drawn"""
+-- 
+2.43.0
+

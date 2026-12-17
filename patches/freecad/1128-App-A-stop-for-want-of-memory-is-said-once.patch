@@ -1,0 +1,122 @@
+From 918240c8f2747b323454b7b1a1a22624dc3a4424 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 08:37:27 +0900
+Subject: [PATCH 1128/1148] App: A stop for want of memory is said once
+
+It was there three times on the command line, with the traceback of an observer
+it happened to stop in. It is said where the work ends, in the language chosen
+in the preferences (as the design check), else in the one of the system.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/LowMemory.cpp    | 18 ++++++++++++++----
+ src/Base/Exception.cpp   |  6 ++++++
+ src/Base/Interpreter.cpp |  6 ++++++
+ 3 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/src/App/LowMemory.cpp b/src/App/LowMemory.cpp
+index afc5b2f3c..fa4d9c0ad 100644
+--- a/src/App/LowMemory.cpp
++++ b/src/App/LowMemory.cpp
+@@ -67,12 +67,22 @@ bool isTerminal(int fd)
+ #endif
+ }
+ 
++/// The language chosen in the preferences, else the one of the system: as the design check's
++bool saysJapanese()
++{
++    const std::string chosen
++        = App::GetApplication()
++              .GetParameterGroupByPath("User parameter:BaseApp/Preferences/General")
++              ->GetASCII("Language", "");
++    return chosen.empty() ? App::ProgramHelp::japanese() : chosen == "Japanese";
++}
++
+ std::string situation(const MemoryGuard::Question& q)
+ {
+     const std::string left = App::LowMemory::amount(q.state.available);
+     const std::string all = App::LowMemory::amount(q.state.total);
+     const std::string ours = App::LowMemory::amount(q.state.ours);
+-    if (App::ProgramHelp::japanese()) {
++    if (saysJapanese()) {
+         if (q.needed > 0) {
+             return std::format(
+                 "{} を開くには約 {} のメモリが要りそうですが、空きは {}（全体 {}）です。",
+@@ -94,7 +104,7 @@ std::string situation(const MemoryGuard::Question& q)
+ 
+ std::string stopWords(const MemoryGuard::Question& q)
+ {
+-    if (App::ProgramHelp::japanese()) {
++    if (saysJapanese()) {
+         return situation(q)
+             + "パソコンが動かなくなる前に止めました。続けるには --low-memory continue を付けます";
+     }
+@@ -104,7 +114,7 @@ std::string stopWords(const MemoryGuard::Question& q)
+ 
+ bool askOnTerminal(const MemoryGuard::Question& q)
+ {
+-    const bool ja = App::ProgramHelp::japanese();
++    const bool ja = saysJapanese();
+     std::cerr << "\n" << situation(q) << "\n"
+               << (ja ? "続けるとパソコン全体がとても遅くなることがあります。続けますか？ [y/N] "
+                      : "Going on may make the whole machine very slow. Go on? [y/N] ")
+@@ -185,7 +195,7 @@ void look()
+         q.state = MemoryGuard::state();
+         if (now - since > std::chrono::seconds(2)
+             && q.state.available < MemoryGuard::reserve() / 3) {
+-            const std::string words = (App::ProgramHelp::japanese() ? "エラー: " : "Error: ")
++            const std::string words = (saysJapanese() ? "エラー: " : "Error: ")
+                 + stopWords(q) + "\n";
+             std::fputs(words.c_str(), stderr);
+             std::fflush(nullptr);
+diff --git a/src/Base/Exception.cpp b/src/Base/Exception.cpp
+index 41d4f4886..b6c6698c5 100644
+--- a/src/Base/Exception.cpp
++++ b/src/Base/Exception.cpp
+@@ -28,6 +28,7 @@
+ #include <FCConfig.h>
+ 
+ #include "Console.h"
++#include "MemoryGuard.h"
+ #include "PyObjectBase.h"
+ #include "Translation.h"
+ 
+@@ -85,6 +86,11 @@ void Exception::reportException() const
+ 
+     std::string msg = errorMessage.empty() ? typeid(*this).name() : errorMessage;
+ 
++    if (dynamic_cast<const AbortException*>(this) && msg == MemoryGuard::lastWords()) {
++        hasBeenReported = true;  // stopped for want of memory: said once, where the work ends
++        return;
++    }
++
+ #ifdef FC_DEBUG
+     if (!functionName.empty()) {
+         msg = functionName + " -- " + msg;
+diff --git a/src/Base/Interpreter.cpp b/src/Base/Interpreter.cpp
+index cac29ffc3..76ee1c4fa 100644
+--- a/src/Base/Interpreter.cpp
++++ b/src/Base/Interpreter.cpp
+@@ -36,6 +36,7 @@
+ #include "Console.h"
+ #include "ExceptionFactory.h"
+ #include "FileInfo.h"
++#include "MemoryGuard.h"
+ #include "PyObjectBase.h"
+ #include "PyTools.h"
+ #include "Stream.h"
+@@ -171,6 +172,11 @@ void PyException::reportException() const
+         // set sys.last_vars to make post-mortem debugging work
+         PyGILStateLocker locker;
+         PySys_SetObject("last_traceback", PP_last_traceback);
++        if (_exceptionType == PyExc_FC_FreeCADAbort && what() == MemoryGuard::lastWords()) {
++            // Stopped for want of memory: no error of the script it happened to stop in, and it is
++            // said where the work ends (it was there three times, with a traceback)
++            return;
++        }
+         Console().developerError("pyException", "{}{}: {}\n", _stackTrace, _errorType, what());
+     }
+ }
+-- 
+2.43.0
+

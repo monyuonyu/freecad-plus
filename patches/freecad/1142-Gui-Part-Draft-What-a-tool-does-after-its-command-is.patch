@@ -1,0 +1,355 @@
+From 911c40786390095f21af36598b1663961a820b9d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 11:51:10 +0900
+Subject: [PATCH 1142/1148] Gui, Part, Draft: What a tool does after its
+ command is computed aside and drawn once too
+
+The tools of Draft begin their work with a timer when the last point is given: the window did
+not answer while big shapes were computed. FreeCADGui.runAsTool(name, function) counts it as the
+work of a command. With PartGui.holdVisuals(function) what is made and set meanwhile is drawn
+at its end: a clone was cut into triangles three times, for its shape and for each of the two
+deviations it takes over (it did not answer for 1.4 s, now for 0.2 s).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/ApplicationPy.cpp             | 16 ++++++++++
+ src/Gui/ApplicationPy.h               |  1 +
+ src/Gui/FreeCADGui.module.pyi         |  6 ++++
+ src/Mod/Draft/draftutils/gui_utils.py | 30 ++++++++++++++-----
+ src/Mod/Draft/draftutils/todo.py      | 24 ++++++++++-----
+ src/Mod/Part/Gui/AppPartGui.cpp       | 35 ++++++++++++++++++++++
+ src/Mod/Part/Gui/ViewProviderExt.cpp  | 24 ++++++++-------
+ src/Mod/Part/TestPartGui.py           | 43 +++++++++++++++++++++++++++
+ 8 files changed, 154 insertions(+), 25 deletions(-)
+
+diff --git a/src/Gui/ApplicationPy.cpp b/src/Gui/ApplicationPy.cpp
+index 172f8e253..afbae967b 100644
+--- a/src/Gui/ApplicationPy.cpp
++++ b/src/Gui/ApplicationPy.cpp
+@@ -64,6 +64,7 @@
+ 
+ #include "Application.h"
+ #include "BackgroundWork.h"
++#include "FreezeMeter.h"
+ #include "ApplicationPy.h"
+ #include "BitmapFactory.h"
+ #include "Command.h"
+@@ -2189,6 +2190,21 @@ private:
+ };
+ }  // namespace
+ 
++PyObject* ApplicationPy::sRunAsTool(PyObject* /*self*/, PyObject* args)
++{
++    const char* name = "";
++    PyObject* function = nullptr;
++    if (!PyArg_ParseTuple(args, "sO", &name, &function)) {
++        return nullptr;
++    }
++    if (!PyCallable_Check(function)) {
++        PyErr_SetString(PyExc_TypeError, "runAsTool: the function must be callable");
++        return nullptr;
++    }
++    FreezeMeter::Scope freeze("tool", name);
++    return PyObject_CallNoArgs(function);
++}
++
+ PyObject* ApplicationPy::sFilterAppEvents(PyObject* /*self*/, PyObject* args)
+ {
+     PyObject* filter = nullptr;
+diff --git a/src/Gui/ApplicationPy.h b/src/Gui/ApplicationPy.h
+index f363a0625..a22b28c19 100644
+--- a/src/Gui/ApplicationPy.h
++++ b/src/Gui/ApplicationPy.h
+@@ -114,6 +114,7 @@ public:
+     static PyObject* sSetUserEditMode          (PyObject *self,PyObject *args);
+ 
+     static PyObject* sRunAside                 (PyObject *self, PyObject *args);
++    static PyObject* sRunAsTool                (PyObject *self, PyObject *args);
+     static PyObject* sFilterAppEvents          (PyObject *self, PyObject *args);
+     static PyObject* sSuspendWaitCursor        (PyObject *self, PyObject *args);
+     static PyObject* sResumeWaitCursor         (PyObject *self, PyObject *args);
+diff --git a/src/Gui/FreeCADGui.module.pyi b/src/Gui/FreeCADGui.module.pyi
+index a49240e50..43fe123ed 100644
+--- a/src/Gui/FreeCADGui.module.pyi
++++ b/src/Gui/FreeCADGui.module.pyi
+@@ -652,6 +652,12 @@ def runAside(title: str, work: object, /) -> object:
+     within another, it runs straight away."""
+     ...
+ 
++def runAsTool(name: str, function: object, /) -> object:
++    """Call function() as a tool of this name and return what it returns: what it does counts as
++    the work of a command, so the window answers while a big shape is computed in it. For a tool
++    whose work is begun by a timer or an event and not by its command."""
++    ...
++
+ def filterAppEvents(filter: object, kinds: list, /) -> None:
+     """Make filter (a QObject) a filter of the application's events of these kinds only
+     (QEvent.Type values): its eventFilter(watched, event) is asked for them, the others do not go
+diff --git a/src/Mod/Draft/draftutils/gui_utils.py b/src/Mod/Draft/draftutils/gui_utils.py
+index 4839e720e..218db402a 100644
+--- a/src/Mod/Draft/draftutils/gui_utils.py
++++ b/src/Mod/Draft/draftutils/gui_utils.py
+@@ -386,7 +386,7 @@ def get_diffuse_color(objs):
+                 cols = _get_color(base) * count
+                 if obj.ColoredElements is None:
+                     return cols
+-                face_num = len(base.Shape.Faces)
++                face_num = base.Shape.countElement("Face")
+                 for elm, override in zip(obj.ColoredElements[1], obj.ViewObject.OverrideColorList):
+                     if (
+                         "Face" in elm
+@@ -419,12 +419,12 @@ def get_diffuse_color(objs):
+             else:
+                 return []
+         elif hasattr(obj.ViewObject, "DiffuseColor"):
+-            if len(obj.ViewObject.DiffuseColor) == len(obj.Shape.Faces):
++            if len(obj.ViewObject.DiffuseColor) == obj.Shape.countElement("Face"):
+                 return obj.ViewObject.DiffuseColor
+             else:
+                 col = obj.ViewObject.ShapeColor
+                 col = (col[0], col[1], col[2], 1.0 - obj.ViewObject.Transparency / 100.0)
+-                return [col] * len(obj.Shape.Faces)
++                return [col] * obj.Shape.countElement("Face")
+         elif obj.hasExtension("App::GeoFeatureGroupExtension"):
+             cols = []
+             for sub in obj.Group:
+@@ -441,7 +441,7 @@ def get_diffuse_color(objs):
+             and hasattr(obj.ViewObject, "DiffuseColor")
+             and (
+                 len(obj.ViewObject.DiffuseColor) == 1
+-                or len(obj.ViewObject.DiffuseColor) == len(obj.Shape.Faces)
++                or len(obj.ViewObject.DiffuseColor) == obj.Shape.countElement("Face")
+             )
+         ):
+             return obj.ViewObject.DiffuseColor
+@@ -562,10 +562,24 @@ def format_object(target, origin=None, ignore_construction=False):
+         return
+     if not hasattr(target, "ViewObject"):
+         return
+-    if hasattr(target, "Shape") and target.Shape.Faces:
+-        len_faces = len(target.Shape.Faces)
+-    else:
+-        len_faces = 1
++
++    import PartGui
++
++    # (often by a timer, after the tool. Each of the two deviations had the shape cut into
++    # triangles anew: now once, and the window answers meanwhile)
++    Gui.runAsTool(
++        "Format",
++        lambda: PartGui.holdVisuals(lambda: _format_object(target, origin, ignore_construction)),
++    )
++
++
++def _format_object(target, origin, ignore_construction):
++    """Do the work of format_object."""
++    import Part
++
++    shape = getattr(target, "Shape", None)
++    has_shape = isinstance(shape, Part.Shape) and not shape.isNull()
++    len_faces = (shape.countElement("Face") if has_shape else 0) or 1
+     obrep = target.ViewObject
+     obprops = obrep.PropertiesList
+     if origin and hasattr(origin, "ViewObject"):
+diff --git a/src/Mod/Draft/draftutils/todo.py b/src/Mod/Draft/draftutils/todo.py
+index 0a1cabb11..1155fee60 100644
+--- a/src/Mod/Draft/draftutils/todo.py
++++ b/src/Mod/Draft/draftutils/todo.py
+@@ -160,14 +160,10 @@ class ToDo:
+                 if _DEBUG_inner:
+                     _msg("Debug: committing.\n" "name: {}\n".format(name))
+                 try:
++                    # (as the work of the tool, whose command is over by now: the window answers
++                    # while big shapes are computed)
+                     name = str(name)
+-                    App.activeDocument().openTransaction(name)
+-                    if isinstance(func, list):
+-                        for string in func:
+-                            Gui.doCommand(string)
+-                    else:
+-                        func()
+-                    App.activeDocument().commitTransaction()
++                    Gui.runAsTool(name, lambda: ToDo._commit(name, func))
+                 except Exception:
+                     _log(traceback.format_exc())
+                     _err(traceback.format_exc())
+@@ -200,6 +196,20 @@ class ToDo:
+                 _wrn(wrn)
+         ToDo.afteritinerary = []
+ 
++    @staticmethod
++    def _commit(name, func):
++        import PartGui
++
++        def commands():
++            for string in func:
++                Gui.doCommand(string)
++
++        App.activeDocument().openTransaction(name)
++        # a copy was cut into triangles three times: as it was made and for each of the two
++        # deviations it takes over
++        PartGui.holdVisuals(commands if isinstance(func, list) else func)
++        App.activeDocument().commitTransaction()
++
+     @staticmethod
+     def delay(f, arg):
+         """Add the function and argument to the itinerary list.
+diff --git a/src/Mod/Part/Gui/AppPartGui.cpp b/src/Mod/Part/Gui/AppPartGui.cpp
+index 98bc4e1bf..2f9a46a83 100644
+--- a/src/Mod/Part/Gui/AppPartGui.cpp
++++ b/src/Mod/Part/Gui/AppPartGui.cpp
+@@ -122,6 +122,13 @@ public:
+             "How many triangles and segments of lines were not drawn, of parts small on the\n"
+             "screen, since the program started."
+         );
++        add_varargs_method(
++            "holdVisuals",
++            &Module::holdVisuals,
++            "holdVisuals(function) -> object\n"
++            "Calls function() and returns what it returns. The shapes made and the deviations set\n"
++            "meanwhile are meshed and drawn once, together, when it is over."
++        );
+         initialize("This module is the PartGui module.");  // register with Python
+     }
+ 
+@@ -133,6 +140,34 @@ private:
+         }
+         return Py::Long(MeshTwins::taken());
+     }
++    Py::Object holdVisuals(const Py::Tuple& args)
++    {
++        PyObject* function = nullptr;
++        if (!PyArg_ParseTuple(args.ptr(), "O", &function)) {
++            throw Py::Exception();
++        }
++        Py::Object result;
++        PyObject* errorType = nullptr;
++        PyObject* errorValue = nullptr;
++        PyObject* errorTrace = nullptr;
++        {
++            HoldVisuals hold;
++            PyObject* returned = PyObject_CallNoArgs(function);
++            if (!returned) {
++                // (drawing runs Python, which must not find an error set)
++                PyErr_Fetch(&errorType, &errorValue, &errorTrace);
++            }
++            else {
++                result = Py::asObject(returned);
++            }
++        }
++        if (errorType) {
++            PyErr_Restore(errorType, errorValue, errorTrace);
++            throw Py::Exception();
++        }
++        return result;
++    }
++
+     Py::Object sparedWhenSmall(const Py::Tuple& args)
+     {
+         if (!PyArg_ParseTuple(args.ptr(), "")) {
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 4b45b27b6..2956c9527 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -323,6 +323,15 @@ PyObject* ViewProviderPartExt::getPyObject()
+     return pyViewObject;
+ }
+ 
++namespace
++{
++// HoldVisuals: how many live, and the objects whose shape came meanwhile
++int visualsHeld = 0;
++std::vector<App::DocumentObjectT> heldObjects;
++// a held one being drawn now, not held again
++bool drawingHeld = false;
++}  // namespace
++
+ void ViewProviderPartExt::onChanged(const App::Property* prop)
+ {
+     // The lower limit of the deviation has been increased to avoid
+@@ -333,7 +342,11 @@ void ViewProviderPartExt::onChanged(const App::Property* prop)
+         // Not while the document is read: the shape was meshed once for each of the two as
+         // they were read (and the first mesh thrown away), then the parts are meshed together
+         // as the reading ends (Gui::Document::workAhead) and drawn from that
+-        if (!isRestoring() && (isUpdateForced() || Visibility.getValue())) {
++        if (visualsHeld > 0 && !drawingHeld && !isRestoring() && getObject()) {
++            VisualTouched = true;
++            heldObjects.emplace_back(getObject());
++        }
++        else if (!isRestoring() && (isUpdateForced() || Visibility.getValue())) {
+             updateVisual();
+         }
+         else {
+@@ -987,15 +1000,6 @@ void ViewProviderPartExt::reload()
+     }
+ }
+ 
+-namespace
+-{
+-// HoldVisuals: how many live, and the objects whose shape came meanwhile
+-int visualsHeld = 0;
+-std::vector<App::DocumentObjectT> heldObjects;
+-// a held one being drawn now, not held again
+-bool drawingHeld = false;
+-}  // namespace
+-
+ HoldVisuals::HoldVisuals()
+     : holding(Gui::workAheadEnabled())
+ {
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 19553c274..b3efa511d 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -642,6 +642,49 @@ class SamePartMeshedOnceTestCases(unittest.TestCase):
+             self.assertEqual(self.drawn(obj), first, obj.Name)
+ 
+ 
++class HoldVisualsTestCases(unittest.TestCase):
++    """PartGui.holdVisuals: what is made and set meanwhile is drawn at its end"""
++
++    def setUp(self):
++        self.doc = FreeCAD.newDocument("HoldVisuals")
++
++    def tearDown(self):
++        FreeCAD.closeDocument(self.doc.Name)
++
++    def testDrawnOnceAtTheEnd(self):
++        triangles = ToggleAllObjectsTestCases.triangles
++        during = []
++
++        def work():
++            part = self.doc.addObject("Part::Feature", "Ball")
++            part.Shape = Part.makeSphere(10)
++            part.ViewObject.Deviation = 0.05
++            part.ViewObject.AngularDeflection = 8
++            during.append(triangles(part))
++            return part
++
++        part = PartGui.holdVisuals(work)
++        self.assertEqual(during, [0])
++        fine = triangles(part)
++        plain = self.doc.addObject("Part::Feature", "Same")
++        plain.Shape = Part.makeSphere(10)
++        self.assertGreater(fine, triangles(plain))
++        plain.ViewObject.Deviation = 0.05
++        plain.ViewObject.AngularDeflection = 8
++        self.assertEqual(triangles(plain), fine)
++
++    def testWhatItRaises(self):
++        part = self.doc.addObject("Part::Feature", "Box")
++
++        def work():
++            part.Shape = Part.makeBox(1, 1, 1)
++            raise ValueError("so")
++
++        with self.assertRaises(ValueError):
++            PartGui.holdVisuals(work)
++        self.assertEqual(ToggleAllObjectsTestCases.triangles(part), 12)
++
++
+ class SmallOnTheScreenTestCases(unittest.TestCase):
+     """A part small on the screen is drawn with the triangles and lines that can be told apart
+     there (eighteen connectors of 130 000 triangles, forty pixels wide, were seven tenths of the
+-- 
+2.43.0
+

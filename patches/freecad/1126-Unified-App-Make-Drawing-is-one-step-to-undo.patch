@@ -1,0 +1,156 @@
+From 89c791b6858e3829da1aa2d5bf2b18904cd09213 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 07:37:56 +0900
+Subject: [PATCH 1126/1148] Unified, App: Make Drawing is one step to undo
+
+An undo took the views, another one the sheet, and the sizes stayed in the file. A locked
+transaction was committed all the same when a command booked another one; the lock now covers
+that, and Python can use it (Document.lockTransaction, unlockTransaction).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/Document.cpp                 |  8 ++++++++
+ src/App/Document.pyi                 | 15 +++++++++++++++
+ src/App/DocumentPyImp.cpp            | 18 ++++++++++++++++++
+ src/Mod/Unified/TestTaskPanelsGui.py | 27 +++++++++++++++++++++++++++
+ src/Mod/Unified/UnifiedChrome.py     | 11 +++++++++++
+ 5 files changed, 79 insertions(+)
+
+diff --git a/src/App/Document.cpp b/src/App/Document.cpp
+index ac4b5aa56..4a4775047 100644
+--- a/src/App/Document.cpp
++++ b/src/App/Document.cpp
+@@ -458,6 +458,14 @@ void Document::renameTransaction(const std::string& name, const int id) const
+ }
+ int Document::setActiveTransaction(TransactionName name, int tid)
+ {
++    // Whoever locked the transaction wants all that follows in it. Booking another one committed
++    // it behind the lock.
++    if (isTransactionLocked() && d->bookedTransaction != NullTransaction
++        && tid != d->bookedTransaction) {
++        FC_LOG("Transaction locked, ignore new transaction '" << name.name << "'");
++        return NullTransaction;
++    }
++
+     // Probably a group transaction situation
+     if (tid != NullTransaction) {
+         if (!GetApplication().transactionIsActive(tid)) {
+diff --git a/src/App/Document.pyi b/src/App/Document.pyi
+index 1e8b2beb9..66f92ad3d 100644
+--- a/src/App/Document.pyi
++++ b/src/App/Document.pyi
+@@ -205,6 +205,21 @@ class Document(PropertyContainer):
+         """
+         ...
+ 
++    def lockTransaction(self) -> None:
++        """
++        Keep the open transaction until unlockTransaction() is called.
++
++        Commands that run meanwhile neither open nor commit transactions of their own: all they
++        do is undone in one step. The calls can be nested, and each one needs its unlockTransaction().
++        """
++        ...
++
++    def unlockTransaction(self) -> None:
++        """
++        Undo one lockTransaction(). The transaction stays open until it is committed.
++        """
++        ...
++
+     def addObject(
+         self,
+         type: str,
+diff --git a/src/App/DocumentPyImp.cpp b/src/App/DocumentPyImp.cpp
+index 1934695b6..37c29b842 100644
+--- a/src/App/DocumentPyImp.cpp
++++ b/src/App/DocumentPyImp.cpp
+@@ -647,6 +647,24 @@ PyObject* DocumentPy::commitTransaction(PyObject* args)
+     Py_Return;
+ }
+ 
++PyObject* DocumentPy::lockTransaction(PyObject* args)
++{
++    if (!PyArg_ParseTuple(args, "")) {
++        return nullptr;
++    }
++    getDocumentPtr()->lockTransaction();
++    Py_Return;
++}
++
++PyObject* DocumentPy::unlockTransaction(PyObject* args)
++{
++    if (!PyArg_ParseTuple(args, "")) {
++        return nullptr;
++    }
++    getDocumentPtr()->unlockTransaction();
++    Py_Return;
++}
++
+ Py::Boolean DocumentPy::getHasPendingTransaction() const
+ {
+     return {getDocumentPtr()->hasPendingTransaction()};
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index 398236da0..a70f2fb4f 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -1443,6 +1443,33 @@ class WhatIsDeletedTogetherAsksNothingTest(unittest.TestCase):
+         self.assertEqual(self.delete([page, template, view, section, box]), (0, 0))
+ 
+ 
++class ADrawingIsOneStepTest(unittest.TestCase):
++    """Undo after Make Drawing took the sheet, then the views, and left the sizes in the file"""
++
++    def test_undo_and_redo(self):
++        doc = App.newDocument("図面")
++        try:
++            doc.UndoMode = 1
++            doc.openTransaction("part")
++            doc.addObject("Part::Box", "A")
++            doc.recompute()
++            doc.commitTransaction()
++            Gui.runCommand("Unified_NewDrawing")
++            wait(1500)
++            made = [o.Name for o in doc.Objects]
++            self.assertTrue([o for o in doc.Objects if o.isDerivedFrom("TechDraw::DrawViewDimension")])
++            self.assertEqual(doc.UndoCount, 2)
++            self.assertFalse(doc.HasPendingTransaction)
++            Gui.runCommand("Std_Undo")
++            wait(300)
++            self.assertEqual([o.Name for o in doc.Objects], ["A"])
++            Gui.runCommand("Std_Redo")
++            wait(1500)
++            self.assertEqual(sorted(o.Name for o in doc.Objects), sorted(made))
++        finally:
++            App.closeDocument(doc.Name)
++
++
+ class LaterTest(unittest.TestCase):
+     """What is run after some milliseconds is run by one timer that stays (Later.py): the timer
+     that QTimer.singleShot of PySide makes and deletes for each call is where a sweep crashed."""
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 8fc4ffc65..9c9ae631f 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -150,7 +150,18 @@ class NewDrawingCommand:
+                 translate("Unified", "Make a part first: there is nothing to draw yet"), 6000
+             )
+             return
++        # The sheet, the views and the sizes are one step to undo. The sizes belonged to no step:
++        # an undo took the drawing and left them.
+         doc = App.ActiveDocument
++        doc.openTransaction(translate("Unified_NewDrawing", "Make Drawing"))
++        doc.lockTransaction()
++        try:
++            self.draw(doc, shapes, faces)
++        finally:
++            doc.unlockTransaction()
++            doc.commitTransaction()
++
++    def draw(self, doc, shapes, faces):
+         import DrawingAuto
+ 
+         many = len(shapes) > DrawingAuto.MANY_PARTS or DrawingAuto.many_faces(shapes)
+-- 
+2.43.0
+

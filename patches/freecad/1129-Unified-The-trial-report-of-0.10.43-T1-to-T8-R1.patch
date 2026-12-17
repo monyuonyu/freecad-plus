@@ -1,0 +1,1808 @@
+From 826739f51b3059f4e205f49447a2794291d70ff4 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 08:37:27 +0900
+Subject: [PATCH 1129/1148] Unified: The trial report of 0.10.43 (T1 to T8, R1)
+
+- What only cuts a hole (the simple shape in the Tool of a Part::Cut) is no part
+  any more: it was weighed, in the parts list and said to touch nothing. One with
+  a material, a part number or the data of a screw stays a part. What is left out
+  is said.
+- The nearest part is found with the boxes as numbers and measured once. The check
+  of the overlaps alone of 330 parts: 16 s to 3 s; the whole check of 1000: 53 s
+  to 7 s. The gap of two parallel cylinders by arithmetic.
+- The report on standard error: 31 lines for 330 parts, it was 148.
+- -o x.FCStd of a design is checked as every other save; of a conversion it is
+  said that it was not.
+- Sub shapes are counted without making a list of them (460 ms for the edges of a
+  large part, now 2 ms): picking a tool with such a part selected is quick.
+- --update with a release that has no file yet says so in a line; no "None" for an
+  opening without a height; the numbers of the JSON to a millionth.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AITools.py                    |   4 +-
+ src/Mod/Unified/AssemblySequence.py           |   2 +-
+ src/Mod/Unified/Bom.py                        |   4 +
+ src/Mod/Unified/CableRoute.py                 |   2 +-
+ src/Mod/Unified/CheckOnSave.py                |   4 +-
+ src/Mod/Unified/CliDrawingMesh.py             |   6 +-
+ src/Mod/Unified/CliExport.py                  |  44 +--
+ src/Mod/Unified/CliMeshWriters.py             |  10 +-
+ src/Mod/Unified/CliWriters.py                 |  20 +-
+ src/Mod/Unified/ContextRules.py               |   2 +-
+ src/Mod/Unified/DesignCheck.py                | 321 ++++++++++++++----
+ src/Mod/Unified/DimensionLabels.py            |   2 +-
+ src/Mod/Unified/DrawingAuto.py                |   2 +-
+ src/Mod/Unified/DwgPlan.py                    |  12 +-
+ src/Mod/Unified/EstimateTools.py              |   2 +-
+ src/Mod/Unified/Fastener.py                   |   6 +-
+ .../Gui/Resources/translations/Unified_ja.ts  |   8 +
+ src/Mod/Unified/LooseOutline.py               |   2 +-
+ src/Mod/Unified/MagnetDragGui.py              |   2 +-
+ src/Mod/Unified/MassReport.py                 |   6 +-
+ src/Mod/Unified/MatePlace.py                  |  12 +-
+ src/Mod/Unified/MjcfExport.py                 |   2 +-
+ src/Mod/Unified/PartsShelf.py                 |   6 +-
+ src/Mod/Unified/PlateCut.py                   |   2 +-
+ src/Mod/Unified/PrintFit.py                   |   2 +-
+ src/Mod/Unified/PushPull.py                   |  10 +-
+ src/Mod/Unified/PushPullGui.py                |   2 +-
+ src/Mod/Unified/QuickStrength.py              |   2 +-
+ src/Mod/Unified/StepTools.py                  |   4 +-
+ src/Mod/Unified/TestBoardMech.py              |  13 +-
+ src/Mod/Unified/TestCliExport.py              |  18 +-
+ src/Mod/Unified/TestDesignCheck.py            | 139 +++++++-
+ src/Mod/Unified/TestEstimates.py              |   7 +
+ src/Mod/Unified/TestLowMemory.py              |  17 +
+ src/Mod/Unified/TestUpdate.py                 |  24 ++
+ src/Mod/Unified/ThermalEstimate.py            |   5 +-
+ src/Mod/Unified/ToolPreview.py                |   6 +-
+ src/Mod/Unified/UnifiedFiles.py               |   2 +-
+ src/Mod/Unified/Update.py                     |   9 +-
+ 39 files changed, 587 insertions(+), 156 deletions(-)
+
+diff --git a/src/Mod/Unified/AITools.py b/src/Mod/Unified/AITools.py
+index 220b4d8b2..e5f2986e5 100644
+--- a/src/Mod/Unified/AITools.py
++++ b/src/Mod/Unified/AITools.py
+@@ -103,9 +103,9 @@ def _describe(o):
+             if not s.isNull():
+                 bb = s.BoundBox
+                 d["bbox"] = [round(v, 2) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)]
+-                if s.Solids:
++                if s.countElement("Solid"):
+                     d["volume"] = round(s.Volume, 2)
+-                    d["solids"] = len(s.Solids)
++                    d["solids"] = s.countElement("Solid")
+         except Exception:
+             pass
+     return d
+diff --git a/src/Mod/Unified/AssemblySequence.py b/src/Mod/Unified/AssemblySequence.py
+index 22b05ad76..3b43186a1 100644
+--- a/src/Mod/Unified/AssemblySequence.py
++++ b/src/Mod/Unified/AssemblySequence.py
+@@ -806,7 +806,7 @@ def tool_for(screw_obj, overrides=None, step_tool=None):
+ 
+ def tool_shape(screw_shape, start, axis, diameter, length):
+     """The tool as a cylinder coaxial with the screw, from the top of its head away from the tip"""
+-    if screw_shape.Vertexes:
++    if screw_shape.countElement("Vertex"):
+         lo = min(V(p.X, p.Y, p.Z).sub(start).dot(axis) for p in screw_shape.Vertexes)
+     else:
+         lo = _extent(screw_shape, axis)[0] - start.dot(axis)
+diff --git a/src/Mod/Unified/Bom.py b/src/Mod/Unified/Bom.py
+index 9bad6e71d..3809a3c85 100644
+--- a/src/Mod/Unified/Bom.py
++++ b/src/Mod/Unified/Bom.py
+@@ -387,5 +387,9 @@ def cli_main():
+         write_csv(doc, out, lines)
+     for line in summary(lines, out):
+         print(line)
++    import DesignCheck
++
++    if DesignCheck.cut_tools(doc):
++        print(DesignCheck.cut_tools_line(doc))
+     if cache is not None:
+         cache.record(out, key)
+diff --git a/src/Mod/Unified/CableRoute.py b/src/Mod/Unified/CableRoute.py
+index fd03dc4f1..c4cb136af 100644
+--- a/src/Mod/Unified/CableRoute.py
++++ b/src/Mod/Unified/CableRoute.py
+@@ -938,7 +938,7 @@ def make_tube(wire, r):
+             continue
+     for s in tries:
+         try:
+-            if s.isValid() and s.Solids and abs(abs(s.Volume) - expect) <= 0.03 * expect:
++            if s.isValid() and s.countElement("Solid") and abs(abs(s.Volume) - expect) <= 0.03 * expect:
+                 return s
+         except Exception:
+             pass
+diff --git a/src/Mod/Unified/CheckOnSave.py b/src/Mod/Unified/CheckOnSave.py
+index 69e396bb7..1ff00c937 100644
+--- a/src/Mod/Unified/CheckOnSave.py
++++ b/src/Mod/Unified/CheckOnSave.py
+@@ -101,7 +101,7 @@ def whole_check(doc):
+             overlaps.append({"a": a, "b": b, "volume": i.volume, "center": i.location,
+                              "allowed_volume": round(i.allowed_volume or 0.0, 3)})  # fmt: skip
+     return {"count": sum(1 for f in overlaps if f["volume"] is not None), "interferences": overlaps,
+-            "skipped": DesignCheck.skipped_parts(doc),
++            "skipped": DesignCheck.skipped_parts(doc), "cut_tools": DesignCheck.cut_tools_line(doc),
+             "ignored": [DesignCheck.excluded_dict(i, doc) for i in issues.excluded],
+             "hidden": issues.hidden, "allowed": list(issues.allowed),
+             "others": [i for i in issues if i.rule not in ("interference", "interference_unchecked")],
+@@ -133,6 +133,8 @@ def report_lines(doc, filename, rep):
+     lines += ["design-check:   " + l for l in DesignCheck.issue_lines(rep.get("others") or [], doc)]
+     for s in rep["skipped"]:
+         lines.append("design-check:   not checked: %s (%s)" % (s["label"], s["why"]))
++    if rep.get("cut_tools"):
++        lines.append("design-check:   " + rep["cut_tools"])
+     excluded = rep.get("ignored") or []
+     if excluded:  # never silent about what is excluded (2026-12-09)
+         lines.append("design-check:   %d excluded as intended, not counted (%s; --design-check --no-ignore "
+diff --git a/src/Mod/Unified/CliDrawingMesh.py b/src/Mod/Unified/CliDrawingMesh.py
+index 8fc87f5a0..25f81c3cc 100644
+--- a/src/Mod/Unified/CliDrawingMesh.py
++++ b/src/Mod/Unified/CliDrawingMesh.py
+@@ -137,7 +137,7 @@ def ribbon(edge, width, normal):
+             outer = Part.makePolygon(left + [left[0]])
+             inner = Part.makePolygon(right + [right[0]])
+             f = Part.makeFace([outer, inner], "Part::FaceMakerBullseye")
+-            if f.Faces and f.Area > 1e-9:
++            if f.countElement("Face") and f.Area > 1e-9:
+                 return list(f.Faces)
+         except Exception:  # noqa: BLE001
+             pass
+@@ -302,11 +302,11 @@ def drawing_as_faces(doc, objs, path, colours=None):
+                 notes.append("%s: %s" % (o.Label, note))
+         else:
+             shape = getattr(o, "Shape", None)
+-            if shape is None or shape.isNull() or shape.Solids or (not shape.Edges and not shape.Faces):
++            if shape is None or shape.isNull() or shape.countElement("Solid") or (not shape.countElement("Edge") and not shape.countElement("Face")):
+                 out.append(o)
+                 continue
+             try:
+-                if shape.Faces and shape.findPlane() is None:
++                if shape.countElement("Face") and shape.findPlane() is None:
+                     out.append(o)  # a 3D shell: as it is
+                     continue
+             except Exception:  # noqa: BLE001
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 1f458f24e..f9a72b1f1 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -254,9 +254,9 @@ DRAWING_SOURCES = {"dwg", "dxf", "jww", "jws"}
+ def is_2d(o):
+     """Lines, curves or a flat region (faces in one plane, no solid); a mesh is not"""
+     shape = _shape(o)
+-    if shape is None or shape.Solids:
++    if shape is None or shape.countElement("Solid"):
+         return False
+-    if not shape.Faces:
++    if not shape.countElement("Face"):
+         return True
+     try:
+         return shape.findPlane() is not None
+@@ -344,7 +344,7 @@ def _meshes_as_shapes(doc, objs, path, notice=True):
+             App.Console.PrintWarning(
+                 "%s: the mesh '%s' (%d triangles) is written as %s of %d flat faces: the triangles, "
+                 "with flat neighbours merged; curved surfaces are not rebuilt\n"
+-                % (os.path.basename(path), o.Label, mesh.CountFacets, how, len(shape.Faces)))
++                % (os.path.basename(path), o.Label, mesh.CountFacets, how, shape.countElement("Face")))
+     return out
+ 
+ 
+@@ -383,11 +383,11 @@ def _join_shells(shapes):
+     # an IGES of FreeCAD's own (faces mode) did not close at the default 1e-6: the edges of its
+     # surfaces of revolution are B-splines 1e-5 off. Looser, only when it does not close
+     for tol in (1e-4, 1e-3):
+-        if joined.Shells and all(sh.isClosed() for sh in joined.Shells):
++        if joined.countElement("Shell") and all(sh.isClosed() for sh in joined.Shells):
+             break
+         loose = Part.Compound(faces)
+         loose.sewShape(tol)
+-        if loose.Shells and all(sh.isClosed() for sh in loose.Shells):
++        if loose.countElement("Shell") and all(sh.isClosed() for sh in loose.Shells):
+             joined = loose
+     closed = False
+     shells = joined.Shells
+@@ -433,7 +433,7 @@ def join_gltf_nodes(doc, path, notice=True):
+     joined_n = 0
+     for node in [o for o in doc.Objects if o.isDerivedFrom("App::Part")]:
+         kids = [k for k in node.Group if not _is_datum(k)]
+-        if not kids or not all(k.TypeId == "Part::Feature" and not k.Shape.isNull() and not k.Shape.Solids
++        if not kids or not all(k.TypeId == "Part::Feature" and not k.Shape.isNull() and not k.Shape.countElement("Solid")
+                                and k.Shape.Faces for k in kids):  # fmt: skip
+             continue
+         shapes = [k.Shape.copy() for k in kids]  # in the node's coordinates (with their placements)
+@@ -446,7 +446,7 @@ def join_gltf_nodes(doc, path, notice=True):
+         name = kids[0].Label  # the node's name (the App::Part got a number after it)
+         parent = node.getParentGeoFeatureGroup()
+         placement = node.Placement
+-        triangles = sum(len(sh.Faces) for sh in shapes)
++        triangles = sum(sh.countElement("Face") for sh in shapes)
+         origin = getattr(node, "Origin", None)
+         datums = [origin.Name] + [f.Name for f in getattr(origin, "OriginFeatures", [])] if origin is not None else []
+         if parent is not None:
+@@ -471,7 +471,7 @@ def join_gltf_nodes(doc, path, notice=True):
+             App.Console.PrintMessage(
+                 "%s: the glTF meshes of '%s' (%d pieces, %d triangles) joined into %s of %d faces\n"
+                 % (os.path.basename(path), name, len(kids), triangles,
+-                   "one solid" if closed else "one shell (they do not close)", len(joined.Faces)))  # fmt: skip
++                   "one solid" if closed else "one shell (they do not close)", joined.countElement("Face")))  # fmt: skip
+     joined_n += sew_free_faces(doc, path, "the glTF mesh", notice)
+     if joined_n:
+         doc.recompute()
+@@ -484,7 +484,7 @@ def sew_free_faces(doc, path, what, notice=True):
+     n = 0
+     for o in [o for o in doc.Objects if o.TypeId == "Part::Feature" and not _in_container(o)]:
+         sh = o.Shape
+-        if sh.isNull() or sh.Solids or not sh.Faces:
++        if sh.isNull() or sh.countElement("Solid") or not sh.countElement("Face"):
+             continue
+         cols = _imported_colors.get((doc.Name, o.Name))
+         local = sh.copy()
+@@ -502,7 +502,7 @@ def sew_free_faces(doc, path, what, notice=True):
+         n += 1
+         if notice:
+             App.Console.PrintMessage("%s: %s '%s' (%d faces, no solid) sewn into one solid of %d faces\n"
+-                                     % (os.path.basename(path), what, o.Label, len(sh.Faces), len(joined.Faces)))  # fmt: skip
++                                     % (os.path.basename(path), what, o.Label, sh.countElement("Face"), joined.countElement("Face")))  # fmt: skip
+     if n:
+         doc.recompute()
+     return n
+@@ -553,7 +553,7 @@ def _elements_as_solids(doc, objs, path):
+     known = {o.Name: cols for o, cols in colors(doc)}
+     for o in _leaves(objs):
+         shape = _shape(o)
+-        if shape.Solids or not shape.Faces:
++        if shape.countElement("Solid") or not shape.countElement("Face"):
+             out.append(o)
+             continue
+         joined, closed = _join_shells([shape])
+@@ -582,14 +582,14 @@ def _say_lines_left_out(objs, path):
+     flat = [o for o in objs if is_2d(o)]
+     if not flat or len(flat) != len([o for o in objs if _shape(o) is not None]):
+         return
+-    regions = [o for o in flat if _shape(o).Faces]
+-    lines = [o for o in flat if not _shape(o).Faces]
++    regions = [o for o in flat if _shape(o).countElement("Face")]
++    lines = [o for o in flat if not _shape(o).countElement("Face")]
+     if regions and lines:
+         App.Console.PrintWarning(
+             "%s: a 2D drawing: %d object%s with lines only (lines, arcs, texts) not written, a mesh holds "
+             "surfaces only; the %d closed region%s (%d faces) written as flat triangles\n"
+             % (os.path.basename(path), len(lines), "" if len(lines) == 1 else "s", len(regions),
+-               "" if len(regions) == 1 else "s", sum(len(_shape(o).Faces) for o in regions)))  # fmt: skip
++               "" if len(regions) == 1 else "s", sum(_shape(o).countElement("Face") for o in regions)))  # fmt: skip
+     elif regions:
+         App.Console.PrintWarning(
+             "%s: a 2D drawing: its %d closed region%s written as flat triangles (no thickness)\n"
+@@ -841,7 +841,7 @@ def colors(doc):
+             continue
+         if o is None or not o.isDerivedFrom("Part::Feature") or not cols:
+             continue
+-        faces = len(o.Shape.Faces) if not o.Shape.isNull() else 0
++        faces = o.Shape.countElement("Face") if not o.Shape.isNull() else 0
+         if len(cols) > 1 and len(cols) != faces:
+             continue  # the shape has changed since: the colours do not fit
+         if len(set(cols)) == 1:
+@@ -871,7 +871,7 @@ def colors_with_lines(doc):
+         o = doc.getObject(name)
+         if o is None or not o.isDerivedFrom("Part::Feature") or o.Shape.isNull():
+             continue
+-        if o.Shape.Edges and not o.Shape.Faces:
++        if o.Shape.countElement("Edge") and not o.Shape.countElement("Face"):
+             # an object of lines: its line colour (the shape colour kept with it is the grey
+             # default of its faces, which it has none of)
+             out = [(ob, cs) for ob, cs in out if ob.Name != name]
+@@ -953,9 +953,9 @@ def _counts(objs):
+     for o in objs:
+         sh = _shape(o)
+         if sh is not None:
+-            solids += len(sh.Solids)
+-            faces += len(sh.Faces)
+-            edges += len(sh.Edges)
++            solids += sh.countElement("Solid")
++            faces += sh.countElement("Face")
++            edges += sh.countElement("Edge")
+         lo = o.getLinkedObject(True) if _is_link(o) else o
+         if lo is not None and lo.isDerivedFrom("Mesh::Feature"):
+             tris += lo.Mesh.CountFacets
+@@ -1040,12 +1040,12 @@ def check(path, given):
+             back = Part.read(path)
+         except Exception as e:  # noqa: BLE001
+             return "it was written but cannot be read back (%s)" % e
+-        if (solids or faces or edges) and (back.isNull() or not (back.Faces or back.Edges)):
++        if (solids or faces or edges) and (back.isNull() or not (back.countElement("Face") or back.countElement("Edge"))):
+             return "it was written without any shape (%d solids, %d faces were given)" % (solids, faces)
+-        if faces and not back.Faces:
++        if faces and not back.countElement("Face"):
+             return "it was written with lines only (%d faces were given)" % faces
+         # IGES is written as faces (no solids) unless the preferences say otherwise: not a loss
+-        if solids and not back.Solids and ext not in ("iges", "igs"):
++        if solids and not back.countElement("Solid") and ext not in ("iges", "igs"):
+             return "it was written without solids (%d were given)" % solids
+     elif ext in ("stl", "obj", "ply", "off", "3mf"):
+         import Mesh
+diff --git a/src/Mod/Unified/CliMeshWriters.py b/src/Mod/Unified/CliMeshWriters.py
+index 44f22a72f..471000917 100644
+--- a/src/Mod/Unified/CliMeshWriters.py
++++ b/src/Mod/Unified/CliMeshWriters.py
+@@ -110,20 +110,20 @@ def parts(doc, objs, tol=None):
+                     shape.Placement = up.multiply(shape.Placement)
+             except Exception:  # noqa: BLE001
+                 pass
+-            if shape.isNull() or not shape.Faces:
++            if shape.isNull() or not shape.countElement("Face"):
+                 continue
+             mesh = MeshPart.meshFromShape(Shape=shape, LinearDeflection=tol, AngularDeflection=0.5236,
+                                           Relative=False, Segments=True)  # fmt: skip
+             pts, tris = mesh.Topology
+             p.points = [tuple(v) for v in pts]
+             p.triangles = [tuple(t) for t in tris]
+-            face_col = [GREY] * len(shape.Faces)
+-            if len(cols) == len(shape.Faces):
++            face_col = [GREY] * shape.countElement("Face")
++            if len(cols) == shape.countElement("Face"):
+                 face_col = cols
+             elif cols:
+-                face_col = [cols[0]] * len(shape.Faces)
++                face_col = [cols[0]] * shape.countElement("Face")
+             tri_col = [face_col[0] if face_col else GREY] * len(p.triangles)
+-            if mesh.countSegments() == len(shape.Faces):
++            if mesh.countSegments() == shape.countElement("Face"):
+                 for i in range(mesh.countSegments()):
+                     for f in mesh.getSegment(i):
+                         tri_col[f] = face_col[i]
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index f2a229b8e..80e6c4438 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -119,6 +119,9 @@ def gui_document(colored, lines=None, doc=None):
+     return "\n".join(head + body + tail).encode("utf-8"), files
+ 
+ 
++DESIGN_SOURCES = (".fcstd", ".fcbak", ".py", ".fcmacro", "")  # opened as a design, or a script that makes one
++
++
+ def _save_copy(doc, path):
+     """doc.saveCopy without the design check on save: a conversion writes what was read, it is not
+     a change of the design (and the check of a large model takes long)"""
+@@ -132,10 +135,21 @@ def _save_copy(doc, path):
+ 
+ 
+ def save_fcstd(doc, path):
+-    """A copy of doc at path; the colours known without the GUI kept in its GuiDocument.xml"""
++    """A copy of doc at path; the colours known without the GUI kept in its GuiDocument.xml.
++    A design (a .FCStd opened, what a script made) is checked as at every save from the command
++    line: -o was the one way round it, though the help says always (trial report 2026-12-17, T8).
++    A file converted from another format is not, which is said"""
++    import sys
+     import zipfile
+ 
+-    _save_copy(doc, path)
++    foreign = [f for f in CliExport._sources() if os.path.splitext(f)[1].lower() not in DESIGN_SOURCES]
++    if foreign or App.ConfigGet("DesignCheck"):  # --design-check: this run checks it anyway
++        _save_copy(doc, path)
++        if foreign and not App.ConfigGet("DesignCheck"):
++            sys.stderr.write("design-check: %s written, NOT checked (converted from %s; --design-check checks it)\n"
++                             % (os.path.basename(path), os.path.basename(foreign[0])))  # fmt: skip
++    else:
++        doc.saveCopy(path)
+     if App.GuiUp:
+         return path
+     with zipfile.ZipFile(path) as z:
+@@ -527,7 +541,7 @@ def _model_pdf(doc, path, line_width=None, check_layout=False, dimensions=None):
+     chosen = list(objs)
+     objs = CliExport._meshes_as_shapes(doc, objs, path, notice=False)  # TechDraw draws shapes
+     shapes = [CliExport._shape(o) for o in objs]
+-    shapes = [s for s in shapes if s is not None and (s.Faces or s.Edges)]
++    shapes = [s for s in shapes if s is not None and (s.countElement("Face") or s.countElement("Edge"))]
+     if not shapes:
+         raise RuntimeError("nothing to draw: no object with a shape or a mesh")
+     before = {o.Name for o in doc.Objects}
+diff --git a/src/Mod/Unified/ContextRules.py b/src/Mod/Unified/ContextRules.py
+index df2912a3b..d9fde1ea7 100644
+--- a/src/Mod/Unified/ContextRules.py
++++ b/src/Mod/Unified/ContextRules.py
+@@ -262,7 +262,7 @@ def is_loose_2d(obj):
+     if any(_is(p, "PartDesign::Body") for p in obj.InList):
+         return False
+     shape = obj.Shape
+-    return not shape.isNull() and bool(shape.Edges) and not shape.Faces and not shape.Solids
++    return not shape.isNull() and bool(shape.countElement("Edge")) and not shape.countElement("Face") and not shape.countElement("Solid")
+ 
+ 
+ def _drawing_edge_kind(view, sub):
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 9a0b58e79..9fe5cdf65 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -282,9 +282,73 @@ def _raw_material(doc):
+     return names
+ 
+ 
++# A simple shape made to cut with (and what puts several of them together)
++_CUTTERS = ("Part::Box", "Part::Cylinder", "Part::Cone", "Part::Sphere", "Part::Ellipsoid", "Part::Torus",
++            "Part::Prism", "Part::Wedge", "Part::Extrusion", "Part::Revolution")  # fmt: skip
++_CUTTERS_TOGETHER = {"Part::Fuse": ("Base", "Tool"), "Part::MultiFuse": ("Shapes",),
++                     "Part::Compound": ("Links",), "Part::Compound2": ("Links",)}  # fmt: skip
++# What is kept on a part that is weighed, bought or screwed in
++_PART_FACTS = ("Mass", "Density", "MaterialName", "PartNumber", "MPN", "Supplier", "URL", "UnitPrice",
++               "FastenerKind", "ThreadLength", "FastenerThreadLength")  # fmt: skip
++
++
++def _said_part(obj):
++    """Whether something on obj says it is a real part: a material, what it is bought as, a screw"""
++    if any(p in obj.PropertiesList and getattr(obj, p) for p in _PART_FACTS) or _said_screw(obj):
++        return True
++    material = getattr(obj, "ShapeMaterial", None)
++    if getattr(material, "Name", "Default") not in ("", "Default"):
++        return True
++    import MassReport
++
++    return MassReport._material_in_label(obj.Label) is not None
++
++
++def _plain_cutter(obj):
++    """Whether obj is a simple shape (or several put together) that nothing says is a part"""
++    if _said_part(obj):
++        return False
++    if obj.TypeId in _CUTTERS:
++        return True
++    of = [getattr(obj, p) for p in _CUTTERS_TOGETHER.get(obj.TypeId, ())]
++    of = [m for v in of for m in (v if isinstance(v, (list, tuple)) else (v,)) if m is not None]
++    return bool(of) and all(_plain_cutter(m) for m in of)
++
++
++def cut_tools(doc):
++    """The names of the shown objects that only cut a hole in another shown one: the simple shape in
++    the Tool of a Part::Cut, used by nothing else. The window hides them as it makes the cut; a script
++    without a window leaves them shown, and the holes of 66 plates were weighed, bought and said to
++    touch nothing (trial report 2026-12-17, T5). A screw or a shaft that cuts its own hole is a part:
++    it has a material, what it is bought as or the data of a fastener (_said_part), or it is not a
++    simple shape. What is left out is said (cut_tools_line), since a plain shaft could be among them"""
++    names = set()
++    for cut in doc.Objects:
++        if cut.TypeId != "Part::Cut" or not _visible(cut) or cut.Shape.isNull():
++            continue
++        tool = cut.Tool
++        if tool is None or tool.Name in names or tool.Document.Name != doc.Name or not _visible(tool):
++            continue
++        others = [p for p in tool.InList if not (p.TypeId == "Part::Cut" and p.Tool is tool and p.Base is not tool)
++                  and not p.hasExtension("App::GroupExtension")]  # fmt: skip
++        if not others and _plain_cutter(tool):
++            names.add(tool.Name)
++    return names
++
++
++def cut_tools_line(doc):
++    """What parts() leaves out as the shape of a hole, in a line; "" when there is none"""
++    labels = sorted(doc.getObject(n).Label for n in cut_tools(doc))
++    if not labels:
++        return ""
++    return translate("DesignCheck", "{0} shapes that only cut holes are not counted as parts: {1} (one that is a part "
++                     "too, a shaft: give it a material, MassReport.set_material)").format(
++        len(labels), ", ".join(labels[:3]) + (" ..." if len(labels) > 3 else ""))  # fmt: skip
++
++
+ def _part_candidates(doc):
+     """The objects parts() makes shapes of (without making them: cheap, for counting)"""
+-    raw = _raw_material(doc)
++    raw = _raw_material(doc) | cut_tools(doc)
+     for o in doc.Objects:
+         if o.Name in raw or not _visible(o):
+             continue
+@@ -458,6 +522,14 @@ class _Prepared:
+         self._faces = {}
+         self._points = {}
+         self._round = None
++        self._cylinders = {}
++
++    def cylinder(self, i):
++        """(the centre of its foot, the direction, the radius, the height) of solid i when it is a
++        whole cylinder and nothing else, or None"""
++        if i not in self._cylinders:
++            self._cylinders[i] = _whole_cylinder(self.solids[i])
++        return self._cylinders[i]
+ 
+     def point(self, i):
+         """A point of solid i (its first vertex), or None: made once (the list of the vertices
+@@ -478,6 +550,63 @@ class _Prepared:
+         return self._round
+ 
+ 
++def _whole_cylinder(solid):
++    """See _Prepared.cylinder: the round face and two flat ones square to it, and the volume is its own"""
++    import math
++
++    if solid.countElement("Face") != 3 or solid.ShapeType != "Solid":
++        return None
++    try:
++        round_faces = [f for f in solid.Faces if f.Surface.TypeId == "Part::GeomCylinder"]
++        flat = [f for f in solid.Faces if f.Surface.TypeId == "Part::GeomPlane"]
++        if len(round_faces) != 1 or len(flat) != 2:
++            return None
++        axis, radius = App.Vector(round_faces[0].Surface.Axis).normalize(), round_faces[0].Surface.Radius
++        if any(abs(abs(f.Surface.Axis.dot(axis)) - 1.0) > 1e-12 for f in flat):
++            return None
++        center = round_faces[0].Surface.Center
++        ends = sorted((f.Surface.Position - center).dot(axis) for f in flat)
++        height = ends[1] - ends[0]
++        volume = math.pi * radius * radius * height
++        if height <= 0 or abs(solid.Volume - volume) > 1e-6 * volume:
++            return None
++        return center + axis * ends[0], axis, radius, height
++    except Exception:  # noqa: BLE001
++        return None
++
++
++def _parallel_cylinders_gap(p, q):
++    """The shortest distance between two whole cylinders (_Prepared.cylinder) standing the same way:
++    (distance, point on p, point on q); None when they are not parallel or meet. distToShape
++    searches it along the two round faces, 45 ms a pair against 2 ms of two boxes (200 motors in a
++    row were 9 s of a check, 2026-12-17)"""
++    import math
++
++    (foot, axis, r, h), (other, along, rr, hh) = p, q
++    if abs(abs(axis.dot(along)) - 1.0) > 1e-14:
++        return None
++    if axis.dot(along) < 0:
++        other, along = other + along * hh, along * -1.0
++    z = (other - foot).dot(axis)
++    side = (other - foot) - axis * z
++    apart = side.Length
++    out = max(0.0, apart - r - rr)
++    up = max(0.0, z - h, -(z + hh))
++    if out <= 0.0 and up <= 0.0:
++        return None  # they meet: not a gap
++    # the heights of the two points: the ends facing each other, or the middle of what they share
++    if z > h:
++        za, zb = h, z
++    elif z + hh < 0.0:
++        za, zb = 0.0, z + hh
++    else:
++        za = zb = (max(0.0, z) + min(h, z + hh)) / 2
++    way = side * (1.0 / apart) if apart > 1e-9 else App.Vector(0, 0, 0)
++    ra = r if out > 0.0 else max(0.0, min(r, (apart + r - rr) / 2))  # over each other: a point both have
++    rb = apart - rr if out > 0.0 else ra
++    return math.hypot(out, up), foot + axis * za + way * ra, foot + axis * zb + way * rb
++
++
+ def _prepared(s):
+     return s if isinstance(s, _Prepared) else _Prepared(s)
+ 
+@@ -727,7 +856,7 @@ def check_bodies(doc, issues, opt):
+             continue
+         steps = _solid_steps(b)
+         shape = getattr(b, "Shape", None)
+-        if not steps or shape is None or shape.isNull() or not shape.Faces:
++        if not steps or shape is None or shape.isNull() or not shape.countElement("Face"):
+             issues.append(Issue(WARNING, "empty_body",
+                                 translate("DesignCheck", "{0} has no shape yet (no steps that make a solid)").format(b.Label),
+                                 [b.Name]))
+@@ -1236,11 +1365,11 @@ def _common(x, y):
+     apart), gave an empty compound, 17000 mm³ overlapping (Move Until Touching took them as
+     touching)"""
+     c = x.common(y)
+-    if not c.Solids:
++    if not c.countElement("Solid"):
+         box = x.BoundBox.intersected(y.BoundBox)
+         if box.isValid() and box.XLength * box.YLength * box.ZLength > 1e-9:
+             again = x.common(y, 0.01)
+-            if again.Solids:
++            if again.countElement("Solid"):
+                 return again
+     return c
+ 
+@@ -2251,6 +2380,11 @@ def _gap(a, b, best=float("inf")):
+     for low, i, j in order:
+         if low >= found[0]:
+             break
++        round_one = a.cylinder(i)
++        known = round_one and b.cylinder(j) and _parallel_cylinders_gap(round_one, b.cylinder(j))
++        if known:
++            found = known if known[0] < found[0] else found
++            continue
+         try:
+             d, pts, _ = a.solids[i].distToShape(b.solids[j])
+         except Exception:
+@@ -2260,6 +2394,57 @@ def _gap(a, b, best=float("inf")):
+     return found
+ 
+ 
++class _Nearby:
++    """The parts with their boxes as numbers, to find the nearest of one: the distances of the boxes
++    were worked out pair by pair in Python (960000 of them, 15 s of a check of 1000 parts), and each
++    suggested move made all the parts ready and sorted them again (14 s of 330 parts)"""
++
++    def __init__(self, shapes, prep=None):
++        import numpy
++
++        self.shapes = shapes
++        self.prep = {} if prep is None else prep
++        self.names = sorted(shapes)
++        self.at = {n: i for i, n in enumerate(self.names)}
++        boxes = [self.prep[n].BoundBox if n in self.prep else shapes[n].BoundBox for n in self.names]
++        self.low = numpy.array([(b.XMin, b.YMin, b.ZMin) for b in boxes], dtype=float).reshape(-1, 3)
++        self.high = numpy.array([(b.XMax, b.YMax, b.ZMax) for b in boxes], dtype=float).reshape(-1, 3)
++
++    def prepared(self, n):
++        if n not in self.prep:
++            self.prep[n] = _Prepared(self.shapes[n])
++        return self.prep[n]
++
++    def among(self, names):
++        """The names as nearest() takes its candidates (made once for many calls)"""
++        import numpy
++
++        mask = numpy.zeros(len(self.names), dtype=bool)
++        mask[[self.at[n] for n in names if n in self.at]] = True
++        return mask
++
++    def nearest(self, members, candidates=None):
++        """The smallest gap from the parts members (as one) to another part, or to one of candidates
++        (among()): (gap, member, the other, point on the member, point on the other), or
++        (inf, None, None, None, None)"""
++        import numpy
++
++        best = (float("inf"), None, None, None, None)
++        out = ~self.among(members) if candidates is None else candidates & ~self.among(members)
++        for m in members:
++            i = self.at[m]
++            apart = numpy.maximum(0.0, numpy.maximum(self.low - self.high[i], self.low[i] - self.high))
++            low = numpy.sqrt((apart * apart).sum(axis=1))
++            low[~out] = float("inf")
++            for j in numpy.argsort(low, kind="stable"):
++                if low[j] >= best[0]:
++                    break
++                d, pa, pb = _gap(self.prepared(m), self.prepared(self.names[j]), best[0])
++                if d < best[0]:
++                    best = (d, m, self.names[j], pa, pb)
++        return best
++
++
+ def nearest_contact(shape, others, tol=CONTACT_TOLERANCE, prepared=None):
+     """(name, gap) of the part nearest to `shape` among others [(name, shape)], as the contact
+     check measures it: the boxes first (those farther than the best gap found not measured),
+@@ -2393,7 +2578,7 @@ def _screw_threads(doc, shapes, prep, opt):
+             if hint is None:
+                 # nothing says it is a screw: only a part shaped as one (one solid, few faces, a
+                 # metric shank with a head on its axis, at least as long as thick) is taken
+-                if len(shapes[n].Faces) > 80 or len(shapes[n].Solids) != 1:
++                if shapes[n].countElement("Face") > 80 or shapes[n].countElement("Solid") != 1:
+                     continue
+                 shank, why = shank_from_shape(shapes[n])
+                 if shank is None or _metric_size(shank[3]) is None or shank[2] < shank[3]:
+@@ -2573,18 +2758,8 @@ def iter_contact(doc, issues, opt, shapes):
+         held.join(a, b)
+     held_roots = {held.find(n) for n in grounded}
+ 
+-    def nearest(members, candidates):
+-        """The smallest gap from members to candidates: (gap, member, candidate)"""
+-        best = (float("inf"), None, None)
+-        for m in members:
+-            order = sorted((_box_gap(prep[m].BoundBox, prep[c].BoundBox), c) for c in candidates)
+-            for low, c in order:
+-                if low >= best[0]:
+-                    break
+-                d = _gap(prep[m], prep[c], best[0])[0]
+-                if d < best[0]:
+-                    best = (d, m, c)
+-        return best
++    near = _Nearby(shapes, prep)
++    on_ground = near.among(ground_set)
+ 
+     def exclusion(members):
+         inside = set(members)
+@@ -2601,8 +2776,7 @@ def iter_contact(doc, issues, opt, shapes):
+         bbox = _box_of(shapes[m] for m in members)
+         center = App.Vector((bbox[0] + bbox[3]) / 2, (bbox[1] + bbox[4]) / 2, (bbox[2] + bbox[5]) / 2)
+         if len(units[root]) == 1:
+-            others = [n for n in names if n not in members]
+-            gap, m, c = nearest(members, others)
++            gap, m, c, pm, pc = near.nearest(members)
+             name = label[members[0]] if len(members) == 1 else doc.getObject(
+                 sorted(one_items(doc.getObject(members[0])))[0]).Label
+             issue = Issue(WARNING, "contact_floating",
+@@ -2615,7 +2789,7 @@ def iter_contact(doc, issues, opt, shapes):
+             report["floating"].append(entry)
+             issue.extra = {"gap": entry["gap"], "nearest": entry["nearest"]}
+         else:
+-            gap, m, c = nearest(members, ground_set)
++            gap, m, c, pm, pc = near.nearest(members, on_ground)
+             shown = ", ".join(label[n] for n in members[:5]) + (" ..." if len(members) > 5 else "")
+             issue = Issue(WARNING, "contact_island",
+                           translate("DesignCheck", "{0} parts touch each other but not the ground: {1} (closest: {2} "
+@@ -2627,10 +2801,11 @@ def iter_contact(doc, issues, opt, shapes):
+             report["islands"].append(entry)
+             issue.extra = {"gap": entry["gap"], "nearest": entry["nearest"], "count": len(members)}
+         issue.bbox = bbox
+-        if c is not None:
+-            # the move that makes it touch the nearest part (an island: the nearest of the ground)
+-            issue.move = _touch_move(doc, members, [c], shapes)
+-            if issue.move is not None and issue.move["movable"]:
++        if pm is not None:
++            # the move that makes it touch the nearest part (an island: the nearest of the ground),
++            # from the points just found (measured a second time it was half of the check)
++            issue.move = _make_move(doc, "touch", members, c, pc - pm)
++            if issue.move["movable"]:
+                 issue.fix = "snap"
+         if held.find(members[0]) in held_roots or (len(units[root]) == 1 and exclusion(members)):
+             issue.excluded = exclusion(members)
+@@ -2735,7 +2910,7 @@ def contact_summary(report):
+     return text
+ 
+ 
+-def contact_lines(report, most=20):
++def contact_lines(report, most=5):
+     """The contact check in lines of text (the language of the user): the ground, the counts, the
+     parts touching nothing with their gaps, the islands, the screws in no thread, what is hidden"""
+     if not report:
+@@ -3049,7 +3224,7 @@ def clash_probe(common, other, tol):
+     with 400 holes a second each, and the search asks at a dozen places). None when there is
+     nothing to ask with (the other of several solids, a thin overlap)."""
+     try:
+-        if common is None or common.isNull() or len(other.Solids) != 1 or not other.Shells:
++        if common is None or common.isNull() or other.countElement("Solid") != 1 or not other.countElement("Shell"):
+             return None
+         r = _ball_radius(tol)
+         deep = []
+@@ -3236,23 +3411,13 @@ def _separate_move(doc, na, nb, shapes, opt, ground=()):
+     return _make_move(doc, "separate", [mover], other, vector)
+ 
+ 
+-def _touch_move(doc, movers, targets, shapes):
++def _touch_move(doc, movers, targets, shapes, near=None):
+     """The shortest move that makes the parts `movers` (as one) touch one of `targets`: the
+-    nearest points of the two, from distToShape. None when there is nothing to touch"""
+-    prep = {n: _Prepared(shapes[n]) for n in set(movers) | set(targets)}
+-    best = (float("inf"), None, None, None)
+-    for m in movers:
+-        order = sorted((_box_gap(prep[m].BoundBox, prep[t].BoundBox), t) for t in targets if t not in movers)
+-        for low, t in order:
+-            if low >= best[0]:
+-                break
+-            d, pa, pb = _gap(prep[m], prep[t], best[0])
+-            if pa is not None and d < best[0]:
+-                best = (d, pa, pb, t)
+-    d, pa, pb, t = best
+-    if t is None:
+-        return None
+-    return _make_move(doc, "touch", movers, t, pb - pa)
++    nearest points of the two, from distToShape. None when there is nothing to touch.
++    near: the _Nearby of shapes, for many moves of one document"""
++    near = near or _Nearby({n: shapes[n] for n in set(movers) | set(targets)})
++    _, _, t, pa, pb = near.nearest(list(movers), near.among(targets))
++    return None if pa is None else _make_move(doc, "touch", movers, t, pb - pa)
+ 
+ 
+ def suggest_fix(doc=None, a=None, b=None, **options):
+@@ -3275,7 +3440,7 @@ def suggest_fix(doc=None, a=None, b=None, **options):
+         return o.Name
+ 
+     na, nb = name(a), name(b)
+-    shapes = {n: s for n, s in parts(doc).items() if s.Solids}
++    shapes = {n: s for n, s in parts(doc).items() if s.countElement("Solid")}
+     for n in (na, nb):
+         if n is not None and n not in shapes:
+             raise ValueError("suggest_fix: %s is not a visible solid part" % doc.getObject(n).Label)
+@@ -3288,14 +3453,14 @@ def suggest_fix(doc=None, a=None, b=None, **options):
+     return _touch_move(doc, [mover], [nb if mover == na else na], shapes)
+ 
+ 
+-def issue_fix(doc, issue, shapes=None, **options):
++def issue_fix(doc, issue, shapes=None, near=None, **options):
+     """The move that fixes the issue (an overlap, a part touching nothing, an island), made once
+     and kept in issue.move; None for the other rules or when none is found"""
+     if issue.move is not None or issue.rule not in FIX_RULES:
+         return issue.move
+     opt = dict(DEFAULTS, **options)
+     if shapes is None:
+-        shapes = {n: s for n, s in parts(doc).items() if s.Solids}
++        shapes = {n: s for n, s in parts(doc).items() if s.countElement("Solid")}
+     names = [n for n in issue.objects if n in shapes]
+     if len(names) != len(issue.objects) or not names:
+         return None
+@@ -3303,7 +3468,7 @@ def issue_fix(doc, issue, shapes=None, **options):
+         if issue.rule == "interference":
+             issue.move = _separate_move(doc, names[0], names[1], shapes, opt, _ground_of(doc, opt, list(shapes)))
+         else:
+-            issue.move = _touch_move(doc, names, [n for n in shapes if n not in names], shapes)
++            issue.move = _touch_move(doc, names, [n for n in shapes if n not in names], shapes, near)
+     except Exception as e:  # a boolean that failed: no suggestion, said in the JSON
+         issue.extra["fix_failed"] = str(e) or type(e).__name__
+         issue.move = None
+@@ -3316,15 +3481,15 @@ def suggest_fixes(doc, issues, seconds=FIX_SECONDS, **options):
+     import time
+ 
+     start = time.perf_counter()
+-    shapes = {n: s for n, s in parts(doc).items() if s.Solids}
+-    left = 0
++    shapes = {n: s for n, s in parts(doc).items() if s.countElement("Solid")}
++    left, near = 0, _Nearby(shapes)
+     for i in issues:
+         if i.rule not in FIX_RULES or i.move is not None:
+             continue
+         if time.perf_counter() - start > seconds:
+             left += 1
+             continue
+-        issue_fix(doc, i, shapes, **options)
++        issue_fix(doc, i, shapes, near, **options)
+     return left
+ 
+ 
+@@ -3388,7 +3553,7 @@ def recheck_moved(doc, names, vector, issue=None, **options):
+     opt = dict(DEFAULTS, **options)
+     ctol = float(opt.get("contact_tolerance", CONTACT_TOLERANCE))
+     vector = App.Vector(vector)
+-    before = {n: s for n, s in parts(doc).items() if s.Solids}
++    before = {n: s for n, s in parts(doc).items() if s.countElement("Solid")}
+     after = dict(before)
+     for n in names:
+         s = before[n].copy()
+@@ -4291,7 +4456,7 @@ def _overlap_detail(a, b, regions, hints):
+                 pieces.append(c)
+     total = sum(p.Volume for p in pieces)
+     out = {"pieces": pieces, "volume": total, "allowed": allowed, "threads": threads, "center": None, "bbox": None,
+-           "count": sum(max(1, len(p.Solids)) for p in pieces)}  # fmt: skip
++           "count": sum(max(1, p.countElement("Solid")) for p in pieces)}  # fmt: skip
+     if pieces:
+         bb = App.BoundBox()
+         acc = App.Vector()
+@@ -4436,7 +4601,7 @@ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0,
+     opt = dict(DEFAULTS, floating=False, **options)
+     if not moving:
+         raise ValueError("sweep: name the parts that move")
+-    shapes = {n: sh for n, sh in parts(doc).items() if sh.Solids}
++    shapes = {n: sh for n, sh in parts(doc).items() if sh.countElement("Solid")}
+ 
+     def names(n):
+         o = doc.getObject(n)
+@@ -4473,7 +4638,7 @@ def sweep(doc=None, moving=(), axis=((0, 0, 0), (0, 0, 1)), start=0.0, end=90.0,
+                     carried.append("%s[%d]" % (doc.getObject(n).Label, k))
+                 else:
+                     stay.append(solid)
+-            if len(stay) != len(shapes[n].Solids):
++            if len(stay) != shapes[n].countElement("Solid"):
+                 if stay:
+                     shapes[n] = Part.makeCompound(stay)
+                 else:
+@@ -4731,7 +4896,7 @@ def sweep_linear(doc=None, moving=(), direction=(1, 0, 0), start=0.0, end=4.0, s
+     steps = int(steps)
+     if steps < 1:
+         raise ValueError("sweep_linear: steps must be 1 or more")
+-    shapes = {n: sh for n, sh in parts(doc).items() if sh.Solids}
++    shapes = {n: sh for n, sh in parts(doc).items() if sh.countElement("Solid")}
+     movers = _sweep_movers(doc, shapes, moving, "sweep_linear")
+     fixed = [n for n in shapes if n not in movers]
+     allowed = _pair_rule(doc, opt.get("ignore_pairs"), opt.get("no_ignore"))
+@@ -5018,7 +5183,7 @@ def skipped_parts(doc):
+                 if lost is None:
+                     lost = set(shapes_not_loaded(doc))
+                 why = "its shape could not be read from the file" if o.Name in lost else "no shape"
+-            elif not s.Faces:
++            elif not s.countElement("Face"):
+                 why = "lines only, no faces"
+         if why:
+             out.append({"name": o.Name, "label": o.Label, "why": why})
+@@ -5293,10 +5458,11 @@ def _excluded_overlaps(excluded, doc):
+ 
+ def part_symbol(label):
+     """The part's symbol in a label: B10_3 -> B10, Screw001 -> Screw (FreeCAD's copies), B10 and
+-    D1 as they are (the copies of one part are counted together in the groups)"""
++    D1 as they are (the copies of one part are counted together in the groups). From the 1000th
++    copy on it is four digits: 330 parts named Case0000... were a line each (trial report 2026-12-17)"""
+     import re
+ 
+-    m = re.match(r"^(.*[A-Za-z\u3040-\u30ff\u4e00-\u9fff].*?)(?:_\d+|(?<=[^\d])\d{3})$", label)
++    m = re.match(r"^(.*[A-Za-z\u3040-\u30ff\u4e00-\u9fff].*?)(?:_\d+|(?<=[^\d])\d{3,})$", label)
+     if m and len(m.group(1)) >= 2:
+         return m.group(1)
+     return label
+@@ -5564,7 +5730,7 @@ def _text_width(t):
+     return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in t)
+ 
+ 
+-def rule_groups_table(groups, most=30):
++def rule_groups_table(groups, most=15):
+     """rule_groups as lines of text: the severity, the rule, the parts, the count, the worst"""
+     if not groups:
+         return []
+@@ -5586,18 +5752,21 @@ def rule_groups_table(groups, most=30):
+     return lines
+ 
+ 
+-def issue_lines(issues, doc, per_group=3, most=40):
+-    """The errors and warnings a line each, at most per_group of one rule and pair of part symbols
+-    (the rest counted): the list stays readable with 40 of the same warning"""
+-    lines, shown, left = [], {}, {}
++def issue_lines(issues, doc, per_group=3, most=40, per_rule=10):
++    """The errors and warnings a line each, at most per_group of one rule and pair of part symbols,
++    and per_rule warnings of one rule (the rest counted): the list stays readable with 40 of the
++    same warning"""
++    lines, shown, left, warned = [], {}, {}, {}
+     for i in issues:
+         if i.severity not in (ERROR, WARNING):
+             continue
+         severity, rule, labels, _, _ = _group_entry(i, doc)
+         key = (rule, tuple(sorted({part_symbol(x) for x in labels})))
+-        if shown.get(key, 0) >= per_group or len(lines) >= most:
++        if (shown.get(key, 0) >= per_group or len(lines) >= most
++                or (severity == WARNING and warned.get(rule, 0) >= per_rule)):  # fmt: skip
+             left[key] = left.get(key, 0) + 1
+             continue
++        warned[rule] = warned.get(rule, 0) + (severity == WARNING)
+         shown[key] = shown.get(key, 0) + 1
+         lines.append("%s: %s" % (translate("DesignCheck", "error") if severity == ERROR else
+                                  translate("DesignCheck", "warning"), i.message))  # fmt: skip
+@@ -5777,6 +5946,17 @@ def _sweep_video_kw(video, progress):
+     return kw
+ 
+ 
++def _rounded(value, digits=6):
++    """value for a JSON, its numbers to a millionth: 15999.999999999996 mm³ is 16000.0"""
++    if isinstance(value, float):
++        return round(value, digits)
++    if isinstance(value, dict):
++        return {k: _rounded(v, digits) for k, v in value.items()}
++    if isinstance(value, (list, tuple)):
++        return [_rounded(v, digits) for v in value]
++    return value
++
++
+ def cli_main():
+     """FreeCADCmd model.FCStd --design-check [all|interference|sweep|interference,sweep]
+     [--ignore-pairs pairs.txt] [--sweep motion.json] [--design-check-out report.json] [--strict]
+@@ -6021,6 +6201,7 @@ def cli_main():
+     data["checks"] = checks
+     data["one_items"] = sorted(o.Label for o in one_item_containers(doc))
+     data["rule_groups"] = rule_groups(grouped)
++    data["cut_tools"] = sorted(doc.getObject(n).Label for n in cut_tools(doc))
+     # what is excluded is said, never silent (a green OK hid excluded overlaps, 2026-12-09); it
+     # does not fail the run, even with --strict: --no-ignore checks it as if nothing were excluded
+     said = []
+@@ -6034,6 +6215,8 @@ def cli_main():
+             said.append("design-check: " + translate("DesignCheck", SCOPED_HINT))
+     elif no_ignore:
+         said.append("design-check: --no-ignore: checked as if nothing were excluded")
++    if data["cut_tools"]:
++        said.append("design-check: " + cut_tools_line(doc))
+     threads = [a for a in data.get("allowed", []) if a["kind"] == "thread"]
+     regions = [a for a in data.get("allowed", []) if a["kind"] == "region"]
+     if threads:
+@@ -6045,7 +6228,10 @@ def cli_main():
+                               "(\"allowed\" in the JSON)").format(len(regions),
+                                                                    volume_text(sum(a["volume"] for a in regions))))
+     said += ["design-check: " + l for l in rule_groups_table(data["rule_groups"])]
+-    said += ["design-check: " + l for l in issue_lines(listed, doc)]
++    # (what touches nothing is in the lines of the contact check: 147 lines for 330 parts said each
++    # part three times, trial report 2026-12-17)
++    said += ["design-check: " + l for l in issue_lines(
++        [i for i in listed if "contact" not in data or i.rule not in CHECK_RULES["contact"]], doc)]
+     said += ["design-check: " + l for l in groups_table(data.get("groups"), translate(
+         "DesignCheck", "overlaps by pair of parts:"))]
+     said += ["design-check: " + l for l in groups_table(data.get("hidden_groups"), translate(
+@@ -6059,7 +6245,7 @@ def cli_main():
+         data["compare"] = dict(compare_reports(previous, data), previous=compare_file)
+         said += compare_lines(data["compare"], compare_file)
+ 
+-    text = json.dumps(data, ensure_ascii=False, indent=1, default=lambda v: list(v))
++    text = json.dumps(_rounded(data), ensure_ascii=False, indent=1, default=lambda v: _rounded(list(v)))
+     if out_file:
+         try:
+             _make_parent(out_file)
+@@ -6110,14 +6296,15 @@ def _merge_floating_dicts(entries, contact):
+     return out, merged
+ 
+ 
+-def fix_lines(entries, left=0, most=20):
++def fix_lines(entries, left=0, most=5):
+     """The moves suggested for the issues of the JSON, a line each (the language of the user)"""
+     lines = []
+     fixes = [e["fix"] for e in entries if isinstance(e, dict) and e.get("fix")]
+     for f in fixes[:most]:
+         lines.append(translate("DesignCheck", "suggestion (not applied; check it): {0}").format(f["text"]))
+     if len(fixes) > most:
+-        lines.append("... %d" % (len(fixes) - most))
++        lines.append(translate("DesignCheck", "... and {0} more suggestions (\"fix\" in the JSON)").format(
++            len(fixes) - most))
+     if left:
+         lines.append(translate("DesignCheck", "{0} issues have no suggested move: the time for the suggestions "
+                                "({1:g} s) ran out").format(left, FIX_SECONDS))  # fmt: skip
+diff --git a/src/Mod/Unified/DimensionLabels.py b/src/Mod/Unified/DimensionLabels.py
+index 929649b9c..72c7e734d 100644
+--- a/src/Mod/Unified/DimensionLabels.py
++++ b/src/Mod/Unified/DimensionLabels.py
+@@ -214,7 +214,7 @@ def _extrusion_dims(feature, frame, with_sketch=True):
+     out = []
+     sketch, profile = _profile(feature)
+     plane = PP._profile_plane(feature)
+-    if profile is not None and plane is not None and profile.Edges:
++    if profile is not None and plane is not None and profile.countElement("Edge"):
+         p0, n0 = plane
+         try:
+             tool = feature.AddSubShape
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index c237c1f6c..41cb0df51 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -27,7 +27,7 @@ def _nothing_to_draw(view):
+         return False
+     for obj in sources:
+         try:
+-            if Part.getShape(obj).Edges:
++            if Part.getShape(obj).countElement("Edge"):
+                 return False
+         except Exception:
+             return False
+diff --git a/src/Mod/Unified/DwgPlan.py b/src/Mod/Unified/DwgPlan.py
+index e24b4c891..42be099e6 100644
+--- a/src/Mod/Unified/DwgPlan.py
++++ b/src/Mod/Unified/DwgPlan.py
+@@ -1311,8 +1311,8 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+                     continue
+                 rest.append(o)
+                 shape = getattr(o, "Shape", None)
+-                faces = bool(shape is not None and not shape.isNull() and shape.Faces)
+-                if layer == "0" and faces and shape.Solids and not str(dwg_path or "").lower().endswith((".jww", ".jws")):
++                faces = bool(shape is not None and not shape.isNull() and shape.countElement("Face"))
++                if layer == "0" and faces and shape.countElement("Solid") and not str(dwg_path or "").lower().endswith((".jww", ".jws")):
+                     # a part (written as a 3DSOLID) outside any group or layer: on a layer of its
+                     # name, as the DXF export puts it; on "0" the names of the parts were lost
+                     # (conversion survey 2026-12)
+@@ -1341,9 +1341,9 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+             solids = None
+     else:
+         shapes = [o.Shape for o in rest if o.isDerivedFrom("Part::Feature") and not o.Shape.isNull()]
+-        n = sum(len(sh.Solids) for sh in shapes)
++        n = sum(sh.countElement("Solid") for sh in shapes)
+         if n:
+-            edges = sum(len(so.Edges) for sh in shapes for so in sh.Solids)
++            edges = sum(so.countElement("Edge") for sh in shapes for so in sh.Solids)
+             App.Console.PrintMessage(
+                 "%s: %d 3D solid%s drawn by %s %d edges (a Jw_cad drawing has no 3D solids)\n"
+                 % (os.path.basename(str(dwg_path)), n, "" if n == 1 else "s", "its" if n == 1 else "their", edges))  # fmt: skip
+@@ -1362,12 +1362,12 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+ def filled_pieces(shape):
+     """The corners (DXF order) of a shape made only of flat triangles and quadrilaterals with
+     straight sides in a plane parallel to XY, or None"""
+-    if shape is None or shape.isNull() or not shape.Faces or shape.Solids:
++    if shape is None or shape.isNull() or not shape.countElement("Face") or shape.countElement("Solid"):
+         return None
+     face_edges = set()
+     out = []
+     for f in shape.Faces:
+-        if len(f.Wires) != 1 or len(f.Edges) not in (3, 4):
++        if f.countElement("Wire") != 1 or f.countElement("Edge") not in (3, 4):
+             return None
+         if any(e.Curve.TypeId != "Part::GeomLine" for e in f.Edges):
+             return None
+diff --git a/src/Mod/Unified/EstimateTools.py b/src/Mod/Unified/EstimateTools.py
+index 7b24b61ca..ef2156ca1 100644
+--- a/src/Mod/Unified/EstimateTools.py
++++ b/src/Mod/Unified/EstimateTools.py
+@@ -65,7 +65,7 @@ def parts(doc):
+     links) that have solids"""
+     import DesignCheck
+ 
+-    return {n: (doc.getObject(n), s) for n, s in DesignCheck.parts(doc).items() if s.Solids}
++    return {n: (doc.getObject(n), s) for n, s in DesignCheck.parts(doc).items() if s.countElement("Solid")}
+ 
+ 
+ def find_parts(doc, patterns, what):
+diff --git a/src/Mod/Unified/Fastener.py b/src/Mod/Unified/Fastener.py
+index 117048a93..a6a861420 100644
+--- a/src/Mod/Unified/Fastener.py
++++ b/src/Mod/Unified/Fastener.py
+@@ -224,7 +224,7 @@ def _one_solid(shape):
+         shape = shape.removeSplitter()
+     except Exception:
+         pass
+-    if shape.ShapeType == "Compound" and len(shape.Solids) == 1:
++    if shape.ShapeType == "Compound" and shape.countElement("Solid") == 1:
+         return shape.Solids[0]
+     return shape
+ 
+@@ -281,7 +281,7 @@ def fastener_shape(kind, size, length=None):
+         shape = _one_solid(ring.cut(split))
+     else:
+         raise ValueError(key)
+-    if shape.isNull() or not shape.isValid() or len(shape.Solids) != 1:
++    if shape.isNull() or not shape.isValid() or shape.countElement("Solid") != 1:
+         raise ValueError("{} {} の形を作れませんでした".format(kind_name(key), s))
+     _shapes[cache] = shape
+     return shape.copy()
+@@ -416,7 +416,7 @@ def other_solids(doc, skip=()):
+             s = _global_shape(o)
+         except Exception:
+             continue
+-        if s.isNull() or not s.Solids:
++        if s.isNull() or not s.countElement("Solid"):
+             continue
+         out.append((o, s))
+     return out
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 82ea01437..76372310f 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -2034,6 +2034,14 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+         <source>Checking that the screws are in a thread</source>
+         <translation>ねじがかかっているかを調べています</translation>
+     </message>
++    <message>
++        <source>{0} shapes that only cut holes are not counted as parts: {1} (one that is a part too, a shaft: give it a material, MassReport.set_material)</source>
++        <translation>穴をあけるためだけの形 {0} 個は部品に数えていない: {1}（軸のように部品でもある物には材質を付ける: MassReport.set_material）</translation>
++    </message>
++    <message>
++        <source>... and {0} more suggestions (&quot;fix&quot; in the JSON)</source>
++        <translation>…ほか {0} 件の提案（JSON の &quot;fix&quot;）</translation>
++    </message>
+     <message>
+         <source>{0} touches no other part (nearest: {1}, {2:.3f} mm away; touching means closer than {3:g} mm)</source>
+         <translation>{0} がどの部品にも触れていない（いちばん近いのは {1}、{2:.3f} mm 離れている。{3:g} mm より近ければ触れているとみなす）</translation>
+diff --git a/src/Mod/Unified/LooseOutline.py b/src/Mod/Unified/LooseOutline.py
+index 8e581292a..7a45eff55 100644
+--- a/src/Mod/Unified/LooseOutline.py
++++ b/src/Mod/Unified/LooseOutline.py
+@@ -19,7 +19,7 @@ def _is_loose_2d(obj):
+     if any(p.isDerivedFrom("PartDesign::Body") for p in obj.InList):
+         return False
+     shape = obj.Shape
+-    return not shape.isNull() and bool(shape.Edges) and not shape.Faces and not shape.Solids
++    return not shape.isNull() and bool(shape.countElement("Edge")) and not shape.countElement("Face") and not shape.countElement("Solid")
+ 
+ 
+ def _same_point(a, b):
+diff --git a/src/Mod/Unified/MagnetDragGui.py b/src/Mod/Unified/MagnetDragGui.py
+index 7cfd7269e..e344c1c62 100644
+--- a/src/Mod/Unified/MagnetDragGui.py
++++ b/src/Mod/Unified/MagnetDragGui.py
+@@ -173,7 +173,7 @@ def targets_for(doc, excluded):
+             items.append((key, cached[1]))
+             continue
+         shape = _global_shape(root, sub)
+-        if shape is None or not shape.Faces:
++        if shape is None or not shape.countElement("Face"):
+             continue
+         bb = shape.BoundBox
+         lazy = M.Lazy((bb.XMin, bb.YMin, bb.ZMin), (bb.XMax, bb.YMax, bb.ZMax), lambda s=shape: M.capture(s))
+diff --git a/src/Mod/Unified/MassReport.py b/src/Mod/Unified/MassReport.py
+index c4d4deb4e..b27008158 100644
+--- a/src/Mod/Unified/MassReport.py
++++ b/src/Mod/Unified/MassReport.py
+@@ -240,7 +240,7 @@ def _parts(doc):
+     import DesignCheck
+ 
+     return {n: (doc.getObject(n), s) for n, s in DesignCheck.parts(doc).items()
+-            if s.Solids and not DesignCheck.is_reserved_space(doc.getObject(n))}  # fmt: skip
++            if s.countElement("Solid") and not DesignCheck.is_reserved_space(doc.getObject(n))}  # fmt: skip
+ 
+ 
+ def _group_of(obj):
+@@ -382,6 +382,10 @@ def cli_main():
+         print(json.dumps(rep, ensure_ascii=False, indent=1))
+     else:
+         print(text(rep))
++        import DesignCheck
++
++        if DesignCheck.cut_tools(doc):
++            print(DesignCheck.cut_tools_line(doc))
+         if out and out not in ("-", "1"):
+             print("Wrote %s" % out)
+     if cache is not None:
+diff --git a/src/Mod/Unified/MatePlace.py b/src/Mod/Unified/MatePlace.py
+index b558d2da3..766ce6f5c 100644
+--- a/src/Mod/Unified/MatePlace.py
++++ b/src/Mod/Unified/MatePlace.py
+@@ -140,7 +140,7 @@ def resolve(ref, doc=None):
+ 
+ def plane_of(shape):
+     """(centre, normal out of the material) of a flat face"""
+-    face = shape.Faces[0] if not hasattr(shape, "Surface") and shape.Faces else shape
++    face = shape.Faces[0] if not hasattr(shape, "Surface") and shape.countElement("Face") else shape
+     if not hasattr(face, "Surface") or face.Surface.TypeId != "Part::GeomPlane":
+         raise MateError("平らな面ではない（face_on は平面どうし）")
+     u0, u1, v0, v1 = face.ParameterRange
+@@ -174,9 +174,9 @@ def axis_of(shape):
+             a, b = shape.Vertexes[0].Point, shape.Vertexes[-1].Point
+             return a, (b - a).normalize()
+         raise MateError("軸の無い辺（円・円弧・直線）")
+-    if shape.Faces:
++    if shape.countElement("Face"):
+         return axis_of(shape.Faces[0])
+-    if shape.Edges:
++    if shape.countElement("Edge"):
+         return axis_of(shape.Edges[0])
+     raise MateError("軸にならない形")
+ 
+@@ -470,7 +470,7 @@ def fit_pair(sa, sb, search=2.0, tolerance=0.01):
+     out = {"penetration_volume": 0.0, "penetration_depth": 0.0, "gap": None, "mating": []}
+     try:
+         common = sa.common(sb)
+-        vol = common.Volume if common.Solids else 0.0
++        vol = common.Volume if common.countElement("Solid") else 0.0
+     except Exception:  # noqa: BLE001
+         common, vol = None, None
+     if vol is None:
+@@ -643,7 +643,7 @@ def snap(obj, target, direction=None, tolerance=0.01, apply=True, run=None):
+         target = find_object(doc, target)
+     mover = _placeable(obj)
+     a, b = global_shape(mover), global_shape(target)
+-    if not a.Solids or not b.Solids:
++    if not a.countElement("Solid") or not b.countElement("Solid"):
+         raise MateError("密着させるのは立体どうし（%s・%s）" % (mover.Label, target.Label))
+     d = _vec_of(direction)
+     names = (mover.Label, target.Label)
+@@ -710,7 +710,7 @@ def _snap_move(a, b, d, tolerance, names, control=None):
+             return None  # measured by the clash volumes instead
+ 
+     common = None
+-    if len(a.Solids) == 1 and len(b.Solids) == 1:
++    if a.countElement("Solid") == 1 and b.countElement("Solid") == 1:
+         # one solid each: their overlap itself, kept for the way out (it was computed a second
+         # time for that)
+         try:
+diff --git a/src/Mod/Unified/MjcfExport.py b/src/Mod/Unified/MjcfExport.py
+index dcbc774e8..1ef46bf89 100644
+--- a/src/Mod/Unified/MjcfExport.py
++++ b/src/Mod/Unified/MjcfExport.py
+@@ -130,7 +130,7 @@ def _parts(doc):
+     import DesignCheck
+ 
+     shapes = DesignCheck.parts(doc)
+-    return {n: (doc.getObject(n), s) for n, s in shapes.items() if s.Solids}
++    return {n: (doc.getObject(n), s) for n, s in shapes.items() if s.countElement("Solid")}
+ 
+ 
+ WORLD = "__world__"
+diff --git a/src/Mod/Unified/PartsShelf.py b/src/Mod/Unified/PartsShelf.py
+index 4df3c73eb..42dbf5b14 100644
+--- a/src/Mod/Unified/PartsShelf.py
++++ b/src/Mod/Unified/PartsShelf.py
+@@ -210,7 +210,7 @@ def standard_lengths(kind_key, size):
+ 
+ 
+ def _single_solid(shape):
+-    if shape.ShapeType == "Compound" and len(shape.Solids) == 1:
++    if shape.ShapeType == "Compound" and shape.countElement("Solid") == 1:
+         return shape.Solids[0].copy()
+     return shape.copy()
+ 
+@@ -1238,7 +1238,7 @@ def solids_of_document(doc, skip=(), line=None):
+             s.Placement = pl
+         except Exception:
+             continue
+-        if s.isNull() or not s.Solids:
++        if s.isNull() or not s.countElement("Solid"):
+             continue
+         if not near(s.BoundBox):
+             continue
+@@ -1428,7 +1428,7 @@ def company_shape(path):
+                 s = Part.getShape(o)
+             except Exception:
+                 continue
+-            if not s.isNull() and s.Solids:
++            if not s.isNull() and s.countElement("Solid"):
+                 shapes.append(s)
+         if not shapes:
+             raise ValueError("no solid in " + path)
+diff --git a/src/Mod/Unified/PlateCut.py b/src/Mod/Unified/PlateCut.py
+index 4e4628705..0ed97d03c 100644
+--- a/src/Mod/Unified/PlateCut.py
++++ b/src/Mod/Unified/PlateCut.py
+@@ -43,7 +43,7 @@ class Plate:
+         bb = self.flat.BoundBox
+         return {"name": self.name, "label": self.label, "thickness": round(self.thickness, 3),
+                 "size": [round(bb.XLength, 2), round(bb.YLength, 2)], "area": round(self.flat.Area, 1),
+-                "holes": len(self.flat.Wires) - 1}  # fmt: skip
++                "holes": self.flat.countElement("Wire") - 1}  # fmt: skip
+ 
+ 
+ def _planar(f):
+diff --git a/src/Mod/Unified/PrintFit.py b/src/Mod/Unified/PrintFit.py
+index 7e20f53ac..ac4b05f6e 100644
+--- a/src/Mod/Unified/PrintFit.py
++++ b/src/Mod/Unified/PrintFit.py
+@@ -165,7 +165,7 @@ def extents(pts, m):
+ 
+ def principal_frame(shape):
+     """The rotation onto the principal axes of inertia (their box approximates the smallest)"""
+-    solid = shape.Solids[0] if len(shape.Solids) == 1 else shape
++    solid = shape.Solids[0] if shape.countElement("Solid") == 1 else shape
+     try:
+         pp = solid.PrincipalProperties
+         a1 = V(pp["FirstAxisOfInertia"])
+diff --git a/src/Mod/Unified/PushPull.py b/src/Mod/Unified/PushPull.py
+index 95596eda3..cc6bdd6af 100644
+--- a/src/Mod/Unified/PushPull.py
++++ b/src/Mod/Unified/PushPull.py
+@@ -119,7 +119,7 @@ def _inner_point(face):
+         p = face.valueAt(u0 + (u1 - u0) * fu, v0 + (v1 - v0) * fv)
+         if _on_face(face, p):
+             return p
+-    return App.Vector(face.Vertexes[0].Point) if face.Vertexes else App.Vector(c)
++    return App.Vector(face.Vertexes[0].Point) if face.countElement("Vertex") else App.Vector(c)
+ 
+ 
+ class FaceInfo:
+@@ -203,7 +203,7 @@ def _frame(pick, owner, element):
+ 
+ def _thickness_behind(shape, info):
+     """How far the face can be pushed in before the cut leaves nothing behind it."""
+-    lowest = min(v.Point.dot(info.normal) for v in shape.Vertexes) if shape.Vertexes else 0.0
++    lowest = min(v.Point.dot(info.normal) for v in shape.Vertexes) if shape.countElement("Vertex") else 0.0
+     return max(0.0, info.level() - lowest)
+ 
+ 
+@@ -754,7 +754,7 @@ def plan_for(root, sub, point=None):
+     if _is(owner, "Sketcher::SketchObject") or not hasattr(owner, "Shape"):
+         return None
+     shape = owner.Shape
+-    if shape.isNull() or not shape.Solids:
++    if shape.isNull() or not shape.countElement("Solid"):
+         return None
+     try:
+         face = shape.getElement(element)
+@@ -853,9 +853,9 @@ def pushpull_shape(shape, element, distance, mode="Face"):
+             result = refined
+     except Exception:
+         pass
+-    if not result.Solids:
++    if not result.countElement("Solid"):
+         raise ValueError("push/pull: nothing left")
+-    if len(result.Solids) == 1:
++    if result.countElement("Solid") == 1:
+         result = result.Solids[0]
+     return result
+ 
+diff --git a/src/Mod/Unified/PushPullGui.py b/src/Mod/Unified/PushPullGui.py
+index c916c49a3..5fec28372 100644
+--- a/src/Mod/Unified/PushPullGui.py
++++ b/src/Mod/Unified/PushPullGui.py
+@@ -144,7 +144,7 @@ def _visible_shapes(doc):
+             shape = Part.getShape(obj)
+         except Exception:
+             continue
+-        if shape is not None and not shape.isNull() and shape.Faces:
++        if shape is not None and not shape.isNull() and shape.countElement("Face"):
+             out.append(shape)
+     return out
+ 
+diff --git a/src/Mod/Unified/QuickStrength.py b/src/Mod/Unified/QuickStrength.py
+index 75081ca33..348b52e8e 100644
+--- a/src/Mod/Unified/QuickStrength.py
++++ b/src/Mod/Unified/QuickStrength.py
+@@ -151,7 +151,7 @@ def _plane_face(point, normal, size):
+ def long_axis(shape):
+     """(axis, start point, length) of a straight part: the principal axis along which it is
+     longest (snapped to the model's axes when within 0.01°)"""
+-    solid = shape.Solids[0] if len(shape.Solids) == 1 else shape
++    solid = shape.Solids[0] if shape.countElement("Solid") == 1 else shape
+     pp = solid.PrincipalProperties
+     pts = [v.Point for v in shape.Vertexes] + [p for e in shape.Edges for p in e.discretize(16)]
+     best = None
+diff --git a/src/Mod/Unified/StepTools.py b/src/Mod/Unified/StepTools.py
+index 043524502..3272c1d6d 100644
+--- a/src/Mod/Unified/StepTools.py
++++ b/src/Mod/Unified/StepTools.py
+@@ -265,11 +265,11 @@ def info(source, mounting=4):
+     else:
+         shape, name = source, ""
+     bb = shape.BoundBox
+-    data = {"file": name, "solids": len(shape.Solids), "faces": len(shape.Faces),
++    data = {"file": name, "solids": shape.countElement("Solid"), "faces": shape.countElement("Face"),
+             "box": {"min": _vec(V(bb.XMin, bb.YMin, bb.ZMin), 3), "max": _vec(V(bb.XMax, bb.YMax, bb.ZMax), 3)},
+             "size": [_r(bb.XLength), _r(bb.YLength), _r(bb.ZLength)]}  # fmt: skip
+     axes, com = principal_axes(shape)
+-    data["volume"] = _r(sum(s.Volume for s in shape.Solids), 3) if shape.Solids else None
++    data["volume"] = _r(sum(s.Volume for s in shape.Solids), 3) if shape.countElement("Solid") else None
+     data["center_of_mass"] = _vec(com, 3) if com is not None else None
+     if axes:
+         lengths = axis_lengths(shape, [a for a, _ in axes])
+diff --git a/src/Mod/Unified/TestBoardMech.py b/src/Mod/Unified/TestBoardMech.py
+index f10bca2cd..516c73306 100644
+--- a/src/Mod/Unified/TestBoardMech.py
++++ b/src/Mod/Unified/TestBoardMech.py
+@@ -363,9 +363,16 @@ class CommandLineTest(unittest.TestCase):
+         self.assertEqual(b["no_box"], ["U3"])
+         self.assertEqual(b["hole_counts"], {"ok": 3, "off": 1, "none": 0})
+         self.assertEqual([r["ref"] for r in b["holes"] if r["status"] == "off"], ["H2"])
+-        self.assertIn("board holes: 3 aligned, 1 off, 0 with nothing on the axis", log)
+-        self.assertIn("board: H2 φ3.2: hole φ2.5 of Case, offset x 0, y 0.4 mm", log)
+-        self.assertIn("board: no box for 1 parts of unknown height: U3", log)
++        import DesignCheck
++
++        self.assertIn(DesignCheck.translate(  # (the run speaks the language of the user, as this one)
++            "DesignCheck", "board holes: {0} aligned, {1} off, {2} with nothing on the axis").format(3, 1, 0), log)
++        line = next(x for x in BoardMech.alignment_lines(b["holes"], DesignCheck.translate) if x.startswith("H2"))
++        self.assertIn(line, log)
++        for said in ("φ3.2", "φ2.5", "Case", "y 0.4"):
++            self.assertIn(said, line)
++        self.assertIn(DesignCheck.translate("DesignCheck", "board: no box for {0} parts of unknown height: {1}").format(
++            1, "U3"), log)  # fmt: skip
+ 
+     def test_board_implies_the_check(self):
+         pairs = os.path.join(self.tmp, "pairs.txt")
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index fc4b075b8..6c95ef022 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -338,6 +338,22 @@ class ConvertTest(unittest.TestCase):
+             App.closeDocument(doc.Name)
+         return path
+ 
++    def test_a_design_saved_by_o_is_checked(self):
++        """The check at every save from the command line had -o as its one way round (T8)"""
++        src = self.save(make_body)
++        out = os.path.join(self.tmp, "写し.FCStd")
++        code, text = convert(src, out)
++        self.assertEqual(code, 0, text)
++        self.assertIn("design-check: 0 overlaps in 写し.FCStd (the whole check:", text)
++        self.assertNotIn("NOT checked", text)
++        code, text = convert(src, out, "--no-check-on-save")
++        self.assertIn("NOT checked (off by --no-check-on-save)", text)
++        step = os.path.join(self.tmp, "m.step")
++        self.assertEqual(convert(src, step)[0], 0)
++        code, text = convert(step, out)  # a conversion: not checked, and said
++        self.assertEqual(code, 0, text)
++        self.assertIn("写し.FCStd written, NOT checked (converted from m.step", text)
++
+     def test_body_to_step_and_stl(self):
+         # was 4 solids and 4.1 times the volume (the features next to the body)
+         src = self.save(make_body)
+@@ -724,7 +740,7 @@ class NewOutputsTest(unittest.TestCase):
+         out = os.path.join(self.tmp, "out.FCStd")
+         code, log = convert(src, out)
+         self.assertEqual(code, 0, log)
+-        self.assertNotIn("design-check", log)  # a conversion, not a change of the design
++        self.assertIn("NOT checked (converted from in.step", log)  # not a change of the design: said, not checked
+         doc = App.openDocument(out)
+         try:
+             shapes = [o.Shape for o in doc.Objects if o.isDerivedFrom("Part::Feature")]
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index fec9a00a1..981092e7b 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -1788,8 +1788,8 @@ class DesignCheckContactTest(unittest.TestCase):
+         fuse = self.doc.addObject("Part::MultiFuse", "Fuse")
+         fuse.Shapes = [one, two]
+         self.doc.recompute()
+-        self.assertEqual(sorted(DesignCheck.parts(self.doc)), ["Drill", "Fuse", "Rounded"])
+-        self.assertEqual(DesignCheck.count_parts(self.doc), 3)
++        self.assertEqual(sorted(DesignCheck.parts(self.doc)), ["Fuse", "Rounded"])
++        self.assertEqual(DesignCheck.count_parts(self.doc), 2)
+         self.assertEqual([i.objects for i in DesignCheck.run(self.doc) if i.rule == "interference"], [])
+         # a part in the way of the result is found as before
+         box(self.doc, "Other", 8, 0, 0)
+@@ -1808,6 +1808,52 @@ class DesignCheckContactTest(unittest.TestCase):
+         if rounded.Shape.isNull():
+             self.assertIn("Cut", DesignCheck.parts(self.doc))
+ 
++    def test_what_only_cuts_a_hole_is_no_part(self):
++        """The cylinders of the holes were weighed, in the parts list and touching nothing (T5)"""
++        import Bom
++        import MassReport
++
++        def plate(i, tool):
++            base = box(self.doc, "PlateBase%d" % i, 100 * i, 0, 0, l=60, w=60, h=5)
++            tool.Placement.Base = App.Vector(100 * i + 30, 30, -5)
++            cut = self.doc.addObject("Part::Cut", "Plate%d" % i)
++            cut.Base, cut.Tool = base, tool
++            return cut
++
++        def cylinder(name, r=5):
++            c = self.doc.addObject("Part::Cylinder", name)
++            c.Radius, c.Height = r, 20
++            return c
++
++        plate(0, cylinder("Hole"))
++        two = self.doc.addObject("Part::MultiFuse", "Holes")
++        two.Shapes = [cylinder("HoleA"), cylinder("HoleB", 3)]
++        plate(1, two)
++        shaft, bolt, bought = cylinder("Shaft"), cylinder("Bolt"), cylinder("Pin")
++        MassReport.set_material(shaft, "SUS304")
++        bolt.Label = "ねじ M10x20"
++        Bom.set_purchase(bought, part_number="PIN-10")
++        read = self.doc.addObject("Part::Feature", "Read")  # a shape read from a file
++        read.Shape = Part.makeCylinder(5, 20)
++        for i, tool in enumerate((shaft, bolt, bought, read)):
++            plate(2 + i, tool)
++        group = self.doc.addObject("App::DocumentObjectGroup", "Zone")
++        group.addObject(self.doc.Hole)
++        self.doc.recompute()
++        plates = ["Plate%d" % i for i in range(6)]
++        self.assertEqual(sorted(DesignCheck.parts(self.doc)), sorted(plates + ["Shaft", "Bolt", "Pin", "Read"]))
++        self.assertEqual(DesignCheck.cut_tools(self.doc), {"Hole", "Holes"})
++        self.assertIn("Hole, Holes", DesignCheck.cut_tools_line(self.doc))  # never left out unsaid
++        self.assertEqual(len(MassReport.report(self.doc)["parts"]), 10)
++        self.assertEqual(sum(r["quantity"] for r in Bom.rows(self.doc)), 10)
++        # with the plate hidden the cylinder is shown for itself, and one used otherwise too is a part
++        self.doc.Plate0.Visibility = False
++        self.assertIn("Hole", DesignCheck.parts(self.doc))
++        self.doc.Plate0.Visibility = True
++        link = self.doc.addObject("App::Link", "Again")
++        link.LinkedObject = self.doc.Hole
++        self.assertIn("Hole", DesignCheck.parts(self.doc))
++
+     def test_one_item_hidden_and_not_solid_are_not_parts(self):
+         box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
+         chair = self.doc.addObject("App::Part", "Chair")
+@@ -3025,3 +3071,92 @@ class CommonVolumeEmptyTest(unittest.TestCase):
+         found = Part.findInterferences([a, b], minVolume=1e-6)
+         self.assertEqual(len(found), 1)
+         self.assertGreater(found[0][2], 100)
++
++
++class NearestPartTest(unittest.TestCase):
++    """The nearest part found by the boxes as numbers, and the gap of two cylinders by arithmetic:
++    the same as measuring every pair (1000 parts went from 53 s to 7 s, 2026-12-17)"""
++
++    def setUp(self):
++        import random
++
++        self.random = random.Random(7)
++
++    def vector(self, size):
++        return App.Vector(*[self.random.uniform(-size, size) for _ in range(3)])
++
++    def test_the_same_as_every_pair(self):
++        shapes = {}
++        for i in range(24):
++            made = (Part.makeBox(5, 8, 3), Part.makeCylinder(3, 9), Part.makeSphere(4))[i % 3]
++            made.Placement = App.Placement(self.vector(60), App.Rotation(self.vector(1), self.random.uniform(0, 180)))
++            shapes["P%02d" % i] = made
++        near = DesignCheck._Nearby(shapes)
++        some = near.among(["P01", "P05", "P20"])
++        for n in shapes:
++            gap, member, other, at, to = near.nearest([n])
++            every = {m: shapes[n].distToShape(s)[0] for m, s in shapes.items() if m != n}
++            self.assertAlmostEqual(gap, min(every.values()), places=5)
++            self.assertAlmostEqual(every[other], gap, places=5)
++            self.assertEqual(member, n)
++            if gap > 0:
++                self.assertAlmostEqual((at - to).Length, gap, places=5)
++            found = near.nearest([n], some)
++            self.assertAlmostEqual(found[0], min(v for m, v in every.items() if m in ("P01", "P05", "P20")), places=5)
++        self.assertEqual(near.nearest(list(shapes))[1:], (None, None, None, None))
++
++    def test_two_cylinders_standing_the_same_way(self):
++        checked = 0
++        for k in range(120):
++            axis = self.vector(1).normalize() if k % 2 else App.Vector(0, 0, 1)
++            at = self.vector(20)
++            a = Part.makeCylinder(self.random.uniform(1, 6), self.random.uniform(1, 20), at, axis)
++            off = self.vector(25) if k % 5 else axis * self.random.uniform(-50, 50)
++            b = Part.makeCylinder(self.random.uniform(1, 6), self.random.uniform(1, 20), at + off,
++                                  axis * (-1 if k % 3 == 0 else 1))  # fmt: skip
++            p, q = DesignCheck._Prepared(a), DesignCheck._Prepared(b)
++            found = DesignCheck._parallel_cylinders_gap(p.cylinder(0), q.cylinder(0))
++            gap = a.distToShape(b)[0]
++            if found is None:
++                self.assertAlmostEqual(gap, 0.0, places=5)
++                continue
++            checked += 1
++            self.assertAlmostEqual(found[0], gap, places=5)
++            for shape, point in ((a, found[1]), (b, found[2])):
++                self.assertLess(shape.distToShape(Part.Vertex(point))[0], 1e-5)
++            self.assertAlmostEqual((found[1] - found[2]).Length, gap, places=5)
++        self.assertGreater(checked, 80)
++
++    def test_what_is_no_whole_cylinder(self):
++        tube = Part.makeCylinder(5, 10).cut(Part.makeCylinder(3, 10))
++        half = Part.makeCylinder(5, 10, App.Vector(), App.Vector(0, 0, 1), 180)
++        for shape in (tube, half, Part.makeCone(5, 3, 10), Part.makeBox(1, 1, 1)):
++            self.assertIsNone(DesignCheck._Prepared(shape).cylinder(0))
++        crossed = [DesignCheck._Prepared(Part.makeCylinder(1, 5, App.Vector(9 * i, 0, 0), d)).cylinder(0)
++                   for i, d in enumerate((App.Vector(0, 0, 1), App.Vector(0, 1, 0)))]  # fmt: skip
++        self.assertIsNone(DesignCheck._parallel_cylinders_gap(*crossed))
++
++
++class ReadableReportTest(unittest.TestCase):
++    """Trial report 2026-12-17, T3 and T6"""
++
++    def test_the_copies_after_the_999th(self):
++        self.assertEqual([DesignCheck.part_symbol(x) for x in ("Case0001", "Case1000", "Screw001", "B10_3", "B10")],
++                         ["Case", "Case", "Screw", "B10", "B10"])
++
++    def test_numbers_of_the_json(self):
++        self.assertEqual(DesignCheck._rounded({"volume": 15999.999999999996, "at": (0.1 + 0.2, 1), "n": "x"}),
++                         {"volume": 16000.0, "at": [0.3, 1], "n": "x"})
++
++    def test_the_lines_stay_few(self):
++        doc = App.newDocument("few")
++        try:
++            for i in range(40):
++                box(doc, "K%sx" % chr(0x4E00 + i), 50 * i, 0, 5 * i)  # each a name of its own
++            doc.recompute()
++            found = DesignCheck.run(doc)
++            self.assertGreater(len(found), 30)
++            self.assertLessEqual(len(DesignCheck.issue_lines(found, doc)), 11)
++            self.assertLessEqual(len(DesignCheck.contact_lines(found.contact)), 9)
++        finally:
++            App.closeDocument(doc.Name)
+diff --git a/src/Mod/Unified/TestEstimates.py b/src/Mod/Unified/TestEstimates.py
+index a616c58c0..9f68afbb6 100644
+--- a/src/Mod/Unified/TestEstimates.py
++++ b/src/Mod/Unified/TestEstimates.py
+@@ -64,6 +64,13 @@ class TestThermal(Base):
+         self.assertGreater(vented["result"]["breakdown_w"]["vents"], 0.0)
+         self.assertLess(vented["result"]["delta_t_k"], closed["result"]["delta_t_k"])
+ 
++    def test_an_opening_without_its_height(self):
++        rep = ThermalEstimate.estimate({"enclosure": {"box": [120, 80, 40]}, "sources": [{"watts": 5}],
++                                        "vents": {"area": 400}})  # fmt: skip
++        text = ThermalEstimate.text(rep)
++        self.assertIn("開口 400.0 mm² 中心 （高さの指定なし）", text)
++        self.assertNotIn("None", text)
++
+     def test_more_watts_more_rise(self):
+         dts = [ThermalEstimate.estimate({"enclosure": {"box": [120, 80, 40]}, "sources": [{"watts": w}]})["result"]
+                ["delta_t_k"] for w in (1, 5, 10, 20)]  # fmt: skip
+diff --git a/src/Mod/Unified/TestLowMemory.py b/src/Mod/Unified/TestLowMemory.py
+index 5381fa827..cfabaa598 100644
+--- a/src/Mod/Unified/TestLowMemory.py
++++ b/src/Mod/Unified/TestLowMemory.py
+@@ -127,6 +127,23 @@ class LowMemoryTest(unittest.TestCase):
+         self.assertNotIn("OPENED", text)
+         self.assertEqual(open(path, "rb").read(), before)
+ 
++    def test_said_once_and_without_a_traceback(self):
++        """A file of the command line: the reason was there three times, with a traceback (T7)"""
++        path = self.path("部品.FCStd")
++        doc = App.newDocument("once")
++        for i in range(30):
++            doc.addObject("Part::Box", "B%d" % i)
++        doc.recompute()
++        doc.saveAs(path)
++        App.closeDocument(doc.Name)
++        env = dict(os.environ, LANG="ja_JP.UTF-8", LC_ALL="", LC_MESSAGES="", PYTHONUTF8="1")
++        proc = subprocess.run([DrawingPdf._freecadcmd(), path, "--low-memory", "stop", "--memory-reserve", ALL],
++                              capture_output=True, timeout=120, stdin=subprocess.DEVNULL, env=env)  # fmt: skip
++        text = (proc.stdout + proc.stderr).decode("utf-8", "replace")
++        self.assertNotEqual(proc.returncode, 0, text)
++        self.assertEqual(text.count("--low-memory continue"), 1, text)
++        self.assertNotIn("Traceback", text)
++
+     def test_another_value_is_refused(self):
+         code, text = self.run_script("print('RAN')\n", "--low-memory", "maybe")
+         self.assertNotEqual(code, 0)
+diff --git a/src/Mod/Unified/TestUpdate.py b/src/Mod/Unified/TestUpdate.py
+index 8900a4ed1..f7d3c5506 100644
+--- a/src/Mod/Unified/TestUpdate.py
++++ b/src/Mod/Unified/TestUpdate.py
+@@ -10,6 +10,8 @@ import shutil
+ import tempfile
+ import unittest
+ 
++import FreeCAD as App
++
+ import Update
+ 
+ 
+@@ -50,6 +52,28 @@ class UpdateTest(unittest.TestCase):
+         self.assertEqual(e.exception.code, 10)
+         self.assertIn("A newer release is out: v0.10.1", out.getvalue())
+ 
++    def test_a_release_without_its_file_yet(self):
++        """--update while the files of a new release are still being made: a line, no traceback (R1)"""
++        import contextlib
++        import io
++
++        info = {"running": "v0.10.0", "latest": "v0.10.1", "newer": True, "file": None, "address": None,
++                "sha256": None, "page": "https://example.invalid/r"}  # fmt: skip
++        saved, folder = Update.check, App.ConfigGet("UpdateDir")
++        system, Update.platform.system = Update.platform.system, lambda: "Other"
++        Update.check = lambda: info
++        App.ConfigSet("UpdateDir", self.tmp)
++        try:
++            out = io.StringIO()
++            with contextlib.redirect_stderr(out), contextlib.redirect_stdout(io.StringIO()), \
++                    self.assertRaises(SystemExit) as e:  # fmt: skip
++                Update.cli_main()
++        finally:
++            Update.check, Update.platform.system = saved, system
++            App.ConfigSet("UpdateDir", folder)
++        self.assertEqual(e.exception.code, 1)
++        self.assertIn("v0.10.1 has no file for this system", out.getvalue())
++
+     def test_both_kinds_of_tag(self):
+         # "ja-unified-0.9.19" up to 0.9.19, "v0.9.20" from 0.9.20: a build of either kind finds the newest
+         self.assertEqual(Update.shown_release("ja-unified-0.9.17"), "0.9.17")
+diff --git a/src/Mod/Unified/ThermalEstimate.py b/src/Mod/Unified/ThermalEstimate.py
+index 38bfe3bec..ef38466bb 100644
+--- a/src/Mod/Unified/ThermalEstimate.py
++++ b/src/Mod/Unified/ThermalEstimate.py
+@@ -126,7 +126,7 @@ def find_vents(solids):
+     reach = bb.DiagonalLength * 2 + 10
+     vents = []
+     for face, _p, n in _outer_faces(solids):
+-        if face.Surface.TypeId != "Part::GeomPlane" or len(face.Wires) < 2:
++        if face.Surface.TypeId != "Part::GeomPlane" or face.countElement("Wire") < 2:
+             continue
+         for w in face.Wires:
+             if w.isSame(face.OuterWire):
+@@ -416,7 +416,8 @@ def text(rep):
+              "    内訳: 対流 %.2f W、放射 %.2f W、開口の換気 %.2f W（風量 %.3f m³/h）" % (
+                  b["convection"], b["radiation"], b["vents"], res["airflow_m3_per_h"])]  # fmt: skip
+     for v in rep["vents"]["list"][:20]:
+-        lines.append("    開口 %.1f mm² 中心 %s" % (v["area"], v.get("center", "z=%s" % v.get("z"))))
++        lines.append("    開口 %.1f mm² 中心 %s" % (v["area"], v.get("center") or (
++            "z=%g" % v["z"] if v.get("z") is not None else "（高さの指定なし）")))
+     if "plate" in rep:
+         p = rep["plate"]
+         lines.append("  板への伝導（%s、hc = %g W/m²K、許容 %g mm）: 別の経路として" % (
+diff --git a/src/Mod/Unified/ToolPreview.py b/src/Mod/Unified/ToolPreview.py
+index 2de3c520b..50e24d38c 100644
+--- a/src/Mod/Unified/ToolPreview.py
++++ b/src/Mod/Unified/ToolPreview.py
+@@ -152,7 +152,7 @@ def _edges_by_solid(picks):
+             for e in sub.Edges if name.startswith("Face") else [sub]:
+                 if not any(e.isSame(x) for x in edges):
+                     edges.append(e)
+-        if not solid.Solids:
++        if not solid.countElement("Solid"):
+             raise NoPreview()
+         out.append((solid, edges))
+     return out
+@@ -240,7 +240,7 @@ def prepare_hole(command, picks, value):
+     def compute(check):
+         cyl = Part.makeCylinder(diameter / 2, HOLE_DEPTH, point, -normal)
+         check()
+-        if solid.Solids:
++        if solid.countElement("Solid"):
+             cut = solid.common(cyl)
+             if cut.Volume > TOL:
+                 return [(cut, REMOVE)]
+@@ -364,7 +364,7 @@ def prepare_part_mirror(command, picks, value):
+         if p.element:
+             raise NoPreview()
+         shape = p.owner_shape()
+-        if shape.isNull() or not shape.Solids and not shape.Faces:
++        if shape.isNull() or not shape.countElement("Solid") and not shape.countElement("Face"):
+             raise NoPreview()
+         shapes.append(shape)
+     if not shapes:
+diff --git a/src/Mod/Unified/UnifiedFiles.py b/src/Mod/Unified/UnifiedFiles.py
+index 958fe852c..c6db36d86 100644
+--- a/src/Mod/Unified/UnifiedFiles.py
++++ b/src/Mod/Unified/UnifiedFiles.py
+@@ -42,7 +42,7 @@ def solids_to_print(doc, picked=()):
+                 continue  # the steps of a part: the part (body) itself is printed
+             if any(p.isDerivedFrom("PartDesign::Body") for p in o.InList):
+                 continue
+-            if o.Shape.Solids:
++            if o.Shape.countElement("Solid"):
+                 objs.append(o)
+     return objs
+ 
+diff --git a/src/Mod/Unified/Update.py b/src/Mod/Unified/Update.py
+index d82650e8c..e8524c56f 100644
+--- a/src/Mod/Unified/Update.py
++++ b/src/Mod/Unified/Update.py
+@@ -131,7 +131,8 @@ def download(folder, info=None, progress=None):
+     A file whose SHA256 does not match is removed and an error raised"""
+     info = info or check()
+     if not info["file"] or not info["address"]:
+-        raise RuntimeError("no release file for this system (%s)" % platform.system())
++        raise RuntimeError("the release %s has no file for this system (%s) yet: %s"
++                           % (info.get("latest") or "?", platform.system(), info.get("page") or ""))  # fmt: skip
+     if not info["sha256"]:
+         raise RuntimeError("the release has no SHA256 for %s: not downloaded" % info["file"])
+     os.makedirs(folder, exist_ok=True)
+@@ -423,7 +424,11 @@ def cli_main():
+         if info["newer"] is False:
+             print("nothing to download")
+             return
+-        path = download(folder, info, progress)
++        try:
++            path = download(folder, info, progress)
++        except (RuntimeError, OSError) as e:  # a release without its file yet, the line cut: in one line
++            sys.stderr.write("update: not downloaded: %s\n" % e)
++            sys.exit(1)
+         print("downloaded and checked: %s" % path)
+         if path.endswith(".AppImage") and platform.system() == "Linux" and App.ConfigGet("NoLaunchers") != "1":
+             _say_install(install(path))
+-- 
+2.43.0
+

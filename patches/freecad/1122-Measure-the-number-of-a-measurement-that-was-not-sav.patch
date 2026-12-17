@@ -1,0 +1,429 @@
+From f2c06df42dda99d39bf2221e31640cfe37b7bfbc Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 07:07:51 +0900
+Subject: [PATCH 1122/1148] Measure: the number of a measurement that was not
+ saved does not stay after an undo
+
+After one undo the panel had no open transaction any more. The next number was not part of
+the history: an undo took the step before it and left the number in the 3D view. When another
+step was made meanwhile, closing the panel became a step of its own, and the undo brought the
+number back with no panel to remove it. During an undo that removed a measured object the
+panel also made a new number of what was left.
+
+The preview is now taken out of the history (App::Document::forgetInHistory), so that neither
+undo nor redo shows it again, and an unsaved measurement leaves no empty step.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/Document.cpp                 | 52 ++++++++++++++++++
+ src/App/Document.h                   | 12 +++++
+ src/App/Transactions.cpp             | 21 ++++++++
+ src/App/Transactions.h               | 13 +++++
+ src/Mod/Measure/Gui/TaskMeasure.cpp  | 77 +++++++++++++++++++++++----
+ src/Mod/Measure/Gui/TaskMeasure.h    | 11 +++-
+ src/Mod/Unified/TestTaskPanelsGui.py | 79 ++++++++++++++++++++++++++++
+ 7 files changed, 255 insertions(+), 10 deletions(-)
+
+diff --git a/src/App/Document.cpp b/src/App/Document.cpp
+index 01a9cff06..ac4b5aa56 100644
+--- a/src/App/Document.cpp
++++ b/src/App/Document.cpp
+@@ -762,6 +762,58 @@ void Document::clearDocument() // NOLINT
+ }
+ 
+ 
++void Document::forgetInHistory(const std::vector<const PropertyContainer*>& objs)
++{
++    if (isPerformingTransaction() || d->committing) {
++        FC_ERR("Cannot change the history while transacting");
++        return;
++    }
++
++    std::vector<const PropertyContainer*> owned;
++    const auto forget = [&](Transaction* transaction) {
++        bool found = false;
++        for (const auto* obj : objs) {
++            found = transaction->forgetObject(obj, owned) || found;
++        }
++        // Only a step that became empty by this is of no use any more
++        return found && transaction->isEmpty();
++    };
++    const auto forgetIn = [&](std::list<Transaction*>& transactions, auto& map) {
++        for (auto it = transactions.begin(); it != transactions.end();) {
++            if (forget(*it)) {
++                map.erase((*it)->getID());
++                delete *it;
++                it = transactions.erase(it);
++            }
++            else {
++                ++it;
++            }
++        }
++    };
++
++    forgetIn(mUndoTransactions, mUndoMap);
++    forgetIn(mRedoTransactions, mRedoMap);
++    if (d->activeUndoTransaction) {
++        forget(d->activeUndoTransaction);
++        if (d->activeUndoTransaction->isEmpty()) {
++            abortTransaction();
++        }
++    }
++
++    // An object may have been kept by more than one step
++    std::set<const PropertyContainer*> deleted;
++    for (const auto* obj : owned) {
++        if (!deleted.insert(obj).second) {
++            continue;
++        }
++        if (auto* docObj = freecad_cast<const DocumentObject*>(obj)) {
++            // see Transaction::~Transaction()
++            const_cast<DocumentObject*>(docObj)->setStatus(ObjectStatus::Destroy, true);
++        }
++        delete obj;
++    }
++}
++
+ void Document::clearUndos()
+ {
+     if (isPerformingTransaction() || d->committing) {
+diff --git a/src/App/Document.h b/src/App/Document.h
+index 0b38c58b0..cd89962db 100644
+--- a/src/App/Document.h
++++ b/src/App/Document.h
+@@ -968,6 +968,18 @@ public:
+     /// Remove all stored undos and redos.
+     void clearUndos();
+ 
++    /**
++     * @brief Take objects out of all stored undos and redos.
++     *
++     * Meant for temporary objects, such as the preview of a command, that must not come back with
++     * an undo or redo. Steps that contained nothing else are removed, too. Remove the objects from
++     * the document first.
++     *
++     * @param[in] objs The objects, usually a document object and its view provider. They are only
++     * used as keys, hence they may be gone.
++     */
++    void forgetInHistory(const std::vector<const PropertyContainer*>& objs);
++
+     /**
+      * @brief Get the number of undos stored.
+      *
+diff --git a/src/App/Transactions.cpp b/src/App/Transactions.cpp
+index 8502bdfb8..3d53f5c61 100644
+--- a/src/App/Transactions.cpp
++++ b/src/App/Transactions.cpp
+@@ -142,6 +142,27 @@ bool Transaction::hasObject(const PropertyContainer* Obj) const
+ #endif
+ }
+ 
++bool Transaction::forgetObject(const PropertyContainer* Obj,
++                               std::vector<const PropertyContainer*>& owned)
++{
++    auto& index = _Objects.get<1>();
++    auto pos = index.find(Obj);
++    if (pos == index.end()) {
++        return false;
++    }
++
++    // Same rule as in the destructor: a removed object is kept alive by the transaction
++    if (pos->second->status == TransactionObject::New) {
++        auto* transactionObject = freecad_cast<const TransactionalObject*>(Obj);
++        if (transactionObject && !transactionObject->isAttachedToDocument()) {
++            owned.push_back(Obj);
++        }
++    }
++    delete pos->second;
++    index.erase(pos);
++    return true;
++}
++
+ void Transaction::changeProperty(PropertyContainer* Obj,
+                                  std::function<void(TransactionObject* to)> changeFunc)
+ {
+diff --git a/src/App/Transactions.h b/src/App/Transactions.h
+index ad5370776..46a5d2662 100644
+--- a/src/App/Transactions.h
++++ b/src/App/Transactions.h
+@@ -26,6 +26,7 @@
+ 
+ #pragma once
+ 
++#include <vector>
+ #include <unordered_map>
+ #include <Base/Factory.h>
+ #include <Base/Persistence.h>
+@@ -112,6 +113,18 @@ public:
+      */
+     bool hasObject(const PropertyContainer* Obj) const;
+ 
++    /**
++     * @brief Drop everything this transaction knows about an object.
++     *
++     * Nothing of the object is undone or redone by this transaction afterwards.
++     *
++     * @param[in] Obj The object to forget. It is only used as a key, hence it may be gone.
++     * @param[out] owned Gets the object if this transaction was the one keeping it alive. The
++     * caller has to delete it.
++     * @return true if the object was part of the transaction.
++     */
++    bool forgetObject(const PropertyContainer* Obj, std::vector<const PropertyContainer*>& owned);
++
+     /**
+      * @brief Record renaming a property.
+      *
+diff --git a/src/Mod/Measure/Gui/TaskMeasure.cpp b/src/Mod/Measure/Gui/TaskMeasure.cpp
+index 2de538f37..e21cd6ffe 100644
+--- a/src/Mod/Measure/Gui/TaskMeasure.cpp
++++ b/src/Mod/Measure/Gui/TaskMeasure.cpp
+@@ -248,7 +248,7 @@ TaskMeasure::TaskMeasure()
+                 }
+             }
+         );
+-        mTargetDoc->openCommand("Add Measurement");
++        openTransaction();
+     }
+ 
+     setAutoCloseOnDeletedDocument(true);
+@@ -329,6 +329,12 @@ void TaskMeasure::createObject(const App::MeasureType* measureType)
+     // The label starts with the kind of measurement ("Area: 100 mm^2"), in the user's
+     // language. The view provider keeps what is in front of the colon when it updates the result.
+     if (_mMeasureObject.get()) {
++        mPreviewDoc = doc->getName();
++        mPreviewName = _mMeasureObject->getNameInDocument();
++        mPreview = {
++            _mMeasureObject.get(),
++            Gui::Application::Instance->getViewProvider(_mMeasureObject.get())
++        };
+         _mMeasureObject->Label.setValue(
+             qApp->translate("TaskMeasure", measureType->label.c_str()).toStdString() + ": "
+         );
+@@ -349,6 +355,12 @@ void TaskMeasure::tryUpdate()
+ {
+     App::Document* doc = App::GetApplication().getActiveDocument();
+ 
++    // An undo or redo that removes a selected object changes the selection, too. What would be
++    // created now became part of that step. onUndo() and onRedo() clean up afterwards.
++    if (!doc || doc->isPerformingTransaction()) {
++        return;
++    }
++
+     // Reset selection if the selected object is not valid
+     for (auto sel : Gui::Selection().getSelection()) {
+         App::DocumentObject* ob = sel.pObject;
+@@ -566,14 +578,15 @@ bool TaskMeasure::apply(bool reset)
+ {
+     ensureGroup(_mMeasureObject.get());
+     _mMeasureObject = nullptr;
+-    if (reset) {
+-        this->reset();
+-    }
++    mPreview.clear();
+ 
+-    // Commit transaction
++    // Commit before the reset, so that a new preview does not end up in the same step
+     if (mTargetDoc) {
+         mTargetDoc->commitCommand();
+-        mTargetDoc->openCommand("Add Measurement");
++        openTransaction();
++    }
++    if (reset) {
++        this->reset();
+     }
+     return false;
+ }
+@@ -620,15 +633,61 @@ void TaskMeasure::deactivate()
+ 
+ void TaskMeasure::removeObject()
+ {
+-    if (_mMeasureObject.expired()) {
++    App::Document* doc = mPreview.empty() ? nullptr
++                                          : App::GetApplication().getDocument(mPreviewDoc.c_str());
++    if (!doc) {
++        _mMeasureObject = nullptr;
++        mPreview.clear();
+         return;
+     }
+-    if (_mMeasureObject->isRemoving()) {
++
++    // An undo may also have brought back a preview that was deleted by hand
++    App::DocumentObject* preview = doc->getObject(mPreviewName.c_str());
++    if (preview != mPreview.front()) {
++        preview = nullptr;
++    }
++    if (doc->isPerformingTransaction() || (preview && preview->isRemoving())) {
+         return;
+     }
+ 
+-    _mMeasureObject->getDocument()->removeObject(_mMeasureObject->getNameInDocument());
++    // Without this an undo or redo would show the number again, with nobody to remove it. It goes
++    // first, because removing an object the history knows is a step of its own.
++    const auto objects = std::exchange(mPreview, {});
+     _mMeasureObject = nullptr;
++    doc->forgetInHistory(objects);
++    if (preview) {
++        doc->removeObject(mPreviewName.c_str());
++        // The removal is recorded when other changes of the panel keep the step open
++        doc->forgetInHistory(objects);
++    }
++    openTransaction();
++}
++
++void TaskMeasure::openTransaction()
++{
++    // Only books the name: the step starts with the first change
++    if (mTargetDoc && !mTargetDoc->getDocument()->hasPendingTransaction()) {
++        mTargetDoc->openCommand("Add Measurement");
++    }
++}
++
++void TaskMeasure::onUndo()
++{
++    // Start over without a measurement: updating it here would be a new step, which eats the next
++    // undo and throws away what can be redone.
++    removeObject();
++    clearSelection();
++    valueResult->setText(QLatin1String("-"));
++    enableAnnotateButton(false);
++
++    // The booked transaction is gone after an undo. Without a new one the next measurement would
++    // not be undoable: its number stayed and the step before it was undone instead.
++    openTransaction();
++}
++
++void TaskMeasure::onRedo()
++{
++    onUndo();
+ }
+ 
+ bool TaskMeasure::hasSelection()
+diff --git a/src/Mod/Measure/Gui/TaskMeasure.h b/src/Mod/Measure/Gui/TaskMeasure.h
+index ac454c720..9f6ff498f 100644
+--- a/src/Mod/Measure/Gui/TaskMeasure.h
++++ b/src/Mod/Measure/Gui/TaskMeasure.h
+@@ -78,6 +78,8 @@ public:
+     void closed() override;
+     void activate() override;
+     void deactivate() override;
++    void onUndo() override;
++    void onRedo() override;
+ 
+     bool hasSelection();
+     void clearSelection();
+@@ -107,6 +109,7 @@ private:
+     fastsignals::scoped_connection m_deletedDocumentConnection;
+ 
+     void removeObject();
++    void openTransaction();
+     void onModeChanged(int index);
+     void onUnitChanged(int index);
+     void autoSaveChanged(bool checked);
+@@ -127,7 +130,13 @@ private:
+     // Stores if delta measures shall be shown
+     bool mAutoSave = false;
+     bool mGreedySelection = false;
+-    Gui::Document* mTargetDoc;
++    Gui::Document* mTargetDoc {nullptr};
++
++    // The measurement that is not saved yet and its view provider. It is only a preview, and the
++    // undo history must not bring it back. The pointers may dangle: use them only as keys.
++    std::string mPreviewDoc;
++    std::string mPreviewName;
++    std::vector<const App::PropertyContainer*> mPreview;
+ };
+ 
+ // When creating a new TaskMeasureTypeInfo, remember to add it to TaskMeasure::createTypeInfo
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index edf44790c..7d2ac3e75 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -1280,6 +1280,85 @@ class FieldsOfTheSheetTest(unittest.TestCase):
+             self.assertEqual(dateText(stamp, present), expected, present)
+ 
+ 
++class TheNumberOfAMeasurementGoesTest(unittest.TestCase):
++    """After an undo the number of a measurement stayed in the 3D view, with nothing to remove it
++    (seen by the user, 2026-12-16)"""
++
++    def setUp(self):
++        self.doc = App.newDocument("計測")
++        self.doc.UndoMode = 1
++        for name, x in (("A", 0), ("B", 30)):
++            self.doc.openTransaction(name)
++            self.doc.addObject("Part::Box", name).Placement.Base.x = x
++            self.doc.recompute()
++            self.doc.commitTransaction()
++        Gui.runCommand("Std_Measure")
++        wait(500)
++
++    def tearDown(self):
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()
++        App.closeDocument(self.doc.Name)
++
++    def measure(self, name, sub="Face6"):
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(self.doc.Name, name, sub)
++        wait(200)
++        self.assertEqual(len(self.names()), 3)
++
++    def names(self):
++        return [obj.Name for obj in self.doc.Objects]
++
++    def run_command(self, name):
++        Gui.runCommand(name)
++        wait(200)
++
++    def leave(self):
++        Gui.Control.closeDialog()
++        wait(200)
++
++    def test_every_undo_takes_one_number_and_nothing_else(self):
++        for name in ("B", "A", "B"):
++            self.measure(name)
++            self.run_command("Std_Undo")
++            self.assertEqual(self.names(), ["A", "B"])
++            self.assertEqual(self.doc.RedoNames, [])
++        self.run_command("Std_Undo")
++        self.assertEqual(self.names(), ["A"])
++        self.run_command("Std_Redo")
++        self.assertEqual(self.names(), ["A", "B"])
++
++    def test_a_number_that_was_not_saved_leaves_no_step(self):
++        self.measure("B")
++        self.leave()
++        self.assertEqual(self.names(), ["A", "B"])
++        self.assertEqual(self.doc.UndoNames, ["B", "A"])
++
++    def test_it_does_not_come_back_with_the_step_made_after_it(self):
++        self.measure("B")
++        self.doc.openTransaction("move")
++        self.doc.A.Placement.Base.y = -40
++        self.doc.commitTransaction()
++        self.leave()
++        self.assertEqual(self.doc.UndoNames, ["move", "B", "A"])
++        self.run_command("Std_Undo")
++        self.assertEqual(self.names(), ["A", "B"])
++        self.assertEqual(self.doc.A.Placement.Base.y, 0)
++        self.run_command("Std_Redo")
++        self.assertEqual(self.names(), ["A", "B"])
++        self.assertEqual(self.doc.A.Placement.Base.y, -40)
++
++    def test_an_undo_makes_no_new_number(self):
++        """Of two measured objects one went away with the undo: the other was measured instead"""
++        self.measure("A")
++        Gui.Selection.addSelection(self.doc.Name, "B", "Face1")
++        wait(200)
++        self.run_command("Std_Undo")
++        self.run_command("Std_Undo")
++        self.assertEqual(self.names(), ["A"])
++        self.assertEqual(self.doc.RedoNames, ["B"])
++
++
+ class LaterTest(unittest.TestCase):
+     """What is run after some milliseconds is run by one timer that stays (Later.py): the timer
+     that QTimer.singleShot of PySide makes and deletes for each call is where a sweep crashed."""
+-- 
+2.43.0
+

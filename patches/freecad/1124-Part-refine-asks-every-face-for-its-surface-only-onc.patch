@@ -1,0 +1,170 @@
+From c4f5fea216be641ca021690a20904f7139b9e7cb Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 07:07:51 +0900
+Subject: [PATCH 1124/1148] Part: refine asks every face for its surface only
+ once
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/modelRefine.cpp | 92 ++++++++++++++++++++++++++------
+ src/Mod/Part/App/modelRefine.h   |  2 +
+ 2 files changed, 78 insertions(+), 16 deletions(-)
+
+diff --git a/src/Mod/Part/App/modelRefine.cpp b/src/Mod/Part/App/modelRefine.cpp
+index 8564bc88d..f83fe7fae 100644
+--- a/src/Mod/Part/App/modelRefine.cpp
++++ b/src/Mod/Part/App/modelRefine.cpp
+@@ -26,6 +26,7 @@
+ #include <algorithm>
+ #include <numbers>
+ #include <iterator>
++#include <optional>
+ #include <Bnd_Box.hxx>
+ #include <BRep_Builder.hxx>
+ #include <BRep_Tool.hxx>
+@@ -352,16 +353,39 @@ static Handle(Geom_Plane) getGeomPlane(const TopoDS_Face& faceIn)
+     return planeSurfaceOut;
+ }
+ 
+-bool FaceTypedPlane::isEqual(const TopoDS_Face& faceOne, const TopoDS_Face& faceTwo) const
++// The faces that lie on one surface, as FaceTypedBase::splitEqual finds them, but with the surface
++// of each face taken once: it is copied each time it is asked for, and for two faces at each
++// comparison that was most of the time of refining a part with thousands of faces.
++template<typename Surface, typename Take, typename Equal>
++static std::vector<FaceVectorType> splitEqualSurfaces(
++    const FaceVectorType& faces,
++    const Take& take,
++    const Equal& equal
++)
+ {
+-    Handle(Geom_Plane) planeSurfaceOne = getGeomPlane(faceOne);
+-    Handle(Geom_Plane) planeSurfaceTwo = getGeomPlane(faceTwo);
+-    if (planeSurfaceOne.IsNull() || planeSurfaceTwo.IsNull()) {
+-        return false;  // error?
++    std::vector<FaceVectorType> groups;
++    std::vector<Surface> firsts;
++    for (const auto& face : faces) {
++        const std::optional<Surface> surface = take(face);
++        if (!surface) {
++            continue;  // not equal to any face, so alone in its group
++        }
++        std::size_t index = 0;
++        while (index < firsts.size() && !equal(firsts[index], *surface)) {
++            ++index;
++        }
++        if (index == firsts.size()) {
++            firsts.push_back(*surface);
++            groups.emplace_back();
++        }
++        groups[index].push_back(face);
+     }
++    std::erase_if(groups, [](const FaceVectorType& group) { return group.size() < 2; });
++    return groups;
++}
+ 
+-    gp_Pln planeOne(planeSurfaceOne->Pln());
+-    gp_Pln planeTwo(planeSurfaceTwo->Pln());
++static bool isSamePlane(const gp_Pln& planeOne, const gp_Pln& planeTwo)
++{
+     return (
+         planeOne.Position().Direction().IsParallel(
+             planeTwo.Position().Direction(),
+@@ -371,6 +395,28 @@ bool FaceTypedPlane::isEqual(const TopoDS_Face& faceOne, const TopoDS_Face& face
+     );
+ }
+ 
++bool FaceTypedPlane::isEqual(const TopoDS_Face& faceOne, const TopoDS_Face& faceTwo) const
++{
++    Handle(Geom_Plane) planeSurfaceOne = getGeomPlane(faceOne);
++    Handle(Geom_Plane) planeSurfaceTwo = getGeomPlane(faceTwo);
++    if (planeSurfaceOne.IsNull() || planeSurfaceTwo.IsNull()) {
++        return false;  // error?
++    }
++    return isSamePlane(planeSurfaceOne->Pln(), planeSurfaceTwo->Pln());
++}
++
++std::vector<FaceVectorType> FaceTypedPlane::splitEqual(const FaceVectorType& faces) const
++{
++    return splitEqualSurfaces<gp_Pln>(
++        faces,
++        [](const TopoDS_Face& face) -> std::optional<gp_Pln> {
++            Handle(Geom_Plane) plane = getGeomPlane(face);
++            return plane.IsNull() ? std::nullopt : std::optional(plane->Pln());
++        },
++        isSamePlane
++    );
++}
++
+ GeomAbs_SurfaceType FaceTypedPlane::getType() const
+ {
+     return GeomAbs_Plane;
+@@ -455,16 +501,8 @@ static Handle(Geom_CylindricalSurface) getGeomCylinder(const TopoDS_Face& faceIn
+     return cylinderSurfaceOut;
+ }
+ 
+-bool FaceTypedCylinder::isEqual(const TopoDS_Face& faceOne, const TopoDS_Face& faceTwo) const
++static bool isSameCylinder(const gp_Cylinder& cylinderOne, const gp_Cylinder& cylinderTwo)
+ {
+-    Handle(Geom_CylindricalSurface) surfaceOne = getGeomCylinder(faceOne);
+-    Handle(Geom_CylindricalSurface) surfaceTwo = getGeomCylinder(faceTwo);
+-    if (surfaceOne.IsNull() || surfaceTwo.IsNull()) {
+-        return false;  // probably need an error
+-    }
+-    gp_Cylinder cylinderOne = surfaceOne->Cylinder();
+-    gp_Cylinder cylinderTwo = surfaceTwo->Cylinder();
+-
+     if (fabs(cylinderOne.Radius() - cylinderTwo.Radius()) > Precision::Confusion()) {
+         return false;
+     }
+@@ -480,6 +518,28 @@ bool FaceTypedCylinder::isEqual(const TopoDS_Face& faceOne, const TopoDS_Face& f
+     return true;
+ }
+ 
++bool FaceTypedCylinder::isEqual(const TopoDS_Face& faceOne, const TopoDS_Face& faceTwo) const
++{
++    Handle(Geom_CylindricalSurface) surfaceOne = getGeomCylinder(faceOne);
++    Handle(Geom_CylindricalSurface) surfaceTwo = getGeomCylinder(faceTwo);
++    if (surfaceOne.IsNull() || surfaceTwo.IsNull()) {
++        return false;  // probably need an error
++    }
++    return isSameCylinder(surfaceOne->Cylinder(), surfaceTwo->Cylinder());
++}
++
++std::vector<FaceVectorType> FaceTypedCylinder::splitEqual(const FaceVectorType& faces) const
++{
++    return splitEqualSurfaces<gp_Cylinder>(
++        faces,
++        [](const TopoDS_Face& face) -> std::optional<gp_Cylinder> {
++            Handle(Geom_CylindricalSurface) cylinder = getGeomCylinder(face);
++            return cylinder.IsNull() ? std::nullopt : std::optional(cylinder->Cylinder());
++        },
++        isSameCylinder
++    );
++}
++
+ GeomAbs_SurfaceType FaceTypedCylinder::getType() const
+ {
+     return GeomAbs_Cylinder;
+diff --git a/src/Mod/Part/App/modelRefine.h b/src/Mod/Part/App/modelRefine.h
+index ec3dd271c..80de3f4e6 100644
+--- a/src/Mod/Part/App/modelRefine.h
++++ b/src/Mod/Part/App/modelRefine.h
+@@ -90,6 +90,7 @@ public:
+     bool isEqual(const TopoDS_Face& faceOne, const TopoDS_Face& faceTwo) const override;
+     GeomAbs_SurfaceType getType() const override;
+     TopoDS_Face buildFace(const FaceVectorType& faces) const override;
++    std::vector<FaceVectorType> splitEqual(const FaceVectorType& faces) const override;
+     friend FaceTypedPlane& getPlaneObject();
+ };
+ FaceTypedPlane& getPlaneObject();
+@@ -103,6 +104,7 @@ public:
+     bool isEqual(const TopoDS_Face& faceOne, const TopoDS_Face& faceTwo) const override;
+     GeomAbs_SurfaceType getType() const override;
+     TopoDS_Face buildFace(const FaceVectorType& faces) const override;
++    std::vector<FaceVectorType> splitEqual(const FaceVectorType& faces) const override;
+     friend FaceTypedCylinder& getCylinderObject();
+ 
+ protected:
+-- 
+2.43.0
+

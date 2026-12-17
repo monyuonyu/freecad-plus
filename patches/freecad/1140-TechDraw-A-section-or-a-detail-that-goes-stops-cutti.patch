@@ -1,0 +1,373 @@
+From ca7067ea4d4adfa240c567eef4149f96c741a3b3 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 11:11:03 +0900
+Subject: [PATCH 1140/1148] TechDraw: A section or a detail that goes stops
+ cutting, and a detail without a window is done
+
+Their cuts run in a thread in the view itself, and its destructor waited for the cuts of
+all the solids. The thread is asked to stop and does after the solid it is at. The one
+of the aligned pieces of a complex section was not waited for at all.
+
+Without a window, a detail was cut once more in a thread, of whose end nobody is told
+there: it stayed "computing", an export waited 20 s for it, and a change after that did
+not come into it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/DrawComplexSection.cpp |  12 ++-
+ src/Mod/TechDraw/App/DrawComplexSection.h   |   2 +-
+ src/Mod/TechDraw/App/DrawViewDetail.cpp     |  24 ++---
+ src/Mod/TechDraw/App/DrawViewPart.cpp       |  14 +++
+ src/Mod/TechDraw/App/DrawViewPart.h         |   6 ++
+ src/Mod/TechDraw/App/DrawViewSection.cpp    |  19 ++--
+ src/Mod/Unified/TestDrawingAuto.py          | 107 ++++++++++++++++++++
+ 7 files changed, 159 insertions(+), 25 deletions(-)
+
+diff --git a/src/Mod/TechDraw/App/DrawComplexSection.cpp b/src/Mod/TechDraw/App/DrawComplexSection.cpp
+index b3c7608da..9813ea231 100644
+--- a/src/Mod/TechDraw/App/DrawComplexSection.cpp
++++ b/src/Mod/TechDraw/App/DrawComplexSection.cpp
+@@ -122,6 +122,7 @@
+ #include <Base/Tools.h>
+ 
+ #include <Mod/Part/App/PartFeature.h>
++#include <Mod/Part/App/ShapeWork.h>
+ 
+ #include "DrawComplexSection.h"
+ #include "DrawUtil.h"
+@@ -259,6 +260,13 @@ TopoDS_Shape DrawComplexSection::prepareShape(const TopoDS_Shape& cutShape, doub
+ }
+ 
+ 
++DrawComplexSection::~DrawComplexSection()
++{
++    // both threads work on this very object (nobody waited for the one of the aligned pieces)
++    endThread(m_cutFuture);
++    endThread(m_alignFuture);
++}
++
+ void DrawComplexSection::makeSectionCut(const TopoDS_Shape& baseShape)
+ {
+     if (ProjectionStrategy.getValue() == 0) {
+@@ -275,7 +283,9 @@ void DrawComplexSection::makeSectionCut(const TopoDS_Shape& baseShape)
+         // We create a lambda closure to hold a copy of baseShape.
+         // This is important because this variable might be local to the calling
+         // function and might get destructed before the parallel processing finishes.
+-        auto lambda = [this, baseShape]{this->makeAlignedPieces(baseShape);};
++        auto lambda = [this, baseShape]{
++            Part::ShapeWork::runStoppable(m_gone, [&]{ this->makeAlignedPieces(baseShape); });
++        };
+         m_alignFuture = QtConcurrent::run(std::move(lambda));
+         m_alignWatcher.setFuture(m_alignFuture);
+         waitingForAlign(true);
+diff --git a/src/Mod/TechDraw/App/DrawComplexSection.h b/src/Mod/TechDraw/App/DrawComplexSection.h
+index 195bf18b2..90040a2f5 100644
+--- a/src/Mod/TechDraw/App/DrawComplexSection.h
++++ b/src/Mod/TechDraw/App/DrawComplexSection.h
+@@ -58,7 +58,7 @@ class TechDrawExport DrawComplexSection: public DrawViewSection
+ 
+ public:
+     DrawComplexSection();
+-    ~DrawComplexSection() override = default;
++    ~DrawComplexSection() override;
+ 
+ //NOLINTBEGIN
+     App::PropertyLink CuttingToolWireObject;
+diff --git a/src/Mod/TechDraw/App/DrawViewDetail.cpp b/src/Mod/TechDraw/App/DrawViewDetail.cpp
+index 0387196e7..ff114ac9a 100644
+--- a/src/Mod/TechDraw/App/DrawViewDetail.cpp
++++ b/src/Mod/TechDraw/App/DrawViewDetail.cpp
+@@ -24,6 +24,7 @@
+ 
+ 
+ #include <Mod/Part/App/FCBRepAlgoAPI_Common.h>
++#include <Mod/Part/App/ShapeWork.h>
+ #include <BRepBndLib.hxx>
+ #include <BRepBuilderAPI_Copy.hxx>
+ #include <BRepBuilderAPI_MakeFace.hxx>
+@@ -104,17 +105,8 @@ DrawViewDetail::DrawViewDetail() : m_waitingForDetail(false), m_saveDvp(nullptr)
+ 
+ DrawViewDetail::~DrawViewDetail()
+ {
+-    //don't delete this object while it still has dependent tasks running
+-    // an exception from the task is rethrown by waitForFinished(): it must not leave the
+-    // destructor (#33900)
+-    try {
+-        if (m_detailFuture.isRunning()) {
+-            Base::Console().message("{} is waiting for detail cut to finish\n", Label.getValue());
+-            m_detailFuture.waitForFinished();
+-        }
+-    }
+-    catch (...) {
+-    }
++    //don't delete this object while it still has dependent tasks running (the cut stops soon)
++    endThread(m_detailFuture);
+ }
+ 
+ short DrawViewDetail::mustExecute() const
+@@ -236,6 +228,9 @@ void DrawViewDetail::detailExec(TopoDS_Shape& shape, DrawViewPart* dvp, DrawView
+         makeDetailShape(shape, dvp, dvs);
+         onMakeDetailFinished();
+         waitingForDetail(false);
++        // (it went on and did all this again in a thread, of whose end nobody is told without a
++        // window: the view was computing from then on)
++        return;
+     }
+ 
+     //note that &m_detailWatcher in the third parameter is not strictly required, but using the
+@@ -249,7 +244,9 @@ void DrawViewDetail::detailExec(TopoDS_Shape& shape, DrawViewPart* dvp, DrawView
+     // This is important because this variable might be local to the calling
+     // function and might get destructed before the parallel processing finishes.
+     // TODO: What about dvp and dvs? Do they live past makeDetailShape?
+-    auto lambda = [this, shape, dvp, dvs]{this->makeDetailShape(shape, dvp, dvs);};
++    auto lambda = [this, shape, dvp, dvs]{
++        Part::ShapeWork::runStoppable(m_gone, [&]{ this->makeDetailShape(shape, dvp, dvs); });
++    };
+     m_detailFuture = QtConcurrent::run(std::move(lambda));
+     m_detailWatcher.setFuture(m_detailFuture);
+     waitingForDetail(true);
+@@ -343,6 +340,7 @@ void DrawViewDetail::makeDetailShape(const TopoDS_Shape& shape3d, DrawViewPart*
+     builder.MakeCompound(pieces);
+     TopExp_Explorer expl1(copyShape, TopAbs_SOLID);
+     for (; expl1.More(); expl1.Next()) {
++        Part::ShapeWork::checkStop();
+         const TopoDS_Solid& s = TopoDS::Solid(expl1.Current());
+         FCBRepAlgoAPI_Common mkCommon(s, tool);
+         if (!mkCommon.IsDone()) {
+@@ -362,6 +360,7 @@ void DrawViewDetail::makeDetailShape(const TopoDS_Shape& shape3d, DrawViewPart*
+ 
+     TopExp_Explorer expl2(copyShape, TopAbs_SHELL, TopAbs_SOLID);
+     for (; expl2.More(); expl2.Next()) {
++        Part::ShapeWork::checkStop();
+         const TopoDS_Shell& s = TopoDS::Shell(expl2.Current());
+         FCBRepAlgoAPI_Common mkCommon(s, tool);
+         if (!mkCommon.IsDone()) {
+@@ -382,6 +381,7 @@ void DrawViewDetail::makeDetailShape(const TopoDS_Shape& shape3d, DrawViewPart*
+     // now get any loose edges in the input
+     TopExp_Explorer expl3(copyShape, TopAbs_EDGE, TopAbs_FACE);
+     for (; expl3.More(); expl3.Next()) {
++        Part::ShapeWork::checkStop();
+         const TopoDS_Edge& e = TopoDS::Edge(expl3.Current());
+         FCBRepAlgoAPI_Common mkCommon(e, tool);
+         if (!mkCommon.IsDone()) {
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.cpp b/src/Mod/TechDraw/App/DrawViewPart.cpp
+index 199355a31..c8b3e88a8 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPart.cpp
+@@ -186,6 +186,20 @@ DrawViewPart::~DrawViewPart()
+     removeAllReferencesFromGeom();
+ }
+ 
++void DrawViewPart::endThread(QFuture<void>& thread)
++{
++    m_gone = true;
++    // an exception from a task is rethrown by waitForFinished(): it must not leave the
++    // destructor (#33900)
++    try {
++        if (thread.isRunning()) {
++            thread.waitForFinished();
++        }
++    }
++    catch (...) {
++    }
++}
++
+ //! returns a compound of all the shapes from the DocumentObjects in the Source &
+ //!  XSource property lists
+ TopoDS_Shape DrawViewPart::getSourceShape(bool fuse, bool allow2d) const
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.h b/src/Mod/TechDraw/App/DrawViewPart.h
+index 8769b9aba..35694df1f 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.h
++++ b/src/Mod/TechDraw/App/DrawViewPart.h
+@@ -26,6 +26,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <functional>
+ 
+ #include <QFuture>
+@@ -267,6 +268,11 @@ public Q_SLOTS:
+     void onFacesFinished(void);
+ 
+ protected:
++    //! For the destructors: asks a calculation in a thread that works on this very view to stop and
++    //! waits until it has (see Part::ShapeWork::runStoppable)
++    void endThread(QFuture<void>& thread);
++    std::atomic<bool> m_gone {false};  // nobody waits for what the threads find out
++
+     bool checkXDirection() const;
+ 
+     TechDraw::GeometryObjectPtr geometryObject;
+diff --git a/src/Mod/TechDraw/App/DrawViewSection.cpp b/src/Mod/TechDraw/App/DrawViewSection.cpp
+index 6ed1549ec..605a0aa3f 100644
+--- a/src/Mod/TechDraw/App/DrawViewSection.cpp
++++ b/src/Mod/TechDraw/App/DrawViewSection.cpp
+@@ -84,6 +84,7 @@
+ #include <Base/Tools.h>
+ 
+ #include <Mod/Part/App/PartFeature.h>
++#include <Mod/Part/App/ShapeWork.h>
+ 
+ #include "DrawGeomHatch.h"
+ #include "DrawHatch.h"
+@@ -265,16 +266,9 @@ DrawViewSection::DrawViewSection()
+ 
+ DrawViewSection::~DrawViewSection()
+ {
+-    // don't destroy this object while it has dependent threads running
+-    // an exception from the task is rethrown by waitForFinished(): it must not leave the
+-    // destructor (#33900)
+-    try {
+-        if (m_cutFuture.isRunning()) {
+-            m_cutFuture.waitForFinished();
+-        }
+-    }
+-    catch (...) {
+-    }
++    // don't destroy this object while it has dependent threads running (the cut stops soon: closing
++    // a file waited for the cuts of all its solids)
++    endThread(m_cutFuture);
+ }
+ 
+ short DrawViewSection::mustExecute() const
+@@ -495,7 +489,9 @@ void DrawViewSection::sectionExec(TopoDS_Shape& baseShape)
+         // We create a lambda closure to hold a copy of baseShape.
+         // This is important because this variable might be local to the calling
+         // function and might get destructed before the parallel processing finishes.
+-        auto lambda = [this, baseShape]{this->makeSectionCut(baseShape);};
++        auto lambda = [this, baseShape]{
++            Part::ShapeWork::runStoppable(m_gone, [&]{ this->makeSectionCut(baseShape); });
++        };
+         m_cutFuture = QtConcurrent::run(std::move(lambda));
+         m_cutWatcher.setFuture(m_cutFuture);
+         waitingForCut(true);
+@@ -530,6 +526,7 @@ void DrawViewSection::makeSectionCut(const TopoDS_Shape& baseShape)
+     builder.MakeCompound(cutPieces);
+     TopExp_Explorer expl(myShape, TopAbs_SOLID);
+     for (; expl.More(); expl.Next()) {
++        Part::ShapeWork::checkStop();
+         const TopoDS_Solid& s = TopoDS::Solid(expl.Current());
+         FCBRepAlgoAPI_Cut mkCut(s, m_cuttingTool);
+         if (!mkCut.IsDone()) {
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 4c581edff..5200ec63f 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -408,6 +408,113 @@ class TestDrawingAuto(unittest.TestCase):
+         finally:
+             App.closeDocument(doc.Name)
+ 
++    def _cut_view(self, doc, kind, source, wait):
++        """A view of source, and a section or a detail of it (of which the cut has begun)"""
++        page = _page(doc)
++        view = doc.addObject("TechDraw::DrawViewPart", "View")
++        page.addView(view)
++        view.Source = [source]
++        view.Direction = App.Vector(0, 0, 1)
++        view.ScaleType = "Page"
++        doc.recompute()
++        self.assertTrue(wait(view))
++        cut = doc.addObject("TechDraw::DrawViewSection" if kind == "section"
++                            else "TechDraw::DrawViewDetail", "Cut")
++        page.addView(cut)
++        cut.BaseView = view
++        cut.Direction = view.Direction
++        cut.XDirection = view.XDirection
++        if kind == "section":
++            cut.Source = view.Source
++            cut.Direction = App.Vector(0, -1, 0)
++            cut.SectionNormal = App.Vector(0, -1, 0)
++            cut.XDirection = App.Vector(1, 0, 0)
++            cut.SectionOrigin = source.Shape.BoundBox.Center
++        else:
++            cut.AnchorPoint = App.Vector(0, 0, 0)
++            cut.Radius = 5
++        doc.recompute()
++        return cut
++
++    def test_a_section_or_a_detail_that_goes_is_not_waited_for(self):
++        """Their cuts go on in a thread in the view itself: closing the file waited for all"""
++        if not App.GuiUp:
++            self.skipTest("the cuts are in a thread only with the window")
++        import time
++
++        import Part
++        from PySide import QtWidgets
++
++        box = Part.makeBox(10, 10, 10).cut(Part.makeCylinder(3, 10, App.Vector(5, 5, 0)))
++        box = box.makeFillet(1, box.Edges[:4])
++        boxes = [
++            box.translated(App.Vector(12 * i, 12 * j, 0)) for i in range(20) for j in range(20)
++        ]
++
++        def wait(view, seconds=120.0):
++            end = time.time() + seconds
++            while time.time() < end and view.isComputing():
++                QtWidgets.QApplication.processEvents()
++                time.sleep(0.002)
++            return not view.isComputing()
++
++        for kind in ("section", "detail"):
++            with self.subTest(kind):
++                took = []
++                for through in (True, False):
++                    doc = App.newDocument("DrawingAutoCut")
++                    try:
++                        part = doc.addObject("Part::Feature", "Boxes")
++                        part.Shape = Part.makeCompound(boxes)
++                        cut = self._cut_view(doc, kind, part, wait)
++                        begun = time.time()
++                        self.assertTrue(cut.isComputing())
++                        if through:
++                            self.assertTrue(wait(cut))
++                            self.assertTrue(cut.getVisibleEdges())
++                            took.append(time.time() - begun)
++                    finally:
++                        begun = time.time()
++                        App.closeDocument(doc.Name)
++                        if not through:
++                            took.append(time.time() - begun)
++                print(" %s %.2f s, closed in %.2f s" % (kind, *took), end=" ", flush=True)
++                self.assertLess(took[1], max(0.3, took[0] / 4))
++
++    def test_a_detail_follows_without_a_window(self):
++        """Made without a window, a detail was cut a second time in a thread and stayed computing:
++        what was changed after that did not come into it"""
++        import Part
++
++        doc = App.newDocument("DrawingAutoDetail")
++        try:
++            part = doc.addObject("Part::Feature", "Plate")
++            part.Shape = Part.makeBox(100, 100, 5).cut(
++                Part.makeCompound(
++                    [
++                        Part.makeCylinder(1, 5, App.Vector(10 * i, 10 * j, 0))
++                        for i in range(1, 10)
++                        for j in range(1, 10)
++                    ]
++                )
++            )
++
++            def wait(view):
++                DrawingAuto.wait_for_geometry(view)
++                return bool(view.getVisibleEdges())
++
++            cut = self._cut_view(doc, "detail", part, wait)
++            wait(cut)
++            self.assertFalse(cut.isComputing())
++            few = len(cut.getVisibleEdges())
++            cut.Radius = 25
++            doc.recompute()
++            wait(cut)
++            self.assertFalse(cut.isComputing())
++            self.assertGreater(len(cut.getVisibleEdges()), few + 10)
++        finally:
++            App.closeDocument(doc.Name)
++
+     @unittest.skipUnless(App.GuiUp, "the command of the window")
+     def test_the_command_lets_nothing_through_before_it_finishes_the_drawing(self):
+         # the command let the events through between making the views and finishing them: the
+-- 
+2.43.0
+

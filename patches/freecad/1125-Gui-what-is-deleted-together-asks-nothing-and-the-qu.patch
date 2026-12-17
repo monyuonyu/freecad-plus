@@ -1,0 +1,591 @@
+From a36ba45fcf5db4dafc72623f9819670cb7730611 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 07:17:29 +0900
+Subject: [PATCH 1125/1148] Gui: what is deleted together asks nothing, and the
+ quick measurement reads each shape once
+
+With everything selected, every group asked whether to delete its contents, a Boolean what to do
+with its parts, and a view of a drawing refused to go because of a section that was selected as
+well. A view in a deleted group took the mark of the group for the name of a line and stayed.
+
+The size shown for the selection read the shapes of all references again for every one that was
+added: five seconds during a delete of 334 objects.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Selection/Selection.cpp               | 22 +++++
+ src/Gui/Selection/Selection.h                 |  9 ++
+ src/Gui/ViewProviderGroupExtension.cpp        | 23 +++--
+ src/Mod/Measure/App/Measurement.cpp           | 10 +++
+ src/Mod/Measure/App/Measurement.h             |  6 ++
+ src/Mod/Measure/Gui/QuickMeasure.cpp          | 18 ++--
+ src/Mod/Part/Gui/ViewProviderBoolean.cpp      |  6 ++
+ src/Mod/Part/Gui/ViewProviderCompound.cpp     |  5 ++
+ src/Mod/TechDraw/Gui/ViewProviderLeader.cpp   |  3 +-
+ src/Mod/TechDraw/Gui/ViewProviderPage.cpp     |  3 +-
+ .../TechDraw/Gui/ViewProviderProjGroup.cpp    | 16 +++-
+ .../Gui/ViewProviderProjGroupItem.cpp         | 16 +++-
+ src/Mod/TechDraw/Gui/ViewProviderTemplate.cpp |  5 +-
+ src/Mod/TechDraw/Gui/ViewProviderViewPart.cpp | 10 ++-
+ src/Mod/TechDraw/Gui/ViewProviderWeld.cpp     |  3 +-
+ src/Mod/Unified/TestTaskPanelsGui.py          | 84 +++++++++++++++++++
+ 16 files changed, 219 insertions(+), 20 deletions(-)
+
+diff --git a/src/Gui/Selection/Selection.cpp b/src/Gui/Selection/Selection.cpp
+index 191fc0148..6887f9c47 100644
+--- a/src/Gui/Selection/Selection.cpp
++++ b/src/Gui/Selection/Selection.cpp
+@@ -24,6 +24,7 @@
+ 
+ 
+ #include <array>
++#include <algorithm>
+ #include <set>
+ 
+ #include <QApplication>
+@@ -2248,6 +2249,27 @@ bool SelectionSingleton::isSelected(
+         > 0;
+ }
+ 
++bool SelectionSingleton::isWholeObjectSelected(const App::DocumentObject* obj) const
++{
++    return obj && std::ranges::any_of(_SelList, [obj](const _SelObj& sel) {
++        return sel.pResolvedObject == obj && sel.elementName.oldName.empty()
++            && sel.elementName.newName.empty();
++    });
++}
++
++bool SelectionSingleton::areWholeObjectsSelected(const std::vector<App::DocumentObject*>& objs) const
++{
++    std::set<const App::DocumentObject*> selected;
++    for (const auto& sel : _SelList) {
++        if (sel.elementName.oldName.empty() && sel.elementName.newName.empty()) {
++            selected.insert(sel.pResolvedObject);
++        }
++    }
++    return std::ranges::all_of(objs, [&selected](const App::DocumentObject* obj) {
++        return !obj || selected.contains(obj);
++    });
++}
++
+ int SelectionSingleton::checkSelection(
+     const char* pDocName,
+     const char* pObjectName,
+diff --git a/src/Gui/Selection/Selection.h b/src/Gui/Selection/Selection.h
+index 7b426e3da..26bb7884d 100644
+--- a/src/Gui/Selection/Selection.h
++++ b/src/Gui/Selection/Selection.h
+@@ -423,6 +423,15 @@ public:
+         const char* pSubName = nullptr,
+         ResolveMode resolve = ResolveMode::OldStyleElement
+     ) const;
++    /// Check if the object itself is selected, and not only some of its elements
++    bool isWholeObjectSelected(const App::DocumentObject* obj) const;
++    /**
++     * @brief Check if all the objects themselves are selected.
++     *
++     * What is selected together is deleted together: an object does not have to ask for, or refuse
++     * because of, other objects that are going away as well.
++     */
++    bool areWholeObjectsSelected(const std::vector<App::DocumentObject*>& objs) const;
+ 
+     /// Check if an object or sub-element passes the active selection gate without changing selection.
+     bool testSelection(
+diff --git a/src/Gui/ViewProviderGroupExtension.cpp b/src/Gui/ViewProviderGroupExtension.cpp
+index a0440a47d..e7f3f33e2 100644
+--- a/src/Gui/ViewProviderGroupExtension.cpp
++++ b/src/Gui/ViewProviderGroupExtension.cpp
+@@ -87,6 +87,15 @@ void deleteGroupContentsRecursively(App::GroupExtension* group)
+     }
+ }
+ 
++// Everything in the group, including what is in the groups inside
++std::vector<App::DocumentObject*> contentsOf(App::DocumentObject* obj)
++{
++    if (const auto* docGroup = freecad_cast<App::DocumentObjectGroup*>(obj)) {
++        return docGroup->getAllChildren();
++    }
++    return obj->getExtensionByType<App::GroupExtension>()->Group.getValues();
++}
++
+ // Returns the currently selected objects that are non-empty groups, i.e. exactly
+ // the objects whose deletion will pop up a recursive-delete confirmation. The same
+ // group selected through several sub-elements is returned only once.
+@@ -99,7 +108,8 @@ std::vector<App::DocumentObject*> selectedNonEmptyGroups()
+             continue;
+         }
+         auto* group = obj->getExtensionByType<App::GroupExtension>();
+-        if (group->Group.getValues().empty()) {
++        if (group->Group.getValues().empty()
++            || Gui::Selection().areWholeObjectsSelected(contentsOf(obj))) {
+             continue;
+         }
+         if (std::ranges::find(groups, obj) == groups.end()) {
+@@ -227,17 +237,18 @@ bool ViewProviderGroupExtension::extensionOnDelete(const std::vector<std::string
+         return true;
+     }
+ 
++    // Nothing to ask when all of the contents are selected, too: they are deleted anyway
++    const std::vector<App::DocumentObject*> allDescendants = contentsOf(currentObj);
++    if (Gui::Selection().areWholeObjectsSelected(allDescendants)) {
++        return true;
++    }
++
+     // The delete command calls this method once per selected object. When several
+     // non-empty groups are selected we add an "Apply to all" checkbox so the user
+     // can answer once for the whole selection instead of for every group.
+     const std::vector<App::DocumentObject*> selectedGroups = selectedNonEmptyGroups();
+     const bool multipleGroups = selectedGroups.size() > 1;
+ 
+-    const auto* docGroup = freecad_cast<App::DocumentObjectGroup*>(
+-        getExtendedViewProvider()->getObject()
+-    );
+-    auto allDescendants = docGroup ? docGroup->getAllChildren() : directChildren;
+-
+     QString message;
+     if (allDescendants.size() == directChildren.size()) {
+         message = QObject::tr("The group '%1' contains %2 object(s). Delete them as well?")
+diff --git a/src/Mod/Measure/App/Measurement.cpp b/src/Mod/Measure/App/Measurement.cpp
+index 917576131..94dd64624 100644
+--- a/src/Mod/Measure/App/Measurement.cpp
++++ b/src/Mod/Measure/App/Measurement.cpp
+@@ -100,6 +100,16 @@ int Measurement::addReference3D(App::DocumentObject* obj, const char* subName)
+     return References3D.getSize();
+ }
+ 
++/// set all 3D references (obj+sub) at once
++int Measurement::setReferences3D(const std::vector<App::DocumentObject*>& objects,
++                                 const std::vector<std::string>& subNames)
++{
++    References3D.setValues(objects, subNames);
++
++    measureType = objects.empty() ? MeasureType::Invalid : findType();
++    return References3D.getSize();
++}
++
+ MeasureType Measurement::findType()
+ {
+     const std::vector<App::DocumentObject*>& objects = References3D.getValues();
+diff --git a/src/Mod/Measure/App/Measurement.h b/src/Mod/Measure/App/Measurement.h
+index d6bc76ebc..b85a4fa77 100644
+--- a/src/Mod/Measure/App/Measurement.h
++++ b/src/Mod/Measure/App/Measurement.h
+@@ -89,6 +89,12 @@ public:
+     /// Add a reference
+     int addReference3D(App::DocumentObject* obj, const std::string& subName);
+     int addReference3D(App::DocumentObject* obj, const char* subName);
++    /// Set all 3D references at once. Adding them one by one reads the shapes of all those before
++    /// at every one.
++    int setReferences3D(
++        const std::vector<App::DocumentObject*>& objects,
++        const std::vector<std::string>& subNames
++    );
+ 
+     MeasureType getType();
+     MeasureType findType();
+diff --git a/src/Mod/Measure/Gui/QuickMeasure.cpp b/src/Mod/Measure/Gui/QuickMeasure.cpp
+index 408e18e52..8adf95bd2 100644
+--- a/src/Mod/Measure/Gui/QuickMeasure.cpp
++++ b/src/Mod/Measure/Gui/QuickMeasure.cpp
+@@ -158,9 +158,8 @@ void QuickMeasure::addSelectionToMeasurement()
+         Gui::ResolveMode::NoResolve
+     );
+ 
+-    // Count first: each reference added reads the shapes of all those before it, so a thousand
+-    // selected parts measured the first hundred (about 5000 shapes read) before giving up, at
+-    // every change of the selection
++    // Count first: there is no use in reading the shapes of the first hundred of a thousand
++    // selected parts before giving up, at every change of the selection
+     for (auto& selObj : selObjs) {
+         const auto& subNames = selObj.getSubNames();
+         count += subNames.empty() ? 1 : int(subNames.size());
+@@ -170,13 +169,16 @@ void QuickMeasure::addSelectionToMeasurement()
+         }
+     }
+ 
++    std::vector<App::DocumentObject*> objects;
++    std::vector<std::string> subElements;
+     for (auto& selObj : selObjs) {
+         App::DocumentObject* rootObj = selObj.getObject();
+         const std::vector<std::string> subNames = selObj.getSubNames();
+ 
+         if (subNames.empty()) {
+             if (isObjAcceptable(rootObj)) {
+-                measurement->addReference3D(rootObj, "");
++                objects.push_back(rootObj);
++                subElements.emplace_back();
+             }
+             continue;
+         }
+@@ -187,9 +189,15 @@ void QuickMeasure::addSelectionToMeasurement()
+             if (!isObjAcceptable(obj)) {
+                 continue;
+             }
+-            measurement->addReference3D(rootObj, subName);
++            objects.push_back(rootObj);
++            subElements.push_back(subName);
+         }
+     }
++
++    // All at once: every reference that is added reads the shapes of all those before it
++    if (!objects.empty()) {
++        measurement->setReferences3D(objects, subElements);
++    }
+ }
+ 
+ static QString areaStr(double value)
+diff --git a/src/Mod/Part/Gui/ViewProviderBoolean.cpp b/src/Mod/Part/Gui/ViewProviderBoolean.cpp
+index d7327ff21..7d1255689 100644
+--- a/src/Mod/Part/Gui/ViewProviderBoolean.cpp
++++ b/src/Mod/Part/Gui/ViewProviderBoolean.cpp
+@@ -30,6 +30,7 @@
+ #include <Gui/Application.h>
+ #include <Gui/BitmapFactory.h>
+ #include <Gui/MainWindow.h>
++#include <Gui/Selection/Selection.h>
+ #include <Mod/Part/App/FeaturePartCommon.h>
+ #include <Mod/Part/App/FeaturePartFuse.h>
+ 
+@@ -66,6 +67,11 @@ bool handleBooleanDeletion(
+         return true;
+     }
+ 
++    // Nothing to ask when they are selected, too: they are deleted anyway
++    if (Gui::Selection().areWholeObjectsSelected(inputObjects)) {
++        return true;
++    }
++
+     QMessageBox::StandardButton choice = QMessageBox::question(
+         Gui::getMainWindow(),
+         QObject::tr("Delete %1 content?").arg(operationName),
+diff --git a/src/Mod/Part/Gui/ViewProviderCompound.cpp b/src/Mod/Part/Gui/ViewProviderCompound.cpp
+index a6d66aaf8..af7f9a492 100644
+--- a/src/Mod/Part/Gui/ViewProviderCompound.cpp
++++ b/src/Mod/Part/Gui/ViewProviderCompound.cpp
+@@ -32,6 +32,7 @@
+ #include <Gui/Application.h>
+ #include <Gui/Document.h>
+ #include <Gui/MainWindow.h>
++#include <Gui/Selection/Selection.h>
+ #include <Gui/ViewProvider.h>
+ #include <Mod/Part/App/FeatureCompound.h>
+ 
+@@ -89,6 +90,10 @@ bool ViewProviderCompound::onDelete(const std::vector<std::string>& subNames)
+         if (inGroupDeletion) {
+             return deleteAllLinks();
+         }
++        // Nothing to ask when they are selected, too: they are deleted anyway
++        if (Gui::Selection().areWholeObjectsSelected(pLinks)) {
++            return true;
++        }
+         QMessageBox::StandardButton choice = QMessageBox::question(
+             Gui::getMainWindow(),
+             QObject::tr("Delete compound content?"),
+diff --git a/src/Mod/TechDraw/Gui/ViewProviderLeader.cpp b/src/Mod/TechDraw/Gui/ViewProviderLeader.cpp
+index d8dd11d99..ffe944322 100644
+--- a/src/Mod/TechDraw/Gui/ViewProviderLeader.cpp
++++ b/src/Mod/TechDraw/Gui/ViewProviderLeader.cpp
+@@ -202,7 +202,8 @@ bool ViewProviderLeader::onDelete(const std::vector<std::string> & parameters)
+     // get childs
+     auto childs = claimChildren();
+ 
+-    if (childs.empty()) {
++    // what is selected, too, is deleted together with the line
++    if (Gui::Selection().areWholeObjectsSelected(childs)) {
+         return true;
+     }
+ 
+diff --git a/src/Mod/TechDraw/Gui/ViewProviderPage.cpp b/src/Mod/TechDraw/Gui/ViewProviderPage.cpp
+index 13bd4b5c9..be5bcae27 100644
+--- a/src/Mod/TechDraw/Gui/ViewProviderPage.cpp
++++ b/src/Mod/TechDraw/Gui/ViewProviderPage.cpp
+@@ -42,6 +42,7 @@
+ #include <Gui/CommandT.h>
+ #include <Gui/Document.h>
+ #include <Gui/MainWindow.h>
++#include <Gui/Selection/Selection.h>
+ #include <Gui/ViewProviderDocumentObject.h>
+ #include <Mod/TechDraw/App/DrawHatch.h>
+ #include <Mod/TechDraw/App/DrawGeomHatch.h>
+@@ -208,7 +209,7 @@ bool ViewProviderPage::onDelete(const std::vector<std::string>& parms)
+         isTemplate = (objsIterator->getExportName().substr(0, 8).compare(std::string("Template")) == 0);
+     }
+ 
+-    if (!objs.empty() && !isTemplate) {
++    if (!isTemplate && !Gui::Selection().areWholeObjectsSelected(objs)) {
+         // generate dialog
+         QString bodyMessage;
+         QTextStream bodyMessageStream(&bodyMessage);
+diff --git a/src/Mod/TechDraw/Gui/ViewProviderProjGroup.cpp b/src/Mod/TechDraw/Gui/ViewProviderProjGroup.cpp
+index b023a9815..30ff6de2a 100644
+--- a/src/Mod/TechDraw/Gui/ViewProviderProjGroup.cpp
++++ b/src/Mod/TechDraw/Gui/ViewProviderProjGroup.cpp
+@@ -108,6 +108,11 @@ bool ViewProviderProjGroup::onDelete(const std::vector<std::string> & parms)
+     // get the items in the group
+     auto objs = claimChildren();
+ 
++    // what is selected, too, is deleted together with the group
++    const auto isGoing = [](const App::DocumentObject* obj) {
++        return Gui::Selection().isWholeObjectSelected(obj);
++    };
++
+     // iterate over all item to check which ones have a section or detail view
+     for (auto ObjectIterator : objs) {
+         // get item
+@@ -117,6 +122,9 @@ bool ViewProviderProjGroup::onDelete(const std::vector<std::string> & parms)
+         // add names to a list
+         if (!viewSection.empty()) {
+             for (auto SecIterator : viewSection) {
++                if (isGoing(SecIterator)) {
++                    continue;
++                }
+                 ViewList.emplace_back(SecIterator->Label.getValue());
+             }
+         }
+@@ -124,6 +132,9 @@ bool ViewProviderProjGroup::onDelete(const std::vector<std::string> & parms)
+         auto viewDetail = Item->getDetailRefs();
+         if (!viewDetail.empty()) {
+             for (auto DetIterator : viewDetail) {
++                if (isGoing(DetIterator)) {
++                    continue;
++                }
+                 ViewList.emplace_back(DetIterator->Label.getValue());
+             }
+         }
+@@ -131,6 +142,9 @@ bool ViewProviderProjGroup::onDelete(const std::vector<std::string> & parms)
+         auto viewLead = Item->getLeaders();
+         if (!viewLead.empty()) {
+             for (auto LeadIterator : viewLead) {
++                if (isGoing(LeadIterator)) {
++                    continue;
++                }
+                 ViewList.emplace_back(LeadIterator->Label.getValue());
+             }
+         }
+@@ -150,7 +164,7 @@ bool ViewProviderProjGroup::onDelete(const std::vector<std::string> & parms)
+         return false;
+     }
+ 
+-    if (!objs.empty())
++    if (!Gui::Selection().areWholeObjectsSelected(objs))
+     {
+         // generate dialog
+         bodyMessageStream << qApp->translate("Std_Delete",
+diff --git a/src/Mod/TechDraw/Gui/ViewProviderProjGroupItem.cpp b/src/Mod/TechDraw/Gui/ViewProviderProjGroupItem.cpp
+index 19909060b..35354e437 100644
+--- a/src/Mod/TechDraw/Gui/ViewProviderProjGroupItem.cpp
++++ b/src/Mod/TechDraw/Gui/ViewProviderProjGroupItem.cpp
+@@ -29,7 +29,11 @@
+ #include <App/DocumentObject.h>
+ #include <Gui/Control.h>
+ #include <Gui/MainWindow.h>
++#include <Gui/Selection/Selection.h>
+ 
++#include <Mod/TechDraw/App/DrawViewSection.h>
++#include <Mod/TechDraw/App/DrawViewDetail.h>
++#include <Mod/TechDraw/App/DrawLeaderLine.h>
+ #include <Mod/TechDraw/App/DrawProjGroup.h>
+ #include <Mod/TechDraw/App/DrawProjGroupItem.h>
+ #include <Mod/TechDraw/App/DrawViewPart.h>
+@@ -130,7 +134,8 @@ bool ViewProviderProjGroupItem::doubleClicked()
+ bool ViewProviderProjGroupItem::onDelete(const std::vector<std::string>& subNames)
+ {
+     // If cosmetic sub-elements are selected, delete only those and veto object deletion.
+-    if (!subNames.empty()) {
++    // "group_recursive_deletion" is no element: the group that contains the view is deleted
++    if (!subNames.empty() && subNames.front() != "group_recursive_deletion") {
+         if (TechDraw::DrawViewPart* dvp = getViewObject()) {
+             dvp->deleteCosmeticElements(subNames);
+             dvp->refreshAllCosmetic();
+@@ -150,13 +155,20 @@ bool ViewProviderProjGroupItem::onDelete(const std::vector<std::string>& subName
+     TechDraw::DrawProjGroupItem* dpgi = getObject();
+     TechDraw::DrawProjGroup* dpg = dpgi->getPGroup();
+     // check if it is the anchor projection
+-    if (dpg && (dpg->getAnchor() == dpgi))
++    if (dpg && (dpg->getAnchor() == dpgi) && !Gui::Selection().isWholeObjectSelected(dpg))
+         isAnchor = true;
+ 
+     // get child views
+     auto viewSection = dpgi->getSectionRefs();
+     auto viewDetail = dpgi->getDetailRefs();
+     auto viewLeader = dpgi->getLeaders();
++    // what is selected, too, is deleted together with this view
++    const auto isGoing = [](const App::DocumentObject* obj) {
++        return Gui::Selection().isWholeObjectSelected(obj);
++    };
++    std::erase_if(viewSection, isGoing);
++    std::erase_if(viewDetail, isGoing);
++    std::erase_if(viewLeader, isGoing);
+ 
+    if (isAnchor)
+    {
+diff --git a/src/Mod/TechDraw/Gui/ViewProviderTemplate.cpp b/src/Mod/TechDraw/Gui/ViewProviderTemplate.cpp
+index 17fe3f12b..fa36ce154 100644
+--- a/src/Mod/TechDraw/Gui/ViewProviderTemplate.cpp
++++ b/src/Mod/TechDraw/Gui/ViewProviderTemplate.cpp
+@@ -37,6 +37,7 @@
+ #include <Gui/Application.h>
+ #include <Gui/Document.h>
+ #include <Gui/MainWindow.h>
++#include <Gui/Selection/Selection.h>
+ 
+ #include <Mod/TechDraw/App/DrawPage.h>
+ #include <Mod/TechDraw/App/DrawSVGTemplate.h>
+@@ -190,8 +191,8 @@ bool ViewProviderTemplate::onDelete(const std::vector<std::string>&)
+     // get the page
+     auto page = getTemplate()->getParentPage();
+ 
+-    // If no parent page is given then just go ahead
+-    if (!page)
++    // If no parent page is given, or it is deleted as well, then just go ahead
++    if (!page || Gui::Selection().isWholeObjectSelected(page))
+         return true;
+ 
+     // generate dialog
+diff --git a/src/Mod/TechDraw/Gui/ViewProviderViewPart.cpp b/src/Mod/TechDraw/Gui/ViewProviderViewPart.cpp
+index f7b97f9f9..68f84b1e0 100644
+--- a/src/Mod/TechDraw/Gui/ViewProviderViewPart.cpp
++++ b/src/Mod/TechDraw/Gui/ViewProviderViewPart.cpp
+@@ -39,6 +39,7 @@
+ #include <Gui/MainWindow.h>
+ #include <Gui/Selection/Selection.h>
+ 
++#include <Mod/TechDraw/App/DrawViewSection.h>
+ #include <Mod/TechDraw/App/DrawGeomHatch.h>
+ #include <Mod/TechDraw/App/DrawHatch.h>
+ #include <Mod/TechDraw/App/DrawLeaderLine.h>
+@@ -382,7 +383,8 @@ bool ViewProviderViewPart::onDelete(const std::vector<std::string>& subNames)
+     // behaviour of the normal (non-safe) mode and fixes issue #28574 where
+     // pressing Del in safe mode deleted the whole view instead of the
+     // selected cosmetic element.
+-    if (!subNames.empty()) {
++    // "group_recursive_deletion" is no element: the group that contains the view is deleted
++    if (!subNames.empty() && subNames.front() != "group_recursive_deletion") {
+         if (TechDraw::DrawViewPart* dvp = getViewObject()) {
+             dvp->deleteCosmeticElements(subNames);
+             dvp->refreshAllCosmetic();
+@@ -415,6 +417,12 @@ bool ViewProviderViewPart::onDelete(const std::vector<std::string>& subNames)
+     // get child views
+     auto viewSection = getViewObject()->getSectionRefs();
+     auto viewDetail = getViewObject()->getDetailRefs();
++    // what is selected, too, is deleted together with this view
++    const auto isGoing = [](const App::DocumentObject* obj) {
++        return Gui::Selection().isWholeObjectSelected(obj);
++    };
++    std::erase_if(viewSection, isGoing);
++    std::erase_if(viewDetail, isGoing);
+ 
+     if (!viewSection.empty() || !viewDetail.empty()) {
+         bodyMessageStream << qApp->translate("Std_Delete",
+diff --git a/src/Mod/TechDraw/Gui/ViewProviderWeld.cpp b/src/Mod/TechDraw/Gui/ViewProviderWeld.cpp
+index 4e90835bd..b5d4f65cf 100644
+--- a/src/Mod/TechDraw/Gui/ViewProviderWeld.cpp
++++ b/src/Mod/TechDraw/Gui/ViewProviderWeld.cpp
+@@ -136,7 +136,8 @@ bool ViewProviderWeld::onDelete(const std::vector<std::string> &)
+     // get childs
+     auto childs = claimChildren();
+ 
+-    if (!childs.empty()) {
++    // what is selected, too, is deleted together with the symbol
++    if (!Gui::Selection().areWholeObjectsSelected(childs)) {
+         QString bodyMessage;
+         QTextStream bodyMessageStream(&bodyMessage);
+         bodyMessageStream << qApp->translate("Std_Delete",
+diff --git a/src/Mod/Unified/TestTaskPanelsGui.py b/src/Mod/Unified/TestTaskPanelsGui.py
+index 7d2ac3e75..398236da0 100644
+--- a/src/Mod/Unified/TestTaskPanelsGui.py
++++ b/src/Mod/Unified/TestTaskPanelsGui.py
+@@ -1359,6 +1359,90 @@ class TheNumberOfAMeasurementGoesTest(unittest.TestCase):
+         self.assertEqual(self.doc.RedoNames, ["B"])
+ 
+ 
++class WhatIsDeletedTogetherAsksNothingTest(unittest.TestCase):
++    """Everything selected, then Delete: every group asked whether to delete what was in it, a
++    Boolean what to do with its parts, and a view of a drawing refused because of its section"""
++
++    def setUp(self):
++        self.doc = App.newDocument("削除")
++        self.doc.UndoMode = 1
++        self.asked = []
++        self.timer = QtCore.QTimer()
++        self.timer.timeout.connect(self.refuse)
++        self.timer.start(50)
++
++    def tearDown(self):
++        self.timer.stop()
++        App.closeDocument(self.doc.Name)
++
++    def refuse(self):
++        box = QtWidgets.QApplication.activeModalWidget()
++        if box:
++            self.asked.append(box.windowTitle())
++            box.close()  # like the x of the window: Cancel or No
++
++    def delete(self, objects):
++        self.asked.clear()
++        Gui.Selection.clearSelection()
++        for obj in objects:
++            Gui.Selection.addSelection(obj)
++        Gui.runCommand("Std_Delete")
++        wait(100)
++        return len(self.asked), len(self.doc.Objects)
++
++    def box(self, name, group=None):
++        box = self.doc.addObject("Part::Box", name)
++        if group:
++            group.addObject(box)
++        return box
++
++    def test_groups(self):
++        outer = self.doc.addObject("App::DocumentObjectGroup", "Outer")
++        inner = self.doc.addObject("App::DocumentObjectGroup", "Inner")
++        outer.addObject(inner)
++        self.box("A", outer)
++        self.box("B", inner)
++        self.doc.recompute()
++        self.assertEqual(self.delete(self.doc.Objects), (0, 0))
++        self.doc.undo()
++        self.assertEqual(len(self.doc.Objects), 4)
++        self.assertEqual([o.Name for o in self.doc.Outer.Group], ["Inner", "A"])
++        # one of them is not selected: both groups have to ask, and stay
++        some = [o for o in self.doc.Objects if o.Name != "B"]
++        self.assertEqual(self.delete(some), (2, 3))
++        self.assertEqual({o.Name for o in self.doc.Objects}, {"Outer", "Inner", "B"})
++
++    def test_booleans(self):
++        a, b = self.box("A"), self.box("B")
++        cut = self.doc.addObject("Part::Cut", "Cut")
++        cut.Base, cut.Tool = a, b
++        compound = self.doc.addObject("Part::Compound", "Compound")
++        compound.Links = [cut]
++        self.doc.recompute()
++        self.assertEqual(self.delete([compound]), (1, 4))
++        self.assertEqual(self.delete([compound, cut, a, b]), (0, 0))
++
++    def test_a_drawing_with_a_section(self):
++        box = self.box("A")
++        page = self.doc.addObject("TechDraw::DrawPage", "Page")
++        template = self.doc.addObject("TechDraw::DrawSVGTemplate", "Template")
++        page.Template = template
++        view = self.doc.addObject("TechDraw::DrawViewPart", "View")
++        page.addView(view)
++        view.Source = [box]
++        section = self.doc.addObject("TechDraw::DrawViewSection", "Section")
++        page.addView(section)
++        section.Source = [box]
++        section.BaseView = view
++        section.SectionNormal = App.Vector(0, 1, 0)
++        section.Direction = App.Vector(0, 1, 0)
++        section.SectionOrigin = App.Vector(5, 5, 5)
++        self.doc.recompute()
++        wait(500)
++        self.assertEqual(self.delete([view]), (1, 5))
++        self.assertEqual(self.delete([page, template, view, section, box]), (0, 0))
++
++
+ class LaterTest(unittest.TestCase):
+     """What is run after some milliseconds is run by one timer that stays (Later.py): the timer
+     that QTimer.singleShot of PySide makes and deletes for each call is where a sweep crashed."""
+-- 
+2.43.0
+

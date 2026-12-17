@@ -1,0 +1,256 @@
+From 6144053917e836f8a77601076a49303882309e65 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 09:37:59 +0900
+Subject: [PATCH 1132/1148] Part: Connect, Slice and Boolean Fragments read the
+ elements of the pieces once
+
+For every piece common to two parts, Connect read all the faces of everything it
+had kept so far: 41 s for a part of 150 solids, of which the calculation was 4 s.
+It takes 7 s now. The splitting of shells and wires went through all the bits for
+each joint (3.7 s for two zigzags and a line, now 0.13 s). The results are the same.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/BOPTools/GeneralFuseResult.py | 32 ++++++---
+ src/Mod/Part/BOPTools/JoinAPI.py           |  5 +-
+ src/Mod/Part/BOPTools/ShapeMerge.py        | 30 ++++++--
+ src/Mod/Part/CMakeLists.txt                |  1 +
+ src/Mod/Part/TestPartApp.py                |  1 +
+ src/Mod/Part/parttests/TestBOPTools.py     | 80 ++++++++++++++++++++++
+ 6 files changed, 127 insertions(+), 22 deletions(-)
+ create mode 100644 src/Mod/Part/parttests/TestBOPTools.py
+
+diff --git a/src/Mod/Part/BOPTools/GeneralFuseResult.py b/src/Mod/Part/BOPTools/GeneralFuseResult.py
+index e02e6ce7a..1265129eb 100644
+--- a/src/Mod/Part/BOPTools/GeneralFuseResult.py
++++ b/src/Mod/Part/BOPTools/GeneralFuseResult.py
+@@ -64,6 +64,10 @@ class GeneralFuseResult(FrozenClass):
+         # key = HashableShape (element). Value = set of ints
+         self._element_to_source = {}
+ 
++        # for each type of aggregate: the smallest number of sources of the bits a joint connects.
++        # key = type of aggregate. Value = dict(HashableShape (joint) -> int)
++        self._bit_overlap_of_joint = {}
++
+         self._freeze()
+ 
+     def __init__(self, source_shapes, generalFuse_return):
+@@ -240,6 +244,11 @@ class GeneralFuseResult(FrozenClass):
+         * this routine is very important to functioning of Connect on shells and wires.
+         * Warning: convoluted and slow."""
+ 
++        if not any(
++            piece.ShapeType in ("Wire", "Shell", "CompSolid", "Compound") for piece in self.pieces
++        ):
++            return  # nothing to split: the elements of every piece need not be read
++
+         if pieces_to_split is None:
+             pieces_to_split = self.pieces
+         pieces_to_split = [HashableShape(piece) for piece in pieces_to_split]
+@@ -335,21 +344,22 @@ class GeneralFuseResult(FrozenClass):
+ 
+         # for each joint, test if all bits it's connected to are from same number of sources.
+         # If not, this is a joint for splitting
+-        # FIXME: this is slow, and maybe can be optimized
++        bit_overlap = self._bit_overlap_of_joint.get(shape.ShapeType)
++        if bit_overlap is None:
++            # the bits of all pieces are gone through once, not again for every joint
++            bit_overlap = self._bit_overlap_of_joint[shape.ShapeType] = {}
++            for bit in bit_extractor(self.gfa_return[0]):
++                count = len(self._element_to_source[HashableShape(bit)])
++                for joint_bit in joint_extractor(bit):
++                    hash = HashableShape(joint_bit)
++                    bit_overlap[hash] = min(count, bit_overlap.get(hash, count))
+         splits = []
+         for joint in joint_extractor(shape):
+             joint_overlap_count = len(self._element_to_source[HashableShape(joint)])
+             if joint_overlap_count > 1:
+-                # find elements in pieces that are connected to joint
+-                for bit in bit_extractor(self.gfa_return[0]):
+-                    for joint_bit in joint_extractor(bit):
+-                        if joint_bit.isSame(joint):
+-                            # bit is connected to joint!
+-                            bit_overlap_count = len(self._element_to_source[HashableShape(bit)])
+-                            assert bit_overlap_count <= joint_overlap_count
+-                            if bit_overlap_count < joint_overlap_count:
+-                                if len(splits) == 0 or splits[-1] is not joint:
+-                                    splits.append(joint)
++                # elements in pieces that are connected to joint
++                if bit_overlap.get(HashableShape(joint), joint_overlap_count) < joint_overlap_count:
++                    splits.append(joint)
+         if len(splits) == 0:
+             # shape was not split - no split points found
+             return [shape]
+diff --git a/src/Mod/Part/BOPTools/JoinAPI.py b/src/Mod/Part/BOPTools/JoinAPI.py
+index 73921a101..586919ab8 100644
+--- a/src/Mod/Part/BOPTools/JoinAPI.py
++++ b/src/Mod/Part/BOPTools/JoinAPI.py
+@@ -101,10 +101,7 @@ def connect(list_of_shapes, tolerance=0.0):
+     # add all intersection pieces that touch danglers, triple intersection pieces that touch duals, and so on
+     for ii in range(2, ao.largestOverlapCount() + 1):
+         list_ii_pieces = [piece for piece in ao.pieces if len(ao.sourcesOfPiece(piece)) == ii]
+-        keepers_2_add = []
+-        for piece in list_ii_pieces:
+-            if ShapeMerge.isConnected(piece, touch_test_list):
+-                keepers_2_add.append(piece)
++        keepers_2_add = ShapeMerge.shapesConnectedTo(list_ii_pieces, touch_test_list)
+         if len(keepers_2_add) == 0:
+             break
+         keepers.extend(keepers_2_add)
+diff --git a/src/Mod/Part/BOPTools/ShapeMerge.py b/src/Mod/Part/BOPTools/ShapeMerge.py
+index f000b1906..373ba20b5 100644
+--- a/src/Mod/Part/BOPTools/ShapeMerge.py
++++ b/src/Mod/Part/BOPTools/ShapeMerge.py
+@@ -51,16 +51,32 @@ def findSharedElements(shape_list, element_extractor):
+     return [el.Shape for el in shared_elements]
+ 
+ 
++_connecting_elements = {
++    0: None,
++    1: (lambda sh: sh.Vertexes),
++    2: (lambda sh: sh.Edges),
++    3: (lambda sh: sh.Faces),
++}
++
++
+ def isConnected(shape1, shape2, shape_dim=-1):
+     if shape_dim == -1:
+         shape_dim = dimensionOfShapes([shape1, shape2])
+-    extractor = {
+-        0: None,
+-        1: (lambda sh: sh.Vertexes),
+-        2: (lambda sh: sh.Edges),
+-        3: (lambda sh: sh.Faces),
+-    }[shape_dim]
+-    return len(findSharedElements([shape1, shape2], extractor)) > 0
++    return len(findSharedElements([shape1, shape2], _connecting_elements[shape_dim])) > 0
++
++
++def shapesConnectedTo(list_of_shapes, shape):
++    """shapesConnectedTo(list_of_shapes, shape): the shapes of the list that isConnected() to
++    shape. The elements of shape are read once, not once for each shape of the list."""
++
++    if len(list_of_shapes) == 0:
++        return []
++    shape_dim = dimensionOfShapes(list_of_shapes + [shape])
++    extractor = _connecting_elements[shape_dim]
++    elements = set([HashableShape(el) for el in extractor(shape)])
++    return [
++        sh for sh in list_of_shapes if any(HashableShape(el) in elements for el in extractor(sh))
++    ]
+ 
+ 
+ def splitIntoGroupsBySharing(list_of_shapes, element_extractor, split_connections=[]):
+diff --git a/src/Mod/Part/CMakeLists.txt b/src/Mod/Part/CMakeLists.txt
+index f72796e37..fb133ed48 100644
+--- a/src/Mod/Part/CMakeLists.txt
++++ b/src/Mod/Part/CMakeLists.txt
+@@ -97,6 +97,7 @@ set(Part_tests
+     parttests/TestPartMirror.py
+     parttests/TestPartViews.py
+     parttests/TestPartMeshTools.py
++    parttests/TestBOPTools.py
+     parttests/TestSaveInThreads.py
+     parttests/TestAcisSat.py
+     parttests/TestFaceMakerUnifiedPlanar.py
+diff --git a/src/Mod/Part/TestPartApp.py b/src/Mod/Part/TestPartApp.py
+index 748cac241..d824738e8 100644
+--- a/src/Mod/Part/TestPartApp.py
++++ b/src/Mod/Part/TestPartApp.py
+@@ -46,6 +46,7 @@ from parttests.TestLinkArrayPath import TestLinkArrayPath
+ from parttests.TestLinkArrayPoint import TestLinkArrayPoint
+ from parttests.TestPartMirror import TestPartMirroringRegression
+ from parttests.TestPartViews import TestPartViews, TestPartViewOptions
++from parttests.TestBOPTools import BOPToolsTest
+ from parttests.TestSaveInThreads import TestSaveInThreads
+ from parttests.TestPartMeshTools import (
+     TestSolidFromMesh,
+diff --git a/src/Mod/Part/parttests/TestBOPTools.py b/src/Mod/Part/parttests/TestBOPTools.py
+new file mode 100644
+index 000000000..96ae80427
+--- /dev/null
++++ b/src/Mod/Part/parttests/TestBOPTools.py
+@@ -0,0 +1,80 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Tests of BOPTools (Connect, Slice, Boolean Fragments): the elements of the pieces are read once"""
++
++import math
++import unittest
++
++import Part
++from FreeCAD import Vector as V
++
++from BOPTools import GeneralFuseResult, JoinAPI, ShapeMerge, SplitAPI
++
++
++def boxes_with_holes(n, rows=0):
++    return [
++        Part.makeBox(10, 10, 10, V(9 * i, 9 * j, 0)).cut(
++            Part.makeCylinder(2, 12, V(9 * i + 5, 9 * j + 5, -1))
++        )
++        for i in range(n)
++        for j in range(rows or n)
++    ]
++
++
++def sheet(n):
++    return Part.makeShell(
++        [Part.makePlane(10, 10, V(10 * i, 10 * j, 0)) for i in range(n) for j in range(n)]
++    )
++
++
++def wall(n, x):
++    return Part.makeShell([Part.makePlane(10, 10, V(x, 10 * j, -5), V(1, 0, 0)) for j in range(n)])
++
++
++class BOPToolsTest(unittest.TestCase):
++    def test_shapes_connected_to(self):
++        parts = [Part.makeBox(10, 10, 10, V(10 * i, 0, 0)) for i in range(5)]
++        pieces, _map = parts[0].generalFuse(parts[1:])
++        solids = pieces.Solids
++        solids.sort(key=lambda s: s.CenterOfMass.x)
++        middle = Part.makeCompound([solids[2]])
++        found = ShapeMerge.shapesConnectedTo(solids, middle)
++        self.assertEqual(
++            [s.hashCode() for s in found],
++            [s.hashCode() for s in solids if ShapeMerge.isConnected(s, middle)],
++        )
++        self.assertEqual([round(s.CenterOfMass.x) for s in found], [15, 25, 35])
++        self.assertEqual(ShapeMerge.shapesConnectedTo([], middle), [])
++
++    def test_connect_reads_the_faces_of_the_kept_pieces_once(self):
++        # they were read again for each of the pieces common to two parts (a part of 150 solids
++        # was connected in 40 s, the calculation being 4 s of them)
++        parts = boxes_with_holes(20, 1)
++        read = []
++        faces = ShapeMerge._connecting_elements[3]
++        ShapeMerge._connecting_elements[3] = lambda sh: read.append(sh.ShapeType) or faces(sh)
++        try:
++            result = JoinAPI.connect(parts)
++        finally:
++            ShapeMerge._connecting_elements[3] = faces
++        self.assertEqual(len(result.Solids), 1)
++        self.assertTrue(result.isValid())
++        # a bar of 181 x 10 x 10 without the material in 20 holes
++        self.assertAlmostEqual(result.Volume, 181 * 10 * 10 - 20 * 10 * 4 * math.pi, 4)
++        self.assertLessEqual(read.count("Compound"), 4)
++        self.assertGreater(read.count("Solid"), 16)
++
++    def test_shells_and_wires_are_split_where_they_cross(self):
++        result = JoinAPI.connect([sheet(4), wall(4, 13)])
++        self.assertEqual([len(s.Faces) for s in result.childShapes()], [26])
++        pieces = SplitAPI.booleanFragments([sheet(3), wall(3, 15)], "Split")
++        self.assertEqual(sorted(len(s.Faces) for s in pieces.childShapes()), [5, 11])
++        zigzag = Part.makePolygon([V(5 * i, 6 if i % 2 else -6, 0) for i in range(12)])
++        line = Part.makePolygon([V(-5, 0, 0), V(60, 0.3, 0)])
++        pieces = SplitAPI.booleanFragments([zigzag, line], "Split")
++        self.assertEqual(len(pieces.childShapes()), 24)
++
++    def test_only_aggregates_need_the_elements(self):
++        parts = boxes_with_holes(2)
++        result = GeneralFuseResult.GeneralFuseResult(parts, parts[0].generalFuse(parts[1:]))
++        result.splitAggregates()
++        self.assertEqual(result._element_to_source, {})
+-- 
+2.43.0
+

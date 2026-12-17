@@ -1,0 +1,215 @@
+From 608cc4bf0c423917b1f121d5c2f185232fd5a745 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 08:09:06 +0900
+Subject: [PATCH 1127/1148] PartDesign: A new shape binder is made once, not
+ twice
+
+It was made when its support was set and the same again in the recompute right
+after. The second one is now taken from the first as long as everything that it
+is made of is the same: the shapes, their places, their names and the options.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/PartDesign/App/ShapeBinder.cpp        | 51 +++++++++++++++++++
+ src/Mod/PartDesign/App/ShapeBinder.h          | 23 +++++++++
+ .../PartDesignTests/TestShapeBinder.py        | 49 ++++++++++++++++++
+ src/Mod/PartDesign/TestPartDesignApp.py       |  1 +
+ 4 files changed, 124 insertions(+)
+
+diff --git a/src/Mod/PartDesign/App/ShapeBinder.cpp b/src/Mod/PartDesign/App/ShapeBinder.cpp
+index d9bc41286..6eb7103ad 100644
+--- a/src/Mod/PartDesign/App/ShapeBinder.cpp
++++ b/src/Mod/PartDesign/App/ShapeBinder.cpp
+@@ -35,7 +35,9 @@
+ #include <Bnd_Box.hxx>
+ 
+ 
++#include <algorithm>
+ #include <memory>
++#include <utility>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <boost/algorithm/string/predicate.hpp>
+@@ -637,6 +639,19 @@ void SubShapeBinder::clearCopiedObjects()
+     _CopiedLink.setValue(nullptr);
+ }
+ 
++bool SubShapeBinder::MadeOf::operator==(const MadeOf& other) const
++{
++    // The location is made anew each time it is asked for, so it is compared by its value
++    const auto sameShape = [](const TopoDS_Shape& one, const TopoDS_Shape& two) {
++        return one.IsPartner(two) && one.Orientation() == two.Orientation()
++            && Part::TopoShape::convert(one.Location().Transformation())
++            == Part::TopoShape::convert(two.Location().Transformation());
++    };
++    return names == other.names && owners == other.owners && mats == other.mats
++        && is2D == other.is2D && options == other.options && placement == other.placement
++        && std::ranges::equal(shapes, other.shapes, sameShape);
++}
++
+ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
+ {
+     Part::TopoShape result;
+@@ -912,6 +927,38 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
+                 return;
+             }
+         }
++
++        // A new binder was made twice: when its support was set, and in the recompute right after.
++        // Refining and tessellating the same shape again took half of the time.
++        auto now = std::make_unique<MadeOf>();
++        for (size_t i = 0; i < shapes.size(); ++i) {
++            now->shapes.push_back(shapes[i].getShape());
++            now->names.emplace_back(shapes[i].Tag, shapes[i].getElementMapSize());
++            now->mats.push_back(*shapeMats[i]);
++        }
++        now->owners = shapeOwners;
++        now->is2D = shapeIs2D;
++        now->options = {
++            static_cast<double>(_Version.getValue()),
++            static_cast<double>(Relative.getValue()),
++            static_cast<double>(Fuse.getValue()),
++            static_cast<double>(MakeFace.getValue()),
++            static_cast<double>(Refine.getValue()),
++            Offset.getValue(),
++            static_cast<double>(OffsetJoinType.getValue()),
++            static_cast<double>(OffsetFill.getValue()),
++            static_cast<double>(OffsetOpenResult.getValue()),
++            static_cast<double>(OffsetIntersection.getValue())
++        };
++        now->placement = Placement.getValue().toMatrix();
++        // Only once, so that no shapes of the past are kept in memory
++        const auto before = std::exchange(madeOf, nullptr);
++        const TopoDS_Shape made = std::exchange(madeShape, TopoDS_Shape());
++        if (before && (options & UpdateForced) && !made.IsNull() && *before == *now
++            && Shape.getValue().IsEqual(made)) {
++            return;
++        }
++
+         std::ostringstream ss;
+         int idx = -1;
+         for (auto& shape : shapes) {
+@@ -1070,6 +1117,10 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
+         }
+         result.setPlacement(Placement.getValue());
+         Shape.setValue(result);
++        if (options == UpdateNone) {
++            madeOf = std::move(now);
++            madeShape = Shape.getValue();
++        }
+     }
+ 
+     // collect transformation matrix cache entries
+diff --git a/src/Mod/PartDesign/App/ShapeBinder.h b/src/Mod/PartDesign/App/ShapeBinder.h
+index 5673d6ef1..a9a767731 100644
+--- a/src/Mod/PartDesign/App/ShapeBinder.h
++++ b/src/Mod/PartDesign/App/ShapeBinder.h
+@@ -25,6 +25,13 @@
+ 
+ #pragma once
+ 
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include <TopoDS_Shape.hxx>
++
++#include <Base/Matrix.h>
+ #include <App/PropertyLinks.h>
+ #include <App/DocumentObserver.h>
+ #include <App/FeaturePython.h>
+@@ -178,6 +185,22 @@ protected:
+ 
+     App::PropertyXLinkSub _CopiedLink;
+     std::vector<App::DocumentObjectT> _CopiedObjs;
++
++    // Everything the shape was made of when a property changed, for the recompute that follows
++    struct MadeOf
++    {
++        std::vector<TopoDS_Shape> shapes;
++        std::vector<std::pair<long, size_t>> names;
++        std::vector<std::pair<int, int>> owners;
++        std::vector<Base::Matrix4D> mats;
++        std::vector<bool> is2D;
++        std::vector<double> options;
++        Base::Matrix4D placement;
++
++        bool operator==(const MadeOf& other) const;
++    };
++    std::unique_ptr<MadeOf> madeOf;
++    TopoDS_Shape madeShape;
+ };
+ 
+ using SubShapeBinderPython = App::FeaturePythonT<SubShapeBinder>;
+diff --git a/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py b/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py
+index 96072b9bc..7c8d2bb9d 100644
+--- a/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py
++++ b/src/Mod/PartDesign/PartDesignTests/TestShapeBinder.py
+@@ -328,3 +328,52 @@ class TestSubShapeBinder(unittest.TestCase):
+         self.assertAlmostEqual(binder.Shape.Area, 100)
+         volume = 100 * math.pi * 2 * 20
+         self.assertAlmostEqual(revolution.Shape.Volume, volume)
++
++
++class TestSubShapeBinderIsMadeOnce(unittest.TestCase):
++    """A new binder was made when its support was set, and the same again in the recompute"""
++
++    def setUp(self):
++        self.doc = FreeCAD.newDocument("形の参照")
++        self.box = self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++        self.binder = self.doc.addObject("PartDesign::SubShapeBinder", "Binder")
++        self.binder.Support = [(self.box, ("",))]
++
++    def tearDown(self):
++        FreeCAD.closeDocument(self.doc.Name)
++
++    def test_the_recompute_after_it_takes_the_same_shape(self):
++        made = self.binder.Shape
++        self.assertAlmostEqual(made.Volume, 1000)
++        self.doc.recompute()
++        self.assertTrue(self.binder.isValid())
++        self.assertTrue(self.binder.Shape.isPartner(made))
++        self.assertEqual(self.binder.State, ["Up-to-date"])
++
++    def test_every_change_is_followed(self):
++        self.doc.recompute()
++        self.box.Length = 20
++        self.doc.recompute()
++        self.assertAlmostEqual(self.binder.Shape.Volume, 2000)
++        self.box.Placement.Base.x = 50
++        self.doc.recompute()
++        self.assertAlmostEqual(self.binder.Shape.BoundBox.XMin, 50)
++
++    def test_a_change_before_the_first_recompute_is_followed(self):
++        self.box.Length = 20
++        self.binder.Placement.Base.z = 7
++        self.doc.recompute()
++        self.assertAlmostEqual(self.binder.Shape.Volume, 2000)
++        self.assertAlmostEqual(self.binder.Shape.BoundBox.ZMin, 7)
++
++    def test_an_option_set_before_the_first_recompute_counts(self):
++        other = self.doc.addObject("Part::Box", "Other")
++        other.Placement.Base.x = 10
++        self.doc.recompute()
++        self.binder.Support = [(self.box, ("",)), (other, ("",))]
++        self.assertEqual(len(self.binder.Shape.Solids), 2)
++        self.binder.Fuse = True
++        self.doc.recompute()
++        self.assertEqual(len(self.binder.Shape.Solids), 1)
++        self.assertAlmostEqual(self.binder.Shape.Volume, 2000)
+diff --git a/src/Mod/PartDesign/TestPartDesignApp.py b/src/Mod/PartDesign/TestPartDesignApp.py
+index 2fe708aaf..8bd823de3 100644
+--- a/src/Mod/PartDesign/TestPartDesignApp.py
++++ b/src/Mod/PartDesign/TestPartDesignApp.py
+@@ -30,6 +30,7 @@
+ from PartDesignTests.TestDatum import TestDatumPoint, TestDatumLine, TestDatumPlane
+ from PartDesignTests.TestShapeBinder import TestShapeBinder
+ from PartDesignTests.TestShapeBinder import TestSubShapeBinder
++from PartDesignTests.TestShapeBinder import TestSubShapeBinderIsMadeOnce
+ 
+ # additive/subtractive features & primitives
+ from PartDesignTests.TestPad import TestPad
+-- 
+2.43.0
+

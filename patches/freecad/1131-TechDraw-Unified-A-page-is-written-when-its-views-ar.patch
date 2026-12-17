@@ -1,0 +1,270 @@
+From 16bbc32bd9733cc0f245e6e025dc34ee95ad7d56 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 09:25:10 +0900
+Subject: [PATCH 1131/1148] TechDraw, Unified: A page is written when its views
+ are done computing
+
+The faces of a view are found after its lines, and its dimensions worked out
+after the faces. A page written in between (DXF, SVG, PDF, print) had the sizes
+of before, or 0 in a file just opened: part.dae -o x.jww gave a size of 0 in ten
+runs of ten on a slow machine. The writers wait for the views of the page, and
+the offscreen child waits for all of the result instead of the lines only.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/TechDraw/App/AppTechDrawPy.cpp |  1 +
+ src/Mod/TechDraw/App/DrawPage.cpp      | 28 ++++++++++++
+ src/Mod/TechDraw/App/DrawPage.h        |  5 +++
+ src/Mod/TechDraw/Gui/PagePrinter.cpp   | 16 +++++++
+ src/Mod/Unified/DrawingPdf.py          | 11 +++--
+ src/Mod/Unified/TestCliExport.py       |  5 +++
+ src/Mod/Unified/TestDrawingAuto.py     | 62 ++++++++++++++++++++++++++
+ 7 files changed, 124 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/TechDraw/App/AppTechDrawPy.cpp b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+index 9dbb8fd49..027b2634b 100644
+--- a/src/Mod/TechDraw/App/AppTechDrawPy.cpp
++++ b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+@@ -728,6 +728,7 @@ private:
+             if (PyObject_TypeCheck(pageObj, &(TechDraw::DrawPagePy::Type))) {
+                 obj = static_cast<App::DocumentObjectPy*>(pageObj)->getDocumentObjectPtr();
+                 dPage = static_cast<TechDraw::DrawPage*>(obj);
++                dPage->waitForViews();
+                 auto views = dPage->getAllViews();
+                 for (auto& view : views) {
+                     if (view->isDerivedFrom<TechDraw::DrawViewPart>()) {
+diff --git a/src/Mod/TechDraw/App/DrawPage.cpp b/src/Mod/TechDraw/App/DrawPage.cpp
+index 4c75e6ceb..347efcafd 100644
+--- a/src/Mod/TechDraw/App/DrawPage.cpp
++++ b/src/Mod/TechDraw/App/DrawPage.cpp
+@@ -22,8 +22,13 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++# include <algorithm>
+ # include <sstream>
+ 
++#include <QCoreApplication>
++#include <QEventLoop>
++#include <QThread>
++
+ # include <Precision.hxx>
+ 
+ #include <App/Application.h>
+@@ -422,6 +427,29 @@ std::vector<App::DocumentObject*> DrawPage::getAllViews() const
+     return allViews;
+ }
+ 
++bool DrawPage::isComputing() const
++{
++    const std::vector<App::DocumentObject*> views = getAllViews();
++    return std::any_of(views.begin(), views.end(), [](const App::DocumentObject* obj) {
++        auto* part = freecad_cast<const DrawViewPart*>(obj);
++        return part && part->waitingForResult();
++    });
++}
++
++void DrawPage::waitForViews() const
++{
++    // the results are handed over by the event loop of the main thread
++    auto* app = QCoreApplication::instance();
++    if (!app || QThread::currentThread() != app->thread()) {
++        return;
++    }
++    while (isComputing()) {
++        // no clicks or keys: nothing may change the page that is about to be written
++        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 50);
++        QThread::msleep(2);
++    }
++}
++
+ void DrawPage::unsetupObject()
+ {
+     nowUnsetting = true;
+diff --git a/src/Mod/TechDraw/App/DrawPage.h b/src/Mod/TechDraw/App/DrawPage.h
+index 9cb14d276..105c34efa 100644
+--- a/src/Mod/TechDraw/App/DrawPage.h
++++ b/src/Mod/TechDraw/App/DrawPage.h
+@@ -94,6 +94,11 @@ public:
+     void requestPaint();
+     std::vector<App::DocumentObject*> getViews() const;
+     std::vector<App::DocumentObject*> getAllViews() const;
++    //! true while the lines or the faces of one of the views are being found in their thread
++    bool isComputing() const;
++    //! let the views that are being computed come to their end (and their dimensions with them):
++    //! what is written of a page before that has the lines and the sizes of before
++    void waitForViews() const;
+ 
+     int getNextBalloonIndex();
+ 
+diff --git a/src/Mod/TechDraw/Gui/PagePrinter.cpp b/src/Mod/TechDraw/Gui/PagePrinter.cpp
+index cb7306a84..d1079483c 100644
+--- a/src/Mod/TechDraw/Gui/PagePrinter.cpp
++++ b/src/Mod/TechDraw/Gui/PagePrinter.cpp
+@@ -48,6 +48,7 @@
+ #include <Gui/Command.h>
+ #include <Gui/Document.h>
+ #include <Gui/ViewProvider.h>
++#include <Gui/WaitCursor.h>
+ #include <Gui/PreferencePages/DlgSettingsPDF.h>
+ 
+ #include <Mod/TechDraw/App/DrawPage.h>
+@@ -155,6 +156,19 @@ void PagePrinter::makePageLayout(TechDraw::DrawPage* dPage, QPageLayout& pageLay
+ }
+ 
+ 
++namespace {
++// A page written while its views were still being computed had the lines and sizes of before
++// (sizes of 0 in a file just opened)
++void waitForViews(TechDrawGui::ViewProviderPage* vpp)
++{
++    TechDraw::DrawPage* page = vpp ? vpp->getDrawPage() : nullptr;
++    if (page && page->isComputing()) {
++        Gui::WaitCursor wait;
++        page->waitForViews();
++    }
++}
++}  // namespace
++
+ //! print all pages in a document
+ void PagePrinter::printAll(QPrinter* printer, App::Document* doc)
+ {
+@@ -352,6 +366,7 @@ void PagePrinter::printBannerPage(QPrinter* printer, QPainter& painter, QPageLay
+ void PagePrinter::renderPage(ViewProviderPage* vpp, QPainter& painter, QRectF& sourceRect,
+                              QRect& targetRect)
+ {
++    waitForViews(vpp);
+     // Clear selection to avoid it being rendered to the file
+     vpp->getQGSPage()->clearSelection();
+     vpp->setTemplateMarkers(false);
+@@ -535,6 +550,7 @@ void PagePrinter::saveSVG(ViewProviderPage* vpPage, const std::string& file)
+ 
+     PaperWidths paperWidths;  // as in printPdf
+     ensureSceneItems(vpPage);
++    waitForViews(vpPage);
+     auto ourScene = vpPage->getQGSPage();
+     ourScene->setExportingSvg(true);
+     auto ourDoc = vpPage->getDocument();
+diff --git a/src/Mod/Unified/DrawingPdf.py b/src/Mod/Unified/DrawingPdf.py
+index 4af856d5b..b4159635c 100644
+--- a/src/Mod/Unified/DrawingPdf.py
++++ b/src/Mod/Unified/DrawingPdf.py
+@@ -180,10 +180,10 @@ def _child():
+         end = time.time() + job["seconds"]
+         while time.time() < end:
+             QtWidgets.QApplication.processEvents()
+-            if all(_has_lines(v) for v in views):
++            if all(_is_ready(v) for v in views):
+                 break
+             time.sleep(0.05)
+-        late = [v.Label for v in views if not _has_lines(v)]
++        late = [v.Label for v in views if not _is_ready(v)]
+         if late:
+             finish(error="The lines of these views were not ready in %d s: %s"
+                    % (job["seconds"], ", ".join(late)))
+@@ -397,8 +397,11 @@ def _no_shape(view):
+     return "no shape in " + ", ".join(names)
+ 
+ 
+-def _has_lines(view):
++def _is_ready(view):
++    """The view has its lines and is done with them. Its faces come after its lines, and its
++    dimensions are worked out after the faces: a page written as soon as the lines were there had
++    sizes of 0 at the middle of the view, now and then (part.dae -o x.jww, 2026-12-17)"""
+     try:
+-        return bool(view.getVisibleEdges())
++        return not view.isComputing() and bool(view.getVisibleEdges())
+     except Exception:
+         return False
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 6c95ef022..2b8feefcb 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -1401,6 +1401,11 @@ class SolidsAndViewsTest(unittest.TestCase):
+         kinds = [v for c, v in dxf_entities(back) if c == "0"]
+         self.assertGreater(kinds.count("LINE"), 12)  # three views, not the outline from above
+         self.assertTrue("CIRCLE" in kinds or "ARC" in kinds)
++        # its sizes, not 0: the drawing was written before they were worked out
++        texts = [v.strip() for c, v in dxf_entities(back) if c == "1"]
++        for size in ("60", "40", "20"):
++            self.assertIn(size, texts)
++        self.assertNotIn("0", texts)
+ 
+ 
+ class ObjNamesTest(unittest.TestCase):
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 84d328dbf..85aab65df 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -282,6 +282,68 @@ class TestDrawingAuto(unittest.TestCase):
+         finally:
+             App.closeDocument(doc.Name)
+ 
++    def test_a_page_written_while_computing_has_the_new_sizes(self):
++        """The lines come in a thread, and the sizes after them: a page written (DXF, SVG) before
++        that had the sizes of before, or 0 in a file just opened"""
++        if not App.GuiUp:
++            self.skipTest("the lines come in a thread only with the window")
++        import time
++
++        import Part
++        import TechDraw
++        import TechDrawGui
++        from PySide import QtWidgets
++
++        def plate(length):
++            shape = Part.makeBox(length, 150, 5)
++            holes = [
++                Part.makeCylinder(2, 9, App.Vector(10 + 12 * i, 10 + 12 * j, -2))
++                for i in range(12)
++                for j in range(12)
++            ]
++            return shape.cut(Part.makeCompound(holes))
++
++        doc = App.newDocument("DrawingAutoWrite")
++        tmp = tempfile.mkdtemp()
++        try:
++            part = doc.addObject("Part::Feature", "Plate")
++            part.Shape = plate(160)
++            longer = {"dxf": plate(181), "svg": plate(193)}
++            page = _page(doc)
++            view = doc.addObject("TechDraw::DrawViewPart", "View")
++            page.addView(view)
++            view.Source = [part]
++            view.Direction = App.Vector(0, 0, 1)
++            view.XDirection = App.Vector(1, 0, 0)
++            doc.recompute()
++            end = time.time() + 60
++            while time.time() < end and (view.isComputing() or not view.getVisibleEdges()):
++                QtWidgets.QApplication.processEvents()
++                time.sleep(0.002)
++            name = next(
++                "Edge%d" % i
++                for i, e in DrawingAuto.edges_of(view)
++                if DrawingAuto.curve_name(e) == "Line" and abs(e.Length - 160) < 1e-6
++            )
++            DrawingAuto.add_dimension(page, view, "DistanceX", [name])
++            doc.recompute()
++            for ext, size in (("dxf", "181"), ("svg", "193")):
++                part.Shape = longer[ext]
++                doc.recompute()
++                if not view.isComputing():
++                    self.skipTest("the lines came at once")
++                path = os.path.join(tmp, "図面." + ext)
++                if ext == "dxf":
++                    TechDraw.writeDXFPage(page, path)
++                else:
++                    TechDrawGui.exportPageAsSvg(page, path)
++                self.assertFalse(view.isComputing(), ext)
++                with open(path, encoding="utf-8", errors="replace") as f:
++                    self.assertTrue(re.search(r"(?<![\d.])%s(?![\d.])" % size, f.read()), ext)
++        finally:
++            App.closeDocument(doc.Name)
++            shutil.rmtree(tmp, ignore_errors=True)
++
+     @unittest.skipUnless(App.GuiUp, "the command of the window")
+     def test_the_command_lets_nothing_through_before_it_finishes_the_drawing(self):
+         # the command let the events through between making the views and finishing them: the
+-- 
+2.43.0
+

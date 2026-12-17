@@ -1,0 +1,284 @@
+From cd29396b4882b4234dec6ab5e78477f884431a2e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 12:35:47 +0900
+Subject: [PATCH 1147/1148] Measure: The window answers while a mass or a
+ center is worked out, and keys get through
+
+The mass properties of a part of 6560 faces (2.4 s) and its geometric center (1.9 s, worked out
+twice: once to ask whether it can be measured) are computed on another thread, the volume and the
+area side by side, and Stop ends them.
+
+The panel of the mass properties swallowed every key of the application while it was open: nothing
+could be typed anywhere, the shortcuts of the views did nothing and Esc did not close it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Measure/App/MassPropertiesResult.cpp | 30 +++++---
+ src/Mod/Measure/App/MeasureCOM.cpp           | 22 +++++-
+ src/Mod/Measure/Gui/TaskMassProperties.cpp   | 12 +++-
+ src/Mod/Measure/Gui/TaskMeasure.cpp          |  3 +
+ src/Mod/Unified/TestDesignCheckGui.py        | 76 ++++++++++++++++++++
+ 5 files changed, 130 insertions(+), 13 deletions(-)
+
+diff --git a/src/Mod/Measure/App/MassPropertiesResult.cpp b/src/Mod/Measure/App/MassPropertiesResult.cpp
+index ba22f6999..cb6dbc106 100644
+--- a/src/Mod/Measure/App/MassPropertiesResult.cpp
++++ b/src/Mod/Measure/App/MassPropertiesResult.cpp
+@@ -26,6 +26,7 @@
+ #include <App/Datums.h>
+ 
+ #include <Mod/Part/App/PartFeature.h>
++#include <Mod/Part/App/ShapeWork.h>
+ #include <Mod/Part/App/Tools.h>
+ #include <Base/BaseClass.h>
+ #include <Base/Matrix.h>
+@@ -33,6 +34,7 @@
+ #include <Base/Quantity.h>
+ #include <Base/Converter.h>
+ 
++#include <OSD_Parallel.hxx>
+ #include <TopoDS_Shape.hxx>
+ #include <BRepBuilderAPI_Transform.hxx>
+ #include <gp_Trsf.hxx>
+@@ -131,12 +133,6 @@ MassPropertiesData CalculateMassProperties(
+             continue;
+         }
+ 
+-        if (!object.placement.isIdentity()) {
+-            gp_Trsf trsf = Part::Tools::fromPlacement(object.placement).Transformation();
+-            BRepBuilderAPI_Transform transformer(shape, trsf, true);
+-            shape = transformer.Shape();
+-        }
+-
+ 
+         auto materialFeature = [](App::DocumentObject* candidate) -> Part::Feature* {
+             std::unordered_set<App::DocumentObject*> visited;
+@@ -183,12 +179,26 @@ MassPropertiesData CalculateMassProperties(
+             Base::Console().message("Density property not found for material. Using default value.\n");
+         }
+ 
++        // A part of some thousand faces takes seconds: the window answers meanwhile
+         GProp_GProps volProps;
+-        BRepGProp::VolumeProperties(shape, volProps);
+-        globalVolumeProps.Add(volProps);
+-
+         GProp_GProps surfProps;
+-        BRepGProp::SurfaceProperties(shape, surfProps);
++        Part::ShapeWork::run("Calculating the shape", Part::ShapeWork::isLong({shape}), [&]() {
++            if (!object.placement.isIdentity()) {
++                gp_Trsf trsf = Part::Tools::fromPlacement(object.placement).Transformation();
++                BRepBuilderAPI_Transform transformer(shape, trsf, true);
++                shape = transformer.Shape();
++            }
++            Part::ShapeWork::checkStop();
++            OSD_Parallel::For(0, 2, [&](int which) {
++                if (which == 0) {
++                    BRepGProp::VolumeProperties(shape, volProps);
++                }
++                else {
++                    BRepGProp::SurfaceProperties(shape, surfProps);
++                }
++            });
++        });
++        globalVolumeProps.Add(volProps);
+ 
+         totalVolume += volProps.Mass();
+         globalMassProps.Add(volProps, density);
+diff --git a/src/Mod/Measure/App/MeasureCOM.cpp b/src/Mod/Measure/App/MeasureCOM.cpp
+index 36255ee73..fd461d485 100644
+--- a/src/Mod/Measure/App/MeasureCOM.cpp
++++ b/src/Mod/Measure/App/MeasureCOM.cpp
+@@ -29,6 +29,9 @@
+ 
+ #include <format>
+ 
++#include <Base/Exception.h>
++#include <Mod/Part/App/ShapeWork.h>
++
+ #include "MeasureCOM.h"
+ 
+ 
+@@ -85,6 +88,13 @@ bool MeasureCOM::isValidSelection(const App::MeasureSelection& selection)
+     const std::string& subName = item.object.getSubName();
+     Part::TopoShape topoShape = getElementShape(obj, subName.c_str());
+ 
++    // A shape has none when it is infinite, as a datum plane. One of many faces is not, and there
++    // it takes a second: that is for execute(), not for the question what can be measured.
++    constexpr unsigned long manyFaces = 100;
++    if (!topoShape.isNull() && topoShape.countSubShapes(TopAbs_FACE) > manyFaces) {
++        return true;
++    }
++
+     // In toposhape centerOfGravity = centerOfMass
+     return topoShape.centerOfGravity().has_value();
+ }
+@@ -112,7 +122,17 @@ App::DocumentObjectExecReturn* MeasureCOM::execute()
+     Part::TopoShape topoShape = getElementShape(obj, subName);
+ 
+     // In toposhape centerOfGravity = centerOfMass
+-    auto com = topoShape.centerOfGravity();
++    std::optional<Base::Vector3d> com;
++    try {
++        Part::ShapeWork::run(
++            "Calculating the shape",
++            Part::ShapeWork::isLong({topoShape.getShape()}),
++            [&]() { com = topoShape.centerOfGravity(); }
++        );
++    }
++    catch (const Base::AbortException&) {
++        // stopped by the user
++    }
+     if (!com) {
+         return new App::DocumentObjectExecReturn("Cannot calculate geometric center");
+     }
+diff --git a/src/Mod/Measure/Gui/TaskMassProperties.cpp b/src/Mod/Measure/Gui/TaskMassProperties.cpp
+index 3bf6b24ec..27417a1ea 100644
+--- a/src/Mod/Measure/Gui/TaskMassProperties.cpp
++++ b/src/Mod/Measure/Gui/TaskMassProperties.cpp
+@@ -39,6 +39,7 @@
+ #include <Gui/BitmapFactory.h>
+ #include <Gui/Command.h>
+ #include <Gui/Control.h>
++#include <Gui/FreezeMeter.h>
+ #include <Gui/Selection/Selection.h>
+ #include <Gui/Application.h>
+ #include <Gui/Document.h>
+@@ -372,8 +373,9 @@ bool TaskMassProperties::eventFilter(QObject* watched, QEvent* event)
+     if (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) {
+         auto* keyEvent = static_cast<QKeyEvent*>(event);
+         if (keyEvent->key() != Qt::Key_Delete && keyEvent->key() != Qt::Key_Backspace) {
+-            event->accept();
+-            return true;
++            // This sees the keys of the whole application: typing goes on everywhere, the
++            // shortcuts of the views work and Esc gets to the one of this panel.
++            return Gui::TaskView::TaskDialog::eventFilter(watched, event);
+         }
+         if (event->type() == QEvent::ShortcutOverride) {
+             event->accept();
+@@ -588,9 +590,15 @@ void TaskMassProperties::onSelectionChanged(const Gui::SelectionChanges& msg)
+ void TaskMassProperties::update(const Gui::SelectionChanges& msg)
+ {
+     (void)msg;
++    // (what is computed here runs aside like the work of a command: the window answers)
++    Gui::FreezeMeter::Scope freeze("panel", "MassPropertiesGui::TaskMassProperties");
+     try {
+         tryUpdate();
+     }
++    catch (const Base::AbortException&) {
++        // stopped by the user: rather nothing than the values of what was picked before
++        clearUiFields();
++    }
+     catch (const Base::Exception& e) {
+         Base::Console().error("Mass Properties update failed: {}\n", e.what());
+     }
+diff --git a/src/Mod/Measure/Gui/TaskMeasure.cpp b/src/Mod/Measure/Gui/TaskMeasure.cpp
+index e21cd6ffe..ac89bf361 100644
+--- a/src/Mod/Measure/Gui/TaskMeasure.cpp
++++ b/src/Mod/Measure/Gui/TaskMeasure.cpp
+@@ -38,6 +38,7 @@
+ #include <Gui/Application.h>
+ #include <Gui/BitmapFactory.h>
+ #include <Gui/Control.h>
++#include <Gui/FreezeMeter.h>
+ #include <Gui/ViewProvider.h>
+ #include <Gui/InputHint.h>
+ 
+@@ -343,6 +344,8 @@ void TaskMeasure::createObject(const App::MeasureType* measureType)
+ 
+ void TaskMeasure::update()
+ {
++    // (what is measured here runs aside like the work of a command: the window answers)
++    Gui::FreezeMeter::Scope freeze("panel", "MeasureGui::TaskMeasure");
+     try {
+         tryUpdate();
+     }
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 338a3ad6d..ea2c57ca3 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -711,6 +711,82 @@ class ShapeWorkTest(unittest.TestCase):
+         finally:
+             meter.RemBool("Enabled")
+ 
++    def many_faces_picked(self):
++        # (a ball takes longer to weigh than a flat face)
++        holder = self.doc.addObject("Part::Feature", "Balls")
++        holder.Shape = Part.makeCompound(
++            [Part.makeSphere(4, App.Vector(10 * i, 30, 7)) for i in range(4000)]
++        )
++        self.doc.recompute()
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(holder)
++        return holder
++
++    def run_counting(self, command):
++        ticks = Ticks()
++        try:
++            Gui.runCommand(command)
++            # (the measuring begins once the panel is up)
++            wait_for(lambda: False, 300)
++        finally:
++            ticks.stop()
++        return ticks
++
++    def test_the_window_answers_while_a_mass_is_worked_out(self):
++        holder = self.many_faces_picked()
++        ticks = self.run_counting("Std_MassProperties")
++        try:
++            self.assertGreater(ticks.count, 10)
++            fields = Gui.getMainWindow().findChildren(QtWidgets.QLineEdit, "cogYText")
++            self.assertTrue(fields)
++            self.assertIn("30", fields[0].text())
++            volume = Gui.getMainWindow().findChildren(QtWidgets.QLineEdit, "volumeEdit")
++            self.assertTrue(volume[0].text())
++        finally:
++            Gui.Control.closeDialog()
++            Gui.Selection.clearSelection()
++        self.assertTrue(holder.isValid())
++
++    def test_keys_get_through_while_the_mass_is_shown(self):
++        window = Gui.getMainWindow()
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(self.plates[0])
++        field = QtWidgets.QLineEdit(window)
++        field.show()
++        try:
++            Gui.runCommand("Std_MassProperties")
++            self.assertTrue(Gui.Control.activeDialog())
++            QtTest.QTest.keyClicks(field, "12")
++            self.assertEqual(field.text(), "12")
++            field.hide()
++            wait_for(lambda: False, 300)
++            # Esc closes the panel (the first may only let go of what is picked)
++            window.activateWindow()
++            self.assertTrue(wait_for(window.isActiveWindow, 3000))
++            for _ in range(2):
++                if Gui.Control.activeDialog():
++                    QtTest.QTest.keyClick(window.windowHandle(), QtCore.Qt.Key_Escape)
++                    wait_for(lambda: not Gui.Control.activeDialog(), 500)
++            self.assertFalse(Gui.Control.activeDialog())
++            self.assertTrue(self.doc.getObject(self.plates[0].Name))
++        finally:
++            field.deleteLater()
++            Gui.Control.closeDialog()
++
++    def test_the_window_answers_while_a_center_is_measured(self):
++        self.many_faces_picked()
++        before = {o.Name for o in self.doc.Objects}
++        ticks = self.run_counting("Std_Measure")
++        try:
++            self.assertGreater(ticks.count, 10)
++            new = [o for o in self.doc.Objects if o.Name not in before]
++            centers = [o.CenterOfMass for o in new if hasattr(o, "CenterOfMass")]
++            self.assertEqual(len(centers), 1, [o.TypeId for o in new])
++            self.assertLess(centers[0].distanceToPoint(App.Vector(19995, 30, 7)), 1e-4)
++        finally:
++            Gui.Control.closeDialog()
++            Gui.Selection.clearSelection()
++
+     def test_the_work_of_a_tool_begun_by_a_timer(self):
+         import UnifiedGui
+ 
+-- 
+2.43.0
+

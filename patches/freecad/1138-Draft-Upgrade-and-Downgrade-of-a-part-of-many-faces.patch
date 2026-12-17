@@ -1,0 +1,213 @@
+From 20dccf2bc17ba68d58a740bbbce7c4020a433267 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 11:11:03 +0900
+Subject: [PATCH 1138/1148] Draft: Upgrade and Downgrade of a part of many
+ faces
+
+Upgrade compared each edge with all the others and read the lists of faces and edges
+again for each question (10 s, now 1.3 s). Downgrade shows how far it is, and Esc takes
+back what was made. A display value that is so already is not set again: the deviation
+had each piece cut into triangles once more.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Draft/draftfunctions/downgrade.py     | 36 +++++++++++--
+ src/Mod/Draft/draftfunctions/upgrade.py       | 25 +++++----
+ src/Mod/Draft/drafttests/test_modification.py | 53 +++++++++++++++++++
+ src/Mod/Draft/draftutils/gui_utils.py         |  6 +++
+ 4 files changed, 105 insertions(+), 15 deletions(-)
+
+diff --git a/src/Mod/Draft/draftfunctions/downgrade.py b/src/Mod/Draft/draftfunctions/downgrade.py
+index bdae22e79..be80b6956 100644
+--- a/src/Mod/Draft/draftfunctions/downgrade.py
++++ b/src/Mod/Draft/draftfunctions/downgrade.py
+@@ -137,11 +137,13 @@ def downgrade(objects, delete=False, force=None):
+             if not obj.Shape.Solids:
+                 continue
+             new_list = []
+-            for solid in obj.Shape.Solids:
++            for solid in shown(obj, obj.Shape.Solids, new_list):
+                 newobj = doc.addObject("Part::Feature", "Solid")
+-                newobj.Shape = solid
+                 new_list.append(newobj)
+-            format(obj, new_list)
++                newobj.Shape = solid
++                format(obj, [newobj])
++            if not new_list:
++                return False
+             add_to_parent(obj, new_list)
+             add_list.extend(new_list)
+             delete_list.append(obj)
+@@ -162,8 +164,9 @@ def downgrade(objects, delete=False, force=None):
+             else:
+                 colors = None
+             label = getattr(obj, "Label", "")
+-            for ind, face in enumerate(obj.Shape.Faces):
++            for ind, face in enumerate(shown(obj, obj.Shape.Faces, new_list)):
+                 newobj = doc.addObject("Part::Feature", "Face")
++                new_list.append(newobj)
+                 newobj.Shape = face
+                 format(obj, [newobj])
+                 if App.GuiUp and preserveFaceColor and colors:
+@@ -176,7 +179,8 @@ def downgrade(objects, delete=False, force=None):
+                     newobj.ViewObject.ShapeColor = color
+                 if preserveFaceNames:
+                     newobj.Label = "{} {}".format(label, newobj.Label)
+-                new_list.append(newobj)
++            if not new_list:
++                return False
+             add_to_parent(obj, new_list)
+             add_list.extend(new_list)
+             delete_list.append(obj)
+@@ -309,6 +313,28 @@ def downgrade(objects, delete=False, force=None):
+             # if available.
+             parent.addObject(newobj)
+ 
++    def shown(obj, items, new_list):
++        """Go through the pieces an object is taken apart in.
++
++        Many take a while: how far it is is shown, the window answers, and Esc takes back what was
++        made of this object (new_list is empty then).
++        """
++        if len(items) <= 20:
++            yield from items
++            return
++        progress = App.Base.ProgressIndicator()
++        progress.start(obj.Label, len(items))
++        for item in items:
++            try:
++                progress.next(True)
++            except RuntimeError:
++                for newobj in new_list:
++                    doc.removeObject(newobj.Name)
++                new_list.clear()
++                break
++            yield item
++        progress.stop()
++
+     def format(obj, new_list):
+         for newobj in new_list:
+             gui_utils.format_object(newobj, obj, ignore_construction=True)
+diff --git a/src/Mod/Draft/draftfunctions/upgrade.py b/src/Mod/Draft/draftfunctions/upgrade.py
+index 944218eb4..fa636be32 100644
+--- a/src/Mod/Draft/draftfunctions/upgrade.py
++++ b/src/Mod/Draft/draftfunctions/upgrade.py
+@@ -446,19 +446,24 @@ def upgrade(objects, delete=False, force=None):
+             groups.append(obj)
+         elif hasattr(obj, "Shape"):
+             parts.append(obj)
+-            faces.extend(obj.Shape.Faces)
+-            wires.extend(obj.Shape.Wires)
+-            edges.extend(obj.Shape.Edges)
+-            for face in obj.Shape.Faces:
++            # (each of these lists is made anew when it is asked for)
++            shape = obj.Shape
++            obj_faces = shape.Faces
++            obj_wires = shape.Wires
++            obj_edges = shape.Edges
++            faces.extend(obj_faces)
++            wires.extend(obj_wires)
++            edges.extend(obj_edges)
++            for face in obj_faces:
+                 facewires.extend(face.Wires)
+-            wirededges = []
+-            for wire in obj.Shape.Wires:
+-                if len(wire.Edges) > 1:
+-                    for edge in wire.Edges:
+-                        wirededges.append(edge.hashCode())
++            wirededges = set()
++            for wire in obj_wires:
++                wire_edges = wire.Edges
++                if len(wire_edges) > 1:
++                    wirededges.update(edge.hashCode() for edge in wire_edges)
+                 if not wire.isClosed():
+                     openwires.append(wire)
+-            for edge in obj.Shape.Edges:
++            for edge in obj_edges:
+                 if not edge.hashCode() in wirededges and not edge.isClosed():
+                     loneedges.append(edge)
+         elif obj.isDerivedFrom("Mesh::Feature"):
+diff --git a/src/Mod/Draft/drafttests/test_modification.py b/src/Mod/Draft/drafttests/test_modification.py
+index f662d89b4..eefdd8c05 100644
+--- a/src/Mod/Draft/drafttests/test_modification.py
++++ b/src/Mod/Draft/drafttests/test_modification.py
+@@ -370,6 +370,59 @@ class DraftModification(test_base.DraftTestCaseDoc):
+         _msg("  The last object cannot be upgraded further")
+         self.assertFalse(bool(obj4[0]), "'{}' failed".format(operation))
+ 
++    def test_downgrade_of_many_solids(self):
++        """Downgrade a compound of many solids: each with the looks of the compound, and stopped
++        half way nothing of it is left."""
++        boxes = [Part.makeBox(1, 1, 1, Vector(2 * i, 0, 0)) for i in range(25)]
++        obj = self.doc.addObject("Part::Feature", "Many")
++        obj.Shape = Part.makeCompound(boxes)
++        before = len(self.doc.Objects)
++
++        class Stopped:
++            """A progress that is stopped (Esc) at the 4th piece"""
++
++            left = 3
++
++            def start(self, *_args):
++                pass
++
++            def next(self, *_args):
++                self.left -= 1
++                if self.left < 0:
++                    raise RuntimeError("Aborted")
++
++            def stop(self):
++                pass
++
++        real = App.Base.ProgressIndicator
++        App.Base.ProgressIndicator = Stopped
++        try:
++            self.assertEqual(Draft.downgrade(obj, delete=True), ([], []))
++        finally:
++            App.Base.ProgressIndicator = real
++        self.assertEqual(len(self.doc.Objects), before)
++
++        add_list, delete_list = Draft.downgrade(obj, delete=False)
++        self.assertEqual(delete_list, [obj])
++        self.assertEqual(len(add_list), 25)
++        self.assertEqual([o.Shape.BoundBox.XMin for o in add_list], [2 * i for i in range(25)])
++        if App.GuiUp:
++            self.assertEqual({o.ViewObject.Deviation for o in add_list}, {obj.ViewObject.Deviation})
++
++    def test_upgrade_tells_edges_of_wires_from_lone_ones(self):
++        """Upgrade faces with an edge apart from them: not only faces, so nothing is made solid."""
++        obj = self.doc.addObject("Part::Feature", "Mixed")
++        box = Part.makeBox(1, 1, 1)
++        obj.Shape = Part.makeCompound(
++            box.Faces + [Part.makeLine(Vector(5, 0, 0), Vector(6, 0, 0))]
++        )
++        self.assertEqual(Draft.upgrade(obj), ([], []))
++        shell = self.doc.addObject("Part::Feature", "Shell")
++        shell.Shape = Part.makeShell(box.Faces)
++        add_list, delete_list = Draft.upgrade(shell)
++        self.assertEqual(delete_list, [shell])
++        self.assertEqual(add_list[0].Shape.ShapeType, "Solid")
++
+     def test_downgrade(self):
+         """Downgrade a closed Draft Wire into three simple Part Edges."""
+         operation = "Draft Downgrade"
+diff --git a/src/Mod/Draft/draftutils/gui_utils.py b/src/Mod/Draft/draftutils/gui_utils.py
+index ecf3c64d6..4839e720e 100644
+--- a/src/Mod/Draft/draftutils/gui_utils.py
++++ b/src/Mod/Draft/draftutils/gui_utils.py
+@@ -583,6 +583,12 @@ def format_object(target, origin=None, ignore_construction=False):
+                     val = [val[0]]
+             elif hasattr(val, "Value"):
+                 val = val.Value
++            # what is so already is left: to set the deviation has the shape cut into triangles
++            # again (the 150 solids of a compound that is downgraded: seconds)
++            if isinstance(val, (bool, int, float, str)):
++                old = getattr(obrep, p)
++                if getattr(old, "Value", old) == val:
++                    continue
+             try:
+                 setattr(obrep, p, val)
+             except Exception:
+-- 
+2.43.0
+

@@ -1,0 +1,93 @@
+From 6108d6c6e91c770d7793b0546711c84a8cd2d7b1 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 11:11:03 +0900
+Subject: [PATCH 1135/1148] Part: A section cuts only the solids its plane
+ comes near
+
+Every solid of a compound was cut and checked for each plane, also those far from it:
+4 s for a part of 150 solids, of which a few are met. The wires are the same.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/CrossSection.cpp | 37 +++++++++++++++++++++++++++++--
+ 1 file changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Part/App/CrossSection.cpp b/src/Mod/Part/App/CrossSection.cpp
+index bd8856ae3..9f3be5c94 100644
+--- a/src/Mod/Part/App/CrossSection.cpp
++++ b/src/Mod/Part/App/CrossSection.cpp
+@@ -23,6 +23,8 @@
+  ***************************************************************************/
+ 
+ #include <algorithm>
++#include <cmath>
++#include <BRepBndLib.hxx>
+ #include <BRepAdaptor_Surface.hxx>
+ #include <Mod/Part/App/FCBRepAlgoAPI_Common.h>
+ #include <Mod/Part/App/FCBRepAlgoAPI_Cut.h>
+@@ -31,6 +33,7 @@
+ #include <BRepBuilderAPI_MakeWire.hxx>
+ #include <BRepPrimAPI_MakeHalfSpace.hxx>
+ #include <BRep_Tool.hxx>
++#include <Bnd_Box.hxx>
+ #include <gp_Pln.hxx>
+ #include <Precision.hxx>
+ #include <ShapeAnalysis_FreeBounds.hxx>
+@@ -51,6 +54,32 @@
+ 
+ using namespace Part;
+ 
++namespace
++{
++// Does the plane a*x + b*y + c*z = d come near the shape? (Of an assembly most solids are not met
++// by it: each was cut and checked all the same.)
++bool meets(double a, double b, double c, double d, const TopoDS_Shape& shape)
++{
++    Bnd_Box box;
++    BRepBndLib::Add(shape, box);
++    const double length = std::sqrt(a * a + b * b + c * c);
++    if (box.IsVoid() || box.IsOpen() || length < Precision::Confusion()) {
++        return true;
++    }
++    Standard_Real x[2], y[2], z[2];
++    box.Get(x[0], y[0], z[0], x[1], y[1], z[1]);
++    // far more than the tolerances with which a face is taken to lie in the plane
++    constexpr double near = 1.0e-3;
++    bool above = false, below = false;
++    for (int i = 0; i < 8; ++i) {
++        double distance = (a * x[i & 1] + b * y[(i >> 1) & 1] + c * z[(i >> 2) & 1] - d) / length;
++        above = above || distance > -near;
++        below = below || distance < near;
++    }
++    return above && below;
++}
++}  // namespace
++
+ CrossSection::CrossSection(double a, double b, double c, const TopoDS_Shape& s)
+     : a(a)
+     , b(b)
+@@ -65,7 +94,9 @@ std::list<TopoDS_Wire> CrossSection::slice(double d) const
+     // Fixes: 0001137: Incomplete slices when using Part.slice on a torus
+     TopExp_Explorer xp;
+     for (xp.Init(s, TopAbs_SOLID); xp.More(); xp.Next()) {
+-        sliceSolid(d, xp.Current(), wires);
++        if (meets(a, b, c, d, xp.Current())) {
++            sliceSolid(d, xp.Current(), wires);
++        }
+     }
+     for (xp.Init(s, TopAbs_SHELL, TopAbs_SOLID); xp.More(); xp.Next()) {
+         sliceNonSolid(d, xp.Current(), wires);
+@@ -251,7 +282,9 @@ void TopoCrossSection::slice(int idx, double d, std::vector<TopoShape>& wires) c
+     // Fixes: 0001137: Incomplete slices when using Part.slice on a torus
+     bool found = false;
+     for (auto& s : shape.getSubTopoShapes(TopAbs_SOLID)) {
+-        sliceSolid(idx, d, s, wires);
++        if (meets(a, b, c, d, s.getShape())) {
++            sliceSolid(idx, d, s, wires);
++        }
+         found = true;
+     }
+     if (!found) {
+-- 
+2.43.0
+
