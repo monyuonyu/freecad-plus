@@ -325,6 +325,11 @@ SKIP = ("Quit", "Restart", "Close", "Print", "Website", "Forum", "OnlineHelp", "
 GUI_WB = os.environ.get("FH_WB", "")  # one workbench, or all
 # only the buttons whose name holds one of these (comma separated); for a quick look at a few
 ONLY = [w for w in os.environ.get("FH_ONLY", "").split(",") if w]
+SKIP += tuple(w for w in os.environ.get("FH_SKIP", "").split(",") if w)
+# how to select before each button (comma separated, see selections): with it every button is
+# pressed once for each of these it can be pressed with, its panel is accepted with OK, and what
+# it did is undone; without it, once, with the plainest selection that makes it active
+SELECT = [w for w in os.environ.get("FH_SELECT", "").split(",") if w]
 # FH_SIGNAL=1: SIGUSR2 to itself when a button is about to be pressed and again when its step is
 # over, for a debugger the application runs under (it switches its breakpoints on and off there
 # and does not pass the signal on)
@@ -391,6 +396,69 @@ def selections():
             ("drawing view", pick("View")), ("in sketch", edit_sketch)]
 
 
+_ways = []
+
+
+def heavy_selections():
+    """What is selected in a real model: the part with the most faces, a face and an edge of it,
+    the two heaviest parts, and every part there is."""
+    if _ways:
+        return _ways
+    parts = [o for o in objs() if o.isDerivedFrom("Part::Feature") and o.ViewObject.Visibility
+             and not o.TypeId.startswith("Sketcher") and o.Shape.Faces]
+    parts.sort(key=lambda o: -len(o.Shape.Faces))
+    names = [o.Name for o in parts]
+
+    def pick(chosen, sub=""):
+        def f():
+            Gui.Selection.clearSelection()
+            for n in chosen:
+                o = doc() and doc().getObject(n)
+                if o:
+                    Gui.Selection.addSelection(o, sub) if sub else Gui.Selection.addSelection(o)
+        return f
+    ways = [("heavy", pick(names[:1])), ("heavy face", pick(names[:1], "Face1")),
+            ("heavy edge", pick(names[:1], "Edge1")), ("two heavy", pick(names[:2])),
+            ("all", lambda: Gui.runCommand("Std_SelectAll"))]
+    _ways[:] = [w for w in ways if w[0] in SELECT]
+    return _ways
+
+
+def accept():
+    """OK of the panel the button opened, if it can be pressed."""
+    if not Gui.Control.activeDialog():
+        state["nothing"] = True
+        return
+    for box in Gui.getMainWindow().findChildren(QtWidgets.QDialogButtonBox):
+        if not box.isVisible():
+            continue
+        for kind in (QtWidgets.QDialogButtonBox.Ok, QtWidgets.QDialogButtonBox.Apply):
+            b = box.button(kind)
+            if b is not None and b.isEnabled() and b.isVisible():
+                b.click()
+                return
+    state["nothing"] = True
+
+
+base = {"doc": "", "undo": 0}
+
+
+def undo():
+    """The model as it was before the button."""
+    for n in list(App.listDocuments()):
+        if n != base["doc"]:
+            App.closeDocument(n)
+    d = App.getDocument(base["doc"])
+    App.setActiveDocument(d.Name)
+    if d.UndoCount <= base["undo"]:
+        state["nothing"] = True
+    while d.UndoCount > base["undo"]:
+        before = d.UndoCount
+        d.undo()
+        if d.UndoCount >= before:
+            break
+
+
 def edit_sketch():
     """The sketch open for editing, nothing selected (the Sketcher's tools act only there)."""
     Gui.Selection.clearSelection()
@@ -432,6 +500,8 @@ def tidy():
 
 def press(name, select):
     def fn():
+        if SELECT:
+            base["doc"], base["undo"] = doc().Name, doc().UndoCount
         select()
         QtWidgets.QApplication.processEvents()
         Gui.runCommand(name)
@@ -450,12 +520,30 @@ def plan_workbench(wb):
         names = command_names_of_workbench(wb)
         if not GUI_WB or wb == "UnifiedWorkbench":
             names += [n for n in command_names_of_ui() if n not in names]
+        active_with = {}  # {way of selecting: the buttons that can be pressed with it}
+        for how, sel in heavy_selections() if SELECT else []:
+            sel()
+            QtWidgets.QApplication.processEvents()
+            active_with[how] = set()
+            for n in names:
+                try:
+                    if n not in pressed and Gui.isCommandActive(n):
+                        active_with[how].add(n)
+                except Exception:  # noqa: BLE001
+                    pass
         for n in names:
             if n in pressed or any(w in n for w in SKIP):
                 continue
             if ONLY and not any(w in n for w in ONLY):
                 continue
             pressed.add(n)
+            for how, sel in heavy_selections() if SELECT else []:
+                if n in active_with[how]:
+                    steps.append(("%s %s [%s]" % (wb, n, how), press(n, sel)))
+                    steps.append(("OK of %s [%s]" % (n, how), accept))
+                    steps.append(("undo of %s [%s]" % (n, how), undo))
+            if SELECT:
+                continue
             for how, sel in selections():
                 if how == "in sketch" and not n.startswith("Sketcher_"):
                     continue
@@ -586,14 +674,14 @@ def run(i=0):
         state["modals"] = []
         RES.write(json.dumps(rec) + "\n")
         RES.flush()
-        if KIND.startswith("gui"):
+        if KIND.startswith("gui") and not (i + 1 < len(STEPS) and STEPS[i + 1][0].startswith("OK of ")):
             try:
                 tidy()
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
         run(i + 1)
 
-    later(AFTER_MS, finish)
+    later(30 if state.pop("nothing", False) else AFTER_MS, finish)
 
 
 def begin():
