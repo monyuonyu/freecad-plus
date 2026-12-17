@@ -1,0 +1,709 @@
+From c4020b96539050c6624195bf365e6a35c0d95376 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 13:18:43 +0900
+Subject: [PATCH 1150/1151] Base, TechDraw: The parameters can be read and
+ written from several threads
+
+Even asking for a group changes the tree of the parameters: the group and its handle are made when
+they are not there yet. Two threads that did so at once damaged the memory. The faces of a hatch,
+computed side by side since the last change but one, all ask for the same new group first, and one
+run of the tests in some sixteen ended in "double free or corruption"; the views of a drawing that
+are computed in the background and the window that answers meanwhile read parameters at the same
+time as well. One lock now guards the trees, let go while an observer is called.
+
+The boolean operations of works that run side by side keep to their own thread.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Base/Parameter.cpp                        | 128 ++++++++++++++++--
+ .../App/FCBRepAlgoAPI_BooleanOperation.cpp    |   4 +-
+ src/Mod/Part/App/ShapeWork.cpp                |  22 ++-
+ src/Mod/Part/App/ShapeWork.h                  |  16 +++
+ src/Mod/TechDraw/App/AppTechDrawPy.cpp        |   5 +
+ src/Mod/TechDraw/TDTest/DrawHatchTest.py      |  19 +++
+ tests/src/Base/Parameter.cpp                  |  51 +++++++
+ 7 files changed, 231 insertions(+), 14 deletions(-)
+
+diff --git a/src/Base/Parameter.cpp b/src/Base/Parameter.cpp
+index 6586d6755..cb5ba195a 100644
+--- a/src/Base/Parameter.cpp
++++ b/src/Base/Parameter.cpp
+@@ -29,6 +29,7 @@
+ #include <format>
+ #include <iostream>
+ #include <memory>
++#include <mutex>
+ #include <xercesc/dom/DOM.hpp>
+ #include <xercesc/framework/LocalFileFormatTarget.hpp>
+ #include <xercesc/framework/LocalFileInputSource.hpp>
+@@ -215,6 +216,72 @@ inline bool DOMTreeErrorReporter::getSawErrors() const
+ }
+ 
+ 
++namespace
++{
++// The parameters are read and written from any thread: the main one that draws and the ones that
++// compute meanwhile. Even reading changes the tree (the handle of a group is made when it is first
++// asked for, and the group with it), so two threads that asked for the same new group at once
++// damaged the memory. One lock for all the trees, taken again by the functions that call others.
++class TreeLock
++{
++public:
++    TreeLock()
++    {
++        if (depth++ == 0) {
++            mutex.lock();
++        }
++    }
++    ~TreeLock()
++    {
++        if (--depth == 0) {
++            mutex.unlock();
++        }
++    }
++    TreeLock(const TreeLock&) = delete;
++    TreeLock(TreeLock&&) = delete;
++    TreeLock& operator=(const TreeLock&) = delete;
++    TreeLock& operator=(TreeLock&&) = delete;
++
++    // Calls an observer without the lock: it may do anything, also wait for another thread that
++    // reads a parameter
++    template<typename F>
++    static void letGo(F&& call)
++    {
++        struct Again
++        {
++            int held = depth;
++            Again()
++            {
++                if (held > 0) {
++                    depth = 0;
++                    mutex.unlock();
++                }
++            }
++            ~Again()
++            {
++                if (held > 0) {
++                    mutex.lock();
++                    depth = held;
++                }
++            }
++            Again(const Again&) = delete;
++            Again(Again&&) = delete;
++            Again& operator=(const Again&) = delete;
++            Again& operator=(Again&&) = delete;
++        } again;
++        call();
++    }
++
++private:
++    static std::mutex mutex;
++    static thread_local int depth;
++};
++
++std::mutex TreeLock::mutex;
++thread_local int TreeLock::depth = 0;
++}  // namespace
++
++
+ //**************************************************************************
+ //**************************************************************************
+ // ParameterManager
+@@ -245,6 +312,7 @@ ParameterGrp::ParameterGrp(DOMElement* GroupNode, const char* sName, ParameterGr
+  */
+ ParameterGrp::~ParameterGrp()
+ {
++    const TreeLock lock;
+     for (auto& v : _GroupMap) {
+         v.second->_Parent = nullptr;
+         v.second->_Manager = nullptr;
+@@ -470,6 +538,7 @@ Base::Reference<ParameterGrp> ParameterGrp::GetGroup(const char* Name)
+ 
+ Base::Reference<ParameterGrp> ParameterGrp::_GetGroup(const char* Name)
+ {
++    const TreeLock lock;
+     Base::Reference<ParameterGrp> rParamGrp;
+     if (!_pGroupNode) {
+         if (FC_LOG_INSTANCE.isEnabled(FC_LOGLEVEL_LOG)) {
+@@ -525,6 +594,7 @@ Base::Reference<ParameterGrp> ParameterGrp::_GetGroup(const char* Name)
+ 
+ std::string ParameterGrp::GetPath() const
+ {
++    const TreeLock lock;
+     std::string path;
+     if (_Parent && _Parent != _Manager) {
+         path = _Parent->GetPath();
+@@ -538,6 +608,7 @@ std::string ParameterGrp::GetPath() const
+ 
+ std::vector<Base::Reference<ParameterGrp>> ParameterGrp::GetGroups()
+ {
++    const TreeLock lock;
+     Base::Reference<ParameterGrp> rParamGrp;
+     std::vector<Base::Reference<ParameterGrp>> vrParamGrp;
+ 
+@@ -569,12 +640,14 @@ std::vector<Base::Reference<ParameterGrp>> ParameterGrp::GetGroups()
+ /// test if this group is empty
+ bool ParameterGrp::IsEmpty() const
+ {
++    const TreeLock lock;
+     return !(_pGroupNode && _pGroupNode->getFirstChild());
+ }
+ 
+ /// test if a special sub group is in this group
+ bool ParameterGrp::HasGroup(const char* Name) const
+ {
++    const TreeLock lock;
+     if (_GroupMap.find(Name) != _GroupMap.end()) {
+         return true;
+     }
+@@ -676,6 +749,7 @@ const char* ParameterGrp::GetAttribute(
+     const char* Default
+ ) const
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return Default;
+     }
+@@ -706,6 +780,7 @@ std::vector<std::pair<std::string, std::string>> ParameterGrp::GetAttributeMap(
+     const char* sFilter
+ ) const
+ {
++    const TreeLock lock;
+     std::vector<std::pair<std::string, std::string>> res;
+     if (!_pGroupNode) {
+         return res;
+@@ -751,12 +826,13 @@ std::vector<std::pair<std::string, std::string>> ParameterGrp::GetAttributeMap(
+ void ParameterGrp::_Notify(ParamType Type, const char* Name, const char* Value)
+ {
+     if (_Manager) {
+-        _Manager->signalParamChanged(this, Type, Name, Value);
++        TreeLock::letGo([&]() { _Manager->signalParamChanged(this, Type, Name, Value); });
+     }
+ }
+ 
+ void ParameterGrp::_SetAttribute(ParamType T, const char* Name, const char* Value)
+ {
++    const TreeLock lock;
+     const char* Type = TypeName(T);
+     if (!Type) {
+         return;
+@@ -786,12 +862,13 @@ void ParameterGrp::_SetAttribute(ParamType T, const char* Name, const char* Valu
+         }
+         // For backward compatibility, old observer gets notified regardless of
+         // value changes or not.
+-        Notify(Name);
++        TreeLock::letGo([&]() { Notify(Name); });
+     }
+ }
+ 
+ bool ParameterGrp::GetBool(const char* Name, bool bPreset) const
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return bPreset;
+     }
+@@ -814,6 +891,7 @@ void ParameterGrp::SetBool(const char* Name, bool bValue)
+ 
+ std::vector<bool> ParameterGrp::GetBools(const char* sFilter) const
+ {
++    const TreeLock lock;
+     std::vector<bool> vrValues;
+     if (!_pGroupNode) {
+         return vrValues;
+@@ -842,6 +920,7 @@ std::vector<bool> ParameterGrp::GetBools(const char* sFilter) const
+ 
+ std::vector<std::pair<std::string, bool>> ParameterGrp::GetBoolMap(const char* sFilter) const
+ {
++    const TreeLock lock;
+     std::vector<std::pair<std::string, bool>> vrValues;
+     if (!_pGroupNode) {
+         return vrValues;
+@@ -870,6 +949,7 @@ std::vector<std::pair<std::string, bool>> ParameterGrp::GetBoolMap(const char* s
+ 
+ long ParameterGrp::GetInt(const char* Name, long lPreset) const
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return lPreset;
+     }
+@@ -892,6 +972,7 @@ void ParameterGrp::SetInt(const char* Name, long lValue)
+ 
+ std::vector<long> ParameterGrp::GetInts(const char* sFilter) const
+ {
++    const TreeLock lock;
+     std::vector<long> vrValues;
+     if (!_pGroupNode) {
+         return vrValues;
+@@ -916,6 +997,7 @@ std::vector<long> ParameterGrp::GetInts(const char* sFilter) const
+ 
+ std::vector<std::pair<std::string, long>> ParameterGrp::GetIntMap(const char* sFilter) const
+ {
++    const TreeLock lock;
+     std::vector<std::pair<std::string, long>> vrValues;
+     if (!_pGroupNode) {
+         return vrValues;
+@@ -941,6 +1023,7 @@ std::vector<std::pair<std::string, long>> ParameterGrp::GetIntMap(const char* sF
+ 
+ unsigned long ParameterGrp::GetUnsigned(const char* Name, unsigned long lPreset) const
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return lPreset;
+     }
+@@ -965,6 +1048,7 @@ void ParameterGrp::SetUnsigned(const char* Name, unsigned long lValue)
+ 
+ std::vector<unsigned long> ParameterGrp::GetUnsigneds(const char* sFilter) const
+ {
++    const TreeLock lock;
+     std::vector<unsigned long> vrValues;
+     if (!_pGroupNode) {
+         return vrValues;
+@@ -992,6 +1076,7 @@ std::vector<unsigned long> ParameterGrp::GetUnsigneds(const char* sFilter) const
+ 
+ std::vector<std::pair<std::string, unsigned long>> ParameterGrp::GetUnsignedMap(const char* sFilter) const
+ {
++    const TreeLock lock;
+     std::vector<std::pair<std::string, unsigned long>> vrValues;
+     if (!_pGroupNode) {
+         return vrValues;
+@@ -1022,6 +1107,7 @@ std::vector<std::pair<std::string, unsigned long>> ParameterGrp::GetUnsignedMap(
+ 
+ double ParameterGrp::GetFloat(const char* Name, double dPreset) const
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return dPreset;
+     }
+@@ -1046,6 +1132,7 @@ void ParameterGrp::SetFloat(const char* Name, double dValue)
+ 
+ std::vector<double> ParameterGrp::GetFloats(const char* sFilter) const
+ {
++    const TreeLock lock;
+     std::vector<double> vrValues;
+     if (!_pGroupNode) {
+         return vrValues;
+@@ -1070,6 +1157,7 @@ std::vector<double> ParameterGrp::GetFloats(const char* sFilter) const
+ 
+ std::vector<std::pair<std::string, double>> ParameterGrp::GetFloatMap(const char* sFilter) const
+ {
++    const TreeLock lock;
+     std::vector<std::pair<std::string, double>> vrValues;
+     if (!_pGroupNode) {
+         return vrValues;
+@@ -1096,6 +1184,7 @@ std::vector<std::pair<std::string, double>> ParameterGrp::GetFloatMap(const char
+ 
+ void ParameterGrp::SetASCII(const char* Name, const char* sValue)
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         if (FC_LOG_INSTANCE.isEnabled(FC_LOGLEVEL_LOG)) {
+             FC_WARN("Setting attribute " << "FCText:" << Name << " in an orphan group " << _cName);
+@@ -1131,12 +1220,13 @@ void ParameterGrp::SetASCII(const char* Name, const char* sValue)
+             _Notify(ParamType::FCText, Name, sValue);
+         }
+         // trigger observer
+-        Notify(Name);
++        TreeLock::letGo([&]() { Notify(Name); });
+     }
+ }
+ 
+ std::string ParameterGrp::GetASCII(const char* Name, const char* pPreset) const
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return pPreset ? pPreset : "";
+     }
+@@ -1160,6 +1250,7 @@ std::string ParameterGrp::GetASCII(const char* Name, const char* pPreset) const
+ 
+ std::vector<std::string> ParameterGrp::GetASCIIs(const char* sFilter) const
+ {
++    const TreeLock lock;
+     std::vector<std::string> vrValues;
+     if (!_pGroupNode) {
+         return vrValues;
+@@ -1189,6 +1280,7 @@ std::vector<std::string> ParameterGrp::GetASCIIs(const char* sFilter) const
+ 
+ std::vector<std::pair<std::string, std::string>> ParameterGrp::GetASCIIMap(const char* sFilter) const
+ {
++    const TreeLock lock;
+     std::vector<std::pair<std::string, std::string>> vrValues;
+     if (!_pGroupNode) {
+         return vrValues;
+@@ -1224,6 +1316,7 @@ std::vector<std::pair<std::string, std::string>> ParameterGrp::GetASCIIMap(const
+ 
+ void ParameterGrp::RemoveASCII(const char* Name)
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return;
+     }
+@@ -1240,11 +1333,12 @@ void ParameterGrp::RemoveASCII(const char* Name)
+ 
+     // trigger observer
+     _Notify(ParamType::FCText, Name, nullptr);
+-    Notify(Name);
++    TreeLock::letGo([&]() { Notify(Name); });
+ }
+ 
+ void ParameterGrp::RemoveBool(const char* Name)
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return;
+     }
+@@ -1261,12 +1355,13 @@ void ParameterGrp::RemoveBool(const char* Name)
+ 
+     // trigger observer
+     _Notify(ParamType::FCBool, Name, nullptr);
+-    Notify(Name);
++    TreeLock::letGo([&]() { Notify(Name); });
+ }
+ 
+ 
+ void ParameterGrp::RemoveFloat(const char* Name)
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return;
+     }
+@@ -1283,11 +1378,12 @@ void ParameterGrp::RemoveFloat(const char* Name)
+ 
+     // trigger observer
+     _Notify(ParamType::FCFloat, Name, nullptr);
+-    Notify(Name);
++    TreeLock::letGo([&]() { Notify(Name); });
+ }
+ 
+ void ParameterGrp::RemoveInt(const char* Name)
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return;
+     }
+@@ -1304,11 +1400,12 @@ void ParameterGrp::RemoveInt(const char* Name)
+ 
+     // trigger observer
+     _Notify(ParamType::FCInt, Name, nullptr);
+-    Notify(Name);
++    TreeLock::letGo([&]() { Notify(Name); });
+ }
+ 
+ void ParameterGrp::RemoveUnsigned(const char* Name)
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return;
+     }
+@@ -1325,7 +1422,7 @@ void ParameterGrp::RemoveUnsigned(const char* Name)
+ 
+     // trigger observer
+     _Notify(ParamType::FCUInt, Name, nullptr);
+-    Notify(Name);
++    TreeLock::letGo([&]() { Notify(Name); });
+ }
+ 
+ Base::Color ParameterGrp::GetColor(const char* Name, Base::Color lPreset) const
+@@ -1379,6 +1476,7 @@ void ParameterGrp::RemoveColor(const char* Name)
+ 
+ void ParameterGrp::RemoveGrp(const char* Name)
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return;
+     }
+@@ -1405,11 +1503,12 @@ void ParameterGrp::RemoveGrp(const char* Name)
+     }
+ 
+     // trigger observer
+-    Notify(Name);
++    TreeLock::letGo([&]() { Notify(Name); });
+ }
+ 
+ bool ParameterGrp::RenameGrp(const char* OldName, const char* NewName)
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return false;
+     }
+@@ -1440,6 +1539,7 @@ bool ParameterGrp::RenameGrp(const char* OldName, const char* NewName)
+ 
+ void ParameterGrp::Clear(bool notify)
+ {
++    const TreeLock lock;
+     if (!_pGroupNode) {
+         return;
+     }
+@@ -1492,12 +1592,12 @@ void ParameterGrp::Clear(bool notify)
+     for (auto& v : params) {
+         _Notify(v.first, v.second.c_str(), nullptr);
+         if (notify) {
+-            Notify(v.second.c_str());
++            TreeLock::letGo([&]() { Notify(v.second.c_str()); });
+         }
+     }
+ 
+     // trigger observer
+-    Notify("");
++    TreeLock::letGo([&]() { Notify(""); });
+ }
+ 
+ //**************************************************************************
+@@ -1505,6 +1605,7 @@ void ParameterGrp::Clear(bool notify)
+ 
+ bool ParameterGrp::ShouldRemove() const
+ {
++    const TreeLock lock;
+     if (this->getRefCount() > 1) {
+         return false;
+     }
+@@ -1596,6 +1697,7 @@ std::vector<std::pair<ParameterGrp::ParamType, std::string>> ParameterGrp::GetPa
+     const char* sFilter
+ ) const
+ {
++    const TreeLock lock;
+     std::vector<std::pair<ParameterGrp::ParamType, std::string>> res;
+     if (!_pGroupNode) {
+         return res;
+@@ -1658,6 +1760,7 @@ void ParameterGrp::NotifyAll()
+ 
+ void ParameterGrp::_Reset()
+ {
++    const TreeLock lock;
+     _pGroupNode = nullptr;
+     for (auto& v : _GroupMap) {
+         v.second->_Reset();
+@@ -1940,6 +2043,7 @@ public:
+ 
+ int ParameterManager::LoadDocument(const XERCES_CPP_NAMESPACE::InputSource& inputSource)
+ {
++    const TreeLock lock;
+     //
+     //  Create our parser, then attach an error handler to the parser.
+     //  The parser will call back to methods of the ErrorHandler if it
+@@ -2038,6 +2142,7 @@ void ParameterManager::SaveDocument(const char* sFileName) const
+ 
+ void ParameterManager::SaveDocument(XMLFormatTarget* pFormatTarget) const
+ {
++    const TreeLock lock;
+     try {
+         std::unique_ptr<DOMPrintFilter> myFilter;
+         std::unique_ptr<DOMErrorHandler> myErrorHandler;
+@@ -2106,6 +2211,7 @@ void ParameterManager::SaveDocument(XMLFormatTarget* pFormatTarget) const
+ 
+ void ParameterManager::CreateDocument()
+ {
++    const TreeLock lock;
+     // creating a document from screatch
+     DOMImplementation* impl = DOMImplementationRegistry::getDOMImplementation(
+         XStrLiteral("Core").unicodeForm()
+diff --git a/src/Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.cpp b/src/Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.cpp
+index b2ec7497b..fee06a00e 100644
+--- a/src/Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.cpp
++++ b/src/Mod/Part/App/FCBRepAlgoAPI_BooleanOperation.cpp
+@@ -40,7 +40,7 @@
+ 
+ FCBRepAlgoAPI_BooleanOperation::FCBRepAlgoAPI_BooleanOperation()
+ {
+-    SetRunParallel(Standard_True);
++    SetRunParallel(Part::ShapeWork::mayUseAll());
+     SetNonDestructive(Standard_True);
+ }
+ 
+@@ -61,7 +61,7 @@ FCBRepAlgoAPI_BooleanOperation::FCBRepAlgoAPI_BooleanOperation(
+     }
+ 
+     setAutoFuzzy();
+-    SetRunParallel(Standard_True);
++    SetRunParallel(Part::ShapeWork::mayUseAll());
+     SetNonDestructive(Standard_True);
+ }
+ 
+diff --git a/src/Mod/Part/App/ShapeWork.cpp b/src/Mod/Part/App/ShapeWork.cpp
+index de63844cd..9580bb952 100644
+--- a/src/Mod/Part/App/ShapeWork.cpp
++++ b/src/Mod/Part/App/ShapeWork.cpp
+@@ -193,12 +193,32 @@ void ShapeWork::checkStop()
+     }
+ }
+ 
++namespace
++{
++thread_local int oneOfMany = 0;
++}
++
++ShapeWork::OneOfMany::OneOfMany()
++{
++    ++oneOfMany;
++}
++
++ShapeWork::OneOfMany::~OneOfMany()
++{
++    --oneOfMany;
++}
++
++bool ShapeWork::mayUseAll()
++{
++    return oneOfMany == 0;
++}
++
+ bool ShapeWork::isValid(const TopoDS_Shape& shape)
+ {
+     bool valid = false;
+     run("Checking the shape", isLong({shape}), [&]() {
+ #if OCC_VERSION_HEX >= 0x070700
+-        valid = BRepCheck_Analyzer(shape, Standard_True, Standard_True).IsValid();
++        valid = BRepCheck_Analyzer(shape, Standard_True, mayUseAll()).IsValid();
+ #else
+         valid = BRepCheck_Analyzer(shape).IsValid();
+ #endif
+diff --git a/src/Mod/Part/App/ShapeWork.h b/src/Mod/Part/App/ShapeWork.h
+index f478b899c..981b78deb 100644
+--- a/src/Mod/Part/App/ShapeWork.h
++++ b/src/Mod/Part/App/ShapeWork.h
+@@ -48,6 +48,22 @@ public:
+     /// For the steps of an own algorithm: throws Base::AbortException when the user stopped it
+     static void checkStop();
+ 
++    /// While one exists on this thread, the boolean operations and checks on it keep to this
++    /// thread: it is one of many that work side by side, and together they take all the processors
++    class PartExport OneOfMany
++    {
++    public:
++        OneOfMany();
++        ~OneOfMany();
++        OneOfMany(const OneOfMany&) = delete;
++        OneOfMany(OneOfMany&&) = delete;
++        OneOfMany& operator=(const OneOfMany&) = delete;
++        OneOfMany& operator=(OneOfMany&&) = delete;
++    };
++
++    /// May an algorithm on this thread spread over all the processors?
++    static bool mayUseAll();
++
+     /// BRepCheck_Analyzer with all the processors, aside when the shape is big
+     static bool isValid(const TopoDS_Shape& shape);
+ };
+diff --git a/src/Mod/TechDraw/App/AppTechDrawPy.cpp b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+index ec61f704d..2dd288962 100644
+--- a/src/Mod/TechDraw/App/AppTechDrawPy.cpp
++++ b/src/Mod/TechDraw/App/AppTechDrawPy.cpp
+@@ -39,6 +39,7 @@
+ #include <atomic>
+ #include <exception>
+ #include <mutex>
++#include <optional>
+ 
+ #include <boost_regex.hpp>
+ 
+@@ -1093,6 +1094,10 @@ private:
+                     return;
+                 }
+                 try {
++                    std::optional<Part::ShapeWork::OneOfMany> sideBySide;
++                    if (count > 1) {
++                        sideBySide.emplace();
++                    }
+                     hatches[i] = hatchOfFace(faces[i], lineSets, scale);
+                 }
+                 catch (...) {
+diff --git a/src/Mod/TechDraw/TDTest/DrawHatchTest.py b/src/Mod/TechDraw/TDTest/DrawHatchTest.py
+index 9e5f38a3c..2ad464247 100644
+--- a/src/Mod/TechDraw/TDTest/DrawHatchTest.py
++++ b/src/Mod/TechDraw/TDTest/DrawHatchTest.py
+@@ -76,6 +76,25 @@ class DrawHatchTest(unittest.TestCase):
+         # the name and the file are optional
+         self.assertIsNotNone(TechDraw.makeGeomHatch(faces[0], 1.0))
+ 
++    def testPreferencesMadeBySeveralThreadsAtOnce(self):
++        """The first faces hatched all ask for a group of preferences that is not there yet: it
++        was made by each of them at once, and now and then that damaged the memory"""
++        import Part
++        import TechDraw
++
++        pattern = FreeCAD.getResourceDir() + "Mod/TechDraw/PAT/FCPAT.pat"
++        faces = [Part.makePlane(3, 3).Face1.copy() for _ in range(48)]
++        group = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw")
++        for name in ("PAT", "debug"):
++            if group.HasGroup(name) and not group.GetGroup(name).IsEmpty():
++                self.skipTest("the user has preferences of their own there")
++            group.RemGroup(name)
++        for _ in range(40):
++            hatches = TechDraw.makeGeomHatch(faces, 1.0, "Diamond", pattern)
++            self.assertEqual({len(hatch.Edges) for hatch in hatches}, {len(hatches[0].Edges)})
++            for name in ("PAT", "debug"):
++                group.RemGroup(name)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/src/Base/Parameter.cpp b/tests/src/Base/Parameter.cpp
+index 6bb097996..72a44a5b0 100644
+--- a/tests/src/Base/Parameter.cpp
++++ b/tests/src/Base/Parameter.cpp
+@@ -4,7 +4,11 @@
+ #include <Base/FileLock.h>
+ #include <Base/Parameter.h>
+ 
++#include <atomic>
+ #include <filesystem>
++#include <string>
++#include <thread>
++#include <vector>
+ 
+ #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+ # include <sys/wait.h>
+@@ -684,4 +688,51 @@ TEST_F(ParameterTest, TestLockFile)
+     (void)std::filesystem::remove(std::filesystem::path(fn), ec);
+ }
+ 
++// Asking for a group makes it when it is new: several threads at once each made it
++TEST_F(ParameterTest, TestFromSeveralThreads)
++{
++    auto cfg = getCreateConfig();
++    auto root = cfg->GetGroup("TopLevelGroup");
++    constexpr int rounds = 200;
++    constexpr int count = 8;
++    std::atomic<int> wrong {0};
++    for (int round = 0; round < rounds; ++round) {
++        const std::string name = "Group" + std::to_string(round);
++        std::vector<std::thread> threads;
++        for (int t = 0; t < count; ++t) {
++            threads.emplace_back([&, t]() {
++                auto group = root->GetGroup(name.c_str());
++                const std::string own = "Own" + std::to_string(t);
++                group->SetInt(own.c_str(), t);
++                if (group->GetInt(own.c_str(), -1) != t || group->GetBool("None", true) != true) {
++                    ++wrong;
++                }
++            });
++        }
++        for (auto& thread : threads) {
++            thread.join();
++        }
++        EXPECT_EQ(root->GetGroup(name.c_str())->GetInts().size(), count);
++    }
++    EXPECT_EQ(wrong, 0);
++    EXPECT_EQ(root->GetGroups().size(), rounds);
++}
++
++// What is told of a change may read parameters, and wait for another thread that does
++TEST_F(ParameterTest, TestObserverWaitsForAnotherThread)
++{
++    auto cfg = getCreateConfig();
++    auto group = cfg->GetGroup("TopLevelGroup");
++    int seen = 0;
++    auto connection = cfg->signalParamChanged.connect(
++        [&](ParameterGrp*, ParameterGrp::ParamType, const char*, const char*) {
++            std::thread other([&]() { seen = group->GetInt("Number", 0); });
++            other.join();
++        }
++    );
++    group->SetInt("Number", 7);
++    EXPECT_EQ(seen, 7);
++    connection.disconnect();
++}
++
+ // NOLINTEND(cppcoreguidelines-*,readability-*)
+-- 
+2.43.0
+

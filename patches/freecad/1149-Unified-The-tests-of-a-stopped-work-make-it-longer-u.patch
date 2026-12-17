@@ -1,0 +1,102 @@
+From d777e8ca6066629a72f2d591ab2ee9115779db81 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 17 Dec 2026 12:54:23 +0900
+Subject: [PATCH 1149/1151] Unified: The tests of a stopped work make it longer
+ until it can be stopped
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/TestDesignCheckGui.py | 62 ++++++++++++++++++++-------
+ 1 file changed, 47 insertions(+), 15 deletions(-)
+
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index ea2c57ca3..5a19356aa 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -494,6 +494,18 @@ class ShapeWorkTest(unittest.TestCase):
+         ]
+         return Part.makeBox(10 * n + 2, 10 * n + 2, 2, App.Vector(0, 0, z)).cut(holes)
+ 
++    def larger_until(self, enough, run):
++        """Runs it with larger and larger plates until the work took long enough to be seen: a
++        fast machine is done with the small ones before the card is there"""
++        for n in (10, 16, 24, 32):
++            if n > 10:
++                for z, plate in enumerate(self.plates):
++                    plate.Shape = self.plate(z, n)
++            run()
++            if enough():
++                return
++        self.fail("the work was over before anything was seen of it")
++
+     def every(self, ms, function):
+         timer = QtCore.QTimer()
+         timer.setProperty("runsWhileHeld", True)
+@@ -563,16 +575,26 @@ class ShapeWorkTest(unittest.TestCase):
+ 
+         for kind in ("Part::MultiFuse", "Part::Fuse", "python"):
+             with self.subTest(kind):
+-                fuse = self.fuse(kind)
+-                after = self.doc.addObject("Part::Offset", "After")
+-                after.Source = fuse
++                fuse = None
++                after = None
++                took = 0
+                 self.pressed = False
+-                self.every(20, self.press_stop)
+-                start = time.perf_counter()
+-                self.doc.recompute()
+-                took = time.perf_counter() - start
+-                self.timers.pop().stop()
+-                self.assertTrue(self.pressed)
++
++                def stop_it():
++                    nonlocal fuse, after, took
++                    if fuse:
++                        self.doc.removeObject(after.Name)
++                        self.doc.removeObject(fuse.Name)
++                    fuse = self.fuse(kind)
++                    after = self.doc.addObject("Part::Offset", "After")
++                    after.Source = fuse
++                    self.every(20, self.press_stop)
++                    start = time.perf_counter()
++                    self.doc.recompute()
++                    took = time.perf_counter() - start
++                    self.timers.pop().stop()
++
++                self.larger_until(lambda: self.pressed, stop_it)
+                 self.assertTrue(fuse.Shape.isNull())
+                 self.assertIn("Touched", fuse.State)
+                 # what comes after it was not tried
+@@ -627,12 +649,22 @@ class ShapeWorkTest(unittest.TestCase):
+         self.timers.append(poll)
+ 
+         self.every(20, look)
+-        fuse = self.fuse("Part::Fuse")  # (its one work is the first of the recompute)
+-        QtCore.QTimer.singleShot(0, lambda: order.append("zero"))
+-        QtCore.QTimer.singleShot(30, lambda: order.append("thirty"))
+-        self.doc.recompute()
+-        self.assertFalse(fuse.Shape.isNull())
+-        self.assertGreater(len(during), 3)
++        fuse = None
++
++        def compute():
++            nonlocal fuse
++            if fuse:
++                self.doc.removeObject(fuse.Name)
++                self.assertTrue(wait_for(lambda: {"zero", "thirty", "poll"} <= set(order), 5000))
++            order.clear()
++            during.clear()
++            fuse = self.fuse("Part::Fuse")  # (its one work is the first of the recompute)
++            QtCore.QTimer.singleShot(0, lambda: order.append("zero"))
++            QtCore.QTimer.singleShot(30, lambda: order.append("thirty"))
++            self.doc.recompute()
++            self.assertFalse(fuse.Shape.isNull())
++
++        self.larger_until(lambda: len(during) > 3, compute)
+         self.assertEqual(during[0], 0)  # nothing came before the shapes were there
+         self.assertTrue(wait_for(lambda: {"zero", "thirty", "poll"} <= set(order), 5000))
+         self.assertEqual(order.count("zero"), 1)
+-- 
+2.43.0
+
