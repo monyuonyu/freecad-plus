@@ -1,0 +1,2236 @@
+From 1f6b0758b5727d14fe75927538f4f89ddd8c2f8e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 02:31:33 +0900
+Subject: [PATCH 1171/1180] App, Gui, Mesh, Part, Import, Draft: The window
+ answers while a file is opened, and Stop ends it
+
+Opening held the window for as long as it took: 17 s for a JWW, 13 s for a DXF, 5 s for an OBJ or
+a BREP; a 3MF and a glTF of an assembly did not end in minutes.
+
+- App::WorkInSteps / Gui.runInSteps / importDXF.in_steps: for work that makes the objects of a
+  document and so has to stay on the main thread. The window answers between its steps, with the
+  card and the Stop of the work aside. Stopped, nothing of the file stays.
+- OBJ, STL, PLY, 3MF and BREP are read aside before the document is made.
+- 3MF: the points and triangles go straight into arrays, not into a tree of XML elements (from no
+  end after 150 s to 7 s).
+- glTF: above 100000 triangles the parts are opened as meshes, with their names, places, groups
+  and colours, not with a face of each triangle (from no end after 10 minutes to 3 s).
+- DXF, JWW: the objects of a layer are put into it at once; each one searched all the layers.
+- Mesh.read(Stream=...) read a small binary file as damaged: the stream did not count what it had
+  read ahead when it was asked where it is.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/WorkAside.cpp                         |  29 ++
+ src/App/WorkAside.h                           |  36 ++
+ src/Base/Stream.cpp                           |   8 +
+ src/Gui/Application.cpp                       |  18 +
+ src/Gui/ApplicationPy.cpp                     |  58 +++
+ src/Gui/ApplicationPy.h                       |   1 +
+ src/Gui/BackgroundWork.cpp                    | 137 +++++++
+ src/Gui/BackgroundWork.h                      |  27 ++
+ src/Gui/FreeCADGui.module.pyi                 |   9 +
+ src/Mod/Draft/draftobjects/layer.py           |  59 +--
+ src/Mod/Draft/importDXF.py                    |  83 +++-
+ src/Mod/Import/App/dxf/ImpExpDxf.cpp          |  13 +
+ src/Mod/Import/App/dxf/ImpExpDxf.h            |   5 +
+ src/Mod/Import/App/dxf/dxf.cpp                |   1 +
+ src/Mod/Import/App/dxf/dxf.h                  |   3 +
+ src/Mod/Import/CMakeLists.txt                 |   1 +
+ src/Mod/Import/Gui/AppImportGuiPy.cpp         |   4 +
+ src/Mod/Import/Init.py                        |   5 +-
+ src/Mod/Import/InitGui.py                     |   1 -
+ src/Mod/Import/importGltf.py                  | 376 ++++++++++++++++++
+ src/Mod/Mesh/App/AppMeshPy.cpp                |  19 +-
+ src/Mod/Mesh/App/Core/IO/Reader3MF.cpp        | 280 ++++++++-----
+ src/Mod/Mesh/App/Core/IO/Reader3MF.h          |  16 +-
+ src/Mod/Mesh/App/Importer.cpp                 |  51 ++-
+ src/Mod/Mesh/App/Importer.h                   |  21 +-
+ src/Mod/Mesh/App/MeshTestsApp.py              |  66 +++
+ src/Mod/Part/App/AppPartPy.cpp                |  21 +-
+ .../translations/UnifiedWording_ja.ts         |   7 +
+ src/Mod/Unified/TestCliExport.py              |  60 +++
+ src/Mod/Unified/TestDesignCheckGui.py         | 128 ++++++
+ 30 files changed, 1370 insertions(+), 173 deletions(-)
+ create mode 100644 src/Mod/Import/importGltf.py
+
+diff --git a/src/App/WorkAside.cpp b/src/App/WorkAside.cpp
+index 82c0c251a..a2cc04e34 100644
+--- a/src/App/WorkAside.cpp
++++ b/src/App/WorkAside.cpp
+@@ -5,6 +5,8 @@
+  *                                                                          *
+  ****************************************************************************/
+ 
++#include <Base/Exception.h>
++
+ #include "WorkAside.h"
+ 
+ using namespace App;
+@@ -22,6 +24,12 @@ std::function<bool()>& waitsSet()
+     static std::function<bool()> waits;
+     return waits;
+ }
++
++WorkInSteps::Maker& makerSet()
++{
++    static WorkInSteps::Maker maker;
++    return maker;
++}
+ }  // namespace
+ 
+ void WorkAside::Control::setProgress(double)
+@@ -57,3 +65,24 @@ void WorkAside::setWindowWaits(std::function<bool()> waits)
+ {
+     waitsSet() = std::move(waits);
+ }
++
++WorkInSteps::WorkInSteps(const char* what, const std::string& subject)
++{
++    if (const Maker& maker = makerSet()) {
++        backend = maker(what, subject);
++    }
++}
++
++WorkInSteps::~WorkInSteps() = default;
++
++void WorkInSteps::next(double done)
++{
++    if (backend && !backend->next(done)) {
++        throw Base::AbortException("Stopped by the user");
++    }
++}
++
++void WorkInSteps::setMaker(Maker maker)
++{
++    makerSet() = std::move(maker);
++}
+diff --git a/src/App/WorkAside.h b/src/App/WorkAside.h
+index 6bf0d3654..56333e12d 100644
+--- a/src/App/WorkAside.h
++++ b/src/App/WorkAside.h
+@@ -8,6 +8,7 @@
+ #pragma once
+ 
+ #include <functional>
++#include <memory>
+ #include <string>
+ 
+ #include <FCGlobal.h>
+@@ -57,4 +58,39 @@ public:
+     static void setWindowWaits(std::function<bool()> waits);
+ };
+ 
++/// Long work that has to stay on the main thread, as it makes the objects of a document one
++/// after the other: with the GUI the window answers between its steps (Gui::BackgroundWork::Steps),
++/// without it nothing happens. One inside another belongs to the outer one.
++class AppExport WorkInSteps
++{
++public:
++    class AppExport Backend
++    {
++    public:
++        virtual ~Backend() = default;
++        /// Returns false when the user asked to stop
++        virtual bool next(double done) = 0;
++    };
++    using Maker
++        = std::function<std::unique_ptr<Backend>(const char* what, const std::string& subject)>;
++
++    /// what, subject: as for WorkAside::run()
++    WorkInSteps(const char* what, const std::string& subject);
++    ~WorkInSteps();
++    WorkInSteps(const WorkInSteps&) = delete;
++    WorkInSteps(WorkInSteps&&) = delete;
++    WorkInSteps& operator=(const WorkInSteps&) = delete;
++    WorkInSteps& operator=(WorkInSteps&&) = delete;
++
++    /// To be called after each small step (it costs nothing most times). done: 0..1, or below 0
++    /// when it is not known. Throws Base::AbortException when the user asked to stop.
++    void next(double done = -1.0);
++
++    /// Set by the GUI
++    static void setMaker(Maker maker);
++
++private:
++    std::unique_ptr<Backend> backend;
++};
++
+ }  // namespace App
+diff --git a/src/Base/Stream.cpp b/src/Base/Stream.cpp
+index de880e390..92af1a552 100644
+--- a/src/Base/Stream.cpp
++++ b/src/Base/Stream.cpp
+@@ -742,12 +742,20 @@ PyStreambuf::pos_type PyStreambuf::
+             return {off_type(-1)};
+     }
+ 
++    // what was written goes out first, and the object is ahead by what was read of it in advance
++    sync();
++    if (dir == std::ios_base::cur) {
++        offset -= egptr() - gptr();
++    }
++
+     try {
+         Py::Tuple arg(2);
+         arg.setItem(0, Py::Long(static_cast<long>(offset)));
+         arg.setItem(1, Py::Long(whence));
+         Py::Callable seek(Py::Object(inp).getAttr("seek"));
+         seek.apply(arg);
++        char* end = &buffer.front() + buffer.size();
++        setg(end, end, end);  // read again from there
+ 
+         // get current position
+         Py::Tuple arg2;
+diff --git a/src/Gui/Application.cpp b/src/Gui/Application.cpp
+index ec0e6f3c8..42020ec32 100644
+--- a/src/Gui/Application.cpp
++++ b/src/Gui/Application.cpp
+@@ -553,6 +553,24 @@ Application::Application(bool GUIenabled)
+             }, held);
+         });
+         App::WorkAside::setWindowWaits(&BackgroundWork::windowWaits);
++        App::WorkInSteps::setMaker([](const char* what, const std::string& subject) {
++            struct Backend: App::WorkInSteps::Backend
++            {
++                explicit Backend(const QString& title)
++                    : steps(title)
++                {}
++                bool next(double done) override
++                {
++                    return steps.next(done);
++                }
++                BackgroundWork::Steps steps;
++            };
++            QString title = QCoreApplication::translate("Gui::BackgroundWork", what);
++            if (!subject.empty()) {
++                title = title.arg(QString::fromStdString(subject));
++            }
++            return std::make_unique<Backend>(title);
++        });
+ 
+         // NOLINTBEGIN
+         App::GetApplication().signalNewDocument.connect(
+diff --git a/src/Gui/ApplicationPy.cpp b/src/Gui/ApplicationPy.cpp
+index afbae967b..6dd5ab889 100644
+--- a/src/Gui/ApplicationPy.cpp
++++ b/src/Gui/ApplicationPy.cpp
+@@ -2097,8 +2097,66 @@ Py::Object makeAsideControl(Py::Object capsule)
+     Py::Callable namespaceType(types.getAttr("SimpleNamespace"));
+     return namespaceType.apply(Py::Tuple(), kwds);
+ }
++
++// The same for a work in steps: the capsule's context is its steps while it runs
++PyObject* stepsNext(PyObject* capsule, PyObject* args)
++{
++    double done = -1.0;
++    if (!PyArg_ParseTuple(args, "|d", &done)) {
++        return nullptr;
++    }
++    PY_TRY
++    {
++        auto steps = static_cast<BackgroundWork::Steps*>(PyCapsule_GetContext(capsule));
++        return Py::new_reference_to(Py::Boolean(!steps || steps->next(done)));
++    }
++    PY_CATCH
++}
++
++PyMethodDef stepsMethod = {
++    "next",
++    stepsNext,
++    METH_VARARGS,
++    "next(done=-1): the window answers for a moment; False when the button to stop was pressed"
++};
+ }  // namespace
+ 
++PyObject* ApplicationPy::sRunInSteps(PyObject* /*self*/, PyObject* args)
++{
++    const char* title = "";
++    PyObject* work = nullptr;
++    if (!PyArg_ParseTuple(args, "sO", &title, &work)) {
++        return nullptr;
++    }
++    if (!PyCallable_Check(work)) {
++        PyErr_SetString(PyExc_TypeError, "runInSteps: the work must be callable");
++        return nullptr;
++    }
++
++    PY_TRY
++    {
++        Py::Object held(work);  // the work stays alive while it runs
++        Py::Object capsule = Py::asObject(PyCapsule_New(&stepsMethod, "FreeCADGui.runInSteps", nullptr));
++        Py::Object next = Py::asObject(PyCFunction_New(&stepsMethod, capsule.ptr()));
++        PyObject* result = nullptr;
++        PyObject* errorType = nullptr;
++        PyObject* errorValue = nullptr;
++        PyObject* errorTrace = nullptr;
++        {
++            BackgroundWork::Steps steps(QString::fromUtf8(title));
++            PyCapsule_SetContext(capsule.ptr(), &steps);
++            result = PyObject_CallFunctionObjArgs(work, next.ptr(), nullptr);
++            PyCapsule_SetContext(capsule.ptr(), nullptr);  // (next kept by the work does nothing)
++            // what the work raised is put by while the card goes and the window is drawn again:
++            // event filters in Python run then, and went wrong with an exception pending
++            PyErr_Fetch(&errorType, &errorValue, &errorTrace);
++        }
++        PyErr_Restore(errorType, errorValue, errorTrace);
++        return result;
++    }
++    PY_CATCH
++}
++
+ PyObject* ApplicationPy::sRunAside(PyObject* /*self*/, PyObject* args)
+ {
+     const char* title = "";
+diff --git a/src/Gui/ApplicationPy.h b/src/Gui/ApplicationPy.h
+index a22b28c19..a9bc5db57 100644
+--- a/src/Gui/ApplicationPy.h
++++ b/src/Gui/ApplicationPy.h
+@@ -114,6 +114,7 @@ public:
+     static PyObject* sSetUserEditMode          (PyObject *self,PyObject *args);
+ 
+     static PyObject* sRunAside                 (PyObject *self, PyObject *args);
++    static PyObject* sRunInSteps               (PyObject *self, PyObject *args);
+     static PyObject* sRunAsTool                (PyObject *self, PyObject *args);
+     static PyObject* sFilterAppEvents          (PyObject *self, PyObject *args);
+     static PyObject* sSuspendWaitCursor        (PyObject *self, PyObject *args);
+diff --git a/src/Gui/BackgroundWork.cpp b/src/Gui/BackgroundWork.cpp
+index 3c516e0e9..d50c42053 100644
+--- a/src/Gui/BackgroundWork.cpp
++++ b/src/Gui/BackgroundWork.cpp
+@@ -370,8 +370,138 @@ private:
+     std::vector<QPointer<QTimer>> stopped;
+ };
+ 
++// The steps that are being done on the main thread (one at a time: see BackgroundWork::Steps)
++class Stepping
++{
++public:
++    explicit Stepping(const QString& title)
++        : title(title)
++    {
++        clock.start();
++        take();
++    }
++    ~Stepping()
++    {
++        leave();
++    }
++    Stepping(const Stepping&) = delete;
++    Stepping(Stepping&&) = delete;
++    Stepping& operator=(const Stepping&) = delete;
++    Stepping& operator=(Stepping&&) = delete;
++
++    // holds the input, and the pictures of the 3D views
++    void take()
++    {
++        gate = std::make_unique<Gate>(card, control, true);
++        middle = getMainWindow() ? getMainWindow()->centralWidget() : nullptr;
++        if (middle && middle->updatesEnabled()) {
++            middle->setUpdatesEnabled(false);
++        }
++        else {
++            middle = nullptr;
++        }
++        last.start();
++    }
++
++    // and lets them go (at the end, and while run() waits with a card of its own)
++    void leave()
++    {
++        delete card;
++        card = nullptr;
++        gate.reset();
++        if (middle) {
++            middle->setUpdatesEnabled(true);
++        }
++    }
++
++    bool next(double done)
++    {
++        if (done >= 0) {
++            control.setProgress(done);
++        }
++        const long long held = last.elapsed();
++        if (held < wait || depth > 0) {
++            return !control.stopRequested();
++        }
++        // a short work shows no card
++        constexpr int shortWork = 300;
++        constexpr int answering = 30;  // ms
++        constexpr int shortest = 50;
++        constexpr int longest = 250;
++        if (!card && clock.elapsed() > shortWork) {
++            card = new Card(getMainWindow(), title, control);
++            card->show();
++        }
++        if (card) {
++            card->refresh();
++        }
++        ++depth;
++        QCoreApplication::processEvents(QEventLoop::AllEvents, answering);
++        --depth;
++        const long long took = last.elapsed() - held;
++        // not a freeze of the command as long as it answers this often
++        constexpr int noticed = 500;
++        FreezeMeter::excuse(took + (held < noticed ? held : 0));
++        wait = std::clamp<long long>(4 * took, shortest, longest);
++        last.start();
++        return !control.stopRequested();
++    }
++
++    static Stepping*& current()
++    {
++        static Stepping* stepping = nullptr;
++        return stepping;
++    }
++
++private:
++    QString title;
++    BackgroundWork::Control control;
++    Card* card {nullptr};
++    std::unique_ptr<Gate> gate;
++    QPointer<QWidget> middle;
++    QElapsedTimer clock;
++    QElapsedTimer last;
++    long long wait {0};
++};
++
++bool onMainThread()
++{
++    auto* app = QCoreApplication::instance();
++    return app && QThread::currentThread() == app->thread();
++}
++
+ }  // namespace
+ 
++class BackgroundWork::Steps::Private: public Stepping
++{
++public:
++    using Stepping::Stepping;
++};
++
++BackgroundWork::Steps::Steps(const QString& title)
++{
++    if (onMainThread() && getMainWindow() && depth == 0 && !Stepping::current()) {
++        d = std::make_unique<Private>(title);
++        Stepping::current() = d.get();
++    }
++}
++
++BackgroundWork::Steps::~Steps()
++{
++    if (d) {
++        Stepping::current() = nullptr;
++    }
++}
++
++bool BackgroundWork::Steps::next(double done)
++{
++    if (d) {
++        return d->next(done);
++    }
++    // (how far a part is says nothing of the whole)
++    return !onMainThread() || !Stepping::current() || Stepping::current()->next(-1.0);
++}
++
+ void BackgroundWork::Control::setProgress(double v)
+ {
+     value = v;
+@@ -432,6 +562,10 @@ void BackgroundWork::run(
+         work(control);
+         return;
+     }
++    Stepping* stepping = Stepping::current();
++    if (stepping) {
++        stepping->leave();
++    }
+     ++depth;
+     QElapsedTimer clock;
+     clock.start();
+@@ -484,6 +618,9 @@ void BackgroundWork::run(
+     --depth;
+     // the window answered all along: not a freeze of the command that waited here
+     FreezeMeter::excuse(clock.elapsed());
++    if (stepping) {
++        stepping->take();
++    }
+     if (error) {
+         std::rethrow_exception(error);
+     }
+diff --git a/src/Gui/BackgroundWork.h b/src/Gui/BackgroundWork.h
+index 7bd961f0d..c7dd9cbc9 100644
+--- a/src/Gui/BackgroundWork.h
++++ b/src/Gui/BackgroundWork.h
+@@ -9,6 +9,7 @@
+ 
+ #include <atomic>
+ #include <functional>
++#include <memory>
+ #include <mutex>
+ #include <string>
+ 
+@@ -55,6 +56,32 @@ public:
+     static void
+     run(const QString& title, const std::function<void(Control&)>& work, bool held = false);
+ 
++    /// Work that has to stay on the main thread, as it makes the objects of a document one after
++    /// the other: between its steps the window answers for a moment, with the same card and
++    /// button as run(). What could change the documents waits until the end; the 3D views are
++    /// not drawn before it either (a picture of the half made model after each step took longer
++    /// than the steps).
++    class GuiExport Steps
++    {
++    public:
++        /// Off the main thread or without a main window nothing happens; inside another one it is
++        /// a part of that.
++        explicit Steps(const QString& title);
++        ~Steps();
++        Steps(const Steps&) = delete;
++        Steps(Steps&&) = delete;
++        Steps& operator=(const Steps&) = delete;
++        Steps& operator=(Steps&&) = delete;
++
++        /// To be called after each small step. done: 0..1, or below 0 when it is not known.
++        /// Returns false when the user asked to stop.
++        bool next(double done = -1.0);
++
++    private:
++        class Private;
++        std::unique_ptr<Private> d;
++    };
++
+     /// Whether run() is waiting for its work now
+     static bool isRunning();
+ 
+diff --git a/src/Gui/FreeCADGui.module.pyi b/src/Gui/FreeCADGui.module.pyi
+index 43fe123ed..c7b741690 100644
+--- a/src/Gui/FreeCADGui.module.pyi
++++ b/src/Gui/FreeCADGui.module.pyi
+@@ -652,6 +652,15 @@ def runAside(title: str, work: object, /) -> object:
+     within another, it runs straight away."""
+     ...
+ 
++def runInSteps(title: str, work: object, /) -> object:
++    """Call work(next) on this thread and return what it returns: for work that makes the objects
++    of a document one after the other, which cannot be run aside. work calls next(done=-1) after
++    each small step (done: 0..1 when known): the window then answers for a moment, with the same
++    card and button as runAside(). next() returns False once the button was pressed: work ends as
++    it sees fit. What could change the documents waits, and the 3D views are drawn at the end.
++    Without the window, or within another, next() only returns whether to go on."""
++    ...
++
+ def runAsTool(name: str, function: object, /) -> object:
+     """Call function() as a tool of this name and return what it returns: what it does counts as
+     the work of a command, so the window answers while a big shape is computed in it. For a tool
+diff --git a/src/Mod/Draft/draftobjects/layer.py b/src/Mod/Draft/draftobjects/layer.py
+index 7c12b1a79..583980bac 100644
+--- a/src/Mod/Draft/draftobjects/layer.py
++++ b/src/Mod/Draft/draftobjects/layer.py
+@@ -111,12 +111,20 @@ class Layer:
+         """Execute when the object is created or recomputed. Do nothing."""
+         pass
+ 
+-    def _get_other_layers(self, obj, child):
+-        other_lyrs = []
+-        for find in child.Document.findObjects(Type="App::FeaturePython"):
+-            if utils.get_type(find) == "Layer" and find != obj and child in find.Group:
+-                other_lyrs.append(find)
+-        return other_lyrs
++    def _take_from_other_layers(self, obj, children):
++        """Remove the children from the other layers they are in.
++
++        The layers are looked through once for all the children: they were searched for
++        each child, and a drawing of 6500 lines took 10 seconds in that.
++        """
++        moved = set(children)
++        for doc in {child.Document for child in children}:
++            for other in doc.findObjects(Type="App::FeaturePython"):
++                if other == obj or utils.get_type(other) != "Layer":
++                    continue
++                other_grp = other.Group
++                if not moved.isdisjoint(other_grp):
++                    other.Group = [child for child in other_grp if child not in moved]
+ 
+     def onBeforeChange(self, obj, prop):
+         if prop == "Group":
+@@ -126,27 +134,30 @@ class Layer:
+         if prop != "Group":
+             return
+         vobj = getattr(obj, "ViewObject", None)
+-        old_grp = getattr(self, "oldGroup", [])
+-        for child in obj.Group:
+-            if child in old_grp:
+-                continue
+-            for other_lyr in self._get_other_layers(obj, child):
+-                other_grp = other_lyr.Group
+-                other_grp.remove(child)
+-                other_lyr.Group = other_grp
+-            if vobj is None:
+-                continue
+-            for prop in ("LineColor", "ShapeAppearance", "LineWidth", "DrawStyle", "Visibility"):
+-                vobj.Proxy.change_view_properties(vobj, prop, old_prop=None, targets=[child])
++        old_grp = set(getattr(self, "oldGroup", []))
++        added = [child for child in obj.Group if child not in old_grp]
++        if not added:
++            return
++        self._take_from_other_layers(obj, added)
++        if vobj is None:
++            return
++        for prop in ("LineColor", "ShapeAppearance", "LineWidth", "DrawStyle", "Visibility"):
++            vobj.Proxy.change_view_properties(vobj, prop, old_prop=None, targets=added)
+ 
+     def addObject(self, obj, child):
+-        if utils.get_type(child) in ("Layer", "LayerContainer"):
+-            return
++        self.addObjects(obj, [child])
++
++    def addObjects(self, obj, children):
++        """Add several objects at once: each change of the group looks through all of it."""
+         grp = obj.Group
+-        if child in grp:
+-            return
+-        grp.append(child)
+-        obj.Group = grp
++        known = set(grp)
++        added = []
++        for child in children:
++            if child not in known and utils.get_type(child) not in ("Layer", "LayerContainer"):
++                known.add(child)
++                added.append(child)
++        if added:
++            obj.Group = grp + added
+ 
+     def removeObject(self, obj, child):
+         grp = obj.Group
+diff --git a/src/Mod/Draft/importDXF.py b/src/Mod/Draft/importDXF.py
+index c6ad8dae5..6336e95ce 100644
+--- a/src/Mod/Draft/importDXF.py
++++ b/src/Mod/Draft/importDXF.py
+@@ -3002,6 +3002,29 @@ def _import_dxf_file(filename, doc_name=None):
+         if gui:
+             FreeCADGui.resumeWaitCursor()
+ 
++    # A drawing of 6500 lines held the window for 19 seconds: it answers between the steps. Stopped,
++    # nothing of the file stays
++    existing = FreeCAD.listDocuments().get(doc_name) if doc_name else None
++    before = set(existing.Objects) if existing else set()
++    documents = set(FreeCAD.listDocuments())
++    try:
++        return in_steps(
++            "Reading %1",
++            filename,
++            lambda step: _import_dxf_objects(filename, doc_name, use_legacy, hGrp, step),
++        )
++    except FreeCAD.Base.FreeCADAbort:
++        for name in set(FreeCAD.listDocuments()) - documents:
++            FreeCAD.closeDocument(name)
++        if existing:
++            for name in [obj.Name for obj in existing.Objects if obj not in before]:
++                if existing.getObject(name):
++                    existing.removeObject(name)
++        raise
++
++
++def _import_dxf_objects(filename, doc_name, use_legacy, hGrp, step):
++    """_import_dxf_file() after its dialog. step() is called between the objects made."""
+     import_mode = hGrp.GetInt("DxfImportMode", 2)
+ 
+     # --- Document Handling ---
+@@ -3048,7 +3071,7 @@ def _import_dxf_file(filename, doc_name=None):
+     # --- Post-processing step ---
+     draft_postprocessor = None
+     if not use_legacy and newly_created_objects:
+-        draft_postprocessor = DxfDraftPostProcessor(doc, newly_created_objects, import_mode)
++        draft_postprocessor = DxfDraftPostProcessor(doc, newly_created_objects, import_mode, step)
+         draft_postprocessor.run()
+ 
+     if not gui and isinstance(stats, dict) and stats.get("colors"):
+@@ -3957,6 +3980,27 @@ def aside(title, filename, work):
+     return FreeCADGui.runAside(text.replace("%1", os.path.basename(filename)), run)
+ 
+ 
++def in_steps(title, filename, work):
++    """work(step) on this thread, for what makes the objects of a document one after the other: the
++    window answers now and then where work calls step(done=None), with the card and the button of
++    aside(). step() raises FreeCADAbort when it was stopped."""
++    import threading
++
++    if not FreeCAD.GuiUp or threading.current_thread() is not threading.main_thread():
++        return work(lambda done=None: None)
++    import FreeCADGui
++
++    def run(answer):
++        def step(done=None):
++            if not answer(-1.0 if done is None else done):
++                raise FreeCAD.Base.FreeCADAbort("Stopped by the user")
++
++        return work(step)
++
++    text = FreeCAD.Qt.translate("Gui::BackgroundWork", title)
++    return FreeCADGui.runInSteps(text.replace("%1", os.path.basename(filename)), run)
++
++
+ def run_aside(args, title, filename, timeout=None, **options):
+     """subprocess.run(args, timeout=timeout, **options), the window answering meanwhile (title,
+     filename: see aside()). When it is stopped, or the time is over, the program is ended"""
+@@ -5046,8 +5090,11 @@ class DxfDraftPostProcessor:
+     the block and layer hierarchy.
+     """
+ 
+-    def __init__(self, doc, new_objects, import_mode):
++    def __init__(self, doc, new_objects, import_mode, step=lambda: None):
+         self.doc = doc
++        self.step = step  # called between the objects: the window answers there
++        self.layers = {}  # label -> the layer of it, or None
++        self.in_layers = {}  # name of a layer -> (the layer, the objects to add to it)
+         self.all_imported_objects = new_objects
+         self.import_mode = import_mode
+         self.all_originals_to_delete = set()
+@@ -5348,28 +5395,35 @@ class DxfDraftPostProcessor:
+         return None, None
+ 
+     def _parent_object_to_layer(self, new_obj, original_obj):
+-        """Finds the correct layer from the original object and parents the new object to it."""
++        """Finds the correct layer from the original object, for the new object to be put into it
++        by _fill_layers()."""
+         if hasattr(original_obj, "OriginalLayer"):
+             layer_name = original_obj.OriginalLayer
+ 
+-            found_layers = self.doc.getObjectsByLabel(layer_name)
+-
+-            layer_obj = None
+-            if found_layers:
+-                for l_obj in found_layers:
+-                    if utils.get_type(l_obj) == "Layer":
+-                        layer_obj = l_obj
+-                        break
++            if layer_name not in self.layers:
++                found = self.doc.getObjectsByLabel(layer_name)
++                self.layers[layer_name] = next(
++                    (obj for obj in found if utils.get_type(obj) == "Layer"), None
++                )
++            layer_obj = self.layers[layer_name]
+ 
+             if layer_obj:
+-                layer_obj.Proxy.addObject(layer_obj, new_obj)
++                self.in_layers.setdefault(layer_obj.Name, (layer_obj, []))[1].append(new_obj)
+             else:
+                 FCC.PrintWarning(
+                     f"DXF Post-Processor: Could not find a valid Draft Layer with label '{layer_name}' for object '{new_obj.Label}'.\n"
+                 )
+ 
++    def _fill_layers(self):
++        """Puts the new objects into their layers, all those of a layer at once."""
++        for layer_obj, objects in self.in_layers.values():
++            layer_obj.Proxy.addObjects(layer_obj, objects)
++            self.step()
++        self.in_layers = {}
++
+     def _create_and_parent_geometry(self, intermediate_obj):
+         """High-level helper to convert, name, and parent a single geometric object."""
++        self.step()
+         new_draft_obj, obj_type_str = self._create_draft_object_from_part(intermediate_obj)
+         if new_draft_obj:
+             label = intermediate_obj.Label
+@@ -5391,6 +5445,7 @@ class DxfDraftPostProcessor:
+             return
+ 
+         for placeholder in placeholders:
++            self.step()
+             if not placeholder.isValid():
+                 continue
+             new_obj = None
+@@ -5593,6 +5648,7 @@ class DxfDraftPostProcessor:
+         all_objects_to_style = self.newly_created_draft_objects
+ 
+         for obj in all_objects_to_style:
++            self.step()
+             if obj.isValid() and hasattr(obj, "ViewObject") and hasattr(obj, "Proxy"):
+                 try:
+                     proxy_name = obj.Proxy.__class__.__name__
+@@ -5613,6 +5669,7 @@ class DxfDraftPostProcessor:
+         if not self.all_originals_to_delete:
+             return
+         for obj in self.all_originals_to_delete:
++            self.step()
+             if obj.isValid() and self.doc.getObject(obj.Name) is not None:
+                 try:
+                     if not obj.isDerivedFrom("App::DocumentObjectGroup") and not obj.isDerivedFrom(
+@@ -5718,6 +5775,8 @@ class DxfDraftPostProcessor:
+             # Process placeholders like Text and Dimensions
+             self._create_from_placeholders(placeholders)
+ 
++            self._fill_layers()
++
+             # Perform all deletions at once
+             self._delete_objects_in_batch()
+ 
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.cpp b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+index 6fe3501d7..b275ae823 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.cpp
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+@@ -93,6 +93,7 @@
+ #include <Mod/Part/App/FeaturePartCircle.h>
+ #include <App/Link.h>
+ #include <App/FeaturePython.h>
++#include <Base/FileInfo.h>
+ #include <Base/Tools.h>
+ 
+ #include "ImpExpDxf.h"
+@@ -456,6 +457,7 @@ std::map<std::string, int> ImpExpDxfRead::PreScan(const std::string& filepath)
+ ImpExpDxfRead::ImpExpDxfRead(const std::string& filepath, App::Document* pcDoc)
+     : CDxfRead(filepath)
+     , document(pcDoc)
++    , m_fileName(Base::FileInfo(filepath).fileName())
+ {
+     setOptionSource("User parameter:BaseApp/Preferences/Mod/Draft");
+     setOptions();
+@@ -476,8 +478,17 @@ void ImpExpDxfRead::StartImport()
+     m_unreferencedBlocksGroup->Visibility.setValue(false);
+ }
+ 
++void ImpExpDxfRead::OnEntityRead()
++{
++    // each made an object of the document: the window answers now and then
++    if (m_steps) {
++        m_steps->next();
++    }
++}
++
+ bool ImpExpDxfRead::ReadEntitiesSection()
+ {
++    m_steps = std::make_unique<App::WorkInSteps>("Reading %1", m_fileName);
+     // After parsing the BLOCKS section, compose all block definitions
+     // into FreeCAD objects before processing the ENTITIES section.
+     ComposeBlocks();
+@@ -511,8 +522,10 @@ bool ImpExpDxfRead::ReadEntitiesSection()
+     if (m_preserveLayers) {
+         for (auto& layerEntry : Layers) {
+             ((Layer*)layerEntry.second)->FinishLayer();
++            m_steps->next();
+         }
+     }
++    m_steps.reset();
+     return true;
+ }
+ 
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.h b/src/Mod/Import/App/dxf/ImpExpDxf.h
+index 899f56c43..fd24035dd 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.h
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.h
+@@ -24,11 +24,13 @@
+ 
+ #pragma once
+ 
++#include <memory>
+ #include <set>
+ #include <gp_Pnt.hxx>
+ 
+ #include <App/Document.h>
+ #include <App/Link.h>
++#include <App/WorkAside.h>
+ #include <TopoDS_Shape.hxx>
+ #include <Mod/Part/App/TopoShape.h>
+ #include <Mod/Part/App/PartFeature.h>
+@@ -68,6 +70,7 @@ public:
+     Py::Object getStatsAsPyObject();
+ 
+     bool ReadEntitiesSection() override;
++    void OnEntityRead() override;
+ 
+     // CDxfRead's virtual functions
+     bool OnReadBlock(const std::string& name, int flags) override;
+@@ -267,6 +270,8 @@ private:
+     App::DocumentObjectGroup* m_blockDefinitionGroup = nullptr;
+     App::DocumentObjectGroup* m_unreferencedBlocksGroup = nullptr;
+     App::Document* document;
++    std::string m_fileName;
++    std::unique_ptr<App::WorkInSteps> m_steps;  // while the entities are read
+     std::string m_optionSource;
+     void _addOriginalLayerProperty(App::DocumentObject* obj);
+ 
+diff --git a/src/Mod/Import/App/dxf/dxf.cpp b/src/Mod/Import/App/dxf/dxf.cpp
+index 5ec52e2bf..d5ad1cddf 100644
+--- a/src/Mod/Import/App/dxf/dxf.cpp
++++ b/src/Mod/Import/App/dxf/dxf.cpp
+@@ -3740,6 +3740,7 @@ bool CDxfRead::ReadEntitiesSection()
+                 return false;
+             }
+         }
++        OnEntityRead();
+     }
+ 
+     return false;
+diff --git a/src/Mod/Import/App/dxf/dxf.h b/src/Mod/Import/App/dxf/dxf.h
+index efc2f7432..cbe4b3259 100644
+--- a/src/Mod/Import/App/dxf/dxf.h
++++ b/src/Mod/Import/App/dxf/dxf.h
+@@ -660,6 +660,9 @@ private:
+ 
+ protected:
+     virtual bool ReadEntitiesSection();
++    // Called after each entity of the ENTITIES section. What it throws ends the import.
++    virtual void OnEntityRead()
++    {}
+ 
+ private:
+     bool ReadIgnoredSection();
+diff --git a/src/Mod/Import/CMakeLists.txt b/src/Mod/Import/CMakeLists.txt
+index cf42892d6..08c69c42b 100644
+--- a/src/Mod/Import/CMakeLists.txt
++++ b/src/Mod/Import/CMakeLists.txt
+@@ -49,6 +49,7 @@ SET(DXF_Plate
+ 
+ set(Import_Scripts
+     Init.py
++    importGltf.py
+     stepZ.py
+ )
+ 
+diff --git a/src/Mod/Import/Gui/AppImportGuiPy.cpp b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+index 3d1eb6b93..428b1c820 100644
+--- a/src/Mod/Import/Gui/AppImportGuiPy.cpp
++++ b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+@@ -528,6 +528,10 @@ private:
+             pcDoc->recompute();
+             return dxf_file.getStatsAsPyObject();
+         }
++        catch (const Base::AbortException& e) {
++            e.setPyException();
++            throw Py::Exception();
++        }
+         catch (const Standard_Failure& e) {
+             throw Py::RuntimeError(e.GetMessageString());
+         }
+diff --git a/src/Mod/Import/Init.py b/src/Mod/Import/Init.py
+index e0712a0a0..978318ecb 100644
+--- a/src/Mod/Import/Init.py
++++ b/src/Mod/Import/Init.py
+@@ -37,8 +37,9 @@ translate = FreeCAD.Qt.translate
+ FreeCAD.addImportType("PLMXML files (*.plmxml *.PLMXML)", "PlmXmlParser")
+ FreeCAD.addImportType("STEPZ Zip File Type (*.stpZ *.stpz *.STPZ)", "stepZ")
+ # glTF: the reader and writer are in Import (App), so the command line reads and writes it too;
+-# the GUI takes it over with ImportGui (InitGui.py), which keeps the colours of the view
+-FreeCAD.addImportType("glTF (*.gltf *.GLTF *.glb *.GLB)", "Import")
++# the GUI takes it over with ImportGui (InitGui.py), which keeps the colours of the view. Files of
++# very many triangles are opened as meshes (importGltf.py)
++FreeCAD.addImportType("glTF (*.gltf *.GLTF *.glb *.GLB)", "importGltf")
+ FreeCAD.addTranslatableExportType(
+     translate("FileFormat", "STEPZ (Zipped STEP)"), ["stpZ", "stpz"], "stepZ"
+ )
+diff --git a/src/Mod/Import/InitGui.py b/src/Mod/Import/InitGui.py
+index 0778ac1d1..6c170d44f 100644
+--- a/src/Mod/Import/InitGui.py
++++ b/src/Mod/Import/InitGui.py
+@@ -37,7 +37,6 @@ FreeCAD.changeImportModule("IGES (*.iges *.IGES *.igs *.IGS)", "Part", "ImportGu
+ FreeCAD.changeExportModule("IGES (*.iges *.igs)", "Part", "ImportGui")
+ FreeCAD.changeImportModule("STEP with colors (*.step *.STEP *.stp *.STP)", "Import", "ImportGui")
+ FreeCAD.changeExportModule("STEP with colors (*.step *.stp)", "Import", "ImportGui")
+-FreeCAD.changeImportModule("glTF (*.gltf *.GLTF *.glb *.GLB)", "Import", "ImportGui")
+ FreeCAD.changeExportModule("glTF (*.gltf *.glb)", "Import", "ImportGui")
+ 
+ App.__unit_test__ += ["TestImportGui"]
+diff --git a/src/Mod/Import/importGltf.py b/src/Mod/Import/importGltf.py
+new file mode 100644
+index 000000000..8de1e53d7
+--- /dev/null
++++ b/src/Mod/Import/importGltf.py
+@@ -0,0 +1,376 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Opens glTF files (*.gltf, *.glb).
++
++Import (and ImportGui) make a face of each triangle and then join those in one plane: exact
++faces to work on, at half a millisecond for each triangle. A file of 1.5 million triangles did
++not end in ten minutes, and its faces could not be worked with. Above MANY triangles the parts
++are opened as meshes instead, with their names, their places, their groups and their colours.
++"""
++
++import builtins
++import json
++import os
++import struct
++
++import FreeCAD
++
++translate = FreeCAD.Qt.translate
++
++MANY = 100000  # triangles (about 45 s of making faces)
++
++_TYPES = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
++_WIDTH = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
++
++
++class NotPlain(Exception):
++    """The file has something in it that is left to the reader of Import"""
++
++
++def open(filename):  # noqa: A001
++    """Open filename in a new document"""
++    file = _many_triangles(filename)
++    if file is None:
++        return _reader().open(filename)
++    return _as_meshes(file, filename, None)
++
++
++def insert(filename, docname=None):
++    """Read filename into the document docname"""
++    file = _many_triangles(filename)
++    if file is None:
++        return _reader().insert(filename, docname) if docname else _reader().insert(filename)
++    doc = FreeCAD.listDocuments().get(docname) if docname else FreeCAD.ActiveDocument
++    return _as_meshes(file, filename, doc or FreeCAD.newDocument(docname or "Unnamed"))
++
++
++def _reader():
++    if FreeCAD.GuiUp:
++        import ImportGui
++
++        return ImportGui
++    import Import
++
++    return Import
++
++
++def _many_triangles(filename):
++    """The File when it has more than MANY triangles and all can be read here, else None"""
++    try:
++        file = File(filename)
++        return file if file.triangles > MANY else None
++    except (NotPlain, OSError, ValueError, KeyError, IndexError, TypeError, struct.error):
++        return None  # (what is wrong with it is for the reader of Import to say)
++
++
++class File:
++    """What is in a glTF file. The numbers are read when they are asked for."""
++
++    def __init__(self, filename):
++        self.folder = os.path.dirname(filename)
++        self.binary = None
++        with builtins.open(filename, "rb") as stream:
++            data = stream.read()
++        if data[:4] == b"glTF":
++            at = 12
++            text = None
++            while at + 8 <= len(data):
++                length, kind = struct.unpack_from("<I4s", data, at)
++                chunk = memoryview(data)[at + 8 : at + 8 + length]
++                if kind == b"JSON" and text is None:
++                    text = bytes(chunk)
++                elif kind == b"BIN\0" and self.binary is None:
++                    self.binary = chunk
++                at += 8 + length
++            self.json = json.loads(text)
++        else:
++            self.json = json.loads(data)
++        if self.json.get("extensionsRequired"):
++            raise NotPlain("an extension")  # (compressed or scaled numbers)
++        self.buffers = {}
++        self.triangles = 0
++        for mesh in self.json.get("meshes", []):
++            for piece in mesh["primitives"]:
++                self.triangles += self._check(piece)
++
++    def _check(self, piece):
++        """The number of triangles of a piece (a primitive) of a mesh"""
++        mode = piece.get("mode", 4)
++        if mode < 4:
++            return 0  # points and lines: Import does not read them either
++        if mode > 4:
++            raise NotPlain("strips or fans of triangles")
++        points = self.json["accessors"][piece["attributes"]["POSITION"]]
++        if points["componentType"] != 5126:
++            raise NotPlain("points that are not floats")
++        count = points["count"]
++        accessors = [points]
++        if "indices" in piece:
++            accessors.append(self.json["accessors"][piece["indices"]])
++            count = accessors[1]["count"]
++        if any("sparse" in a or "bufferView" not in a for a in accessors):
++            raise NotPlain("sparse numbers")
++        return count // 3
++
++    def _buffer(self, index):
++        if index not in self.buffers:
++            uri = self.json["buffers"][index].get("uri")
++            if uri is None:
++                data = self.binary
++            elif uri.startswith("data:"):
++                import base64
++
++                data = base64.b64decode(uri.partition(",")[2])
++            else:
++                from urllib.parse import unquote
++
++                with builtins.open(os.path.join(self.folder, unquote(uri)), "rb") as stream:
++                    data = stream.read()
++            self.buffers[index] = data
++        return self.buffers[index]
++
++    def numbers(self, index):
++        """The numbers of an accessor: an array of count x width"""
++        import numpy as np
++
++        accessor = self.json["accessors"][index]
++        view = self.json["bufferViews"][accessor["bufferView"]]
++        kind = np.dtype(_TYPES[accessor["componentType"]])
++        width = _WIDTH[accessor["type"]]
++        count = accessor["count"]
++        size = kind.itemsize * width
++        step = view.get("byteStride", size)
++        start = view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
++        data = np.frombuffer(
++            self._buffer(view["buffer"]), np.uint8, step * (count - 1) + size, start
++        )
++        if step == size:
++            return data.view(kind).reshape(count, width)
++        rows = np.lib.stride_tricks.as_strided(data, (count, size), (step, 1))
++        return np.ascontiguousarray(rows).view(kind).reshape(count, width)
++
++
++def _matrix(node):
++    """The place of a node in the one it is in, in FreeCAD's axes and millimetres"""
++    import numpy as np
++
++    if "matrix" in node:
++        m = np.array(node["matrix"], float).reshape(4, 4).T
++    else:
++        x, y, z, w = node.get("rotation", (0.0, 0.0, 0.0, 1.0))
++        m = np.eye(4)
++        m[:3, :3] = [
++            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
++            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
++            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
++        ]
++        m[:3, :3] *= np.array(node.get("scale", (1.0, 1.0, 1.0)), float)
++        m[:3, 3] = node.get("translation", (0.0, 0.0, 0.0))
++    # glTF: Y is up, metres
++    up = np.array([[1.0, 0, 0, 0], [0, 0, -1.0, 0], [0, 1.0, 0, 0], [0, 0, 0, 1.0]])
++    m = up @ m @ up.T
++    m[:3, 3] *= 1000.0
++    return m
++
++
++def _is_rigid(m):
++    import numpy as np
++
++    turn = m[:3, :3]
++    return np.allclose(turn @ turn.T, np.eye(3), atol=1e-5) and np.linalg.det(turn) > 0
++
++
++def _placement(m):
++    return FreeCAD.Placement(FreeCAD.Matrix(*[float(v) for v in m.flatten()]))
++
++
++def _color(file, piece):
++    """(r, g, b, opacity) of a piece of a mesh, or None"""
++    if "material" not in piece:
++        return None
++    material = file.json["materials"][piece["material"]]
++    color = material.get("pbrMetallicRoughness", {}).get("baseColorFactor", (1.0, 1.0, 1.0, 1.0))
++    # (the factors are linear, the colours of FreeCAD sRGB)
++    return tuple(
++        12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055 for c in color[:3]
++    ) + (color[3],)
++
++
++def _mesh(file, index, bake, check):
++    """(mesh, colours) of a mesh of the file: one colour, one for each triangle, or none. bake: a
++    matrix that is no placement (a scale), put into its points. check: raises when stopped"""
++    import io
++
++    import Mesh
++    import numpy as np
++
++    points, triangles, colors = [], [], []
++    start = 0
++    for piece in file.json["meshes"][index]["primitives"]:
++        if piece.get("mode", 4) != 4:
++            continue
++        check()
++        p = file.numbers(piece["attributes"]["POSITION"])
++        if "indices" in piece:
++            t = file.numbers(piece["indices"]).reshape(-1).astype(np.int64)
++        else:
++            t = np.arange(len(p), dtype=np.int64)
++        t = t[: len(t) // 3 * 3].reshape(-1, 3)
++        points.append(p)
++        triangles.append(t + start)
++        colors.append((_color(file, piece), len(t)))
++        start += len(p)
++    if not points:
++        return None, []
++    p = np.concatenate(points)
++    t = np.concatenate(triangles)
++    # a point is there once for each face it is in: made one again, so the triangles hang together
++    key = np.ascontiguousarray(p + 0.0).view(np.dtype((np.void, p.shape[1] * p.itemsize))).ravel()
++    _, first, of = np.unique(key, return_index=True, return_inverse=True)
++    check()
++    p = p[first].astype(float)
++    t = of.reshape(-1)[t]
++    p = np.column_stack((p[:, 0], -p[:, 2], p[:, 1])) * 1000.0
++    if bake is not None:
++        p = p @ bake[:3, :3].T + bake[:3, 3]
++        if np.linalg.det(bake[:3, :3]) < 0:
++            t = t[:, ::-1]
++    check()
++    # as a binary PLY, which is read in one go
++    faces = np.empty(len(t), np.dtype([("n", "u1"), ("v", "<i4", 3)]))
++    faces["n"] = 3
++    faces["v"] = t
++    head = (
++        "ply\nformat binary_little_endian 1.0\n"
++        f"element vertex {len(p)}\nproperty float x\nproperty float y\nproperty float z\n"
++        f"element face {len(t)}\nproperty list uchar int vertex_indices\nend_header\n"
++    )
++    mesh = Mesh.Mesh()
++    mesh.read(
++        Stream=io.BytesIO(head.encode() + p.astype("<f4").tobytes() + faces.tobytes()), Format="PLY"
++    )
++    known = {c for c, _ in colors}
++    if len(known) == 1:
++        colors = [c for c in known if c is not None]
++    elif mesh.CountFacets == len(t):
++        colors = [c or (0.8, 0.8, 0.8, 1.0) for c, n in colors for _ in range(n)]
++    else:  # (some had no area and are gone)
++        colors = []
++    return mesh, colors
++
++
++def _as_meshes(file, filename, doc):
++    """The parts of file as meshes in doc (None: a new document)"""
++    from importDXF import aside, in_steps
++
++    import numpy as np
++
++    nodes = file.json.get("nodes", [])
++    scenes = file.json.get("scenes", [])
++    if scenes:
++        roots = scenes[file.json.get("scene", 0)].get("nodes", [])
++    else:
++        inside = {child for node in nodes for child in node.get("children", [])}
++        roots = [i for i in range(len(nodes)) if i not in inside]
++
++    # what there will be: (index of the group or None, name, matrix, mesh or None, is a group)
++    plan = []
++    todo = [(i, None, np.eye(4)) for i in reversed(roots)]
++    while todo:
++        index, group, left = todo.pop()
++        node = nodes[index]
++        m = left @ _matrix(node)
++        name = node.get("name", "")
++        children = node.get("children", [])
++        if "mesh" in node and not name:
++            name = file.json["meshes"][node["mesh"]].get("name", "")
++        rigid = _is_rigid(m)
++        if not children:
++            if "mesh" in node:
++                plan.append((group, name, m if rigid else None, node["mesh"], None if rigid else m))
++            continue
++        # (a scale goes on to what is in the group)
++        own, rest = (m, np.eye(4)) if rigid else (np.eye(4), m)
++        plan.append((group, name, own, None, None))
++        at = len(plan) - 1
++        if "mesh" in node:
++            plan.append((at, name, np.eye(4), node["mesh"], None if rigid else m))
++        todo.extend((i, at, rest) for i in reversed(children))
++
++    def read(check):
++        made = {}
++        for n, (_, _, _, mesh, bake) in enumerate(plan):
++            check(n / len(plan))
++            key = (mesh, None if bake is None else bake.tobytes())
++            if mesh is not None and key not in made:
++                made[key] = _mesh(file, mesh, bake, check)
++        check(1.0)  # (stopped in the last of them)
++        return made
++
++    meshes = aside("Reading %1", filename, read)
++    title = os.path.splitext(os.path.basename(filename))[0]
++    new = doc is None
++    if new:
++        doc = FreeCAD.newDocument(title)
++        doc.Label = title
++    done = []
++
++    def make(step):
++        for n, (group, name, matrix, mesh, bake) in enumerate(plan):
++            step(n / len(plan))
++            if mesh is None:
++                obj = doc.addObject("App::Part", "Part")
++            else:
++                content, colors = meshes[(mesh, None if bake is None else bake.tobytes())]
++                if content is None:
++                    done.append(None)
++                    continue
++                obj = doc.addObject("Mesh::Feature", "Mesh")
++                obj.Mesh = content
++                _show_colors(obj, colors)
++            obj.Label = name or title
++            if matrix is not None:
++                obj.Placement = _placement(matrix)
++            if group is not None:
++                done[group].addObject(obj)
++            done.append(obj)
++
++    try:
++        in_steps("Reading %1", filename, make)
++    except FreeCAD.Base.FreeCADAbort:
++        if new:
++            FreeCAD.closeDocument(doc.Name)
++        else:
++            for name in [obj.Name for obj in reversed(done) if obj is not None]:
++                doc.removeObject(name)
++        raise
++    doc.recompute()
++    FreeCAD.Console.PrintMessage(
++        translate(
++            "Import",
++            "{}: {} triangles, opened as meshes (as faces they could not be worked with)",
++        ).format(os.path.basename(filename), file.triangles)
++        + "\n"
++    )
++    return doc
++
++
++def _show_colors(obj, colors):
++    if not colors:
++        return
++    if len(colors) > 1:
++        obj.addProperty("App::PropertyColorList", "FaceColors")
++        obj.FaceColors = colors
++    view = getattr(obj, "ViewObject", None)
++    if FreeCAD.GuiUp and view is not None:
++        if len(colors) > 1:
++            view.Coloring = True
++        else:
++            view.ShapeColor = colors[0][:3]
++            view.Transparency = round(100 * (1 - colors[0][3]))
++        return
++    try:
++        import CliExport
++    except ImportError:
++        return
++    if len(colors) == 1:
++        CliExport._imported_colors[(obj.Document.Name, obj.Name)] = colors
+diff --git a/src/Mod/Mesh/App/AppMeshPy.cpp b/src/Mod/Mesh/App/AppMeshPy.cpp
+index f17a4984b..b52973b4d 100644
+--- a/src/Mod/Mesh/App/AppMeshPy.cpp
++++ b/src/Mod/Mesh/App/AppMeshPy.cpp
+@@ -143,6 +143,10 @@ private:
+         try {
+             return Py::ExtensionModule<Module>::invoke_method_varargs(method_def, args);
+         }
++        catch (const Base::AbortException& e) {
++            e.setPyException();
++            throw Py::Exception();
++        }
+         catch (const Base::Exception& e) {
+             throw Py::RuntimeError(e.what());
+         }
+@@ -191,11 +195,18 @@ private:
+         std::string EncodedName = std::string(Name);
+         PyMem_Free(Name);
+ 
+-        // create new document and add Import feature
++        // create new document and add Import feature (when the file was read: the first picture of
++        // the 3D view takes the processor from the reading)
++        Mesh::Importer import;
++        import.read(EncodedName);
+         App::Document* pcDoc = App::GetApplication().newDocument();
+-
+-        Mesh::Importer import(pcDoc);
+-        import.load(EncodedName);
++        try {
++            import.create(EncodedName, pcDoc);
++        }
++        catch (const Base::AbortException&) {
++            App::GetApplication().closeDocument(pcDoc->getName());
++            throw;
++        }
+ 
+         return Py::None();
+     }
+diff --git a/src/Mod/Mesh/App/Core/IO/Reader3MF.cpp b/src/Mod/Mesh/App/Core/IO/Reader3MF.cpp
+index cbfec79fa..ab222711d 100644
+--- a/src/Mod/Mesh/App/Core/IO/Reader3MF.cpp
++++ b/src/Mod/Mesh/App/Core/IO/Reader3MF.cpp
+@@ -22,6 +22,7 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <array>
+ #include <boost/tokenizer.hpp>
+ #include <memory>
+ #include <numeric>
+@@ -29,6 +30,8 @@
+ #include <cstdlib>
+ #include <sstream>
+ #include <xercesc/dom/DOM.hpp>
++#include <xercesc/framework/XMLAttr.hpp>
++#include <xercesc/framework/XMLElementDecl.hpp>
+ #include <xercesc/parsers/XercesDOMParser.hpp>
+ 
+ 
+@@ -110,17 +113,172 @@ bool Reader3MF::LoadModel(std::istream& str, const Component& comp)
+     }
+ }
+ 
+-std::unique_ptr<XercesDOMParser> Reader3MF::makeDomParser()
++namespace
++{
++bool isName(const XMLCh* name, const char* ascii)
+ {
+-    std::unique_ptr<XercesDOMParser> parser(new XercesDOMParser);
+-    parser->setValidationScheme(XercesDOMParser::Val_Auto);
+-    parser->setDoNamespaces(false);
+-    parser->setDoSchema(false);
+-    parser->setValidationSchemaFullChecking(false);
+-    parser->setCreateEntityReferenceNodes(false);
+-    return parser;
++    while (*ascii != '\0' && *name == static_cast<XMLCh>(*ascii)) {
++        ++name;
++        ++ascii;
++    }
++    return *ascii == '\0' && *name == 0;
+ }
+ 
++/// The text of a number, without memory of its own unless it is very long
++class Number
++{
++public:
++    explicit Number(const XMLCh* value)
++    {
++        std::size_t len = 0;
++        for (; value[len] != 0; ++len) {
++            if (len + 1 == buffer.size()) {
++                longer = StrX(value).c_str();
++                return;
++            }
++            buffer[len] = value[len] < 0x80 ? static_cast<char>(value[len]) : '?';
++        }
++        buffer[len] = '\0';
++    }
++    // std::stof throws std::out_of_range for values below FLT_MIN (e.g. 1e-39, written by
++    // exporters for coordinates that are zero up to rounding), and the whole file was then
++    // read as empty. strtod has no such limit; the cast gives 0 or a denormal.
++    float toFloat() const
++    {
++        return static_cast<float>(std::strtod(text(), nullptr));
++    }
++    PointIndex toIndex() const
++    {
++        return std::stoul(text());
++    }
++
++private:
++    const char* text() const
++    {
++        return longer.empty() ? buffer.data() : longer.c_str();
++    }
++
++    std::array<char, 64> buffer;
++    std::string longer;
++};
++}  // namespace
++
++/// Makes the DOM document of a model without its vertices and triangles, which go straight into
++/// the arrays of their mesh: as nodes, with their attributes and the line breaks between them,
++/// 1.5 million triangles took more than two minutes and most of the memory.
++class Reader3MF::Parser: public XercesDOMParser
++{
++public:
++    explicit Parser(MeshDataOfNode& meshes)
++        : meshes(meshes)
++    {
++        setValidationScheme(XercesDOMParser::Val_Auto);
++        setDoNamespaces(false);
++        setDoSchema(false);
++        setValidationSchemaFullChecking(false);
++        setCreateEntityReferenceNodes(false);
++    }
++
++    void startElement(
++        const XMLElementDecl& elemDecl,
++        const unsigned int uriId,
++        const XMLCh* const prefixName,
++        const RefVectorOf<XMLAttr>& attrList,
++        const XMLSize_t attrCount,
++        const bool isEmpty,
++        const bool isRoot
++    ) override
++    {
++        const XMLCh* name = elemDecl.getFullName();
++        if (mesh) {
++            const bool vertex = isName(name, "vertex");
++            if (inside > 0 || vertex || isName(name, "triangle")) {
++                if (inside == 0) {
++                    vertex ? addVertex(attrList, attrCount) : addTriangle(attrList, attrCount);
++                }
++                inside += isEmpty ? 0 : 1;
++                return;
++            }
++        }
++        XercesDOMParser::startElement(elemDecl, uriId, prefixName, attrList, attrCount, isEmpty, isRoot);
++        if (!mesh && !isEmpty && isName(name, "mesh")) {
++            mesh = &meshes[fCurrentNode];
++        }
++    }
++
++    void endElement(
++        const XMLElementDecl& elemDecl,
++        const unsigned int uriId,
++        const bool isRoot,
++        const XMLCh* const prefixName
++    ) override
++    {
++        if (inside > 0) {
++            --inside;
++            return;
++        }
++        XercesDOMParser::endElement(elemDecl, uriId, isRoot, prefixName);
++        if (mesh && isName(elemDecl.getFullName(), "mesh")) {
++            mesh = nullptr;
++        }
++    }
++
++    void docCharacters(const XMLCh* const chars, const XMLSize_t length, const bool cdataSection) override
++    {
++        if (!mesh) {  // (in a mesh it is the space between the elements)
++            XercesDOMParser::docCharacters(chars, length, cdataSection);
++        }
++    }
++
++private:
++    void addVertex(const RefVectorOf<XMLAttr>& attrList, XMLSize_t attrCount)
++    {
++        auto values = find(attrList, attrCount, {"x", "y", "z"});
++        if (values[0] && values[1] && values[2]) {
++            mesh->points.emplace_back(
++                Number(values[0]).toFloat(),
++                Number(values[1]).toFloat(),
++                Number(values[2]).toFloat()
++            );
++        }
++    }
++
++    void addTriangle(const RefVectorOf<XMLAttr>& attrList, XMLSize_t attrCount)
++    {
++        auto values = find(attrList, attrCount, {"v1", "v2", "v3"});
++        if (values[0] && values[1] && values[2]) {
++            mesh->facets.emplace_back(
++                Number(values[0]).toIndex(),
++                Number(values[1]).toIndex(),
++                Number(values[2]).toIndex()
++            );
++        }
++    }
++
++    static std::array<const XMLCh*, 3> find(
++        const RefVectorOf<XMLAttr>& attrList,
++        XMLSize_t attrCount,
++        const std::array<const char*, 3>& names
++    )
++    {
++        std::array<const XMLCh*, 3> values {};
++        // (the list keeps more than are of this element)
++        for (XMLSize_t i = 0; i < attrCount; i++) {
++            const XMLAttr* attr = attrList.elementAt(i);
++            for (std::size_t k = 0; k < names.size(); k++) {
++                if (isName(attr->getQName(), names[k])) {
++                    values[k] = attr->getValue();
++                }
++            }
++        }
++        return values;
++    }
++
++    MeshDataOfNode& meshes;
++    MeshData* mesh {nullptr};
++    int inside {0};
++};
++
+ bool Reader3MF::TryLoadModel(std::istream& str, const Component& comp)
+ {
+     if (!str) {
+@@ -128,9 +286,10 @@ bool Reader3MF::TryLoadModel(std::istream& str, const Component& comp)
+     }
+ 
+     Base::StdInputSource inputSource(str, comp.path.c_str());
+-    std::unique_ptr<XercesDOMParser> parser = makeDomParser();
+-    parser->parse(inputSource);
+-    std::unique_ptr<DOMDocument> xmlDocument(parser->adoptDocument());
++    meshData.clear();
++    Parser parser(meshData);
++    parser.parse(inputSource);
++    std::unique_ptr<DOMDocument> xmlDocument(parser.adoptDocument());
+     return LoadModel(*xmlDocument, comp);
+ }
+ 
+@@ -430,11 +589,7 @@ void Reader3MF::LoadMesh(DOMNodeList* nodes, int id, const Component& comp, cons
+     for (XMLSize_t i = 0; i < nodes->getLength(); i++) {
+         DOMNode* node = nodes->item(i);
+         if (node->getNodeType() == DOMNode::ELEMENT_NODE) {
+-            auto elem = static_cast<DOMElement*>(node);
+-            MeshPointArray points;
+-            MeshFacetArray facets;
+-            LoadVertices(elem->getElementsByTagName(XStrLiteral("vertices").unicodeForm()), points);
+-            LoadTriangles(elem->getElementsByTagName(XStrLiteral("triangles").unicodeForm()), facets);
++            auto& [points, facets] = meshData[node];
+ 
+             MeshCleanup meshCleanup(points, facets);
+             meshCleanup.RemoveInvalids();
+@@ -450,96 +605,3 @@ void Reader3MF::LoadMesh(DOMNodeList* nodes, int id, const Component& comp, cons
+         }
+     }
+ }
+-
+-void Reader3MF::LoadVertices(DOMNodeList* nodes, MeshPointArray& points)
+-{
+-    if (!nodes) {
+-        return;
+-    }
+-
+-    for (XMLSize_t i = 0; i < nodes->getLength(); i++) {
+-        DOMNode* node = nodes->item(i);
+-        if (node->getNodeType() == DOMNode::ELEMENT_NODE) {
+-            auto elem = static_cast<DOMElement*>(node);
+-            DOMNodeList* vertexList = elem->getElementsByTagName(XStrLiteral("vertex").unicodeForm());
+-            if (vertexList) {
+-                ReadVertices(vertexList, points);
+-            }
+-        }
+-    }
+-}
+-
+-namespace
+-{
+-// std::stof throws std::out_of_range for values below FLT_MIN (e.g. 1e-39, written by
+-// exporters for coordinates that are zero up to rounding), and the whole file was then
+-// read as empty. strtod has no such limit; the cast gives 0 or a denormal.
+-float toFloat(const char* str)
+-{
+-    return static_cast<float>(std::strtod(str, nullptr));
+-}
+-}  // namespace
+-
+-void Reader3MF::ReadVertices(DOMNodeList* vertexList, MeshPointArray& points)
+-{
+-    XMLSize_t numVertices = vertexList->getLength();
+-    points.reserve(numVertices);
+-    for (XMLSize_t j = 0; j < numVertices; j++) {
+-        DOMNode* vertexNode = vertexList->item(j);
+-        DOMNamedNodeMap* attr = vertexNode->getAttributes();
+-        if (attr) {
+-            DOMNode* xAttr = attr->getNamedItem(XStrLiteral("x").unicodeForm());
+-            DOMNode* yAttr = attr->getNamedItem(XStrLiteral("y").unicodeForm());
+-            DOMNode* zAttr = attr->getNamedItem(XStrLiteral("z").unicodeForm());
+-            if (xAttr && yAttr && zAttr) {
+-                // NOLINTBEGIN
+-                float x = toFloat(StrX(xAttr->getNodeValue()).c_str());
+-                float y = toFloat(StrX(yAttr->getNodeValue()).c_str());
+-                float z = toFloat(StrX(zAttr->getNodeValue()).c_str());
+-                points.emplace_back(x, y, z);
+-                // NOLINTEND
+-            }
+-        }
+-    }
+-}
+-
+-void Reader3MF::LoadTriangles(DOMNodeList* nodes, MeshFacetArray& facets)
+-{
+-    if (!nodes) {
+-        return;
+-    }
+-
+-    for (XMLSize_t i = 0; i < nodes->getLength(); i++) {
+-        DOMNode* node = nodes->item(i);
+-        if (node->getNodeType() == DOMNode::ELEMENT_NODE) {
+-            auto elem = static_cast<DOMElement*>(node);
+-            DOMNodeList* triangleList = elem->getElementsByTagName(
+-                XStrLiteral("triangle").unicodeForm()
+-            );
+-            if (triangleList) {
+-                ReadTriangles(triangleList, facets);
+-            }
+-        }
+-    }
+-}
+-
+-void Reader3MF::ReadTriangles(DOMNodeList* triangleList, MeshFacetArray& facets)
+-{
+-    XMLSize_t numTriangles = triangleList->getLength();
+-    facets.reserve(numTriangles);
+-    for (XMLSize_t j = 0; j < numTriangles; j++) {
+-        DOMNode* triangleNode = triangleList->item(j);
+-        DOMNamedNodeMap* attr = triangleNode->getAttributes();
+-        if (attr) {
+-            DOMNode* v1Attr = attr->getNamedItem(XStrLiteral("v1").unicodeForm());
+-            DOMNode* v2Attr = attr->getNamedItem(XStrLiteral("v2").unicodeForm());
+-            DOMNode* v3Attr = attr->getNamedItem(XStrLiteral("v3").unicodeForm());
+-            if (v1Attr && v2Attr && v3Attr) {
+-                PointIndex v1 = std::stoul(StrX(v1Attr->getNodeValue()).c_str());
+-                PointIndex v2 = std::stoul(StrX(v2Attr->getNodeValue()).c_str());
+-                PointIndex v3 = std::stoul(StrX(v3Attr->getNodeValue()).c_str());
+-                facets.emplace_back(v1, v2, v3);
+-            }
+-        }
+-    }
+-}
+diff --git a/src/Mod/Mesh/App/Core/IO/Reader3MF.h b/src/Mod/Mesh/App/Core/IO/Reader3MF.h
+index f7840bf4c..269beeabe 100644
+--- a/src/Mod/Mesh/App/Core/IO/Reader3MF.h
++++ b/src/Mod/Mesh/App/Core/IO/Reader3MF.h
+@@ -28,6 +28,7 @@
+ #include <Mod/Mesh/App/Core/MeshKernel.h>
+ #include <Mod/Mesh/MeshGlobal.h>
+ #include <iosfwd>
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <xercesc/util/XercesDefs.hpp>
+@@ -39,7 +40,6 @@ class DOMElement;
+ class DOMNode;
+ class DOMNodeList;
+ class DOMNamedNodeMap;
+-class XercesDOMParser;
+ }  // namespace XERCES_CPP_NAMESPACE
+ 
+ namespace zipios
+@@ -97,7 +97,14 @@ private:
+         std::string name;
+         Base::Matrix4D transform;
+     };
+-    static std::unique_ptr<XERCES_CPP_NAMESPACE::XercesDOMParser> makeDomParser();
++    /// The points and triangles of a <mesh>: they are not in the DOM document
++    struct MeshData
++    {
++        MeshPointArray points;
++        MeshFacetArray facets;
++    };
++    using MeshDataOfNode = std::map<const XERCES_CPP_NAMESPACE::DOMNode*, MeshData>;
++    class Parser;
+     bool TryLoad();
+     bool LoadModel(std::istream&);
+     bool LoadModel(std::istream&, const Component&);
+@@ -116,15 +123,12 @@ private:
+     void LoadComponent(XERCES_CPP_NAMESPACE::DOMNodeList*, int id);
+     void LoadComponent(XERCES_CPP_NAMESPACE::DOMNamedNodeMap*, int id);
+     void LoadMesh(XERCES_CPP_NAMESPACE::DOMNodeList*, int id, const Component&, const std::string& name);
+-    void LoadVertices(XERCES_CPP_NAMESPACE::DOMNodeList*, MeshPointArray&);
+-    void ReadVertices(XERCES_CPP_NAMESPACE::DOMNodeList*, MeshPointArray&);
+-    void LoadTriangles(XERCES_CPP_NAMESPACE::DOMNodeList*, MeshFacetArray&);
+-    void ReadTriangles(XERCES_CPP_NAMESPACE::DOMNodeList*, MeshFacetArray&);
+     bool LoadMeshFromComponents();
+     std::optional<Base::Matrix4D> ReadTransform(XERCES_CPP_NAMESPACE::DOMNode*);
+ 
+ private:
+     std::vector<Component> components;
++    MeshDataOfNode meshData;
+     struct MeshKernelAndTransform
+     {
+         MeshKernel kernel;
+diff --git a/src/Mod/Mesh/App/Importer.cpp b/src/Mod/Mesh/App/Importer.cpp
+index 4c074ac24..110b4885e 100644
+--- a/src/Mod/Mesh/App/Importer.cpp
++++ b/src/Mod/Mesh/App/Importer.cpp
+@@ -24,6 +24,8 @@
+ 
+ 
+ #include <App/Document.h>
++#include <App/WorkAside.h>
++#include <Base/Exception.h>
+ 
+ #include "Importer.h"
+ #include "MeshFeature.h"
+@@ -38,11 +40,35 @@ Importer::Importer(App::Document* doc)
+ 
+ void Importer::load(const std::string& fileName)
+ {
+-    MeshObject mesh;
+-    MeshCore::Material mat;
+-    std::string name;
++    read(fileName);
++    create(fileName);
++}
++
++void Importer::read(const std::string& fileName)
++{
++    fileTitle = Base::FileInfo(fileName).fileName();
++    // read aside, the window answering meanwhile: a file of a million triangles held it for
++    // seconds to minutes
++    bool stopped = false;
++    App::WorkAside::run(
++        "Reading %1",
++        fileTitle,
++        [&](App::WorkAside::Control& control) {
++            loaded = mesh.load(fileName.c_str(), &mat, &name);
++            stopped = control.stopRequested();
++        }
++    );
++    if (stopped) {
++        throw Base::AbortException("Stopped by the user");
++    }
++}
+ 
+-    if (mesh.load(fileName.c_str(), &mat, &name)) {
++void Importer::create(const std::string& fileName, App::Document* doc)
++{
++    if (doc) {
++        document = doc;
++    }
++    if (loaded) {
+         Feature* feature = nullptr;
+         Base::FileInfo file(fileName.c_str());
+         unsigned long segmct = mesh.countSegments();
+@@ -105,8 +131,24 @@ void Importer::addColors(
+ 
+ void Importer::createMeshFromSegments(const std::string& name, MeshCore::Material& mat, MeshObject& mesh)
+ {
++    // (the window answers between the parts. Stopped, none of them stays)
++    App::WorkInSteps steps("Reading %1", fileTitle);
++    std::vector<std::string> made;
++    auto next = [&](double done) {
++        try {
++            steps.next(done);
++        }
++        catch (const Base::AbortException&) {
++            for (const auto& it : made) {
++                document->removeObject(it.c_str());
++            }
++            throw;
++        }
++    };
++
+     unsigned long segmct = mesh.countSegments();
+     for (unsigned long i = 0; i < segmct; i++) {
++        next(double(i) / double(segmct));
+         const Segment& group = mesh.getSegment(i);
+         std::string groupName = group.getName();
+         if (groupName.empty()) {
+@@ -129,6 +171,7 @@ void Importer::createMeshFromSegments(const std::string& name, MeshCore::Materia
+             addFaceColors(feature, diffuseColor);
+         }
+         feature->purgeTouched();
++        made.emplace_back(feature->getNameInDocument());
+     }
+ }
+ 
+diff --git a/src/Mod/Mesh/App/Importer.h b/src/Mod/Mesh/App/Importer.h
+index 5cfa57f1d..faf526e78 100644
+--- a/src/Mod/Mesh/App/Importer.h
++++ b/src/Mod/Mesh/App/Importer.h
+@@ -27,26 +27,28 @@
+ #include <string>
+ #include <vector>
+ 
++#include "Core/MeshIO.h"
++#include "Mesh.h"
++
+ namespace App
+ {
+ class Document;
+-class Color;
+ }  // namespace App
+ 
+-namespace MeshCore
+-{
+-struct Material;
+-}
+ namespace Mesh
+ {
+-class MeshObject;
+ class Feature;
+ 
+ class Importer
+ {
+ public:
+-    explicit Importer(App::Document*);
++    explicit Importer(App::Document* = nullptr);
++    /// read() and create()
+     void load(const std::string& fileName);
++    /// Reads the file, the window answering meanwhile. Throws Base::AbortException when stopped.
++    void read(const std::string& fileName);
++    /// Makes the objects of what was read
++    void create(const std::string& fileName, App::Document* = nullptr);
+ 
+ private:
+     void addVertexColors(Feature*, const std::vector<Base::Color>&);
+@@ -57,6 +59,11 @@ private:
+ 
+ private:
+     App::Document* document;
++    MeshObject mesh;
++    MeshCore::Material mat;
++    std::string name;
++    std::string fileTitle;
++    bool loaded {false};
+ };
+ 
+ }  // namespace Mesh
+diff --git a/src/Mod/Mesh/App/MeshTestsApp.py b/src/Mod/Mesh/App/MeshTestsApp.py
+index 007cf48b3..4310179cb 100644
+--- a/src/Mod/Mesh/App/MeshTestsApp.py
++++ b/src/Mod/Mesh/App/MeshTestsApp.py
+@@ -479,6 +479,72 @@ endsolid Simple"""
+         self.assertTrue(mesh.hasSelfIntersections())
+ 
+ 
++class ReadFromMemory(unittest.TestCase):
++    def test_a_binary_stream_is_read_to_its_end(self):
++        """What was read in advance was left out of the bytes that are left: a small binary file
++        in memory was refused as damaged"""
++        sphere = Mesh.createSphere(10.0, 20)
++        for form in ("PLY", "STL", "BMS"):
++            with self.subTest(form):
++                data = io.BytesIO()
++                sphere.write(Stream=data, Format=form)
++                data.seek(0)
++                mesh = Mesh.Mesh()
++                mesh.read(Stream=data, Format=form)
++                self.assertEqual(mesh.CountFacets, sphere.CountFacets)
++                self.assertAlmostEqual(mesh.Volume, sphere.Volume, 1)
++
++
++class ModelsOf3MF(unittest.TestCase):
++    """The points and triangles go from the XML straight into the mesh"""
++
++    XML = """<?xml version="1.0" encoding="UTF-8"?>
++<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
++ <metadata name="Title">vertex</metadata>
++ <resources>
++  <object id="1" name="板" type="model"><mesh>
++   <vertices>
++    <vertex x="0" y="0" z="0"/><vertex y="0" x="1e1" z="0"></vertex>
++    <vertex x="0" y="10.000000000000000000000000000000000000000000000000000000000000000000000e0" z="0"/>
++    <vertex x="0" y="0" z="1e-39"><!-- nearly 0 --></vertex><vertex x="0" y="0" z="10" extra="1"/>
++   </vertices>
++   <triangles>
++    <triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="4" pid="2" p1="0"></triangle>
++    <triangle v1="1" v2="2" v3="4"/><triangle v1="2" v2="0" v3="4"/>
++   </triangles>
++  </mesh></object>
++  <object id="2" type="model"><mesh>
++   <vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices>
++   <triangles><triangle v1="0" v2="1" v3="2"/></triangles>
++  </mesh></object>
++ </resources>
++ <build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 5 6 7"/><item objectid="2"/></build>
++</model>"""
++
++    def test_two_parts(self):
++        import tempfile
++        import zipfile
++
++        with tempfile.TemporaryDirectory() as folder:
++            name = join(folder, "部品.3mf")
++            with zipfile.ZipFile(name, "w") as file:
++                file.writestr("3D/3dmodel.model", self.XML)
++            doc = FreeCAD.newDocument("Read3MF")
++            try:
++                Mesh.insert(name, doc.Name)
++                parts = {obj.Label: obj.Mesh for obj in doc.Objects}
++                self.assertEqual(len(parts), 2)
++                self.assertEqual(sorted(m.CountFacets for m in parts.values()), [1, 4])
++                plate = parts["板"]
++                self.assertTrue(plate.isSolid())
++                self.assertAlmostEqual(plate.Volume, 1000 / 6, 3)
++                box = plate.BoundBox
++                self.assertEqual((box.XMin, box.YMin, box.ZMin), (5, 6, 7))
++                self.assertEqual((box.XMax, box.YMax, box.ZMax), (15, 16, 17))
++            finally:
++                FreeCAD.closeDocument(doc.Name)
++
++
+ # Threads
+ 
+ 
+diff --git a/src/Mod/Part/App/AppPartPy.cpp b/src/Mod/Part/App/AppPartPy.cpp
+index 2450e0109..61b626f42 100644
+--- a/src/Mod/Part/App/AppPartPy.cpp
++++ b/src/Mod/Part/App/AppPartPy.cpp
+@@ -80,6 +80,7 @@
+ #include <App/Document.h>
+ #include <App/DocumentObjectPy.h>
+ #include <App/ElementNamingUtils.h>
++#include <App/WorkAside.h>
+ #include <Base/Console.h>
+ #include <Base/Exception.h>
+ #include <Base/FileInfo.h>
+@@ -972,6 +973,20 @@ private:
+         );
+     }
+ 
++    /// The shape in a file, the window answering while it is read
++    static TopoShape readAside(const Base::FileInfo& file)
++    {
++        TopoShape shape;
++        bool stopped = false;
++        App::WorkAside::run("Reading %1", file.fileName(), [&](App::WorkAside::Control& control) {
++            shape.read(file.filePath().c_str());
++            stopped = control.stopRequested();
++        });
++        if (stopped) {
++            throw Base::AbortException("Stopped by the user");
++        }
++        return shape;
++    }
+     Py::Object open(const Py::Tuple& args)
+     {
+         char* Name;
+@@ -1003,8 +1018,7 @@ private:
+             pcDoc->recompute();
+         }
+         else {
+-            TopoShape shape;
+-            shape.read(EncodedName.c_str());
++            TopoShape shape = readAside(file);
+ 
+             // create new document set loaded shape
+             App::Document* pcDoc = App::GetApplication().newDocument(file.fileNamePure().c_str());
+@@ -1053,8 +1067,7 @@ private:
+             pcDoc->recompute();
+         }
+         else {
+-            TopoShape shape;
+-            shape.read(EncodedName.c_str());
++            TopoShape shape = readAside(file);
+ 
+             Part::Feature* object = static_cast<Part::Feature*>(
+                 pcDoc->addObject("Part::Feature", file.fileNamePure().c_str())
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 8270e04fa..385d1eafd 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13796,4 +13796,11 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>長い方の半径が、短い方の半径より小さくなっています</translation>
+     </message>
+ </context>
++<context>
++    <name>Import</name>
++    <message>
++        <source>{}: {} triangles, opened as meshes (as faces they could not be worked with)</source>
++        <translation>{}: 三角形 {} 枚のため、メッシュとして開きました（面のある形にすると重すぎて扱えないため）</translation>
++    </message>
++</context>
+ </TS>
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index f90ec2d84..d8a6363f6 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -732,6 +732,66 @@ class GltfTest(unittest.TestCase):
+             self.assertAlmostEqual(mesh.BoundBox.XMax, 55, delta=1e-3)
+ 
+ 
++class GltfOfManyTrianglesTest(unittest.TestCase):
++    """Above importGltf.MANY triangles the parts are opened as meshes: the same parts at the same
++    places as with a face of each triangle"""
++
++    def test_the_same_parts(self):
++        import Import
++        import importGltf
++
++        tmp = tempfile.mkdtemp()
++        self.addCleanup(shutil.rmtree, tmp, True)
++        path = os.path.join(tmp, "組み立て.glb")
++        docs = []
++        self.addCleanup(lambda: [App.closeDocument(d.Name) for d in docs])
++        src = App.newDocument("GltfSource")
++        docs.append(src)
++        group = src.addObject("App::Part", "Group")
++        group.Label = "まとめ"
++        group.Placement = App.Placement(App.Vector(5, 6, 7), App.Rotation(App.Vector(1, 2, 3), 40))
++        colors = []
++        for i in range(3):
++            part = src.addObject("Part::Feature", "Part")
++            part.Label = "部品%d号" % i
++            part.Shape = Part.makeCylinder(5, 20).fuse(Part.makeBox(30, 10, 5))
++            part.Placement = App.Placement(App.Vector(40 * i, i, -i), App.Rotation(10 * i, 20, 30))
++            colors.append((part, [(0.25 * i + 0.2, 0.5, 0.9, 1.0)]))
++            if i < 2:
++                group.addObject(part)
++        src.recompute()
++        Import.export([group, src.Objects[-1]], path, keepPlacement=True, colors=colors)
++
++        keep = importGltf.MANY
++        self.addCleanup(setattr, importGltf, "MANY", keep)
++        found = []
++        for many in (10**9, 1):
++            importGltf.MANY = many
++            importGltf.open(path)
++            doc = App.ActiveDocument
++            docs.append(doc)
++            box = App.BoundBox()
++            for obj in doc.Objects:
++                if obj.isDerivedFrom("Part::Feature") or obj.isDerivedFrom("Mesh::Feature"):
++                    shape = obj.Shape if hasattr(obj, "Shape") else obj.Mesh
++                    points = [v.Point for v in shape.Vertexes] if hasattr(obj, "Shape") else shape.Topology[0]
++                    back = obj.getGlobalPlacement() * obj.Placement.inverse()
++                    for p in points:
++                        box.add(back.multVec(App.Vector(p)))
++            found.append(box)
++        for side in ("XMin", "YMin", "ZMin", "XMax", "YMax", "ZMax"):
++            self.assertAlmostEqual(getattr(found[0], side), getattr(found[1], side), 2)
++        meshes = [o for o in doc.Objects if o.isDerivedFrom("Mesh::Feature")]
++        self.assertEqual([m.Label for m in meshes], ["部品0号", "部品1号", "部品2号"])
++        for i, mesh in enumerate(meshes):
++            self.assertTrue(mesh.Mesh.isSolid())
++            self.assertEqual([p.Label for p in mesh.InList], ["まとめ" if i < 2 else "GltfSource"])
++            if not App.GuiUp:
++                ((r, g, b, a),) = CliExport._imported_colors[(doc.Name, mesh.Name)]
++                for value, wanted in zip((r, g, b, a), colors[i][1][0]):
++                    self.assertAlmostEqual(value, wanted, 2)
++
++
+ class NewOutputsTest(unittest.TestCase):
+     """-o .FCStd, .pdf, .wrl and .svg of a 3D model: "File format not supported" or "'NoneType' has
+     no 'RootNode'" before (conversion survey 2026-12)"""
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index fcf01ef2d..6cb2d170e 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -384,6 +384,7 @@ class Ticks:
+ 
+     def stop(self):
+         self.timer.stop()
++        self.longest = max(self.longest, self.clock.elapsed())  # what came after the last of them
+ 
+ 
+ class RunAsideTest(unittest.TestCase):
+@@ -761,6 +762,133 @@ class ShapeWorkTest(unittest.TestCase):
+                 self.assertLess(ticks.longest, 2000)
+                 self.assertGreater(os.path.getsize(path), 100000)
+ 
++    def test_a_file_is_opened_answering_and_stops(self):
++        import importlib
++        import os
++        import tempfile
++
++        import Mesh
++
++        folder = tempfile.TemporaryDirectory()
++        self.addCleanup(folder.cleanup)
++
++        def drawing(path, n):
++            with open(path, "w", encoding="utf-8") as file:
++                file.write("0\nSECTION\n2\nENTITIES\n")
++                for i in range(n * 60):
++                    file.write("0\nLINE\n8\n層%d\n10\n%d\n20\n0\n11\n%d\n21\n50\n" % (i % 3, i, i + 5))
++                file.write("0\nENDSEC\n0\nEOF\n")
++
++        sphere = Mesh.createSphere(10, 40)
++        plate = self.plate(0, 20)
++
++        def balls(path, n):
++            many = Mesh.Mesh()
++            for i in range(n):
++                one = sphere.copy()
++                one.translate(0, 30 * i, 0)
++                many.addMesh(one)
++            made = []
++            for i in range(8):
++                ball = self.doc.addObject("Mesh::Feature", "Ball")
++                ball.Mesh = many
++                ball.Placement.Base.x = 30 * i
++                made.append(ball)
++            Mesh.export(made, path)
++            for ball in made:
++                self.doc.removeObject(ball.Name)
++
++        def solids(path, n):
++            Part.makeCompound([plate.copy() for _ in range(n)]).exportBrep(path)
++
++        def scene(path, n):
++            import json
++            import struct
++
++            import numpy as np
++
++            # a sheet of waves, of n x 2 x 100 x 100 triangles
++            x, y = np.meshgrid(np.arange(101 * n), np.arange(101), indexing="ij")
++            points = np.stack([x, np.sin(x / 5.0) * 3, y], -1).reshape(-1, 3).astype("<f4") / 1000
++            at = (np.arange(101 * n - 1)[:, None] * 101 + np.arange(100)).ravel()
++            cut = np.stack([at, at + 1, at + 101, at + 1, at + 102, at + 101], -1).astype("<u4")
++            data = points.tobytes() + cut.tobytes()
++            about = {
++                "asset": {"version": "2.0"},
++                "scenes": [{"nodes": [0]}],
++                "nodes": [{"mesh": 0, "name": "波"}],
++                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
++                "accessors": [
++                    {"bufferView": 0, "componentType": 5126, "count": len(points), "type": "VEC3"},
++                    {"bufferView": 1, "componentType": 5125, "count": cut.size, "type": "SCALAR"},
++                ],
++                "bufferViews": [
++                    {"buffer": 0, "byteLength": points.nbytes},
++                    {"buffer": 0, "byteOffset": points.nbytes, "byteLength": cut.nbytes},
++                ],
++                "buffers": [{"byteLength": len(data)}],
++            }
++            text = json.dumps(about).encode()
++            text += b" " * (-len(text) % 4)
++            with open(path, "wb") as file:
++                file.write(struct.pack("<4sII", b"glTF", 2, 28 + len(text) + len(data)))
++                file.write(struct.pack("<I4s", len(text), b"JSON") + text)
++                file.write(struct.pack("<I4s", len(data), b"BIN\0") + data)
++
++        import importGltf
++
++        self.addCleanup(setattr, importGltf, "MANY", importGltf.MANY)
++        importGltf.MANY = 1000
++        draft = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Draft")
++        asked = draft.GetBool("dxfShowDialog", True)
++        self.addCleanup(draft.SetBool, "dxfShowDialog", asked)
++        draft.SetBool("dxfShowDialog", False)
++
++        def opened(reader, path):
++            # (as File > Open does it: the window may answer also while the view is made)
++            Gui.runAsTool("Open", lambda: reader.open(path))
++
++        for ext, module, write in (
++            ("dxf", "importDXF", drawing), ("obj", "Mesh", balls), ("3mf", "Mesh", balls),
++            ("stl", "Mesh", balls), ("brep", "Part", solids), ("glb", "importGltf", scene),
++        ):  # fmt: skip
++            with self.subTest(ext):
++                reader = importlib.import_module(module)
++                path = os.path.join(folder.name, "読み込み." + ext)
++                for n in (4, 16, 64, 256):
++                    write(path, n)
++                    before = set(App.listDocuments())
++                    self.pressed = False
++                    self.every(20, self.press_stop)
++                    stopped = False
++                    try:
++                        opened(reader, path)
++                    except App.Base.FreeCADAbort:
++                        stopped = True
++                    finally:
++                        self.timers.pop().stop()
++                    made = set(App.listDocuments()) - before
++                    for name in made:
++                        App.closeDocument(name)
++                    if stopped:
++                        break
++                self.assertTrue(self.pressed)
++                self.assertTrue(stopped)
++                self.assertEqual(made, set())  # nothing of it stays
++                # and another time, the window answering
++                ticks = Ticks()
++                try:
++                    opened(reader, path)
++                finally:
++                    ticks.stop()
++                made = set(App.listDocuments()) - before
++                self.assertEqual(len(made), 1)
++                (doc,) = made
++                self.assertGreater(len(App.getDocument(doc).Objects), 0)
++                App.closeDocument(doc)
++                self.assertLess(ticks.longest, 2000)
++        App.setActiveDocument(self.doc.Name)
++
+     def test_a_save_of_new_shapes_answers_and_stops(self):
+         import os
+         import shutil
+-- 
+2.43.0
+

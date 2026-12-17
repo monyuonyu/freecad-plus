@@ -1,0 +1,1198 @@
+From b03a41c6ab6b0c42ea966d289a0fae216c41a49f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 05:01:27 +0900
+Subject: [PATCH 1175/1180] BIM: an IFC file opens with the window answering,
+ and its shapes are there again with the document
+
+Opening an IFC file of 300 parts (310 MB) was not over after many minutes,
+with the window held. It is 2 minutes now, held for 1.2 seconds at most, and
+it can be stopped.
+
+- The file is read on another thread, then the objects are made (the window
+  answering between them), then all the shapes on the cores but one, and each
+  object takes its own.
+- The iterator of IfcOpenShell waits with Python held, which holds the window
+  from any thread: it is asked how far it is instead.
+- Parts of flat faces go to CGAL: a board of 200 000 triangles took 113
+  seconds in OpenCASCADE, 7 in CGAL, the same triangles.
+- The layers of a part were looked for among all the points of its shape (two
+  of the three minutes to make the objects), the classifications and the other
+  objects one after the other: there are tables now, while a file is read.
+- The shapes kept for later were never found in shape mode (element.id, not
+  element.id()).
+- The verts and the indices are tables of numpy, not lists of Python.
+
+Also:
+- A locked IFC document (the default) that was saved opened again with nothing
+  to see: the shapes in coin mode were never made again.
+- What a document brought when opened was taken for edits of the IFC file.
+- The layers of an unlocked document were lost.
+- The colors of the faces were added twice where a part has several.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/BIM/nativeifc/ifc_generator.py | 428 +++++++++++++++++--------
+ src/Mod/BIM/nativeifc/ifc_import.py    |  72 +++--
+ src/Mod/BIM/nativeifc/ifc_layers.py    |  41 ++-
+ src/Mod/BIM/nativeifc/ifc_objects.py   |  77 +++--
+ src/Mod/BIM/nativeifc/ifc_tools.py     | 117 ++++++-
+ src/Mod/Unified/TestDesignCheckGui.py  |  91 ++++++
+ 6 files changed, 641 insertions(+), 185 deletions(-)
+
+diff --git a/src/Mod/BIM/nativeifc/ifc_generator.py b/src/Mod/BIM/nativeifc/ifc_generator.py
+index 0cb838737..3f25529d1 100644
+--- a/src/Mod/BIM/nativeifc/ifc_generator.py
++++ b/src/Mod/BIM/nativeifc/ifc_generator.py
+@@ -25,9 +25,12 @@ used by the execute() method of ifc_objects"""
+ 
+ import multiprocessing
+ import re
++import threading
++import time
+ 
+ import ifcopenshell
+ import ifcopenshell.util.element
++import numpy as np
+ from pivy import coin
+ from PySide import QtCore
+ 
+@@ -132,99 +135,82 @@ def generate_shape(ifcfile, elements, cached=False):
+     if cached:
+         rest = []
+         for element in elements:
+-            if element.id in cache["Shape"]:
+-                shape = cache["Shape"][element.id]
+-                shapes.append(shape.copy())
+-                if element.id in cache["Color"]:
+-                    color = cache["Color"][element.id]
+-                else:
+-                    color = (0.8, 0.8, 0.8)
+-                if len(color) <= 4:
+-                    for face in shape.Faces:
+-                        colors.append(color)
+-                else:
+-                    colors = color
++            if element.id() in cache["Shape"]:
++                shapes.append(cache["Shape"][element.id()])
++                colors.extend(cache["Color"][element.id()])
+             else:
+                 rest.append(element)
+-        if not rest:
+-            # all elements have been taken from cache, nothing more to do
+-            return shapes, colors
+         elements = rest
+ 
+-    # prepare the iterator
+-    iterator = get_geom_iterator(ifcfile, elements, brep_mode=True)
+-    if iterator is None:
+-        return None, None
+-    total = len(elements)
+-    progressbar = Base.ProgressIndicator()
+-    progressbar.start("Generating " + str(total) + " shapes...", total)
+-    done = []
+-
+-    # iterate
+-    while True:
+-        item = iterator.get()
+-        if item and item.id not in done:
+-            done.append(item.id)
+-            # get and transfer brep data
+-            brep = item.geometry.brep_data
+-            shape = Part.Shape()
+-            shape.importBrepFromString(brep, False)
+-            shape = _closed_faces_as_solid(shape)
+-            if hasattr(item.transformation.matrix, "data"):
+-                # IfcOpenShell 0.7
+-                mat = ifc_tools.get_freecad_matrix(item.transformation.matrix.data)
+-            else:
+-                # IfcOpenShell 0.8
+-                mat = ifc_tools.get_freecad_matrix(item.transformation.matrix)
+-            shape.scale(ifc_tools.SCALE)
+-            shape.transformShape(mat)
+-            shapes.append(shape)
+-
+-            # get colors
+-            sstyle = item.geometry.surface_styles
+-            scolors = []
+-            if (
+-                (len(sstyle) > 4)
+-                and len(shape.Solids) > 1
+-                and len(sstyle) // 4 == len(shape.Solids)
+-            ):
+-                # multiple colors
+-                for i in range(len(shape.Solids)):
+-                    for j in range(len(shape.Solids[i].Faces)):
+-                        scolors.append(
+-                            (
+-                                sstyle[i * 4],
+-                                sstyle[i * 4 + 1],
+-                                sstyle[i * 4 + 2],
+-                                1.0 - sstyle[i * 4 + 3],
+-                            )
+-                        )
+-                if len(colors) < len(shape.Faces):
+-                    for i in range(len(shape.Faces) - len(colors)):
+-                        scolors.append((sstyle[0], sstyle[1], sstyle[2], 1.0 - sstyle[3]))
+-            else:
+-                color = (sstyle[0], sstyle[1], sstyle[2], 1.0 - sstyle[3])
+-                for f in shape.Faces:
+-                    scolors.append(color)
+-
+-            # update the cache
+-            cache["Shape"][item.id] = shape
+-            cache["Color"][item.id] = scolors
+-            colors.extend(scolors)
+-            progressbar.next(True)
+-        if not iterator.next():
+-            break
+-
+-    # write the cache
+-    set_cache(ifcfile, cache)
++    if elements:
++        # prepare the iterator
++        iterator = get_geom_iterator(ifcfile, elements, brep_mode=True)
++        if iterator is None:
++            if not shapes:
++                return None, None
++        else:
++            total = len(elements)
++            progressbar = Base.ProgressIndicator()
++            progressbar.start("Generating " + str(total) + " shapes...", total)
++            done = set()
++
++            # iterate
++            while True:
++                item = iterator.get()
++                if item and item.id not in done:
++                    done.add(item.id)
++                    shape, scolors = _shape_of(item)
++                    shapes.append(shape)
++                    cache["Shape"][item.id] = shape
++                    cache["Color"][item.id] = scolors
++                    colors.extend(scolors)
++                    progressbar.next(True)
++                if not iterator.next():
++                    break
++            progressbar.stop()
++
++            # write the cache
++            set_cache(ifcfile, cache)
+ 
+     # compound the shape if needed
+     if len(shapes) == 1:
+         shape = shapes[0]
+     else:
+         shape = Part.makeCompound(shapes)
++    return shape, colors
+ 
+-    progressbar.stop()
++
++def _matrix_of(item):
++    """The placement of an item of the iterator, as a matrix"""
++
++    matrix = item.transformation.matrix
++    # IfcOpenShell 0.7 has the numbers in .data, 0.8 is the numbers
++    return ifc_tools.get_freecad_matrix(getattr(matrix, "data", matrix))
++
++
++def _shape_of(item):
++    """The Part shape of an item of the iterator (brep mode), and the colors of its faces"""
++
++    shape = Part.Shape()
++    shape.importBrepFromString(item.geometry.brep_data, False)
++    shape = _closed_faces_as_solid(shape)
++    shape.scale(ifc_tools.SCALE)
++    shape.transformShape(_matrix_of(item))
++
++    sstyle = item.geometry.surface_styles
++    styles = [
++        (sstyle[i], sstyle[i + 1], sstyle[i + 2], 1.0 - sstyle[i + 3])
++        for i in range(0, len(sstyle) - 3, 4)
++    ] or [(0.8, 0.8, 0.8, 1.0)]
++    solids = shape.Solids
++    if len(styles) > 1 and len(solids) > 1 and len(styles) == len(solids):
++        # multiple colors
++        colors = []
++        for solid, style in zip(solids, styles):
++            colors.extend([style] * len(solid.Faces))
++        colors.extend([styles[0]] * (len(shape.Faces) - len(colors)))
++    else:
++        colors = [styles[0]] * len(shape.Faces)
+     return shape, colors
+ 
+ 
+@@ -270,51 +256,14 @@ def generate_coin(ifcfile, elements, cached=False):
+     total = len(elements)
+     progressbar = Base.ProgressIndicator()
+     progressbar.start("Generating " + str(total) + " shapes...", total)
+-    done = []
++    done = set()
+ 
+     # iterate
+     while True:
+         item = iterator.get()
+         if item and item.id not in done:
+-            done.append(item.id)
+-
+-            # colors
+-            if item.geometry.materials:
+-                color = item.geometry.materials[0].diffuse
+-                if hasattr(color, "r") and hasattr(color, "g"):
+-                    # IfcOpenShell 0.8
+-                    color = (color.r(), color.g(), color.b())
+-                else:
+-                    # IfcOpenShell 0.7
+-                    color = (float(color[0]), float(color[1]), float(color[2]))
+-                trans = item.geometry.materials[0].transparency
+-                if trans >= 0:
+-                    color += (float(trans),)
+-            else:
+-                color = (0.85, 0.85, 0.85)
+-
+-            # verts
+-            if hasattr(item.transformation.matrix, "data"):
+-                # IfcOpenShell 0.7
+-                matrix = ifc_tools.get_freecad_matrix(item.transformation.matrix.data)
+-            else:
+-                # IfcOpenShell 0.8
+-                matrix = ifc_tools.get_freecad_matrix(item.transformation.matrix)
+-            placement = FreeCAD.Placement(matrix)
+-            verts = item.geometry.verts
+-            verts = [FreeCAD.Vector(verts[i : i + 3]) for i in range(0, len(verts), 3)]
+-            verts = [tuple(v.multiply(ifc_tools.SCALE)) for v in verts]
+-
+-            # faces
+-            faces = list(item.geometry.faces)
+-            faces = [f for i in range(0, len(faces), 3) for f in faces[i : i + 3] + [-1]]
+-
+-            # edges
+-            edges = list(item.geometry.edges)
+-            edges = [e for i in range(0, len(edges), 2) for e in edges[i : i + 2] + [-1]]
+-
+-            # update cache
+-            node = [color, verts, faces, edges]
++            done.add(item.id)
++            node, placement = _node_of(item)
+             cache["Coin"][item.id] = node
+             cache["Placement"][item.id] = placement
+ 
+@@ -341,6 +290,181 @@ def generate_coin(ifcfile, elements, cached=False):
+     return nodes, placement
+ 
+ 
++def _node_of(item):
++    """The coin node data of an item of the iterator ([color, verts, faces, edges], the last three
++    as tables of numbers: a part of 200 000 triangles was a million objects), and its placement"""
++
++    # colors
++    if item.geometry.materials:
++        color = item.geometry.materials[0].diffuse
++        if hasattr(color, "r") and hasattr(color, "g"):
++            # IfcOpenShell 0.8
++            color = (color.r(), color.g(), color.b())
++        else:
++            # IfcOpenShell 0.7
++            color = (float(color[0]), float(color[1]), float(color[2]))
++        trans = item.geometry.materials[0].transparency
++        if trans >= 0:
++            color += (float(trans),)
++    else:
++        color = (0.85, 0.85, 0.85)
++
++    verts = np.array(item.geometry.verts, dtype=np.float64).reshape(-1, 3) * ifc_tools.SCALE
++    faces = _closed_rows(np.array(item.geometry.faces, dtype=np.int32).reshape(-1, 3))
++    edges = _closed_rows(np.array(item.geometry.edges, dtype=np.int32).reshape(-1, 2))
++    return [color, verts, faces, edges], FreeCAD.Placement(_matrix_of(item))
++
++
++def _closed_rows(rows):
++    """The rows one after the other, each with -1 at its end, as Coin wants them"""
++
++    return np.insert(rows, rows.shape[1], -1, axis=1).ravel()
++
++
++# --- the shapes of many elements at once
++
++
++def prepare(ifcfile, elements, brep_mode, cache, check=None):
++    """Makes the shapes of the elements into the cache, where generate_shape() (brep_mode) or
++    generate_coin() take them from: several at a time, on the cores but one. It leaves the
++    document alone, and can be run on another thread. check(done) is called meanwhile, done goes
++    from 0 to 1; it raises to stop.
++
++    An object after the other made its shape alone, on one core, with the window held: a
++    machine of 300 parts was not there after many minutes (2026-12)."""
++
++    known = cache["Shape" if brep_mode else "Coin"]
++    heavy = {}
++    parts = {False: [], True: []}
++    for element in elements:
++        if getattr(element, "Representation", None) and element.id() not in known:
++            if element.id() not in heavy:
++                count, flat = _weight(element)
++                heavy[element.id()] = count
++                # (with openings there is something to cut off: that is for OpenCASCADE)
++                faceted = flat and count > 500 and not getattr(element, "HasOpenings", ())
++                parts[bool(faceted and not brep_mode)].append(element)
++        if check:
++            check(0.0)
++    if not heavy:
++        return
++    total = float(sum(heavy.values()))
++    made = 0
++    # The iterator holds Python until it has the first shape, and begins with what comes first in
++    # the file: so with each lot go two of the first that take no time
++    least = 3 * min(heavy.values())
++    light = [e for e in parts[False] + parts[True] if heavy[e.id()] <= least]
++    light = sorted(light, key=lambda e: e.Representation.id())[:2]
++    for faceted, group in parts.items():
++        group.sort(key=lambda e: heavy[e.id()])
++        while group:
++            # some at a time: the iterator keeps all that it made until it is gone
++            batch = []
++            weight = 0
++            while group and len(batch) < 64 and (not batch or weight < 300000):
++                batch.append(group.pop())
++                weight += heavy[batch[-1].id()]
++            wanted = {e.id() for e in batch}
++            batch.extend(e for e in light if e.id() not in wanted)
++
++            def waiting(part, at=made, size=weight):
++                if check:
++                    check((at + size * part) / total)
++
++            for item in _items(ifcfile, batch, brep_mode, faceted, waiting):
++                if item.id not in wanted or item.id in known:
++                    continue
++                if brep_mode:
++                    shape, cache["Color"][item.id] = _shape_of(item)
++                    known[item.id] = shape
++                else:
++                    node, cache["Placement"][item.id] = _node_of(item)
++                    known[item.id] = node
++            made += weight
++
++
++def _items(ifcfile, elements, brep_mode, faceted, waiting):
++    """The items of the iterator for these elements, once they are all made. Its next() waits with
++    Python held, which holds the window from any thread: it is asked how far it is instead"""
++
++    iterator = get_geom_iterator(ifcfile, elements, brep_mode, faceted, cores_min=2)
++    if iterator is None:
++        return
++    try:
++        _wait_for(iterator, waiting)
++    except BaseException:
++        # It cannot be stopped, and to let go of it waits for its end, with Python held
++        threading.Thread(target=_wait_for, args=(iterator,), daemon=True).start()
++        raise
++    while True:
++        item = iterator.get()
++        if item:
++            yield item
++            waiting(1.0)
++        if not iterator.next():
++            return
++
++
++def _wait_for(iterator, waiting=None):
++    """Until the iterator has made all it can. What gives no shape (the axis of a wall, or a
++    solid that failed) does not count in its progress, which then stays below 100: it is at its
++    end as well when it got no further and the program hardly works"""
++
++    before = -1
++    while True:
++        done = iterator.progress()
++        if waiting:
++            waiting(done / 100.0)
++        if done >= 100:
++            return
++        now = time.monotonic()
++        if done != before:
++            before = done
++            since, used = now, time.process_time()
++        elif now - since > 0.3:
++            if time.process_time() - used < 0.35 * (now - since):
++                return
++            since, used = now, time.process_time()
++        time.sleep(0.02)
++
++
++def _weight(element):
++    """About how many triangles the representation of an element is, and whether all of it is made
++    of flat faces that are written out"""
++
++    def length(item, name):
++        # (item.CoordIndex goes through each number of it)
++        data = item.wrapped_data
++        return len(data.get_argument(data.get_argument_index(name)))
++
++    def of(item):
++        kind = item.is_a()
++        if kind == "IfcMappedItem":
++            return of_all(item.MappingSource.MappedRepresentation.Items)
++        if kind in ("IfcTriangulatedFaceSet", "IfcTriangulatedIrregularNetwork"):
++            return length(item, "CoordIndex"), True
++        if kind == "IfcPolygonalFaceSet":
++            return 2 * length(item, "Faces"), True
++        if kind == "IfcFacetedBrep":
++            return 3 * length(item.Outer, "CfsFaces"), True
++        if kind in ("IfcAdvancedBrep", "IfcAdvancedBrepWithVoids"):
++            return 100 * length(item.Outer, "CfsFaces"), False
++        return 200, False
++
++    def of_all(items):
++        counts = [of(item) for item in items]
++        return sum(c[0] for c in counts), all(c[1] for c in counts)
++
++    count = 1
++    flat = True
++    for representation in element.Representation.Representations:
++        if representation.RepresentationIdentifier in ("Body", "Facetation", None):
++            one, plain = of_all(representation.Items)
++            count += one
++            flat = flat and plain
++    return count, flat
++
++
+ def get_decomposition(obj):
+     """Gets the elements we need to render this object"""
+ 
+@@ -418,10 +542,12 @@ def _closed_faces_as_solid(shape):
+         return shape
+ 
+ 
+-def get_geom_iterator(ifcfile, elements, brep_mode):
++def get_geom_iterator(ifcfile, elements, brep_mode, faceted=False, cores_min=1):
+     """Prepares and returns an ifcopenshell iterator instance
+     from the given ifcfile and elements list. brep_mode indicates
+-    if we want brep data or not"""
++    if we want brep data or not. faceted: the elements are flat faces only, and triangles are
++    wanted: OpenCASCADE makes a face of each triangle and sews them, a board of 200 000 took
++    two minutes; CGAL takes them as they are (what it cannot do is still for OpenCASCADE)"""
+ 
+     settings = ifcopenshell.geom.settings()
+     body_contexts = ifc_tools.get_body_context_ids(ifcfile)  # TODO migrate here?
+@@ -442,14 +568,44 @@ def get_geom_iterator(ifcfile, elements, brep_mode):
+         else:
+             # We print a debug message but we continue
+             print("DEBUG: ifc_tools.get_geom_iterator: Iterator could not be set up correctly")
+-    cores = max(1, multiprocessing.cpu_count() - 1)
+-    iterator = ifcopenshell.geom.iterator(settings, ifcfile, cores, include=elements)
++    cores = max(cores_min, multiprocessing.cpu_count() - 1)
++    options = {}
++    if faceted and hasattr(settings, "ITERATOR_OUTPUT"):
++        options["geometry_library"] = "hybrid-cgal-simple-opencascade"
++    iterator = ifcopenshell.geom.iterator(settings, ifcfile, cores, include=elements, **options)
+     if not iterator.initialize():
+         print("DEBUG: ifc_tools.get_geom_iterator: Invalid iterator")
+         return None
+     return iterator
+ 
+ 
++def prepare_objects(objs, filename):
++    """prepare() for what these objects will ask for, the window answering meanwhile"""
++
++    from importDXF import aside
++
++    wanted = {}
++    for obj in objs:
++        mode = getattr(obj, "ShapeMode", None)
++        if mode not in ("Shape", "Coin") or not obj.isDerivedFrom("Part::Feature"):
++            continue
++        if mode == "Coin" and not obj.ViewObject:
++            continue
++        ifcfile = ifc_tools.get_ifcfile(obj)
++        if ifcfile and not ifc_export.is_annotation(obj):
++            elements = wanted.setdefault((id(ifcfile), mode), (ifcfile, {}))[1]
++            for element in get_decomposition(obj):
++                elements[element.id()] = element
++    for (_, mode), (ifcfile, elements) in wanted.items():
++        cache = get_cache(ifcfile)
++
++        def work(check, ifcfile=ifcfile, elements=elements, mode=mode, cache=cache):
++            prepare(ifcfile, list(elements.values()), mode == "Shape", cache, check)
++
++        aside("Reading %1", filename, work)
++        set_cache(ifcfile, cache)
++
++
+ def get_cache(ifcfile):
+     """Returns the shape cache dictionary associated with this ifc file"""
+ 
+@@ -525,10 +681,10 @@ def set_representation(vobj, node):
+     coords.point.deleteValues(0)
+     if not node:
+         return
+-    if node[1] and node[3] and eset:
++    if len(node[1]) and len(node[3]) and eset:
+         coords.point.setValues(node[1])
+         eset.coordIndex.setValues(node[3])
+-        if node[2] and node[4] and fset:
++        if len(node[2]) and node[4] and fset:
+             fset.coordIndex.setValues(node[2])
+             fset.partIndex.setValues(node[4])
+ 
+@@ -553,7 +709,8 @@ def print_debug(obj):
+ def apply_placement(node, placement):
+     """Applies the given placement to the verts in the given node"""
+ 
+-    verts = [tuple(placement.multVec(FreeCAD.Vector(v))) for v in node[1]]
++    matrix = np.array(placement.Matrix.A).reshape(4, 4)
++    verts = np.asarray(node[1], dtype=np.float64).reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]
+     return [node[0], verts, node[2], node[3]]
+ 
+ 
+@@ -565,13 +722,18 @@ def unify(nodes):
+     faces = []
+     edges = []
+     parts = []
++    vindex = 0
+     for node in nodes:
+-        vindex = len(verts)
+         colors.append(node[0])
+-        verts.extend(node[1])
+-        faces.extend([i + vindex if i >= 0 else i for i in node[2]])
+-        edges.extend([i + vindex if i >= 0 else i for i in node[3]])
++        verts.append(np.asarray(node[1], dtype=np.float64).reshape(-1, 3))
++        for indices, into in ((node[2], faces), (node[3], edges)):
++            indices = np.asarray(indices, dtype=np.int32)
++            into.append(np.where(indices >= 0, indices + vindex, indices))
++        vindex += len(node[1])
+         parts.append(len(node[2]) // 4)
++    if not nodes:
++        return [colors, verts, faces, edges, parts]
++    verts, faces, edges = (np.concatenate(table) for table in (verts, faces, edges))
+     return [colors, verts, faces, edges, parts]
+ 
+ 
+diff --git a/src/Mod/BIM/nativeifc/ifc_import.py b/src/Mod/BIM/nativeifc/ifc_import.py
+index afa3adf41..25ac91d2f 100644
+--- a/src/Mod/BIM/nativeifc/ifc_import.py
++++ b/src/Mod/BIM/nativeifc/ifc_import.py
+@@ -49,8 +49,13 @@ def open(filename):
+     doc = FreeCAD.newDocument()
+     doc.Label = name
+     FreeCAD.setActiveDocument(doc.Name)
+-    insert(filename, doc.Name, singledoc=None)
+-    del FreeCAD.IsOpeningIFC
++    try:
++        insert(filename, doc.Name, singledoc=None)
++    except BaseException:
++        FreeCAD.closeDocument(doc.Name)  # (nothing of a file that was stopped, or is none)
++        raise
++    finally:
++        del FreeCAD.IsOpeningIFC
+     QtCore.QTimer.singleShot(100, unset_modified)
+     return doc
+ 
+@@ -71,6 +76,8 @@ def insert(
+     - When inserting IFC files, always unlocked (an IFC doc object is created)"""
+ 
+     from PySide import QtCore  # lazy loading
++    from importDXF import in_steps
++    from . import ifc_generator
+ 
+     strategy, shapemode, switchwb = get_options(strategy, shapemode, switchwb, silent)
+     if strategy is None:
+@@ -83,23 +90,32 @@ def insert(
+         document = FreeCAD.newDocument()
+     if singledoc is None:
+         singledoc = PARAMS.GetBool("SingleDoc", True)
+-    if singledoc:
+-        prj_obj = ifc_tools.convert_document(document, filename, shapemode, strategy)
+-        QtCore.QTimer.singleShot(100, toggle_lock_on)
+-    else:
+-        prj_obj = ifc_tools.create_document_object(document, filename, shapemode, strategy)
+-        QtCore.QTimer.singleShot(100, toggle_lock_off)
+-    if PARAMS.GetBool("LoadOrphans", True):
+-        ifc_tools.load_orphans(prj_obj)
+-    if not silent and PARAMS.GetBool("LoadMaterials", False):
+-        ifc_materials.load_materials(prj_obj)
+-    if PARAMS.GetBool("LoadLayers", False):
+-        ifc_layers.load_layers(prj_obj)
+-    if PARAMS.GetBool("LoadPsets", False):
+-        ifc_psets.load_psets(prj_obj)
+-    if PARAMS.GetBool("LoadTypes", False):
+-        ifc_types.load_types(prj_obj)
+-    document.recompute()
++    before = {obj.Name for obj in document.Objects}
++    try:
++        # the file, then the objects, then their shapes, and then each object takes its own
++        ifcfile = ifc_tools.open_ifcfile(filename)
++
++        def make(step):
++            return _make_objects(document, filename, ifcfile, shapemode, strategy, singledoc, step)
++
++        prj_obj = in_steps("Reading %1", filename, make)
++        if not silent and PARAMS.GetBool("LoadMaterials", False):
++            ifc_materials.load_materials(prj_obj)
++        if PARAMS.GetBool("LoadLayers", False):
++            ifc_layers.load_layers(prj_obj)
++        if PARAMS.GetBool("LoadPsets", False):
++            ifc_psets.load_psets(prj_obj)
++        if PARAMS.GetBool("LoadTypes", False):
++            ifc_types.load_types(prj_obj)
++        new = [obj for obj in document.Objects if obj.Name not in before]
++        ifc_generator.prepare_objects(new, filename)
++        document.recompute()
++    except FreeCAD.Base.FreeCADAbort:
++        for obj in list(document.Objects):
++            if obj.Name not in before:
++                document.removeObject(obj.Name)
++        raise
++    QtCore.QTimer.singleShot(100, toggle_lock_on if singledoc else toggle_lock_off)
+     # print a reference to the IFC file on the console
+     if FreeCAD.GuiUp and PARAMS.GetBool("IfcFileToConsole", False):
+         if isinstance(prj_obj, FreeCAD.DocumentObject):
+@@ -119,6 +135,24 @@ def insert(
+     return document
+ 
+ 
++def _make_objects(document, filename, ifcfile, shapemode, strategy, singledoc, step):
++    """The objects of a file, without their shapes. Returns the project (an object, or the
++    document itself)"""
++
++    with ifc_tools.loading(ifcfile, step):
++        if singledoc:
++            project = ifc_tools.convert_document(
++                document, filename, shapemode, strategy, ifcfile=ifcfile
++            )
++        else:
++            project = ifc_tools.create_document_object(
++                document, filename, shapemode, strategy, ifcfile=ifcfile
++            )
++        if PARAMS.GetBool("LoadOrphans", True):
++            ifc_tools.load_orphans(project)
++    return project
++
++
+ def get_options(strategy=None, shapemode=None, switchwb=None, silent=False):
+     """Shows a dialog to get import options
+ 
+diff --git a/src/Mod/BIM/nativeifc/ifc_layers.py b/src/Mod/BIM/nativeifc/ifc_layers.py
+index 7ab316e7a..1362f667b 100644
+--- a/src/Mod/BIM/nativeifc/ifc_layers.py
++++ b/src/Mod/BIM/nativeifc/ifc_layers.py
+@@ -89,15 +89,52 @@ def add_layers(obj, element=None, ifcfile=None, proj=None):
+         ifcfile = ifc_tools.get_ifcfile(obj)
+     if not element:
+         element = ifc_tools.get_ifc_element(obj, ifcfile)
++    layers = get_element_layers(ifcfile, element)
++    if not layers:
++        return
+     if not proj:
+-        proj = ifc_tools.get_project(obj)
+-    layers = ifcopenshell.util.element.get_layers(ifcfile, element)
++        # (a new object is not below its project yet: the layers of an unlocked document were lost)
++        proj = ifc_tools.get_project(obj) or ifc_tools.get_project(ifcfile)
+     for layer in layers:
+         lay = get_layer(layer, proj)
+         if lay and not obj in lay.Group:
+             lay.Proxy.addObject(lay, obj)
+ 
+ 
++def get_element_layers(ifcfile, element):
++    """The layers this element, or a part of its representation, is on"""
++
++    loading = ifc_tools.LOADING
++    if not loading or loading.ifcfile is not ifcfile:
++        if not ifcfile.by_type("IfcPresentationLayerAssignment"):
++            return []
++        return ifcopenshell.util.element.get_layers(ifcfile, element)
++    if loading.layers is None:
++        # From the layers up to the representations they are used in: the other way goes
++        # through each point of each element
++        loading.layers = {}
++        for layer in ifcfile.by_type("IfcPresentationLayerAssignment"):
++            todo = list(layer.AssignedItems or [])
++            seen = set()
++            while todo:
++                item = todo.pop()
++                if item.id() in seen:
++                    continue
++                seen.add(item.id())
++                if len(seen) % 500 == 0:
++                    loading.step()
++                if item.is_a("IfcProductRepresentation") or item.is_a("IfcRepresentationMap"):
++                    loading.layers.setdefault(item.id(), []).append(layer)
++                if not item.is_a("IfcProductRepresentation") and not item.is_a("IfcRoot"):
++                    todo.extend(ifcfile.get_inverse(item))
++    representation = getattr(element, "Representation", None)
++    if representation:
++        representations = [representation]
++    else:
++        representations = getattr(element, "RepresentationMaps", None) or []
++    return [la for rep in representations for la in loading.layers.get(rep.id(), [])]
++
++
+ def add_to_layer(obj, layer):
+     """Adds the given object to the given layer"""
+ 
+diff --git a/src/Mod/BIM/nativeifc/ifc_objects.py b/src/Mod/BIM/nativeifc/ifc_objects.py
+index 4efbc536c..70c2b45ad 100644
+--- a/src/Mod/BIM/nativeifc/ifc_objects.py
++++ b/src/Mod/BIM/nativeifc/ifc_objects.py
+@@ -61,6 +61,8 @@ class ifc_object:
+             self.old_placement = obj.Placement
+ 
+     def onChanged(self, obj, prop):
++        if obj.Document.Restoring:
++            return  # (what the document brings is no edit of the IFC file, which is not read yet)
+         # link class property to its hidder IfcClass counterpart
+         if prop == "IfcClass" and hasattr(obj, "Class") and obj.Class != obj.IfcClass:
+             obj.Class = obj.IfcClass
+@@ -107,21 +109,19 @@ class ifc_object:
+             self.edit_pset(obj, prop)
+ 
+     def onDocumentRestored(self, obj):
+-        self.rebuild_classlist(obj)
+-        if hasattr(obj, "IfcFilePath"):
+-            # once we have loaded the project, recalculate child coin nodes
++        if not FreeCAD.GuiUp:
++            self.rebuild_classlist(obj)
++            return
++        # The IFC file is read again for the classes and the coin nodes, which are not saved. That
++        # takes long: once all of the document is there, with the window answering
++        obj.Class = [obj.IfcClass]
++        obj.Class = obj.IfcClass
++        name = obj.Document.Name
++        if name not in RESTORED:
+             from PySide import QtCore  # lazy loading
+ 
+-            if obj.OutListRecursive:
+-                for child in obj.OutListRecursive:
+-                    if getattr(child, "ShapeMode", None) == "Coin":
+-                        child.Proxy.cached = True
+-                        child.touch()
+-            else:
+-                obj.Proxy.cached = True
+-                QtCore.QTimer.singleShot(100, obj.touch)
+-            QtCore.QTimer.singleShot(100, obj.Document.recompute)
+-            QtCore.QTimer.singleShot(100, self.fit_all)
++            RESTORED.add(name)
++            QtCore.QTimer.singleShot(100, lambda: restore_document(name))
+ 
+     def assign_classification(self, obj):
+         """
+@@ -148,12 +148,6 @@ class ifc_object:
+             obj.Classification = ""
+             obj.recompute()
+ 
+-    def fit_all(self):
+-        """Fits the view"""
+-
+-        if FreeCAD.GuiUp:
+-            FreeCADGui.ActiveDocument.ActiveView.sendMessage("ViewFit")
+-
+     def rebuild_classlist(self, obj, setprops=False):
+         """rebuilds the list of Class enum property according to current class"""
+ 
+@@ -410,6 +404,51 @@ class ifc_object:
+         ifc_classification.edit_classification(obj)
+ 
+ 
++RESTORED = set()  # names of the documents restore_document() is to see to
++
++
++def restore_document(name):
++    """After a document with IFC objects was opened: reads the IFC files, and makes what is not
++    saved, the lists of classes and the shapes of the objects in coin mode. (Those of a locked
++    document were never made again: it opened with nothing to see, 2026-12)"""
++
++    from . import ifc_generator  # lazy import
++    from . import ifc_tools
++
++    RESTORED.discard(name)
++    document = FreeCAD.listDocuments().get(name)
++    if not document:
++        return
++    modified = FreeCADGui.getDocument(name).Modified
++    objs = [o for o in document.Objects if isinstance(getattr(o, "Proxy", None), ifc_object)]
++    try:
++        files = {}
++        for obj in objs:
++            project = ifc_tools.get_project(obj)
++            if project is not None and project.Name not in files:
++                files[project.Name] = ifc_tools.get_ifcfile(project, answering=True)
++        # (an object whose file is not there is left as it is)
++        objs = [o for o in objs if files.get(getattr(ifc_tools.get_project(o), "Name", None))]
++        coin = [o for o in objs if getattr(o, "ShapeMode", None) == "Coin"]
++        ifc_generator.prepare_objects(coin, document.FileName or document.Label)
++    except FreeCAD.Base.FreeCADAbort:
++        return
++    for obj in objs:
++        touched = "Touched" in obj.State
++        obj.Proxy.rebuild_classlist(obj)
++        if not touched:
++            obj.purgeTouched()
++    for obj in coin:
++        if obj.isDerivedFrom("Part::Feature"):
++            obj.Proxy.cached = True
++            obj.touch()
++    document.recompute()
++    view = getattr(FreeCADGui.getDocument(name), "ActiveView", None)
++    if coin and hasattr(view, "sendMessage"):
++        view.sendMessage("ViewFit")
++    FreeCADGui.getDocument(name).Modified = modified
++
++
+ class document_object:
+     """Holder for the document's IFC objects"""
+ 
+diff --git a/src/Mod/BIM/nativeifc/ifc_tools.py b/src/Mod/BIM/nativeifc/ifc_tools.py
+index 71f7d51f0..54e664d07 100644
+--- a/src/Mod/BIM/nativeifc/ifc_tools.py
++++ b/src/Mod/BIM/nativeifc/ifc_tools.py
+@@ -21,6 +21,7 @@
+ 
+ """This is the main NativeIFC module"""
+ 
++import contextlib
+ import os
+ 
+ from PySide import QtCore
+@@ -67,6 +68,68 @@ PARAMS = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/NativeIFC")
+ PRESERVED_BUILDINGPART_PROPERTIES = {"Height", "LevelOffset"}
+ 
+ 
++class Loading:
++    """What is known of a file while its objects are made (see loading()). Without it each new
++    object went through all the others, all the layers and all the points of its shape: two of
++    the three minutes a machine of 300 parts took were to find that it has no layers (2026-12)"""
++
++    def __init__(self, ifcfile, step):
++        self.ifcfile = ifcfile
++        self.step = step
++        self.total = max(1, len(ifcfile.by_type("IfcProduct")))
++        self.made = 0
++        self.objects = {}  # (name of the document, StepId): the object
++        self.layers = None  # see ifc_layers.get_element_layers()
++        self.classifications = None
++
++    def add(self, obj, element):
++        """an object was made for this element"""
++        document = getattr(obj, "Document", obj)
++        self.objects[(document.Name, element.id())] = obj
++        self.made += 1
++        self.step(min(1.0, self.made / self.total))
++
++    def find(self, element, document):
++        return self.objects.get((document.Name, element.id()))
++
++    def get_classifications(self, element):
++        """the IfcRelAssociatesClassification of an element"""
++        if self.classifications is None:
++            self.classifications = {}
++            for rel in self.ifcfile.by_type("IfcRelAssociatesClassification"):
++                related = rel.RelatedObjects
++                if isinstance(related, ifcopenshell.entity_instance):
++                    related = [related]
++                for entity in related:
++                    self.classifications.setdefault(entity.id(), []).append(rel)
++        return self.classifications.get(element.id(), [])
++
++
++LOADING = None
++
++
++@contextlib.contextmanager
++def loading(ifcfile, step):
++    """All the objects made meanwhile are of this file, which is new to the document; they are
++    recomputed after it. step(done) is called between them; it raises to stop"""
++
++    global LOADING
++    before = LOADING
++    LOADING = Loading(ifcfile, step)
++    try:
++        yield LOADING
++    finally:
++        LOADING = before
++
++
++def open_ifcfile(filename):
++    """ifcopenshell.open(), the window answering meanwhile"""
++
++    from importDXF import aside
++
++    return aside("Reading %1", filename, lambda check: ifcopenshell.open(filename))
++
++
+ def create_document(document, filename=None, shapemode=0, strategy=0, silent=False):
+     """Creates a IFC document object in the given FreeCAD document or converts that
+     document into an IFC document, depending on the state of the statusbar lock button.
+@@ -86,7 +149,9 @@ def create_document(document, filename=None, shapemode=0, strategy=0, silent=Fal
+         return create_document_object(document, filename, shapemode, strategy, silent)
+ 
+ 
+-def create_document_object(document, filename=None, shapemode=0, strategy=0, silent=False):
++def create_document_object(
++    document, filename=None, shapemode=0, strategy=0, silent=False, ifcfile=None
++):
+     """Creates a IFC document object in the given FreeCAD document.
+ 
+     filename:  If not given, a blank IFC document is created
+@@ -99,7 +164,7 @@ def create_document_object(document, filename=None, shapemode=0, strategy=0, sil
+     """
+ 
+     obj = add_object(document, otype="project")
+-    ifcfile, project, full = setup_project(obj, filename, shapemode, silent)
++    ifcfile, project, full = setup_project(obj, filename, shapemode, silent, ifcfile)
+     # populate according to strategy
+     if strategy == 0:
+         pass
+@@ -115,7 +180,9 @@ def create_document_object(document, filename=None, shapemode=0, strategy=0, sil
+     return obj
+ 
+ 
+-def convert_document(document, filename=None, shapemode=0, strategy=0, silent=False):
++def convert_document(
++    document, filename=None, shapemode=0, strategy=0, silent=False, ifcfile=None
++):
+     """Converts the given FreeCAD document to an IFC document.
+ 
+     filename:  If not given, a blank IFC document is created
+@@ -132,7 +199,7 @@ def convert_document(document, filename=None, shapemode=0, strategy=0, silent=Fa
+         document.addProperty("App::PropertyPythonObject", "Proxy", locked=True)
+     document.setPropertyStatus("Proxy", "Transient")
+     document.Proxy = ifc_objects.document_object()
+-    ifcfile, project, full = setup_project(document, filename, shapemode, silent)
++    ifcfile, project, full = setup_project(document, filename, shapemode, silent, ifcfile)
+     if strategy == 0:
+         create_children(document, ifcfile, recursive=False)
+     elif strategy == 1:
+@@ -149,8 +216,9 @@ def convert_document(document, filename=None, shapemode=0, strategy=0, silent=Fa
+     return document
+ 
+ 
+-def setup_project(proj, filename, shapemode, silent):
++def setup_project(proj, filename, shapemode, silent, ifcfile=None):
+     """Sets up a project (common operations between single doc/not single doc modes)
++    ifcfile: what filename holds, when it was read already.
+     Returns the ifcfile object, the project ifc entity, and full (True/False)"""
+ 
+     full = False
+@@ -163,7 +231,8 @@ def setup_project(proj, filename, shapemode, silent):
+     if filename:
+         # opening existing file
+         proj.IfcFilePath = filename
+-        ifcfile = ifcopenshell.open(filename)
++        if ifcfile is None:
++            ifcfile = open_ifcfile(filename)
+     else:
+         # creating a new file
+         if not silent:
+@@ -320,7 +389,12 @@ def create_children(
+     def create_child(parent, element):
+         subresult = []
+         # do not create if a child with same stepid already exists
+-        if element.id() not in [getattr(c, "StepId", 0) for c in get_parent_objects(parent)]:
++        if LOADING:
++            exists = LOADING.find(element, getattr(parent, "Document", parent)) is not None
++        else:
++            ids = [getattr(c, "StepId", 0) for c in get_parent_objects(parent)]
++            exists = element.id() in ids
++        if not exists:
+             doc = getattr(parent, "Document", parent)
+             mode = getattr(parent, "ShapeMode", "Coin")
+             child = create_object(element, doc, ifcfile, mode)
+@@ -353,6 +427,8 @@ def create_children(
+     for child in children:
+         result.extend(create_child(obj, child))
+     assign_groups(children)
++    if LOADING:
++        return result  # (all of it is recomputed when the file is read)
+     # TEST: mark new objects to recompute
+     QtCore.QTimer.singleShot(0, lambda: recompute([get_object(c) for c in children]))
+     return result
+@@ -428,6 +504,13 @@ def get_freecad_children(obj):
+ def get_object(element, document=None, ifcfile=None):
+     """Returns the object that references this element, if any"""
+ 
++    if LOADING:
++        for doc in [document] if document else FreeCAD.listDocuments().values():
++            obj = LOADING.find(element, doc)
++            if obj and get_ifc_element(obj, ifcfile) == element:
++                return obj
++        if document:
++            return None
+     if document:
+         ldocs = {"document": document}
+     else:
+@@ -441,8 +524,9 @@ def get_object(element, document=None, ifcfile=None):
+     return None
+ 
+ 
+-def get_ifcfile(obj):
+-    """Returns the ifcfile that handles this object"""
++def get_ifcfile(obj, answering=False):
++    """Returns the ifcfile that handles this object. answering: the window answers while the
++    file is read, if it is to be read"""
+ 
+     project = get_project(obj)
+     if project is None:
+@@ -454,11 +538,12 @@ def get_ifcfile(obj):
+         filepath = project.IfcFilePath
+         if filepath[0] == ".":
+             # path relative to the FreeCAD file directory
+-            filepath = os.path.join(os.path.dirname(obj.Document.FileName), filepath)
++            document = getattr(project, "Document", project)
++            filepath = os.path.join(os.path.dirname(document.FileName), filepath)
+             # absolute path
+             filepath = os.path.abspath(filepath)
+         try:
+-            ifcfile = ifcopenshell.open(filepath)
++            ifcfile = open_ifcfile(filepath) if answering else ifcopenshell.open(filepath)
+         except OSError:
+             FreeCAD.Console.PrintError("Error: Cannot open IFC file: " + filepath + "\n")
+             return None
+@@ -730,7 +815,10 @@ def add_properties(obj, ifcfile=None, ifcentity=None, links=False, shapemode=0,
+             # to BIM Type, and during the process of creation the only place where we save Classification is
+             # the file itself, so below code retrieves it and assigns it back to the newly created obj.
+             if not hasattr(obj, "Classification"):
+-                assoc_classifications = ifcfile.by_type("IfcRelAssociatesClassification")
++                if LOADING and LOADING.ifcfile is ifcfile:
++                    assoc_classifications = LOADING.get_classifications(ifcentity)
++                else:
++                    assoc_classifications = ifcfile.by_type("IfcRelAssociatesClassification")
+                 for assoc in assoc_classifications:
+                     related_objects = assoc.RelatedObjects
+                     if isinstance(related_objects, ifcopenshell.entity_instance):
+@@ -837,6 +925,9 @@ def add_properties(obj, ifcfile=None, ifcentity=None, links=False, shapemode=0,
+     if "Description" in obj.PropertiesList and hasattr(obj, "setExpression"):
+         obj.setExpression("Label2", "Description")
+ 
++    if LOADING:
++        LOADING.add(obj, ifcentity)
++
+ 
+ def get_quantity_value(ifcentity, quantity_name):
+     """Returns the raw value of a matching IfcElementQuantity item, if any."""
+@@ -1778,6 +1869,8 @@ def load_orphans(obj):
+             for o in rest:
+                 project.Proxy.addObject(project, o)
+ 
++    if LOADING:
++        return
+     # TEST: Try recomputing
+     QtCore.QTimer.singleShot(0, lambda: recompute(objs))
+ 
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index e5aded79c..4d2b3657f 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -763,6 +763,93 @@ class ShapeWorkTest(unittest.TestCase):
+                 self.assertLess(ticks.longest, 2000)
+                 self.assertGreater(os.path.getsize(path), 100000)
+ 
++    def write_ifc(self, path, n):
++        """An IFC file of n parts, each a sheet of 50 x 50 x 2 triangles on a layer; and the
++        preferences to open all of it, without a question"""
++        import ifcopenshell
++        import ifcopenshell.api
++
++        params = App.ParamGet("User parameter:BaseApp/Preferences/Mod/NativeIFC")
++        for name, value in (("AskAgain", False), ("SingleDoc", True)):
++            self.addCleanup(params.SetBool, name, params.GetBool(name, True))
++            params.SetBool(name, value)
++        for name, value, default in (("ImportStrategy", 2, 0), ("ShapeMode", 1, 1)):
++            self.addCleanup(params.SetInt, name, params.GetInt(name, default))
++            params.SetInt(name, value)
++
++        run = ifcopenshell.api.run
++        file = run("project.create_file")
++        project = run("root.create_entity", file, ifc_class="IfcProject", name="試験")
++        run("unit.assign_unit", file)
++        model = run("context.add_context", file, context_type="Model")
++        body = run(
++            "context.add_context", file, context_type="Model", context_identifier="Body",
++            target_view="MODEL_VIEW", parent=model,
++        )  # fmt: skip
++        site = run("root.create_entity", file, ifc_class="IfcSite", name="敷地")
++        origin = file.createIfcAxis2Placement3D(file.createIfcCartesianPoint((0.0, 0.0, 0.0)))
++        at = [i * 51 + j + 1 for i in range(50) for j in range(50)]
++        faces = [f for k in at for f in ((k, k + 51, k + 1), (k + 1, k + 51, k + 52))]
++        parts = []
++        sheets = []
++        for k in range(n):
++            part = file.createIfcBuildingElementProxy(ifcopenshell.guid.new(), None, "板%d" % k)
++            points = [(i * 10.0, j * 10.0, 100.0 * k + i % 3) for i in range(51) for j in range(51)]
++            table = file.createIfcCartesianPointList3D(points)
++            sheet = file.createIfcTriangulatedFaceSet(table, None, False, faces)
++            shape = file.createIfcShapeRepresentation(body, "Body", "Tessellation", [sheet])
++            part.Representation = file.createIfcProductDefinitionShape(None, None, [shape])
++            part.ObjectPlacement = file.createIfcLocalPlacement(None, origin)
++            parts.append(part)
++            sheets.append(sheet if k % 2 else shape)  # (a layer has either of them)
++        file.createIfcPresentationLayerAssignment("層", None, sheets)
++        new = ifcopenshell.guid.new
++        file.createIfcRelAggregates(new(), None, None, None, project, [site])
++        file.createIfcRelContainedInSpatialStructure(new(), None, None, None, parts, site)
++        file.write(path)
++
++    def test_an_ifc_file_is_there_again_with_the_document(self):
++        import os
++        import tempfile
++
++        from nativeifc import ifc_import
++        from pivy import coin
++
++        folder = tempfile.TemporaryDirectory()
++        self.addCleanup(folder.cleanup)
++        path = os.path.join(folder.name, "建物.ifc")
++        self.write_ifc(path, 6)
++
++        def seen(doc):
++            found = {}
++            for obj in doc.Objects:
++                if getattr(obj, "IfcClass", "") == "IfcBuildingElementProxy":
++                    root = obj.ViewObject.RootNode
++                    nodes = [root.getChild(i) for i in range(root.getNumChildren())]
++                    (points,) = [x for x in nodes if isinstance(x, coin.SoCoordinate3)]
++                    found[obj.Label] = points.point.getNum()
++            return found
++
++        for single in (True, False):
++            with self.subTest(single=single):
++                params = App.ParamGet("User parameter:BaseApp/Preferences/Mod/NativeIFC")
++                params.SetBool("SingleDoc", single)
++                doc = ifc_import.open(path)
++                (layer,) = [o for o in doc.Objects if o.Label == "層"]
++                self.assertEqual(sorted(o.Label for o in layer.Group), sorted(seen(doc)))
++                first = seen(doc)
++                self.assertEqual(first, {"板%d" % k: 51 * 51 for k in range(6)})
++                saved = os.path.join(folder.name, "建物%d.FCStd" % single)
++                doc.saveAs(saved)
++                App.closeDocument(doc.Name)
++                doc = App.openDocument(saved)
++                wait_for(lambda: seen(doc) == first, 10000)
++                self.assertEqual(seen(doc), first)
++                (part,) = doc.getObjectsByLabel("板0")
++                self.assertIn("IfcWall", part.getEnumerationsOfProperty("Class"))
++                App.closeDocument(doc.Name)
++        App.setActiveDocument(self.doc.Name)
++
+     def test_a_file_is_opened_answering_and_stops(self):
+         import importlib
+         import os
+@@ -868,6 +955,9 @@ class ShapeWorkTest(unittest.TestCase):
+                 file.write(struct.pack("<I4s", len(text), b"JSON") + text)
+                 file.write(struct.pack("<I4s", len(data), b"BIN\0") + data)
+ 
++        def building(path, n):
++            self.write_ifc(path, 4 * n)
++
+         import importGltf
+ 
+         self.addCleanup(setattr, importGltf, "MANY", importGltf.MANY)
+@@ -886,6 +976,7 @@ class ShapeWorkTest(unittest.TestCase):
+             ("stl", "Mesh", balls), ("brep", "Part", solids), ("glb", "importGltf", scene),
+             ("amf", "importMeshFormats", balls), ("wrl", "importMeshFormats", sheets),
+             ("dae", "importers.importDAE", collada), ("svg", "importSVG", lines),
++            ("ifc", "nativeifc.ifc_import", building),
+         ):  # fmt: skip
+             with self.subTest(ext):
+                 reader = importlib.import_module(module)
+-- 
+2.43.0
+

@@ -1,0 +1,541 @@
+From 3f5c69d42600608c80c80d68cf40615976935498 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 06:20:15 +0900
+Subject: [PATCH 1178/1180] Draft: a drawing with thousands of layers opens
+
+A DXF file of 10 000 layers and as many objects was not open after 200
+seconds, the window not answering. It is there after 37 now, 1.6 the
+longest without an answer.
+
+- Each layer made went through all those of the container, and each change
+  of a layer through all the layers of the document. While a file is read
+  the layers made go into the container at once, and which layers the
+  objects are in is known (known_layers).
+- The icon of a layer was drawn and written as XPM for each change of each
+  layer: once for each pair of colors now.
+- The window answers while the layer table and the ACIS solids are read,
+  and it can be stopped there.
+- The objects of a layer are in the order of the file, not in that of a
+  set, which was another one each time.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Draft/draftmake/make_layer.py         | 36 ++++++--
+ src/Mod/Draft/draftobjects/layer.py           | 51 ++++++++++--
+ .../Draft/draftviewproviders/view_layer.py    | 65 +++++++++------
+ src/Mod/Draft/importDXF.py                    | 83 ++++++++++---------
+ src/Mod/Import/App/dxf/ImpExpDxf.cpp          |  9 +-
+ src/Mod/Import/App/dxf/ImpExpDxf.h            |  2 +-
+ src/Mod/Part/AcisSat.py                       |  6 +-
+ src/Mod/Unified/TestCliExport.py              | 66 +++++++++++++++
+ 8 files changed, 236 insertions(+), 82 deletions(-)
+
+diff --git a/src/Mod/Draft/draftmake/make_layer.py b/src/Mod/Draft/draftmake/make_layer.py
+index 05fb09375..61812248c 100644
+--- a/src/Mod/Draft/draftmake/make_layer.py
++++ b/src/Mod/Draft/draftmake/make_layer.py
+@@ -31,6 +31,8 @@
+ 
+ ## \addtogroup draftmake
+ # @{
++import contextlib
++
+ import FreeCAD as App
+ from draftobjects.layer import Layer, LayerContainer
+ from draftutils import utils
+@@ -42,6 +44,9 @@ if App.GuiUp:
+     from draftviewproviders.view_layer import ViewProviderLayer, ViewProviderLayerContainer
+ 
+ 
++_new_layers = None  # those made in many_layers(), for the container
++
++
+ def get_layer_container():
+     """Return a group object to put layers in.
+ 
+@@ -57,9 +62,9 @@ def get_layer_container():
+         _err(translate("draft", "No active document. Aborting."))
+         return None
+ 
+-    for obj in doc.Objects:
+-        if obj.Name == "LayerContainer":
+-            return obj
++    obj = doc.getObject("LayerContainer")
++    if obj is not None:
++        return obj
+ 
+     obj = doc.addObject("App::DocumentObjectGroupPython", "LayerContainer")
+     obj.Label = translate("draft", "Layers")
+@@ -235,10 +240,31 @@ def make_layer(
+         if transparency is not None:
+             vobj.Transparency = transparency
+ 
+-    container = get_layer_container()
+-    container.addObject(obj)
++    if _new_layers is None:
++        get_layer_container().addObject(obj)
++    else:
++        _new_layers.append(obj)
+ 
+     return obj
+ 
+ 
++@contextlib.contextmanager
++def many_layers():
++    """For a file with many layers: those made meanwhile go into the container at the end, all at
++    once. (The container went through all it has for each: a drawing with 10 000 layers was not
++    there after minutes)"""
++    global _new_layers
++
++    before = _new_layers
++    made = _new_layers = []
++    try:
++        yield
++    finally:
++        _new_layers = before
++        if made and before is None:
++            get_layer_container().addObjects(made)
++        elif made:
++            before.extend(made)
++
++
+ ## @}
+diff --git a/src/Mod/Draft/draftobjects/layer.py b/src/Mod/Draft/draftobjects/layer.py
+index 583980bac..cbf3406a8 100644
+--- a/src/Mod/Draft/draftobjects/layer.py
++++ b/src/Mod/Draft/draftobjects/layer.py
+@@ -31,6 +31,8 @@
+ 
+ ## \addtogroup draftobjects
+ # @{
++import contextlib
++
+ from PySide.QtCore import QT_TRANSLATE_NOOP
+ 
+ import FreeCAD as App
+@@ -39,6 +41,36 @@ from draftutils import utils
+ from draftutils.messages import _log
+ 
+ 
++_layers_of = None  # in known_layers(): the layers each object is in
++
++
++def _layers_in(docs):
++    return [
++        obj
++        for doc in docs
++        for obj in doc.findObjects(Type="App::FeaturePython")
++        if utils.get_type(obj) == "Layer"
++    ]
++
++
++@contextlib.contextmanager
++def known_layers(doc):
++    """While a file is read into the document: which layers the objects are in is kept, instead of
++    looking through all the layers for each change of one. (A drawing with 10 000 of them was not
++    there after minutes. The objects do not know it: the group of a layer is a hidden link)"""
++    global _layers_of
++
++    before = _layers_of
++    _layers_of = {}
++    for layer in _layers_in([doc]):
++        for child in layer.Group:
++            _layers_of.setdefault(child, []).append(layer)
++    try:
++        yield
++    finally:
++        _layers_of = before
++
++
+ class Layer:
+     """The Layer object.
+ 
+@@ -117,14 +149,19 @@ class Layer:
+         The layers are looked through once for all the children: they were searched for
+         each child, and a drawing of 6500 lines took 10 seconds in that.
+         """
++        if _layers_of is not None:
++            others = {layer: True for child in children for layer in _layers_of.get(child, ())}
++            for child in children:
++                _layers_of[child] = [obj]
++        else:
++            others = _layers_in({child.Document for child in children})
+         moved = set(children)
+-        for doc in {child.Document for child in children}:
+-            for other in doc.findObjects(Type="App::FeaturePython"):
+-                if other == obj or utils.get_type(other) != "Layer":
+-                    continue
+-                other_grp = other.Group
+-                if not moved.isdisjoint(other_grp):
+-                    other.Group = [child for child in other_grp if child not in moved]
++        for other in others:
++            if other == obj:
++                continue
++            other_grp = other.Group
++            if not moved.isdisjoint(other_grp):
++                other.Group = [child for child in other_grp if child not in moved]
+ 
+     def onBeforeChange(self, obj, prop):
+         if prop == "Group":
+diff --git a/src/Mod/Draft/draftviewproviders/view_layer.py b/src/Mod/Draft/draftviewproviders/view_layer.py
+index 6ab1459ee..eb748c656 100644
+--- a/src/Mod/Draft/draftviewproviders/view_layer.py
++++ b/src/Mod/Draft/draftviewproviders/view_layer.py
+@@ -32,6 +32,8 @@
+ 
+ ## \addtogroup draftviewproviders
+ # @{
++import functools
++
+ from pivy import coin
+ from PySide import QtCore
+ from PySide import QtGui
+@@ -45,6 +47,35 @@ from draftutils import utils
+ from draftutils.translate import translate
+ 
+ 
++@functools.lru_cache(maxsize=256)
++def _layer_icon(line_rgb, shape_rgb):
++    """The icon of a layer of these colors, as XPM. (Drawn for each change of each layer it was
++    most of the time of reading a drawing with many)"""
++    l_color = QtGui.QColor(*line_rgb)
++    s_color = QtGui.QColor(*shape_rgb)
++    p1 = QtCore.QPointF(2, 17)
++    p2 = QtCore.QPointF(13, 8)
++    p3 = QtCore.QPointF(30, 15)
++    p4 = QtCore.QPointF(20, 25)
++
++    image = QtGui.QImage(32, 32, QtGui.QImage.Format_ARGB32)
++    image.fill(QtCore.Qt.transparent)
++
++    pt = QtGui.QPainter(image)
++    pt.setBrush(QtGui.QBrush(s_color, QtCore.Qt.SolidPattern))
++    pt.drawPolygon([p1, p2, p3, p4])
++    pt.setPen(QtGui.QPen(l_color, 2, QtCore.Qt.SolidLine, QtCore.Qt.FlatCap))
++    pt.drawPolygon([p1, p2, p3, p4])
++    pt.end()
++
++    byte_array = QtCore.QByteArray()
++    buffer = QtCore.QBuffer(byte_array)
++    buffer.open(QtCore.QIODevice.WriteOnly)
++    image.save(buffer, "XPM")
++
++    return byte_array.data().decode("latin1")
++
++
+ class ViewProviderLayer:
+     """The viewprovider for the Layer object."""
+ 
+@@ -328,33 +359,13 @@ class ViewProviderLayer:
+             return
+         if not hasattr(vobj, "ShapeAppearance"):
+             return
+-        l_color = vobj.LineColor
+-        s_color = vobj.ShapeAppearance[0].DiffuseColor
+-
+-        l_color = QtGui.QColor(int(l_color[0] * 255), int(l_color[1] * 255), int(l_color[2] * 255))
+-        s_color = QtGui.QColor(int(s_color[0] * 255), int(s_color[1] * 255), int(s_color[2] * 255))
+-        p1 = QtCore.QPointF(2, 17)
+-        p2 = QtCore.QPointF(13, 8)
+-        p3 = QtCore.QPointF(30, 15)
+-        p4 = QtCore.QPointF(20, 25)
+-
+-        image = QtGui.QImage(32, 32, QtGui.QImage.Format_ARGB32)
+-        image.fill(QtCore.Qt.transparent)
+-
+-        pt = QtGui.QPainter(image)
+-        pt.setBrush(QtGui.QBrush(s_color, QtCore.Qt.SolidPattern))
+-        pt.drawPolygon([p1, p2, p3, p4])
+-        pt.setPen(QtGui.QPen(l_color, 2, QtCore.Qt.SolidLine, QtCore.Qt.FlatCap))
+-        pt.drawPolygon([p1, p2, p3, p4])
+-        pt.end()
+-
+-        byte_array = QtCore.QByteArray()
+-        buffer = QtCore.QBuffer(byte_array)
+-        buffer.open(QtCore.QIODevice.WriteOnly)
+-        image.save(buffer, "XPM")
+-
+-        self.icondata = byte_array.data().decode("latin1")
+-        vobj.signalChangeIcon()
++        icon = _layer_icon(
++            tuple(int(c * 255) for c in vobj.LineColor[:3]),
++            tuple(int(c * 255) for c in vobj.ShapeAppearance[0].DiffuseColor[:3]),
++        )
++        if icon != getattr(self, "icondata", None):
++            self.icondata = icon
++            vobj.signalChangeIcon()
+ 
+     def canDragObject(self, obj):
+         """Return True to allow dragging one object from the Layer.
+diff --git a/src/Mod/Draft/importDXF.py b/src/Mod/Draft/importDXF.py
+index 68985668f..834e04c35 100644
+--- a/src/Mod/Draft/importDXF.py
++++ b/src/Mod/Draft/importDXF.py
+@@ -79,6 +79,7 @@ from draftmake import make_point
+ from draftmake import make_sketch
+ from draftmake import make_text
+ from draftmake import make_wire
++from draftobjects.layer import known_layers
+ from draftobjects import circle
+ from draftobjects import dimension
+ from draftobjects import ellipse
+@@ -2837,17 +2838,18 @@ def warn(dxfobject, num=None):
+     badobjects.append(dxfobject)
+ 
+ 
+-def _import_acis_entities(doc, filename, done=None):
++def _import_acis_entities(doc, filename, done=None, step=lambda: None):
+     """Add the 3DSOLID, REGION and BODY entities of the model space (ACIS data, which
+     neither importer reads) as Part features, on their layers.  Uses Part's AcisSat
+     (planes, cylinders, cones, spheres, tori, B-spline surfaces).  Returns the number of
+-    objects made; done (a set) gets the handles of the entities read."""
++    objects made; done (a set) gets the handles of the entities read. step() is called between
++    them."""
+     try:
+         import AcisSat
+     except ImportError:
+         return 0
+     try:
+-        entities = AcisSat.read_dxf(filename)
++        entities = AcisSat.read_dxf(filename, step=step)
+     except Exception as e:
+         FreeCAD.Console.PrintWarning("DXF: ACIS solids not read: %s\n" % e)
+         return 0
+@@ -2860,6 +2862,7 @@ def _import_acis_entities(doc, filename, done=None):
+     made = failed = 0
+     names = {"3DSOLID": "Solid", "REGION": "Region", "BODY": "Body"}
+     for ent in entities:
++        step()
+         if ent.get("paperspace"):
+             continue
+         for k, (shape, problems) in enumerate(ent["shapes"]):
+@@ -3047,43 +3050,45 @@ def _import_dxf_objects(filename, doc_name, use_legacy, hGrp, step):
+     objects_before = set(doc.Objects)
+ 
+     stats = None  # For C++ importer stats
+-    if use_legacy:
+-        getDXFlibs()
+-        if dxfReader:
+-            processdxf(doc, filename)
+-        else:
+-            errorDXFLib(gui)
+-            return None, None
+-    else:  # Modern C++ Importer
+-        if gui:
+-            import ImportGui
++    with known_layers(doc):
++        if use_legacy:
++            getDXFlibs()
++            if dxfReader:
++                processdxf(doc, filename)
++            else:
++                errorDXFLib(gui)
++                return None, None
++        else:  # Modern C++ Importer
++            if gui:
++                import ImportGui
+ 
+-            stats = ImportGui.readDXF(filename)
+-        else:
+-            import Import
+-
+-            stats = Import.readDXF(filename)
+-
+-    # Find the newly created objects
+-    objects_after = set(doc.Objects)
+-    newly_created_objects = objects_after - objects_before
+-
+-    # --- Post-processing step ---
+-    draft_postprocessor = None
+-    if not use_legacy and newly_created_objects:
+-        draft_postprocessor = DxfDraftPostProcessor(doc, newly_created_objects, import_mode, step)
+-        draft_postprocessor.run()
+-
+-    if not gui and isinstance(stats, dict) and stats.get("colors"):
+-        _keep_colors_without_gui(doc, objects_before, stats["colors"], draft_postprocessor)
+-    elif gui and isinstance(stats, dict) and stats.get("colors"):
+-        _keep_colors_with_gui(doc, objects_before, stats["colors"], draft_postprocessor)
+-
+-    if hGrp.GetBool("dxfImportAcis", True):
+-        done = set()
+-        made = _import_acis_entities(doc, filename, done)
+-        if isinstance(stats, dict) and made:
+-            _acis_not_unsupported(stats, done, made)
++                with make_layer.many_layers():
++                    stats = ImportGui.readDXF(filename)
++            else:
++                import Import
++
++                with make_layer.many_layers():
++                    stats = Import.readDXF(filename)
++
++        # Find the newly created objects
++        newly_created_objects = [obj for obj in doc.Objects if obj not in objects_before]
++
++        # --- Post-processing step ---
++        draft_postprocessor = None
++        if not use_legacy and newly_created_objects:
++            draft_postprocessor = DxfDraftPostProcessor(doc, newly_created_objects, import_mode, step)
++            draft_postprocessor.run()
++
++        if not gui and isinstance(stats, dict) and stats.get("colors"):
++            _keep_colors_without_gui(doc, objects_before, stats["colors"], draft_postprocessor)
++        elif gui and isinstance(stats, dict) and stats.get("colors"):
++            _keep_colors_with_gui(doc, objects_before, stats["colors"], draft_postprocessor)
++
++        if hGrp.GetBool("dxfImportAcis", True):
++            done = set()
++            made = _import_acis_entities(doc, filename, done, step)
++            if isinstance(stats, dict) and made:
++                _acis_not_unsupported(stats, done, made)
+ 
+     # A file with nothing readable in it opened as an empty document without a word: say so
+     if not doc_name and not (set(doc.Objects) - objects_before):
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.cpp b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+index b275ae823..034ad7f82 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.cpp
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.cpp
+@@ -488,7 +488,9 @@ void ImpExpDxfRead::OnEntityRead()
+ 
+ bool ImpExpDxfRead::ReadEntitiesSection()
+ {
+-    m_steps = std::make_unique<App::WorkInSteps>("Reading %1", m_fileName);
++    if (!m_steps) {
++        m_steps = std::make_unique<App::WorkInSteps>("Reading %1", m_fileName);
++    }
+     // After parsing the BLOCKS section, compose all block definitions
+     // into FreeCAD objects before processing the ENTITIES section.
+     ComposeBlocks();
+@@ -1787,6 +1789,11 @@ void ImpExpDxfRead::Layer::FinishLayer() const
+ CDxfRead::Layer* ImpExpDxfRead::MakeLayer(const std::string& name, ColorIndex_t color, std::string&& lineType)
+ {
+     if (m_preserveLayers) {
++        // a drawing may have thousands, each an object of the document
++        if (!m_steps) {
++            m_steps = std::make_unique<App::WorkInSteps>("Reading %1", m_fileName);
++        }
++        m_steps->next();
+         // Hidden layers are implemented in the wrapup code after the entire file has been read.
+         Base::Color appColor = ObjectColor(color);
+         PyObject* draftModule = nullptr;
+diff --git a/src/Mod/Import/App/dxf/ImpExpDxf.h b/src/Mod/Import/App/dxf/ImpExpDxf.h
+index fd24035dd..334d57c0e 100644
+--- a/src/Mod/Import/App/dxf/ImpExpDxf.h
++++ b/src/Mod/Import/App/dxf/ImpExpDxf.h
+@@ -271,7 +271,7 @@ private:
+     App::DocumentObjectGroup* m_unreferencedBlocksGroup = nullptr;
+     App::Document* document;
+     std::string m_fileName;
+-    std::unique_ptr<App::WorkInSteps> m_steps;  // while the entities are read
++    std::unique_ptr<App::WorkInSteps> m_steps;  // from the first layer to the last entity
+     std::string m_optionSource;
+     void _addOriginalLayerProperty(App::DocumentObject* obj);
+ 
+diff --git a/src/Mod/Part/AcisSat.py b/src/Mod/Part/AcisSat.py
+index b8c3af068..ddfc672b1 100644
+--- a/src/Mod/Part/AcisSat.py
++++ b/src/Mod/Part/AcisSat.py
+@@ -1417,12 +1417,12 @@ def _acds_add(acds, rec):
+     acds[rec.handle.upper()] = data
+ 
+ 
+-def read_dxf(filename, types=("3DSOLID", "REGION", "BODY")):
++def read_dxf(filename, types=("3DSOLID", "REGION", "BODY"), step=None):
+     """The ACIS entities of the ENTITIES section of a DXF file: a list of
+     dicts with type, handle, layer, color, paperspace, sat (the SAT text),
+     sab (True when it came from the binary ACIS of the ACDSDATA section, as
+     R2013+ writes it), shapes (the result of read()), face_colours (per
+-    shape, the colour index of each face: see read())"""
++    shape, the colour index of each face: see read()). step() is called before each is made"""
+     out = []
+     with open(filename, "rb") as fh:
+         data = fh.read()
+@@ -1507,6 +1507,8 @@ def read_dxf(filename, types=("3DSOLID", "REGION", "BODY")):
+         out.append(cur)
+     _acds_add(acds, rec)
+     for ent in out:
++        if step:
++            step()
+         sat = decode_dxf_text(ent.pop("codes"))
+         sab = acds.get(ent["handle"].upper()) if not sat.strip() else None
+         ent["sab"] = sab is not None
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index dfa44b27b..6e65d2ef9 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -1456,6 +1456,72 @@ class DrawingLayersTest(unittest.TestCase):
+         self.assertIn('value="%d"' % 0x0000FF00, gui)
+ 
+ 
++class ObjectsOfLayersTest(unittest.TestCase):
++    """An object is in one layer only, also while a file is read (which layers the objects are in is
++    known then, not looked for), and a drawing read into the document it is in finds its layers"""
++
++    def setUp(self):
++        self.doc = App.newDocument("CliExportLayerObjects")
++        self.addCleanup(lambda: App.closeDocument("CliExportLayerObjects"))
++
++    def names(self, layer):
++        return [obj.Name for obj in layer.Group]
++
++    def test_an_object_leaves_its_layer(self):
++        import Draft
++        from draftobjects import layer as layers
++
++        lines = [Draft.make_line(App.Vector(i, 0, 0), App.Vector(i, 5, 0)) for i in range(4)]
++        names = [line.Name for line in lines]
++        a, b, c = (Draft.make_layer(name) for name in ("外形", "中心", "寸法"))
++        a.Proxy.addObjects(a, lines)
++        b.Proxy.addObjects(b, lines[:2])
++        self.assertEqual([self.names(x) for x in (a, b, c)], [names[2:], names[:2], []])
++        with layers.known_layers(self.doc):
++            c.Proxy.addObjects(c, lines[1:3])
++            self.assertEqual([self.names(x) for x in (a, b, c)], [names[3:], names[:1], names[1:3]])
++            c.Proxy.addObject(c, lines[0])
++            a.Proxy.addObject(a, lines[1])
++            self.assertEqual(
++                [self.names(x) for x in (a, b, c)],
++                [[names[3], names[1]], [], [names[2], names[0]]],
++            )
++
++    def test_many_layers_are_all_in_the_container(self):
++        import Draft
++        from draftmake import make_layer
++
++        first = Draft.make_layer("先")
++        with make_layer.many_layers():
++            made = [Draft.make_layer("層%d" % i) for i in range(30)]
++        last = Draft.make_layer("後")
++        self.assertEqual(
++            {obj.Name for obj in self.doc.getObject("LayerContainer").Group},
++            {obj.Name for obj in [first, *made, last]},
++        )
++
++    def test_a_drawing_read_twice(self):
++        import Draft
++        import importDXF
++        import Part
++
++        for i in range(3):
++            layer = Draft.make_layer("層の%d" % i)
++            line = Draft.make_line(App.Vector(i, 0, 0), App.Vector(i, 5, 0))
++            box = self.doc.addObject("Part::Feature", "Box")
++            box.Shape = Part.makeBox(1 + i, 2, 3)
++            layer.Proxy.addObjects(layer, [line, box])
++        self.doc.recompute()
++        with tempfile.TemporaryDirectory() as folder:
++            path = os.path.join(folder, "層.dxf")
++            importDXF.export([obj for obj in self.doc.Objects if hasattr(obj, "Shape")], path)
++            for _ in range(2):
++                importDXF.insert(path, self.doc.Name)
++        held = [name for obj in self.doc.Objects if Draft.get_type(obj) == "Layer" for name in self.names(obj)]
++        self.assertEqual(len(held), len(set(held)))
++        self.assertEqual(set(held), {obj.Name for obj in self.doc.Objects if hasattr(obj, "Shape")})
++
++
+ class SolidsAndViewsTest(unittest.TestCase):
+     """A 3D model to the drawing formats: its solids as 3DSOLID (ACIS) in a DXF, the three views
+     with their sizes in an SVG; the texts and dimensions of a drawing as shapes in a STEP
+-- 
+2.43.0
+

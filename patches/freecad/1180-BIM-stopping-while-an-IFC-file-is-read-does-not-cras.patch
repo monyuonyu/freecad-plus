@@ -1,0 +1,116 @@
+From 34f0dfbbf9f90f9ebfcbdd44bcc9a5bf6a530fa3 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 06:55:58 +0900
+Subject: [PATCH 1180/1180] BIM: stopping while an IFC file is read does not
+ crash
+
+The threads of the IfcOpenShell iterator read the file, and the iterator
+does not keep it: ifcopenshell.geom.iterator stores the class instead of
+the file it was given. Stopped, we let go of the file while they were
+still at it, and the program was gone. Both are kept now until the
+threads are done, and go in order.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/BIM/nativeifc/ifc_generator.py | 30 ++++++++++++++++++--------
+ src/Mod/Unified/TestDesignCheckGui.py  | 29 +++++++++++++++++++++++++
+ 2 files changed, 50 insertions(+), 9 deletions(-)
+
+diff --git a/src/Mod/BIM/nativeifc/ifc_generator.py b/src/Mod/BIM/nativeifc/ifc_generator.py
+index 3f25529d1..724c7d6bc 100644
+--- a/src/Mod/BIM/nativeifc/ifc_generator.py
++++ b/src/Mod/BIM/nativeifc/ifc_generator.py
+@@ -390,29 +390,41 @@ def _items(ifcfile, elements, brep_mode, faceted, waiting):
+     iterator = get_geom_iterator(ifcfile, elements, brep_mode, faceted, cores_min=2)
+     if iterator is None:
+         return
++    # Its threads read the file, which it does not keep (ifcopenshell.geom.iterator keeps the class
++    # of it): stopped, the program was gone with the file. The two are only here, to go in order
++    held = [iterator, ifcfile]
++    del iterator, ifcfile
+     try:
+-        _wait_for(iterator, waiting)
++        _wait_for(held, waiting)
+     except BaseException:
+         # It cannot be stopped, and to let go of it waits for its end, with Python held
+-        threading.Thread(target=_wait_for, args=(iterator,), daemon=True).start()
++        threading.Thread(target=_let_go, args=(held,), daemon=True).start()
+         raise
+     while True:
+-        item = iterator.get()
++        item = held[0].get()
+         if item:
+             yield item
+             waiting(1.0)
+-        if not iterator.next():
++        if not held[0].next():
+             return
+ 
+ 
+-def _wait_for(iterator, waiting=None):
+-    """Until the iterator has made all it can. What gives no shape (the axis of a wall, or a
+-    solid that failed) does not count in its progress, which then stays below 100: it is at its
+-    end as well when it got no further and the program hardly works"""
++def _let_go(held):
++    """Once the iterator is done: lets go of it, and then of the file"""
++
++    _wait_for(held)
++    while held:
++        del held[0]
++
++
++def _wait_for(held, waiting=None):
++    """Until the iterator (the first of held) has made all it can. What gives no shape (the axis of
++    a wall, or a solid that failed) does not count in its progress, which then stays below 100: it
++    is at its end as well when it got no further and the program hardly works"""
+ 
+     before = -1
+     while True:
+-        done = iterator.progress()
++        done = held[0].progress()
+         if waiting:
+             waiting(done / 100.0)
+         if done >= 100:
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 4d2b3657f..b3fb1f504 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -808,6 +808,35 @@ class ShapeWorkTest(unittest.TestCase):
+         file.createIfcRelContainedInSpatialStructure(new(), None, None, None, parts, site)
+         file.write(path)
+ 
++    def test_the_file_of_stopped_ifc_shapes(self):
++        # the threads that make them read the file on, and the program was gone when it was not kept
++        import gc
++        import os
++        import tempfile
++
++        import ifcopenshell
++        from nativeifc import ifc_generator
++
++        class Stopped(Exception):
++            pass
++
++        def check(part):
++            if part > 0:
++                raise Stopped
++
++        with tempfile.TemporaryDirectory() as folder:
++            path = os.path.join(folder, "中止.ifc")
++            self.write_ifc(path, 150)
++            for _ in range(6):
++                file = ifcopenshell.open(path)
++                parts = [part for part in file.by_type("IfcProduct") if part.Representation]
++                cache = {"Shape": {}, "Coin": {}, "Color": {}, "Placement": {}}
++                with self.assertRaises(Stopped):
++                    ifc_generator.prepare(file, parts, False, cache, check)
++                del file, parts
++                gc.collect()
++                del [bytearray(5000) for _ in range(20000)][:]
++
+     def test_an_ifc_file_is_there_again_with_the_document(self):
+         import os
+         import tempfile
+-- 
+2.43.0
+

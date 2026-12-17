@@ -1,0 +1,1596 @@
+From fff7845f6fbc1d72fa1bc7a00b60985b212561d4 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 03:25:09 +0900
+Subject: [PATCH 1174/1180] Draft, BIM, Unified, Mesh: SVG, AMF, VRML and DAE
+ are opened with the window answering, and faster
+
+An assembly of 1.5 million triangles held the window for 19 s (AMF), 27 s (VRML) and more than 80 s
+(DAE): each triangle went through Python as tuples. The rows of numbers are read in one go now
+(MeshFromArrays, shared with glTF), on another thread: 12 s, 7 s and 5 s, the window waiting 1 s at
+most, with a third of the memory for AMF.
+
+SVG: 6500 lines held the window for 36 s. It answers between the elements, the resolution is asked
+for before, the matrices of the groups are put together first (circles stay circles), and the three
+lines of notes for the developer about each element are gone from the report view.
+
+Stopped, nothing of the file stays.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/BIM/importers/importDAE.py    | 340 ++++++++++++--------------
+ src/Mod/Draft/importSVG.py            | 252 +++++++++++--------
+ src/Mod/Import/importGltf.py          |  26 +-
+ src/Mod/Mesh/CMakeLists.txt           |   1 +
+ src/Mod/Mesh/MeshFromArrays.py        |  62 +++++
+ src/Mod/Unified/TestCliExport.py      | 118 +++++++++
+ src/Mod/Unified/TestDesignCheckGui.py |  39 ++-
+ src/Mod/Unified/importMeshFormats.py  | 330 +++++++++++++++++--------
+ 8 files changed, 761 insertions(+), 407 deletions(-)
+ create mode 100644 src/Mod/Mesh/MeshFromArrays.py
+
+diff --git a/src/Mod/BIM/importers/importDAE.py b/src/Mod/BIM/importers/importDAE.py
+index 4f3af5db9..4e93cfda9 100644
+--- a/src/Mod/BIM/importers/importDAE.py
++++ b/src/Mod/BIM/importers/importDAE.py
+@@ -32,7 +32,6 @@ __url__ = "https://www.freecad.org"
+ #
+ #  This module provides tools to import and export Collada (.dae) files.
+ 
+-from dataclasses import dataclass
+ import builtins
+ import os
+ import string
+@@ -116,58 +115,106 @@ def open(filename):
+     if not import_collada():
+         return
+     docname = os.path.splitext(os.path.basename(filename))[0]
+-    doc = FreeCAD.newDocument(docname)
+-    doc.Label = docname
+-    FreeCAD.ActiveDocument = doc
+-    read(filename)
+-    return doc
++    made = []
++
++    def document():
++        doc = FreeCAD.newDocument(docname)
++        made.append(doc.Name)
++        doc.Label = docname
++        FreeCAD.ActiveDocument = doc
++        return doc
++
++    try:
++        return _read(filename, document)
++    except FreeCAD.Base.FreeCADAbort:
++        for name in made:
++            FreeCAD.closeDocument(name)
++        raise
+ 
+ 
+ def insert(filename, docname):
+     """Called when FreeCAD wants to import a file."""
+     if not import_collada():
+         return
+-    try:
+-        doc = FreeCAD.getDocument(docname)
+-    except NameError:
+-        doc = FreeCAD.newDocument(docname)
+-    FreeCAD.ActiveDocument = doc
+-    read(filename)
+-    return doc
++
++    def document():
++        try:
++            doc = FreeCAD.getDocument(docname)
++        except NameError:
++            doc = FreeCAD.newDocument(docname)
++        FreeCAD.ActiveDocument = doc
++        return doc
++
++    return _read(filename, document)
+ 
+ 
+ def read(filename):
+     """Read a DAE file."""
+-    doc = FreeCAD.activeDocument()
+-    if not doc:
+-        return
+-    col = collada.Collada(filename, ignore=[collada.common.DaeUnsupportedError])
+-    # Read the unitmeter info from DAE file and compute unit to convert to mm.
+-    unit_meter = col.assetInfo.unitmeter or 1.0
+-    unit = unit_meter / 0.001
+-    bound_geom: collada.geometry.BoundGeometry
+-    # Implementation note: there's also `col.geometries` but when using them,
+-    # the materials are string and Gaël didn't find a way to get the material
+-    # node from this string.
+-    for bound_geom in col.scene.objects("geometry"):
+-        prim: collada.primitive.BoundPrimitive
+-        for prim in bound_geom.primitives():
+-            if isinstance(prim, collada.triangleset.BoundTriangleSet):
+-                _read_bound_triangle_set(doc, bound_geom, prim, unit)
+-            if isinstance(prim, collada.polylist.BoundPolylist):
+-                FreeCAD.Console.PrintWarning(
+-                    f"Warning: triangulating polylist primitive in {_name_from_bound_geom(bound_geom)}\n",
+-                )
+-                _read_bound_polylist(doc, bound_geom, prim, unit)
+-            # e.g. a BoundLineSet, which is not supported yet.
++    if FreeCAD.activeDocument():
++        _read(filename, FreeCAD.activeDocument)
++
++
++def _read(filename, document):
++    """Read a DAE file into document(), a function that returns the document.
++
++    The window answers meanwhile, with a button to stop: nothing of the file stays then.
++    """
++    from importDXF import aside, in_steps
++
++    def meshes(check):
++        col = collada.Collada(filename, ignore=[collada.common.DaeUnsupportedError])
++        check(0.5)
++        # Read the unitmeter info from DAE file and compute unit to convert to mm.
++        unit_meter = col.assetInfo.unitmeter or 1.0
++        unit = unit_meter / 0.001
++        found = []
++        bound_geom: collada.geometry.BoundGeometry
++        # Implementation note: there's also `col.geometries` but when using them,
++        # the materials are string and Gaël didn't find a way to get the material
++        # node from this string.
++        for bound_geom in col.scene.objects("geometry"):
++            prim: collada.primitive.BoundPrimitive
++            for prim in bound_geom.primitives():
++                check()
++                name = _name_from_bound_geom(bound_geom)
++                if isinstance(prim, collada.triangleset.BoundTriangleSet):
++                    found.append((name, _mesh_of_triangles(prim, unit), prim.material))
++                if isinstance(prim, collada.polylist.BoundPolylist):
++                    FreeCAD.Console.PrintWarning(
++                        f"Warning: triangulating polylist primitive in {name}\n",
++                    )
++                    found.append(
++                        (name + " (triangulated)", _mesh_of_polylist(prim, unit), prim.material)
++                    )
++                # e.g. a BoundLineSet, which is not supported yet.
++        check(1.0)
++        return found, col.errors
++
++    found, errors = aside("Reading %1", filename, meshes)
++    doc = document()
++    objects = []
++
++    def make(step):
++        for n, (name, mesh, material) in enumerate(found):
++            step(n / len(found))
++            if mesh is not None:
++                objects.append(_add_mesh_to_doc(doc, mesh, material, name))
++
++    try:
++        in_steps("Reading %1", filename, make)
++    except FreeCAD.Base.FreeCADAbort:
++        for name in [obj.Name for obj in objects]:
++            doc.removeObject(name)
++        raise
+ 
+     # Print the errors that occurred during reading.
+-    if col.errors:
++    if errors:
+         FreeCAD.Console.PrintWarning("File was read but some errors occurred:\n")
+-    for e in col.errors:
++    for e in errors:
+         FreeCAD.Console.PrintWarning(str(e) + "\n")
+     if FreeCAD.GuiUp:
+         FreeCAD.Gui.ActiveDocument.ActiveView.sendMessage("ViewFit")
++    return doc
+ 
+ 
+ def get_global_placement(obj):
+@@ -466,101 +513,33 @@ def _write(col_mesh, path):
+             col_mesh.xmlnode.write(file, pretty_print=True)
+ 
+ 
+-@dataclass
+-class _TriangleSet:
+-    """The result of the processing of BoundTriangleSet and BoundPolylist."""
+-
+-    # List of triangles, each triangle is a list of 3 vertices,
+-    # each vertex is a list of 3 floats.
+-    triangles: list[list[float]]
+-
+-    # The material associated to these triangles, or None.
+-    material: Optional["collada.material.Material"]
+-
+-
+-def _read_bound_triangle_set(
+-    doc: FreeCAD.Document,
+-    bound_geom: "collada.geometry.BoundGeometry",
+-    prim: "collada.primitive.BoundPrimitive",
++def _mesh_of_triangles(
++    prim: "collada.triangleset.BoundTriangleSet",
+     unit: float,
+-) -> list[FreeCAD.DocumentObject]:
+-    """
+-    Read a BoundTriangleSet primitive.
+-
+-    Return the generated objects.
++) -> Optional[Mesh.Mesh]:
++    """Return the mesh of a BoundTriangleSet, None when there is nothing in it.
+ 
+-    Parameters
+-    ----------
+-    - bound_geom is the BoundGeometry containing the primitive.
+-    - prim is the BoundTriangleSet primitive to read.
+     - unit is the factor to convert from the Collada unit to mm.
+     """
+-    if not isinstance(prim, collada.triangleset.BoundTriangleSet):
+-        raise TypeError("Expected a BoundTriangleSet")
+-    triangle_sets = _get_triangle_sets_from_triangle(prim, unit)
+-    return _add_meshes_to_doc(doc, triangle_sets, _name_from_bound_geom(bound_geom))
+-
++    from MeshFromArrays import mesh_of
+ 
+-def _read_bound_polylist(
+-    doc: FreeCAD.Document,
+-    bound_geom: "collada.geometry.BoundGeometry",
+-    prim: "collada.primitive.BoundPrimitive",
+-    unit: float,
+-) -> list[FreeCAD.DocumentObject]:
+-    """
+-    Read a BoundPolylist primitive.
++    if prim.vertex is None or prim.vertex_index is None or not len(prim.vertex_index):
++        return None
++    return mesh_of(prim.vertex * unit, prim.vertex_index)
+ 
+-    Return the generated objects.
+ 
+-    Parameters
+-    ----------
+-    - bound_geom is the BoundGeometry containing the primitive.
+-    - prim is the BoundPolylist primitive to read.
+-    - unit is the factor to convert from the Collada unit to mm.
+-    """
+-    if not isinstance(prim, collada.polylist.BoundPolylist):
+-        raise TypeError("Expected a BoundPolylist")
+-    triangle_sets = _get_triangle_sets_from_polylist(prim, unit)
+-    return _add_meshes_to_doc(
+-        doc, triangle_sets, _name_from_bound_geom(bound_geom) + " (triangulated)"
+-    )
+-
+-
+-def _get_triangle_sets_from_triangle(
+-    prim: "collada.triangleset.BoundTriangleSet",
+-    unit: float,
+-) -> list[_TriangleSet]:
+-    """Return triangles from the given BoundTriangleSet."""
+-    # Get the materials and associated triangles.
+-    material_map: dict[collada.scene.MaterialNode, list] = {}
+-    tri: collada.triangleset.Triangle
+-    for tri in prim:
+-        material_node: "collada.material.Material" = tri.material
+-        if material_node not in material_map:
+-            # Not yet in the dict, create a new entry.
+-            material_map[material_node] = []
+-        # tri.vertices is a numpy array.
+-        material_map[material_node].append((tri.vertices * unit).tolist())
+-    return [_TriangleSet(triangles=t, material=m) for m, t in material_map.items()]
+-
+-
+-def _get_triangle_sets_from_polylist(
+-    prim: "collada.triangleset.BoundPolylist",
++def _mesh_of_polylist(
++    prim: "collada.polylist.BoundPolylist",
+     unit: float,
+-) -> list[_TriangleSet]:
+-    """Return triangles from the given BoundPolylist."""
+-    # Get the materials and associated triangles.
+-    material_map: dict[collada.scene.MaterialNode, list] = {}
+-    poly: collada.triangleset.Triangle
+-    for poly in prim:
+-        material_node: "collada.material.Material" = poly.material
+-        if material_node not in material_map:
+-            # Not yet in the dict, create a new entry.
+-            material_map[material_node] = []
+-        for tri in poly.triangles():
+-            # tri.vertices is a numpy array.
+-            material_map[material_node].append((tri.vertices * unit).tolist())
+-    return [_TriangleSet(triangles=t, material=m) for m, t in material_map.items()]
++) -> Optional[Mesh.Mesh]:
++    """Return the mesh of a BoundPolylist, None when there is nothing in it."""
++    from MeshFromArrays import mesh_of, triangles_of
++
++    if prim.vertex is None or prim.vertex_index is None or not len(prim.vertex_index):
++        return None
++    # the polygons one after the other, with a -1 after each
++    ends = np.asarray(prim.polyindex)[:, 1]
++    return mesh_of(prim.vertex * unit, triangles_of(np.insert(prim.vertex_index, ends, -1)))
+ 
+ 
+ def _name_from_bound_geom(
+@@ -573,63 +552,60 @@ def _name_from_bound_geom(
+     return name
+ 
+ 
+-def _add_meshes_to_doc(
++def _add_mesh_to_doc(
+     doc: FreeCAD.Document,
+-    triangle_sets: list[_TriangleSet],
++    mesh: Mesh.Mesh,
++    material: Optional["collada.material.Material"],
+     name: str,
+-) -> list[FreeCAD.DocumentObject]:
+-    """Create a mesh object for each _TriangleSet."""
+-    objects: list[FreeCAD.DocumentObject] = []
+-    for triangle_set in triangle_sets:
+-        mesh = Mesh.Mesh(triangle_set.triangles)
+-        obj = doc.addObject("Mesh::Feature", name)
+-        # Geometry name can be an ID, which often finishes with a number.
+-        # In order to prevent FreeCAD from incrementing the number (because
+-        # duplicate labels are not allowed by default) but adding
+-        # its "001", "002", .. suffices, add "_".
+-        suffix = "_" if name and (name[-1] in string.digits) else ""
+-        obj.Label = name + suffix
+-        # Label2 (i.e. Description) can be non-unique.
+-        obj.Label2 = name
+-        obj.Mesh = mesh
+-        objects.append(obj)
+-        if not triangle_set.material:
+-            continue
+-        if not FreeCAD.GuiUp:
+-            # without the GUI: the diffuse colour kept for the writers of the command line, which
+-            # give it to the file written (a DAE to FCStd lost its colour; conversion survey 2026-12)
+-            try:
+-                diffuse = triangle_set.material.effect.diffuse
+-                if isinstance(diffuse, (tuple, list)) and len(diffuse) >= 3:
+-                    import CliExport
+-
+-                    rgba = tuple(float(c) for c in diffuse[:3]) + (1.0,)
+-                    CliExport._imported_colors[(doc.Name, obj.Name)] = [rgba]
+-            except Exception:  # noqa: BLE001 (no CliExport, a texture instead of a colour)
+-                pass
+-            continue
+-        fc_mat = FreeCAD.Material()
+-        # We do not import transparency because it is often set
+-        # wrongly (transparency mistaken for opacity).
+-        # TODO: Ask whether to import transparency.
+-        field_map = {
+-            "ambient": "AmbientColor",
+-            "diffuse": "DiffuseColor",
+-            "emission": "EmissiveColor",
+-            "specular": "SpecularColor",
+-            "shininess": "Shininess",
+-            # "transparency": "Transparency",
+-        }
+-        for col_field, fc_field in field_map.items():
+-            try:
+-                # Implementation note: using floats, so values must
+-                # be within [0, 1]. OK.
+-                setattr(fc_mat, fc_field, getattr(triangle_set.material.effect, col_field))
+-            except ValueError:
+-                # The collada value is not compatible with FreeCAD.
+-                pass
+-            except TypeError:
+-                # color is not a tuple but a texture.
+-                pass
+-        obj.ViewObject.ShapeAppearance = (fc_mat,)
+-    return objects
++) -> FreeCAD.DocumentObject:
++    """Create a mesh object with the colours of material."""
++    obj = doc.addObject("Mesh::Feature", name)
++    # Geometry name can be an ID, which often finishes with a number.
++    # In order to prevent FreeCAD from incrementing the number (because
++    # duplicate labels are not allowed by default) but adding
++    # its "001", "002", .. suffices, add "_".
++    suffix = "_" if name and (name[-1] in string.digits) else ""
++    obj.Label = name + suffix
++    # Label2 (i.e. Description) can be non-unique.
++    obj.Label2 = name
++    obj.Mesh = mesh
++    if not material:
++        return obj
++    if not FreeCAD.GuiUp:
++        # without the GUI: the diffuse colour kept for the writers of the command line, which
++        # give it to the file written (a DAE to FCStd lost its colour; conversion survey 2026-12)
++        try:
++            diffuse = material.effect.diffuse
++            if isinstance(diffuse, (tuple, list)) and len(diffuse) >= 3:
++                import CliExport
++
++                rgba = tuple(float(c) for c in diffuse[:3]) + (1.0,)
++                CliExport._imported_colors[(doc.Name, obj.Name)] = [rgba]
++        except Exception:  # noqa: BLE001 (no CliExport, a texture instead of a colour)
++            pass
++        return obj
++    fc_mat = FreeCAD.Material()
++    # We do not import transparency because it is often set
++    # wrongly (transparency mistaken for opacity).
++    # TODO: Ask whether to import transparency.
++    field_map = {
++        "ambient": "AmbientColor",
++        "diffuse": "DiffuseColor",
++        "emission": "EmissiveColor",
++        "specular": "SpecularColor",
++        "shininess": "Shininess",
++        # "transparency": "Transparency",
++    }
++    for col_field, fc_field in field_map.items():
++        try:
++            # Implementation note: using floats, so values must
++            # be within [0, 1]. OK.
++            setattr(fc_mat, fc_field, getattr(material.effect, col_field))
++        except ValueError:
++            # The collada value is not compatible with FreeCAD.
++            pass
++        except TypeError:
++            # color is not a tuple but a texture.
++            pass
++    obj.ViewObject.ShapeAppearance = (fc_mat,)
++    return obj
+diff --git a/src/Mod/Draft/importSVG.py b/src/Mod/Draft/importSVG.py
+index bbc8c085a..ff7d4875a 100644
+--- a/src/Mod/Draft/importSVG.py
++++ b/src/Mod/Draft/importSVG.py
+@@ -525,6 +525,7 @@ class svgHandler(xml.sax.ContentHandler):
+         self.add_wire_for_invalid_face = params.get_param("svgAddWireForInvalidFace")
+         self.deviation = params.get_param("svgDeviation")
+         self.count = 0
++        self.step = lambda: None  # called for each element: the window may answer there
+         self.transform = None
+         self.grouptransform = []
+         self.groupstyles = []
+@@ -596,6 +597,73 @@ class svgHandler(xml.sax.ContentHandler):
+         obj.Shape = shape
+         self.format(obj)
+ 
++    def find_dpi(self, attrs):
++        """Finds the resolution from the attributes of the <svg> element, or asks for it."""
++        if self.svgdpi != 1.0:
++            return  # found already, see _parse()
++        if "inkscape:version" in attrs:
++            inks_doc_name = attrs.getValue("sodipodi:docname")
++            inks_full_ver = attrs.getValue("inkscape:version")
++            inks_ver_pars = re.search("\\d+\\.\\d+", inks_full_ver)
++            if inks_ver_pars is not None:
++                inks_ver_f = float(inks_ver_pars.group(0))
++            else:
++                inks_ver_f = 99.99
++            # Inkscape before 0.92 used 90 dpi as resolution
++            # Newer versions use 96 dpi
++            if inks_ver_f < 0.92:
++                self.svgdpi = 90.0
++            else:
++                self.svgdpi = 96.0
++        if "inkscape:version" not in attrs:
++            # exact scaling is calculated later below. Here we just want
++            # to skip the DPI dialog if a unit is specified in the viewbox
++            if "width" in attrs and "mm" in attrs.getValue("width"):
++                self.svgdpi = 96.0
++            elif "width" in attrs and "in" in attrs.getValue("width"):
++                self.svgdpi = 96.0
++            elif "width" in attrs and "cm" in attrs.getValue("width"):
++                self.svgdpi = 96.0
++            else:
++                _inf = (
++                    "This SVG file does not appear to have been produced "
++                    "by Inkscape. If it does not contain absolute units "
++                    "then a DPI setting will be used."
++                )
++                _qst = (
++                    "Do you wish to use 96 dpi? Choosing 'No' "
++                    "will use the older standard 90 dpi."
++                )
++                if FreeCAD.GuiUp:
++                    msgBox = QtWidgets.QMessageBox()
++                    msgBox.setText(translate("ImportSVG", _inf))
++                    msgBox.setInformativeText(translate("ImportSVG", _qst))
++                    msgBox.setStandardButtons(
++                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No
++                    )
++                    msgBox.setDefaultButton(QtWidgets.QMessageBox.No)
++                    ret = msgBox.exec_()
++                    if ret == QtWidgets.QMessageBox.Yes:
++                        self.svgdpi = 96.0
++                    else:
++                        self.svgdpi = 90.0
++                    if ret:
++                        _msg(translate("ImportSVG", _inf))
++                        _msg(translate("ImportSVG", _qst))
++                        _msg("*** User specified {} " "dpi ***".format(self.svgdpi))
++                else:
++                    self.svgdpi = 96.0
++                    _msg(_inf)
++                    _msg("*** Assuming {} dpi ***".format(self.svgdpi))
++        if self.svgdpi == 1.0:
++            _wrn(
++                "This SVG file (" + inks_doc_name + ") "
++                "has an unrecognised format which means "
++                "the dpi could not be determined; "
++                "assuming 96 dpi"
++            )
++            self.svgdpi = 96.0
++
+     def startElement(self, name, attrs):
+         """Re-organize data into a nice clean dictionary.
+ 
+@@ -608,12 +676,9 @@ class svgHandler(xml.sax.ContentHandler):
+             Dictionary of content of the elements
+         """
+         self.count += 1
++        self.step()
+         precision = svg_precision()
+ 
+-        _msg("processing element {0}: {1}".format(self.count, name))
+-        _msg("existing group transform: {}".format(self.grouptransform))
+-        _msg("existing group style: {}".format(self.groupstyles))
+-
+         data = {}
+         for keyword, content in list(attrs.items()):
+             # print(keyword, content)
+@@ -627,68 +692,7 @@ class svgHandler(xml.sax.ContentHandler):
+         # check if the file is created by Inkscape, and its version,
+         # in order to consider some attributes of the SVG file.
+         if self.count == 1 and name == "svg":
+-            if "inkscape:version" in data:
+-                inks_doc_name = attrs.getValue("sodipodi:docname")
+-                inks_full_ver = attrs.getValue("inkscape:version")
+-                inks_ver_pars = re.search("\\d+\\.\\d+", inks_full_ver)
+-                if inks_ver_pars is not None:
+-                    inks_ver_f = float(inks_ver_pars.group(0))
+-                else:
+-                    inks_ver_f = 99.99
+-                # Inkscape before 0.92 used 90 dpi as resolution
+-                # Newer versions use 96 dpi
+-                if inks_ver_f < 0.92:
+-                    self.svgdpi = 90.0
+-                else:
+-                    self.svgdpi = 96.0
+-            if "inkscape:version" not in data:
+-                # exact scaling is calculated later below. Here we just want
+-                # to skip the DPI dialog if a unit is specified in the viewbox
+-                if "width" in data and "mm" in attrs.getValue("width"):
+-                    self.svgdpi = 96.0
+-                elif "width" in data and "in" in attrs.getValue("width"):
+-                    self.svgdpi = 96.0
+-                elif "width" in data and "cm" in attrs.getValue("width"):
+-                    self.svgdpi = 96.0
+-                else:
+-                    _inf = (
+-                        "This SVG file does not appear to have been produced "
+-                        "by Inkscape. If it does not contain absolute units "
+-                        "then a DPI setting will be used."
+-                    )
+-                    _qst = (
+-                        "Do you wish to use 96 dpi? Choosing 'No' "
+-                        "will use the older standard 90 dpi."
+-                    )
+-                    if FreeCAD.GuiUp:
+-                        msgBox = QtWidgets.QMessageBox()
+-                        msgBox.setText(translate("ImportSVG", _inf))
+-                        msgBox.setInformativeText(translate("ImportSVG", _qst))
+-                        msgBox.setStandardButtons(
+-                            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No
+-                        )
+-                        msgBox.setDefaultButton(QtWidgets.QMessageBox.No)
+-                        ret = msgBox.exec_()
+-                        if ret == QtWidgets.QMessageBox.Yes:
+-                            self.svgdpi = 96.0
+-                        else:
+-                            self.svgdpi = 90.0
+-                        if ret:
+-                            _msg(translate("ImportSVG", _inf))
+-                            _msg(translate("ImportSVG", _qst))
+-                            _msg("*** User specified {} " "dpi ***".format(self.svgdpi))
+-                    else:
+-                        self.svgdpi = 96.0
+-                        _msg(_inf)
+-                        _msg("*** Assuming {} dpi ***".format(self.svgdpi))
+-            if self.svgdpi == 1.0:
+-                _wrn(
+-                    "This SVG file (" + inks_doc_name + ") "
+-                    "has an unrecognised format which means "
+-                    "the dpi could not be determined; "
+-                    "assuming 96 dpi"
+-                )
+-                self.svgdpi = 96.0
++            self.find_dpi(attrs)
+ 
+         if "style" in data:
+             if not data["style"]:
+@@ -816,13 +820,11 @@ class svgHandler(xml.sax.ContentHandler):
+         pathname = None
+         if "id" in data:
+             pathname = data["id"][0]
+-            _msg("name: {}".format(pathname))
+ 
+         # Process paths
+         if name == "path":
+             if not pathname:
+                 pathname = "Path"
+-            _msg("data: {}".format(data))
+ 
+             if "freecad:basepoint1" in data:
+                 p1 = data["freecad:basepoint1"]
+@@ -1023,7 +1025,6 @@ class svgHandler(xml.sax.ContentHandler):
+         # Process texts
+         if name in ["text", "tspan"]:
+             if "freecad:skip" not in data:
+-                _msg("processing a text")
+                 if "x" in data:
+                     self.x = data["x"]
+                 else:
+@@ -1042,14 +1043,11 @@ class svgHandler(xml.sax.ContentHandler):
+                     _font_size = int(getsize(data["font-size"]))
+                     self.lastdim.ViewObject.FontSize = _font_size
+ 
+-        _msg("done processing element {}".format(self.count))
+-
+     # startElement()
+ 
+     def characters(self, content):
+         """Read characters from the given string."""
+         if self.text:
+-            _msg("reading characters {}".format(content))
+             obj = self.doc.addObject("App::Annotation", "Text")
+             # the text as it is: encoded to latin1 "ignore", every character outside latin1 (a
+             # Japanese text) was dropped
+@@ -1082,7 +1080,6 @@ class svgHandler(xml.sax.ContentHandler):
+             self.transform = None
+             self.text = None
+         if name == "g" or name == "a" or name == "svg" or name == "freecad:used":
+-            _msg("closing group")
+             self.grouptransform.pop()
+             if self.groupstyles:
+                 self.groupstyles.pop()
+@@ -1096,10 +1093,12 @@ class svgHandler(xml.sax.ContentHandler):
+             Object to be transformed
+         """
+         if isinstance(sh, Part.Shape) or isinstance(sh, Part.Wire):
+-            if self.transform:
+-                sh = transformCopyShape(sh, self.transform)
++            # (in one go: each time the whole shape is made anew)
++            whole = None if self.transform is None else FreeCAD.Matrix(self.transform)
+             for transform in self.grouptransform[::-1]:
+-                sh = transformCopyShape(sh, transform)
++                whole = FreeCAD.Matrix(transform) if whole is None else transform.multiply(whole)
++            if whole is not None:
++                sh = transformCopyShape(sh, whole)
+             if sh.Faces:
+                 # transformCopyShape results in a B-spline face, we want a planar face:
+                 return Part.makeFace(sh.Wires, "Part::FaceMakerBullseye")
+@@ -1259,6 +1258,57 @@ def getContents(filename, tag, stringmode=False):
+     return result
+ 
+ 
++class _FirstElement(xml.sax.ContentHandler):
++    """Takes the attributes of the first element, and leaves the rest of the file"""
++
++    class Found(Exception):
++        pass
++
++    def startElement(self, name, attrs):
++        self.name, self.attrs = name, attrs
++        raise self.Found
++
++
++def _parse(filename, document):
++    """Makes the objects of the SVG file filename in document(), a function that returns the
++    document. The window answers meanwhile, with a button to stop: nothing of the file stays then.
++    (The 6500 lines of a drawing held it for 37 seconds.)"""
++    from importDXF import aside, in_steps
++
++    def read(check):
++        # preprocess file to replace use tag to it's referenced object
++        content = replace_use_with_reference(filename)
++        check()
++        return content
++
++    content = aside("Reading %1", filename, read)
++    handler = svgHandler()
++    # what is asked is asked before: no dialog can be answered in the steps
++    first = _FirstElement()
++    try:
++        xml.sax.parseString(content, first)
++    except _FirstElement.Found:
++        if first.name == "svg":
++            handler.find_dpi(first.attrs)
++    handler.doc = doc = document()
++    before = {obj.Name for obj in doc.Objects}
++
++    def make(step):
++        handler.step = step
++        xml.sax.parseString(content, handler)
++        step()
++        doc.recompute()
++
++    try:
++        in_steps("Reading %1", filename, make)
++    except FreeCAD.Base.FreeCADAbort:
++        for name in [obj.Name for obj in doc.Objects if obj.Name not in before]:
++            if doc.getObject(name):
++                doc.removeObject(name)
++        raise
++    return doc
++
++
+ def open(filename):
+     """Open filename and parse using the svgHandler().
+ 
+@@ -1272,22 +1322,21 @@ def open(filename):
+     App::Document
+         The new FreeCAD document object created, with the parsed information.
+     """
+-    docname = os.path.split(filename)[1]
+-    doc = FreeCAD.newDocument(docname)
+-    doc.Label = docname[:-4]
++    made = []
+ 
+-    # Set up the parser
+-    parser = xml.sax.make_parser()
+-    parser.setFeature(xml.sax.handler.feature_external_ges, False)
+-    handler = svgHandler()
+-    parser.setContentHandler(handler)
+-    parser._cont_handler.doc = doc
++    def document():
++        docname = os.path.split(filename)[1]
++        doc = FreeCAD.newDocument(docname)
++        doc.Label = docname[:-4]
++        made.append(doc.Name)
++        return doc
+ 
+-    # preprocess file to replace use tag to it's referenced object
+-    new_svg_content = replace_use_with_reference(filename)
+-    xml.sax.parseString(new_svg_content, handler)
+-    doc.recompute()
+-    return doc
++    try:
++        return _parse(filename, document)
++    except FreeCAD.Base.FreeCADAbort:
++        for name in made:
++            FreeCAD.closeDocument(name)
++        raise
+ 
+ 
+ def insert(filename, docname):
+@@ -1309,23 +1358,16 @@ def insert(filename, docname):
+         The active FreeCAD document, or the document created if none exists,
+         with the parsed information.
+     """
+-    try:
+-        doc = FreeCAD.getDocument(docname)
+-    except NameError:
+-        doc = FreeCAD.newDocument(docname)
+-    FreeCAD.ActiveDocument = doc
+ 
+-    # Set up the parser
+-    parser = xml.sax.make_parser()
+-    parser.setFeature(xml.sax.handler.feature_external_ges, False)
+-    handler = svgHandler()
+-    parser.setContentHandler(handler)
+-    parser._cont_handler.doc = doc
++    def document():
++        try:
++            doc = FreeCAD.getDocument(docname)
++        except NameError:
++            doc = FreeCAD.newDocument(docname)
++        FreeCAD.ActiveDocument = doc
++        return doc
+ 
+-    # preprocess file to replace use tag to it's referenced object
+-    new_svg_content = replace_use_with_reference(filename)
+-    xml.sax.parseString(new_svg_content, handler)
+-    doc.recompute()
++    return _parse(filename, document)
+ 
+ 
+ def export(exportList, filename):
+diff --git a/src/Mod/Import/importGltf.py b/src/Mod/Import/importGltf.py
+index 8de1e53d7..42954e05c 100644
+--- a/src/Mod/Import/importGltf.py
++++ b/src/Mod/Import/importGltf.py
+@@ -198,11 +198,10 @@ def _color(file, piece):
+ def _mesh(file, index, bake, check):
+     """(mesh, colours) of a mesh of the file: one colour, one for each triangle, or none. bake: a
+     matrix that is no placement (a scale), put into its points. check: raises when stopped"""
+-    import io
+-
+-    import Mesh
+     import numpy as np
+ 
++    from MeshFromArrays import mesh_of
++
+     points, triangles, colors = [], [], []
+     start = 0
+     for piece in file.json["meshes"][index]["primitives"]:
+@@ -223,31 +222,14 @@ def _mesh(file, index, bake, check):
+         return None, []
+     p = np.concatenate(points)
+     t = np.concatenate(triangles)
+-    # a point is there once for each face it is in: made one again, so the triangles hang together
+-    key = np.ascontiguousarray(p + 0.0).view(np.dtype((np.void, p.shape[1] * p.itemsize))).ravel()
+-    _, first, of = np.unique(key, return_index=True, return_inverse=True)
+     check()
+-    p = p[first].astype(float)
+-    t = of.reshape(-1)[t]
+-    p = np.column_stack((p[:, 0], -p[:, 2], p[:, 1])) * 1000.0
++    p = np.column_stack((p[:, 0], -p[:, 2], p[:, 1])).astype(float) * 1000.0
+     if bake is not None:
+         p = p @ bake[:3, :3].T + bake[:3, 3]
+         if np.linalg.det(bake[:3, :3]) < 0:
+             t = t[:, ::-1]
+     check()
+-    # as a binary PLY, which is read in one go
+-    faces = np.empty(len(t), np.dtype([("n", "u1"), ("v", "<i4", 3)]))
+-    faces["n"] = 3
+-    faces["v"] = t
+-    head = (
+-        "ply\nformat binary_little_endian 1.0\n"
+-        f"element vertex {len(p)}\nproperty float x\nproperty float y\nproperty float z\n"
+-        f"element face {len(t)}\nproperty list uchar int vertex_indices\nend_header\n"
+-    )
+-    mesh = Mesh.Mesh()
+-    mesh.read(
+-        Stream=io.BytesIO(head.encode() + p.astype("<f4").tobytes() + faces.tobytes()), Format="PLY"
+-    )
++    mesh = mesh_of(p, t)
+     known = {c for c, _ in colors}
+     if len(known) == 1:
+         colors = [c for c in known if c is not None]
+diff --git a/src/Mod/Mesh/CMakeLists.txt b/src/Mod/Mesh/CMakeLists.txt
+index cef40b902..1b4967d2c 100644
+--- a/src/Mod/Mesh/CMakeLists.txt
++++ b/src/Mod/Mesh/CMakeLists.txt
+@@ -8,6 +8,7 @@ endif(BUILD_GUI)
+ set(Mesh_Scripts
+     Init.py
+     BuildRegularGeoms.py
++    MeshFromArrays.py
+     MeshEnums.py
+     App/MeshTestsApp.py
+ )
+diff --git a/src/Mod/Mesh/MeshFromArrays.py b/src/Mod/Mesh/MeshFromArrays.py
+new file mode 100644
+index 000000000..e882d9cf4
+--- /dev/null
++++ b/src/Mod/Mesh/MeshFromArrays.py
+@@ -0,0 +1,62 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""A Mesh from arrays of numbers (numpy), for the readers of files with many triangles: a million
++of them as tuples of Python took half a minute, and the window with them.
++"""
++
++import io
++
++import Mesh
++
++
++def mesh_of(points, triangles):
++    """The Mesh of points (n x 3, mm) and triangles (m x 3, the numbers of their points). A point
++    that is there more than once (files have one for each face it is in) is made one again, so that
++    the triangles hang together."""
++    import numpy as np
++
++    mesh = Mesh.Mesh()
++    if not len(triangles):
++        return mesh
++    # (+ 0.0: no -0.0, which would be another one)
++    points = np.ascontiguousarray(points, "<f4") + np.float32(0.0)
++    key = points.view(np.dtype((np.void, 12))).ravel()
++    _, first, of = np.unique(key, return_index=True, return_inverse=True)
++    points = points[first]
++    triangles = of.reshape(-1)[triangles]
++    # (with two corners in one point there is nothing of it)
++    a, b, c = triangles.T
++    triangles = triangles[(a != b) & (b != c) & (c != a)]
++    # as a binary PLY, which is read in one go
++    faces = np.empty(len(triangles), np.dtype([("n", "u1"), ("v", "<i4", 3)]))
++    faces["n"] = 3
++    faces["v"] = triangles
++    head = (
++        "ply\nformat binary_little_endian 1.0\n"
++        f"element vertex {len(points)}\nproperty float x\nproperty float y\nproperty float z\n"
++        f"element face {len(faces)}\nproperty list uchar int vertex_indices\nend_header\n"
++    )
++    data = io.BytesIO(head.encode() + points.tobytes() + faces.tobytes())
++    mesh.read(Stream=data, Format="PLY")
++    return mesh
++
++
++def triangles_of(polygons):
++    """The triangles (m x 3) of polygons: one row of the numbers of their points, a number below 0
++    after each. A polygon of more than three points is cut from its first one."""
++    import numpy as np
++
++    polygons = np.asarray(polygons, np.int64)
++    if len(polygons) % 4 == 0 and (polygons[3::4] < 0).all():
++        four = polygons.reshape(-1, 4)
++        if (four[:, :3] >= 0).all():
++            return four[:, :3]
++    if len(polygons) and polygons[-1] >= 0:
++        polygons = np.append(polygons, -1)
++    ends = np.flatnonzero(polygons < 0)
++    starts = np.concatenate(([0], ends[:-1] + 1)).astype(np.int64)
++    count = np.maximum(ends - starts - 2, 0)
++    first = np.repeat(starts, count)
++    nth = np.arange(count.sum()) - np.repeat(np.cumsum(count) - count, count)
++    return np.stack(
++        [polygons[first], polygons[first + nth + 1], polygons[first + nth + 2]], -1
++    ).reshape(-1, 3)
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index d8a6363f6..dfa44b27b 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -732,6 +732,124 @@ class GltfTest(unittest.TestCase):
+             self.assertAlmostEqual(mesh.BoundBox.XMax, 55, delta=1e-3)
+ 
+ 
++class MeshesFromTextTest(unittest.TestCase):
++    """AMF, VRML, DAE: the long rows of numbers are read in one go. The same as number by number"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.addCleanup(shutil.rmtree, self.tmp, True)
++        self.docs = []
++        self.addCleanup(lambda: [App.closeDocument(d) for d in self.docs])
++
++    def opened(self, module, name, text):
++        path = os.path.join(self.tmp, name)
++        with open(path, "w", encoding="utf-8") as file:
++            file.write(text)
++        self.returned = module.open(path)
++        self.docs.append(App.ActiveDocument.Name)
++        return App.ActiveDocument.Objects
++
++    def test_amf_in_one_go_and_element_by_element(self):
++        import importMeshFormats
++
++        corners = [(x, y, z) for x in (0, 1) for y in (0, 2) for z in (0, 3e0)]
++        faces = [(0, 1, 3), (0, 3, 2), (4, 6, 7), (4, 7, 5), (0, 4, 5), (0, 5, 1), (2, 3, 7),
++                 (2, 7, 6), (0, 2, 6), (0, 6, 4), (1, 5, 7), (1, 7, 3)]  # fmt: skip
++        point = "<vertex>%s<coordinates><x>%s</x><y>%s</y> <z>%s</z></coordinates></vertex>"
++        face = "<triangle><v1>%d</v1><v2> %d </v2>\n<v3>%d</v3></triangle>"
++        for among in ("", "<!-- a note -->"):  # (with the note in it: element by element)
++            text = (
++                '<?xml version="1.0" encoding="UTF-8"?><amf unit="inch"><object id="1">'
++                '<metadata type="name">箱</metadata><mesh><vertices>'
++                + "".join(point % ((among,) + c) for c in corners)
++                + '</vertices><volume><metadata type="name">箱の中</metadata>'
++                + among.join(face % f for f in faces)
++                + "<color><r>1</r><g>0.5</g><b>0</b></color></volume></mesh></object></amf>"
++            )
++            (box,) = self.opened(importMeshFormats, "箱.amf", text)
++            self.assertEqual(box.Label, "箱の中")
++            self.assertTrue(box.Mesh.isSolid())
++            self.assertAlmostEqual(box.Mesh.Volume, 6 * 25.4**3, delta=0.1)
++            self.assertEqual(self.returned, [(box, [(1.0, 0.5, 0.0, 1.0)])])
++
++    def test_vrml_in_one_go_and_number_by_number(self):
++        import importMeshFormats
++
++        # a prism of n corners: polygons of n, of 4 and of 3 points
++        for n in (5, 60):  # (a short row, and one long enough to be read in one go)
++            ring = [(10 * math.cos(2 * math.pi * i / n), 10 * math.sin(2 * math.pi * i / n)) for i in range(n)]
++            points = [(x, y, z) for z in (0, 30) for x, y in ring]
++            polygons = [list(range(n))[::-1], list(range(n, 2 * n))]
++            polygons += [[i, (i + 1) % n, n + (i + 1) % n, n + i] for i in range(n - 1)]
++            polygons += [[n - 1, 0, n], [n - 1, n, 2 * n - 1]]
++            for ccw in ("TRUE", "FALSE"):
++                rows = [p if ccw == "TRUE" else p[::-1] for p in polygons]
++                text = (
++                    '#VRML V2.0 utf8\nWorldInfo { info [ "units: mm" ] }\n'
++                    "Transform { translation 100 0 0 scale 1 1 2 children [ DEF 柱 Shape { "
++                    "appearance Appearance { material Material { diffuseColor 0 1 0 } } "
++                    "geometry IndexedFaceSet { ccw %s coord Coordinate { point [ %s ] } "
++                    "coordIndex [ %s ] } } "
++                    # its outline, as Coin writes it: not read again
++                    "DEF 柱 Shape { geometry IndexedLineSet { coord Coordinate { point [ %s ] } "
++                    "coordIndex [ %s -1 ] } } "
++                    "DEF 線 Shape { geometry IndexedLineSet { coord Coordinate { point "
++                    "[ 0 0 500, 10 0 500, 10 10 500 ] } coordIndex [ 0 1 2 -1 ] } } ] }"
++                ) % (
++                    ccw,
++                    ", ".join("%r %r %r" % p for p in points),
++                    ", ".join(" ".join(map(str, p)) + " -1" for p in rows),
++                    ", ".join("%r %r %r" % p for p in points),
++                    " ".join(str(i) for i in range(n)),
++                )
++                prism, line = self.opened(importMeshFormats, "柱.wrl", text)
++                self.assertEqual((prism.Label, line.Label), ("柱", "線"))
++                self.assertTrue(prism.Mesh.isSolid())
++                self.assertEqual(prism.Mesh.CountFacets, 4 * n - 4)
++                area = n / 2 * 100 * math.sin(2 * math.pi / n)
++                self.assertAlmostEqual(prism.Mesh.Volume / (area * 60), 1, 4)
++                self.assertGreater(min(f.Normal.z for f in prism.Mesh.Facets if f.Points[0][2] > 59 and abs(f.Normal.z) > 0.5), 0)
++                self.assertAlmostEqual(prism.Mesh.BoundBox.Center.x, 100, delta=1)
++                self.assertAlmostEqual(line.Shape.Length, 20, 5)
++
++    def test_dae_triangles_and_polygons(self):
++        from importers import importDAE
++
++        if not importDAE.import_collada():
++            self.skipTest("no pycollada")
++        points = "0 0 0 1 0 0 1 2 0 0 2 0 0 0 3 1 0 3 1 2 3 0 2 3"
++        quads = ["0 3 2 1", "4 5 6 7", "0 1 5 4", "1 2 6 5", "2 3 7 6", "3 0 4 7"]
++        cut = [q.split() for q in quads]
++        cut = " ".join(" ".join((a, b, c, a, c, d)) for a, b, c, d in cut)
++        kinds = {
++            "triangles": '<triangles count="12" material="M">%s<p>' + cut + "</p></triangles>",
++            "polylist": '<polylist count="6" material="M">%s<vcount>4 4 4 4 4 4</vcount><p>'
++            + " ".join(quads)
++            + "</p></polylist>",
++        }
++        for kind, body in kinds.items():
++            text = (
++                '<?xml version="1.0" encoding="utf-8"?><COLLADA version="1.4.1" '
++                'xmlns="http://www.collada.org/2005/11/COLLADASchema"><asset><unit meter="0.01"/>'
++                "<up_axis>Z_UP</up_axis></asset><library_geometries><geometry id='g' name='箱'>"
++                "<mesh><source id='p'><float_array id='a' count='24'>" + points + "</float_array>"
++                "<technique_common><accessor source='#a' count='8' stride='3'><param name='X' "
++                "type='float'/><param name='Y' type='float'/><param name='Z' type='float'/>"
++                "</accessor></technique_common></source><vertices id='v'><input "
++                "semantic='POSITION' source='#p'/></vertices>"
++                + body % "<input semantic='VERTEX' source='#v' offset='0'/>"
++                + "</mesh></geometry></library_geometries><library_visual_scenes><visual_scene "
++                "id='s'><node><translate>5 0 0</translate><instance_geometry url='#g'/></node>"
++                "</visual_scene></library_visual_scenes><scene><instance_visual_scene url='#s'/>"
++                "</scene></COLLADA>"
++            )
++            (box,) = self.opened(importDAE, "箱.dae", text)
++            self.assertTrue(box.Label.startswith("箱"), box.Label)
++            self.assertTrue(box.Mesh.isSolid(), kind)
++            self.assertAlmostEqual(box.Mesh.Volume, 6000, delta=0.1)
++            self.assertAlmostEqual(box.Mesh.BoundBox.XMin, 50, 3)
++
++
+ class GltfOfManyTrianglesTest(unittest.TestCase):
+     """Above importGltf.MANY triangles the parts are opened as meshes: the same parts at the same
+     places as with a face of each triangle"""
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 6cb2d170e..e5aded79c 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -594,14 +594,15 @@ class ShapeWorkTest(unittest.TestCase):
+                     fuse = self.fuse(kind)
+                     after = self.doc.addObject("Part::Offset", "After")
+                     after.Source = fuse
++                    self.pressed = False
+                     self.every(20, self.press_stop)
+                     start = time.perf_counter()
+                     self.doc.recompute()
+                     took = time.perf_counter() - start
+                     self.timers.pop().stop()
+ 
+-                self.larger_until(lambda: self.pressed, stop_it)
+-                self.assertTrue(fuse.Shape.isNull())
++                # (pressed as it was just done: there was nothing to stop any more)
++                self.larger_until(lambda: self.pressed and fuse.Shape.isNull(), stop_it)
+                 self.assertIn("Touched", fuse.State)
+                 # what comes after it was not tried
+                 self.assertTrue(after.Shape.isNull())
+@@ -779,6 +780,38 @@ class ShapeWorkTest(unittest.TestCase):
+                     file.write("0\nLINE\n8\n層%d\n10\n%d\n20\n0\n11\n%d\n21\n50\n" % (i % 3, i, i + 5))
+                 file.write("0\nENDSEC\n0\nEOF\n")
+ 
++        def lines(path, n):
++            with open(path, "w", encoding="utf-8") as file:
++                file.write('<svg xmlns="http://www.w3.org/2000/svg" width="200mm" height="200mm">')
++                for i in range(n * 60):
++                    file.write('<path id="線%d" d="M %d 0 L %d 50"/>' % (i, i, i + 5))
++                file.write("</svg>")
++
++        def sheets(path, n):
++            # rows of 100 x 100 squares, each a shape
++            points = ", ".join("%d %d 0" % (x, y) for x in range(101) for y in range(101))
++            at = [x * 101 + y for x in range(100) for y in range(100)]
++            faces = " ".join("%d %d %d %d -1" % (i, i + 101, i + 102, i + 1) for i in at)
++            with open(path, "w", encoding="utf-8") as file:
++                file.write("#VRML V2.0 utf8\n")
++                for i in range(n):
++                    file.write("Transform { translation 0 0 %d children [ Shape { geometry " % i)
++                    file.write("IndexedFaceSet { coord Coordinate { point [ %s ] } " % points)
++                    file.write("coordIndex [ %s ] } } ] }\n" % faces)
++
++        def collada(path, n):
++            from importers import importDAE
++
++            many = Mesh.Mesh()
++            for i in range(n):
++                one = sphere.copy()
++                one.translate(0, 30 * i, 0)
++                many.addMesh(one)
++            ball = self.doc.addObject("Mesh::Feature", "Ball")
++            ball.Mesh = many
++            importDAE.export([ball], path)
++            self.doc.removeObject(ball.Name)
++
+         sphere = Mesh.createSphere(10, 40)
+         plate = self.plate(0, 20)
+ 
+@@ -851,6 +884,8 @@ class ShapeWorkTest(unittest.TestCase):
+         for ext, module, write in (
+             ("dxf", "importDXF", drawing), ("obj", "Mesh", balls), ("3mf", "Mesh", balls),
+             ("stl", "Mesh", balls), ("brep", "Part", solids), ("glb", "importGltf", scene),
++            ("amf", "importMeshFormats", balls), ("wrl", "importMeshFormats", sheets),
++            ("dae", "importers.importDAE", collada), ("svg", "importSVG", lines),
+         ):  # fmt: skip
+             with self.subTest(ext):
+                 reader = importlib.import_module(module)
+diff --git a/src/Mod/Unified/importMeshFormats.py b/src/Mod/Unified/importMeshFormats.py
+index 0d4cf7dfd..c81238dad 100644
+--- a/src/Mod/Unified/importMeshFormats.py
++++ b/src/Mod/Unified/importMeshFormats.py
+@@ -14,6 +14,10 @@ mm (FreeCAD's VRML before 0.10.0 and Coin's writer wrote mm); what was taken is
+ 
+ Both: open(path) makes a document, insert(path, docname) adds to one; they return
+ [(object, [colour])] (CliExport.opened keeps the colours for the writers without the GUI).
++
++The file is read on another thread and the objects are made in steps, the window answering, with a
++button to stop. The long rows of numbers are read in one go (numpy), not number by number: an
++assembly of 1.5 million triangles held the window for 19 s (AMF) and 27 s (VRML).
+ """
+ 
+ import math
+@@ -31,25 +35,62 @@ UNITS = {"m": 1000.0, "meter": 1000.0, "metre": 1000.0, "mm": 1.0, "millimeter":
+ 
+ def open(filename):  # noqa: A001  (the importer's interface)
+     name = os.path.splitext(os.path.basename(filename))[0]
+-    doc = App.newDocument(re.sub(r"\W", "_", name) or "Mesh")
+-    doc.Label = name
+-    return _read(filename, doc)
++    made = []
++
++    def document():
++        doc = App.newDocument(re.sub(r"\W", "_", name) or "Mesh")
++        made.append(doc.Name)
++        doc.Label = name
++        return doc
++
++    try:
++        return _read(filename, document)
++    except App.Base.FreeCADAbort:
++        for doc in made:
++            App.closeDocument(doc)
++        raise
+ 
+ 
+ def insert(filename, docname):
++    def document():
++        try:
++            return App.getDocument(docname)
++        except NameError:
++            return App.newDocument(docname)
++
++    return _read(filename, document)
++
++
++def _read(filename, document):
++    """document: a function that returns the document, asked for when the file has been read"""
++    from importDXF import aside, in_steps
++
++    read = read_amf if os.path.splitext(filename)[1].lower() == ".amf" else read_vrml
++    parts = aside("Reading %1", filename, lambda check: read(filename, check))
++    doc = document()
++    out = []
++
++    def make(step):
++        for n, (label, what, colour) in enumerate(parts):
++            step(n / len(parts))
++            if isinstance(what, Part.Shape):
++                obj = doc.addObject("Part::Feature", "Shape")
++                obj.Shape = what
++            else:
++                obj = doc.addObject("Mesh::Feature", "Mesh")
++                obj.Mesh = what
++            out.append((obj, [colour] if colour else []))
++            obj.Label = label
++        step(1.0)
++
++    import Part
++
+     try:
+-        doc = App.getDocument(docname)
+-    except NameError:
+-        doc = App.newDocument(docname)
+-    return _read(filename, doc)
+-
+-
+-def _read(filename, doc):
+-    ext = os.path.splitext(filename)[1].lower()
+-    if ext == ".amf":
+-        out = read_amf(filename, doc)
+-    else:
+-        out = read_vrml(filename, doc)
++        in_steps("Reading %1", filename, make)
++    except App.Base.FreeCADAbort:
++        for name in [obj.Name for obj, _ in out]:
++            doc.removeObject(name)
++        raise
+     doc.recompute()
+     _show_colours(out)
+     return out
+@@ -70,15 +111,25 @@ def _show_colours(items):
+             pass
+ 
+ 
+-def _mesh_feature(doc, label, triangles):
+-    import Mesh
++def _rows(data, pattern, kind, check):
++    """The numbers pattern finds in data (bytes): an array with a row for each time. In pieces of
++    a megabyte: Python waits for each of them, and the window with it"""
++    import numpy as np
+ 
+-    m = Mesh.Mesh()
+-    m.addFacets(triangles)
+-    o = doc.addObject("Mesh::Feature", "Mesh")
+-    o.Mesh = m
+-    o.Label = label
+-    return o
++    out = []
++    at = 0
++    while at < len(data):
++        check()
++        end = len(data)
++        if end - at > 1 << 20:
++            end = data.rfind(b"</coordinates>", at, at + (1 << 20))
++            end = max(end, data.rfind(b"</triangle>", at, at + (1 << 20)))
++            end = len(data) if end <= at else end
++        found = pattern.findall(data, at, end)
++        if found:
++            out.append(np.array(found).astype(kind))
++        at = end
++    return np.concatenate(out) if out else np.empty((0, 3), kind)
+ 
+ 
+ # ------------------------------------------------------------------ AMF
+@@ -107,7 +158,54 @@ def _colour(el):
+     return (vals["r"], vals["g"], vals["b"], vals.get("a", 1.0))
+ 
+ 
+-def read_amf(filename, doc):
++_POINTS = re.compile(rb"<x>([^<]*)</x>\s*<y>([^<]*)</y>\s*<z>([^<]*)</z>")
++_TRIANGLES = re.compile(rb"<v1>\s*(\d+)\s*</v1>\s*<v2>\s*(\d+)\s*</v2>\s*<v3>\s*(\d+)\s*</v3>")
++
++
++def _without_numbers(data, check):
++    """(the AMF with a <numbers n="i"/> in the place of each run of points or triangles, the arrays
++    of them). A run that is not written as expected stays, and is read element by element."""
++    import numpy as np
++
++    pieces, arrays = [], []
++    at = 0
++    while True:
++        start = data.find(b"<vertices>", at)
++        run = data.find(b"<triangle>", at)
++        points = start >= 0 and (run < 0 or start < run)
++        if points:
++            start += len(b"<vertices>")
++            end = data.find(b"</vertices>", start)
++            pattern, one, kind = _POINTS, b"<coordinates", float
++        else:
++            start = run
++            end = data.find(b"</volume>", start) if start >= 0 else -1
++            if end >= 0:
++                end = data.rfind(b"</triangle>", start, end) + len(b"</triangle>")
++            pattern, one, kind = _TRIANGLES, b"<triangle", np.int64
++        if start < 0 or end < 0:
++            pieces.append(data[at:])
++            return b"".join(pieces), arrays
++        pieces.append(data[at:start])
++        part = data[start:end]
++        try:
++            rows = _rows(part, pattern, kind, check)
++        except ValueError:
++            rows = ()
++        if len(rows) == part.count(one) and b"<!--" not in part:
++            pieces.append(b'<numbers n="%d"/>' % len(arrays))
++            arrays.append(rows)
++        else:
++            pieces.append(part)
++        at = end
++
++
++def read_amf(filename, check=lambda done=None: None):
++    """[(name, mesh, colour or None)]"""
++    import numpy as np
++
++    from MeshFromArrays import mesh_of
++
+     with _bopen(filename) as f:
+         data = f.read()
+     if data[:2] == b"PK":
+@@ -115,6 +213,8 @@ def read_amf(filename, doc):
+             names = [n for n in z.namelist() if not n.endswith("/")]
+             pick = [n for n in names if n.lower().endswith(".amf")] or names
+             data = z.read(pick[0])
++    data, arrays = _without_numbers(data, check)
++    check(0.5)
+     root = ET.fromstring(data)
+     unit = (root.get("unit") or "millimeter").lower()
+     scale = UNITS.get(unit, 1.0)
+@@ -142,7 +242,11 @@ def read_amf(filename, doc):
+             if _local(mesh.tag) != "mesh":
+                 continue
+             pts = []
+-            for v in mesh.iter():
++            points = next((c for c in mesh if _local(c.tag) == "vertices"), ())
++            for v in points.iter() if len(points) else ():
++                if _local(v.tag) == "numbers":
++                    pts = arrays[int(v.get("n"))] * scale
++                    break
+                 if _local(v.tag) == "coordinates":
+                     xyz = {_local(c.tag): float(c.text) for c in v}
+                     pts.append((xyz.get("x", 0.0) * scale, xyz.get("y", 0.0) * scale, xyz.get("z", 0.0) * scale))
+@@ -151,19 +255,22 @@ def read_amf(filename, doc):
+                     continue
+                 vcol = _colour(next((c for c in vol if _local(c.tag) == "color"), None))
+                 vcol = vcol or materials.get(vol.get("materialid")) or colour
++                check()
+                 tris = []
+                 for tr in vol:
++                    if _local(tr.tag) == "numbers":
++                        tris = arrays[int(tr.get("n"))]
++                        break
+                     if _local(tr.tag) != "triangle":
+                         continue
+                     idx = {_local(c.tag): int(c.text) for c in tr if _local(c.tag) in ("v1", "v2", "v3")}
+-                    tris.append((pts[idx["v1"]], pts[idx["v2"]], pts[idx["v3"]]))
+-                if not tris:
++                    tris.append((idx["v1"], idx["v2"], idx["v3"]))
++                if not len(tris):
+                     continue
+                 label = name or "Object%s" % (obj.get("id") or len(out))
+                 vname = next((c.text.strip() for c in vol if _local(c.tag) == "metadata"
+                               and (c.get("type") or "").lower() == "name" and c.text), None)  # fmt: skip
+-                o = _mesh_feature(doc, vname or label, tris)
+-                out.append((o, [vcol] if vcol else []))
++                out.append((vname or label, mesh_of(pts, np.asarray(tris)), vcol))
+     if not out:
+         raise ValueError("%s: no triangles in the AMF" % filename)
+     return out
+@@ -181,8 +288,40 @@ class _Node:
+         self.fields = {}
+ 
+ 
++# (a long row of numbers: read in one go)
++_NUMBERS = re.compile(r"\[([\s,0-9.eE+-]{200,})\]")
++
++
++def _numbers(text, check):
++    """The numbers of a long row, in pieces of a megabyte (Python waits for each)"""
++    import numpy as np
++
++    out = []
++    at = 0
++    while at < len(text):
++        check()
++        end = at + (1 << 20)
++        while end < len(text) and not text[end].isspace() and text[end] != ",":
++            end += 1
++        out.append(np.array(text[at:end].replace(",", " ").split(), float))
++        at = end
++    return np.concatenate(out)
++
++
+ class _Parser:
+-    def __init__(self, text):
++    def __init__(self, text, check=lambda done=None: None):
++        self.arrays = []
++        pieces = []
++        at = 0
++        for found in _NUMBERS.finditer(text):
++            try:
++                self.arrays.append(_numbers(found.group(1), check))
++            except ValueError:
++                continue  # not numbers after all: as any other text
++            pieces += [text[at:found.start()], " @%d " % (len(self.arrays) - 1)]
++            at = found.end()
++        pieces.append(text[at:])
++        text = "".join(pieces)
+         self.toks = [t for t in _TOKEN.findall(text) if not t.startswith("#")]
+         self.i = 0
+         self.defs = {}
+@@ -240,6 +379,9 @@ class _Parser:
+ 
+     def value(self):
+         t = self.peek()
++        if t is not None and t[0] == "@" and t[1:].isdigit() and int(t[1:]) < len(self.arrays):
++            self.i += 1
++            return self.arrays[int(t[1:])]
+         if t == "[":
+             self.i += 1
+             items = []
+@@ -289,9 +431,19 @@ def _floats(v):
+     return [float(x) for x in v if isinstance(x, (int, float))]
+ 
+ 
+-def _vecs(v, n=3):
+-    f = _floats(v)
+-    return [tuple(f[i:i + n]) for i in range(0, len(f) - n + 1, n)]
++def _array(v):
++    """The numbers of a field, in an array"""
++    import numpy as np
++
++    return v if isinstance(v, np.ndarray) else np.array(_floats(v), float)
++
++
++def _placed(m, points):
++    """points (n x 3) moved by the matrix m"""
++    import numpy as np
++
++    m = np.array(m.A).reshape(4, 4)
++    return points @ m[:3, :3].T + m[:3, 3]
+ 
+ 
+ def _matrix(node):
+@@ -356,20 +508,6 @@ def _shape_colour(shape):
+     return (d[0], d[1], d[2], 1.0 - (t[0] if t else 0.0))
+ 
+ 
+-def _polygons(index):
+-    poly, out = [], []
+-    for i in _floats(index):
+-        if i < 0:
+-            if poly:
+-                out.append(poly)
+-            poly = []
+-        else:
+-            poly.append(int(i))
+-    if poly:
+-        out.append(poly)
+-    return out
+-
+-
+ def _unit(text, parser_roots):
+     m = re.search(r"units?\s*[:=]\s*([A-Za-z]+)", " ".join(
+         str(x) for n in parser_roots if isinstance(n, _Node) and n.kind == "WorldInfo"
+@@ -379,11 +517,15 @@ def _unit(text, parser_roots):
+     return None, None
+ 
+ 
+-def read_vrml(filename, doc):
++def read_vrml(filename, check=lambda done=None: None):
++    """[(name, mesh or shape, colour or None)]"""
+     import gzip
+ 
++    import numpy as np
+     import Part
+ 
++    from MeshFromArrays import mesh_of, triangles_of
++
+     with _bopen(filename) as f:
+         data = f.read()
+     if data[:2] == b"\x1f\x8b":
+@@ -391,7 +533,8 @@ def read_vrml(filename, doc):
+     text = data.decode("utf-8", "replace")
+     if not text.startswith("#VRML V2.0"):
+         raise ValueError("%s: not VRML 2.0 (#VRML V2.0 utf8 on the first line)" % filename)
+-    p = _Parser(text)
++    p = _Parser(text, check)
++    check(0.5)
+     roots = p.nodes()
+     items = []
+     for n in roots:
+@@ -407,10 +550,11 @@ def read_vrml(filename, doc):
+         col = _shape_colour(shape)
+         if g.kind in ("IndexedFaceSet", "IndexedTriangleSet", "IndexedLineSet", "PointSet"):
+             coord = g.fields.get("coord")
+-            pts = [m.multVec(App.Vector(*v)) for v in _vecs(coord.fields.get("point"))] if isinstance(coord, _Node) else []
+-            for v in pts:
+-                for i in range(3):
+-                    lo[i], hi[i] = min(lo[i], v[i]), max(hi[i], v[i])
++            pts = _array(coord.fields.get("point") if isinstance(coord, _Node) else None)
++            pts = _placed(m, pts[: len(pts) // 3 * 3].reshape(-1, 3))
++            if len(pts):
++                lo = [min(a, float(b)) for a, b in zip(lo, pts.min(0))]
++                hi = [max(a, float(b)) for a, b in zip(hi, pts.max(0))]
+             parts.append((g.kind, name, col, pts, g))
+         elif g.kind in ("Box", "Cylinder", "Cone", "Sphere"):
+             parts.append((g.kind, name, col, m, g))
+@@ -429,32 +573,28 @@ def read_vrml(filename, doc):
+     out = []
+     groups = {}
+     for kind, name, col, data_, g in parts:
++        check()
+         label = name or "Shape"
+         if kind in ("IndexedFaceSet", "IndexedTriangleSet"):
+-            pts = [v * scale for v in data_]
+-            idx = g.fields.get("coordIndex") if kind == "IndexedFaceSet" else g.fields.get("index")
+-            polys = _polygons(idx) if kind == "IndexedFaceSet" else [
+-                [int(x) for x in _floats(idx)[i:i + 3]] for i in range(0, len(_floats(idx)) - 2, 3)]
+-            ccw = g.fields.get("ccw", True) is not False
+-            tris = []
+-            for poly in polys:
+-                poly = [i for i in poly if 0 <= i < len(pts)]
+-                for j in range(1, len(poly) - 1):
+-                    a, b, c = pts[poly[0]], pts[poly[j]], pts[poly[j + 1]]
+-                    tris.append((a, b, c) if ccw else (a, c, b))
+-            if not tris:
++            if kind == "IndexedFaceSet":
++                idx = _array(g.fields.get("coordIndex")).astype(np.int64)
++                tris = triangles_of(idx[idx < len(data_)])
++            else:
++                idx = _array(g.fields.get("index")).astype(np.int64)
++                tris = idx[: len(idx) // 3 * 3].reshape(-1, 3)
++            if g.fields.get("ccw", True) is False:
++                tris = tris[:, [0, 2, 1]]
++            if not len(tris):
+                 continue
+-            o = _mesh_feature(doc, label, tris)
+-            out.append((o, [col] if col else []))
++            out.append((label, mesh_of(data_ * scale, tris), col))
+         elif kind == "IndexedLineSet":
+-            pts = [v * scale for v in data_]
+-            edges = []
+-            for poly in _polygons(g.fields.get("coordIndex")):
+-                for a, b in zip(poly, poly[1:]):
+-                    if 0 <= a < len(pts) and 0 <= b < len(pts) and (pts[a] - pts[b]).Length > 1e-9:
+-                        edges.append(Part.LineSegment(pts[a], pts[b]).toShape())
+-            if edges:
+-                groups.setdefault(label, []).extend(edges)
++            idx = _array(g.fields.get("coordIndex")).astype(np.int64)
++            ends = np.stack([idx[:-1], idx[1:]], -1)
++            ends = ends[((ends >= 0) & (ends < len(data_))).all(1)]
++            ends = (data_ * scale)[ends]
++            ends = ends[np.linalg.norm(ends[:, 0] - ends[:, 1], axis=1) > 1e-9]
++            if len(ends):
++                groups.setdefault(label, []).append(ends)
+         elif kind == "PointSet":
+             continue  # the points of Coin's writer: the vertices again
+         else:
+@@ -473,38 +613,36 @@ def read_vrml(filename, doc):
+                 sh.transformShape(App.Rotation(App.Vector(1, 0, 0), -90).toMatrix())
+                 sh.translate(App.Vector(0, -h / 2, 0))
+             sh = sh.transformGeometry(m)
+-            o = doc.addObject("Part::Feature", "Shape")
+-            o.Shape = sh
+-            o.Label = label
+-            out.append((o, [col] if col else []))
+-    lines = _free_lines(groups, out)
+-    for label, shape in lines:
+-        o = doc.addObject("Part::Feature", "Lines")
+-        o.Shape = shape
+-        o.Label = label
+-        out.append((o, []))
++            out.append((label, sh, col))
++    out += _free_lines(groups, out, check)
+     if not out:
+         raise ValueError("%s: no shapes in the VRML" % filename)
+     return out
+ 
+ 
+-def _free_lines(groups, meshes):
++def _free_lines(groups, parts, check):
+     """The line sets that are not the outlines of the faces read (Coin's writer adds the edges of a
+     solid as an IndexedLineSet: as wires they would be the solid's edges twice)"""
++    import numpy as np
+     import Part
+ 
+-    boxes = [o.Mesh.BoundBox for o, _ in meshes if o.isDerivedFrom("Mesh::Feature")]
++    boxes = [what.BoundBox for _, what, _ in parts if not isinstance(what, Part.Shape)]
+     out = []
+-    for label, edges in groups.items():
+-        comp = Part.makeCompound(edges)
+-        bb = comp.BoundBox
+-        inside = any(_within(bb, b) for b in boxes)
+-        if inside:
++    for label, lines in groups.items():
++        ends = np.concatenate(lines)
++        if any(_within(ends.min((0, 1)), ends.max((0, 1)), box) for box in boxes):
+             continue
+-        out.append((label, comp))
++        edges = []
++        for n, (a, b) in enumerate(ends.tolist()):
++            if n % 1000 == 0:
++                check()
++            edges.append(Part.LineSegment(App.Vector(a), App.Vector(b)).toShape())
++        out.append((label, Part.makeCompound(edges), None))
+     return out
+ 
+ 
+-def _within(a, b, tol=1e-6):
+-    return (a.XMin >= b.XMin - tol and a.XMax <= b.XMax + tol and a.YMin >= b.YMin - tol and a.YMax <= b.YMax + tol
+-            and a.ZMin >= b.ZMin - tol and a.ZMax <= b.ZMax + tol)  # fmt: skip
++def _within(lo, hi, box):
++    # (the points of a mesh are single precision)
++    tol = 1e-6 + 1e-6 * max(abs(v) for v in (*lo, *hi))
++    return (lo[0] >= box.XMin - tol and hi[0] <= box.XMax + tol and lo[1] >= box.YMin - tol
++            and hi[1] <= box.YMax + tol and lo[2] >= box.ZMin - tol and hi[2] <= box.ZMax + tol)  # fmt: skip
+-- 
+2.43.0
+

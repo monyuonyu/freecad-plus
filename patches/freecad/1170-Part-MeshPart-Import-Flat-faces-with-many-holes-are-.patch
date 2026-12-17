@@ -1,0 +1,265 @@
+From 3dc4145f75a45d09af59f0733cb2143efade0fb2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 02:31:32 +0900
+Subject: [PATCH 1170/1180] Part, MeshPart, Import: Flat faces with many holes
+ are cut into triangles several times faster for the view
+
+A plate with a hundred holes took OCC's default (Watson) a quarter of a second for each of its two
+big faces, and more than in proportion with more holes: 16 of them were on the screen after 7.7 s,
+now after 2.4 s. Delabella, used for STL already, does the flat faces of what is shaded too (the
+view, glTF, meshes from shapes, the pictures of a drawing). The round faces stay with the default:
+the long thin triangles of Delabella show as streaks there.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/WriterGltf.cpp           |  4 +-
+ src/Mod/MeshPart/App/Mesher.cpp             |  4 +-
+ src/Mod/Part/App/Tools.cpp                  | 49 +++++++++++++++++++++
+ src/Mod/Part/App/Tools.h                    | 12 +++++
+ src/Mod/Part/App/ViewTools.cpp              |  7 ++-
+ src/Mod/Part/Gui/ViewProviderExt.cpp        |  3 +-
+ src/Mod/Part/parttests/TestPartMeshTools.py | 26 +++++++++++
+ 7 files changed, 97 insertions(+), 8 deletions(-)
+
+diff --git a/src/Mod/Import/App/WriterGltf.cpp b/src/Mod/Import/App/WriterGltf.cpp
+index f49754d81..740190ca5 100644
+--- a/src/Mod/Import/App/WriterGltf.cpp
++++ b/src/Mod/Import/App/WriterGltf.cpp
+@@ -32,7 +32,6 @@
+ #include <Message_ProgressScope.hxx>
+ #include <RWGltf_CafWriter.hxx>
+ #include <BRepBndLib.hxx>
+-#include <BRepMesh_IncrementalMesh.hxx>
+ #include <BRep_Tool.hxx>
+ #include <Bnd_Box.hxx>
+ #include <Poly_Triangulation.hxx>
+@@ -44,6 +43,7 @@
+ 
+ #include "WriterGltf.h"
+ #include <Base/Exception.h>
++#include <Mod/Part/App/Tools.h>
+ #include <Mod/Part/App/encodeFilename.h>
+ 
+ using namespace Import;
+@@ -89,7 +89,7 @@ void triangulate(const Handle(TDocStd_Document) & hDoc, const Message_ProgressRa
+         parameters.Angle = 0.5;
+         parameters.Relative = false;
+         parameters.InParallel = true;
+-        BRepMesh_IncrementalMesh(shape, parameters, step);
++        Part::Tools::meshShapeForView(shape, parameters, step);
+     }
+ }
+ }  // namespace
+diff --git a/src/Mod/MeshPart/App/Mesher.cpp b/src/Mod/MeshPart/App/Mesher.cpp
+index 21eb897e3..cdaee0c54 100644
+--- a/src/Mod/MeshPart/App/Mesher.cpp
++++ b/src/Mod/MeshPart/App/Mesher.cpp
+@@ -26,7 +26,6 @@
+ #include <memory>
+ 
+ #include <BRepBuilderAPI_Copy.hxx>
+-#include <BRepMesh_IncrementalMesh.hxx>
+ #include <BRepTools.hxx>
+ #include <Standard_Failure.hxx>
+ #include <Standard_Version.hxx>
+@@ -37,6 +36,7 @@
+ #include <Mod/Mesh/App/Mesh.h>
+ #include <Mod/Part/App/BRepMesh.h>
+ #include <Mod/Part/App/ShapeWork.h>
++#include <Mod/Part/App/Tools.h>
+ #include <Mod/Part/App/TopoShape.h>
+ 
+ #include "Mesher.h"
+@@ -238,7 +238,7 @@ Mesh::MeshObject* Mesher::createStandard(const TopoDS_Shape& shape) const
+         params.Relative = relative;
+         // (each face on its own: the mesh is the same)
+         params.InParallel = Part::ShapeWork::mayUseAll();
+-        BRepMesh_IncrementalMesh aMesh(shape, params, Part::ShapeWork::next());
++        Part::Tools::meshShapeForView(shape, params, Part::ShapeWork::next());
+         Part::ShapeWork::checkStop();
+     }
+ 
+diff --git a/src/Mod/Part/App/Tools.cpp b/src/Mod/Part/App/Tools.cpp
+index 505d5ab23..8f837cfff 100644
+--- a/src/Mod/Part/App/Tools.cpp
++++ b/src/Mod/Part/App/Tools.cpp
+@@ -33,8 +33,13 @@
+ #include <BRepBuilderAPI_MakeFace.hxx>
+ #include <BRepIntCurveSurface_Inter.hxx>
+ #include <BRepLProp_SLProps.hxx>
++#include <BRepMesh_Context.hxx>
++#include <BRepMesh_DelabellaMeshAlgoFactory.hxx>
++#include <BRepMesh_FaceDiscret.hxx>
+ #include <BRepMesh_IncrementalMesh.hxx>
++#include <BRepMesh_MeshAlgoFactory.hxx>
+ #include <BRepTools.hxx>
++#include <Message_ProgressScope.hxx>
+ #include <Bnd_Box.hxx>
+ #include <CSLib.hxx>
+ #include <Geom_BSplineSurface.hxx>
+@@ -680,8 +685,52 @@ bool hasFaceWithoutTriangles(const TopoDS_Shape& shape)
+     }
+     return false;
+ }
++
++// Delabella for the flat faces, where its long thin triangles cannot be seen, and OCC's default
++// for the others
++class FlatFacesFaster: public IMeshTools_MeshAlgoFactory
++{
++public:
++    Handle(IMeshTools_MeshAlgo) GetAlgo(
++        const GeomAbs_SurfaceType surface,
++        const IMeshTools_Parameters& params
++    ) const override
++    {
++        return surface == GeomAbs_Plane ? flat.GetAlgo(surface, params)
++                                        : other.GetAlgo(surface, params);
++    }
++
++private:
++    BRepMesh_DelabellaMeshAlgoFactory flat;
++    BRepMesh_MeshAlgoFactory other;
++};
+ }  // namespace
+ 
++void Part::Tools::meshShapeForView(
++    const TopoDS_Shape& shape,
++    const IMeshTools_Parameters& params,
++    const Message_ProgressRange& range
++)
++{
++    if (params.MeshAlgo != IMeshTools_MeshAlgoType_DEFAULT || !useDelabella()) {
++        BRepMesh_IncrementalMesh(shape, params, range);
++        return;
++    }
++    Message_ProgressScope scope(range, nullptr, 1);
++    Handle(BRepMesh_Context) context = new BRepMesh_Context(IMeshTools_MeshAlgoType_Watson);
++    context->SetFaceDiscret(new BRepMesh_FaceDiscret(new FlatFacesFaster));
++    BRepMesh_IncrementalMesh mesher;
++    mesher.SetShape(shape);
++    mesher.ChangeParameters() = params;
++    mesher.Perform(context, scope.Next());
++    if (!scope.UserBreak() && hasFaceWithoutTriangles(shape)) {
++        // the faces that are done are kept
++        IMeshTools_Parameters use = params;
++        use.MeshAlgo = IMeshTools_MeshAlgoType_Watson;
++        BRepMesh_IncrementalMesh(shape, use);
++    }
++}
++
+ void Part::Tools::meshShape(const TopoDS_Shape& shape, const IMeshTools_Parameters& params)
+ {
+     // faces already cut finely enough are kept by OCC too, but it takes a third of the first
+diff --git a/src/Mod/Part/App/Tools.h b/src/Mod/Part/App/Tools.h
+index 04f2ca7e7..bf3654b1e 100644
+--- a/src/Mod/Part/App/Tools.h
++++ b/src/Mod/Part/App/Tools.h
+@@ -35,6 +35,7 @@
+ #include <gp_Vec.hxx>
+ #include <gp_XYZ.hxx>
+ #include <IMeshTools_Parameters.hxx>
++#include <Message_ProgressRange.hxx>
+ #include <Geom_Surface.hxx>
+ #include <Poly_Polygon3D.hxx>
+ #include <Poly_Triangle.hxx>
+@@ -288,6 +289,17 @@ public:
+         double angle,
+         bool inParallel
+     );
++    /*!
++     * \brief meshShapeForView
++     * The same for shapes that are shaded on screen (or go into a file to be looked at): only the
++     * flat faces are cut by Delabella. A plate with a hundred holes took OCC's default a quarter
++     * of a second for each of its two big faces.
++     */
++    static void meshShapeForView(
++        const TopoDS_Shape& shape,
++        const IMeshTools_Parameters& params,
++        const Message_ProgressRange& range = Message_ProgressRange()
++    );
+     /*!
+      * \brief polygonOfEdge
+      * Returns the polygon of the edge of the tessellated shape. In case the edge has infinite
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index eba9c4778..0c7351d09 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -33,7 +33,6 @@
+ #include <BRepBndLib.hxx>
+ #include <BRepBuilderAPI_Copy.hxx>
+ #include <BRepGProp.hxx>
+-#include <BRepMesh_IncrementalMesh.hxx>
+ #include <BRepAlgoAPI_Cut.hxx>
+ #include <BRepPrimAPI_MakeBox.hxx>
+ #include <gp_Ax2.hxx>
+@@ -331,7 +330,11 @@ TopoDS_Shape meshedCopy(const TopoDS_Shape& source, double deflection)
+         }
+     }
+     TopoDS_Shape copy = Part::ViewTools::withOwnTopology(bare);
+-    BRepMesh_IncrementalMesh(copy, deflection, Standard_False, 0.35, Standard_True);
++    IMeshTools_Parameters params;
++    params.Deflection = deflection;
++    params.Angle = 0.35;
++    params.InParallel = true;
++    Part::Tools::meshShapeForView(copy, params);
+     {
+         std::lock_guard<std::mutex> lock(meshedCopiesMutex);
+         if (meshedCopies.size() >= maxMeshedCopies) {
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 2956c9527..6b44cf53f 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -34,7 +34,6 @@
+ #include <BRepBndLib.hxx>
+ #include <BRepBuilderAPI_MakeVertex.hxx>
+ #include <BRepExtrema_DistShapeShape.hxx>
+-#include <BRepMesh_IncrementalMesh.hxx>
+ #include <gp_Trsf.hxx>
+ #include <Precision.hxx>
+ #include <Poly_Array1OfTriangle.hxx>
+@@ -1332,7 +1331,7 @@ void ViewProviderPartExt::meshForView(TopoDS_Shape& shape, double deviation, dou
+     BRepTools::Clean(shape, Standard_True);
+ #endif
+ 
+-    BRepMesh_IncrementalMesh(shape, meshParams);
++    Part::Tools::meshShapeForView(shape, meshParams);
+ }
+ 
+ bool ViewProviderPartExt::takeMeshedAhead(const TopoDS_Shape& shape, double deviation, double angularDeflection)
+diff --git a/src/Mod/Part/parttests/TestPartMeshTools.py b/src/Mod/Part/parttests/TestPartMeshTools.py
+index 695f63085..e0bb6263b 100644
+--- a/src/Mod/Part/parttests/TestPartMeshTools.py
++++ b/src/Mod/Part/parttests/TestPartMeshTools.py
+@@ -145,3 +145,29 @@ class TestMeshTogether(unittest.TestCase):
+ 
+     def testIgnoresWhatIsNotAShape(self):
+         Part._meshTogether([None, 3, Part.Shape(), self.plate(0)], 0.1)
++
++    def testFlatFacesWithManyHolesAreClosedMeshes(self):
++        """The flat faces are cut by another algorithm than the round ones: they meet all along"""
++        import MeshPart
++
++        plate = Part.makeBox(102, 102, 4).cut(
++            [
++                Part.makeCone(2, 3, 4, App.Vector(5 + 10 * i, 5 + 10 * j, 0))
++                for i in range(10)
++                for j in range(10)
++            ]
++        )
++        mesh = MeshPart.meshFromShape(Shape=plate, LinearDeflection=0.02, AngularDeflection=0.3)
++        self.assertTrue(mesh.isSolid())
++        self.assertFalse(mesh.hasNonManifolds())
++        self.assertAlmostEqual(mesh.Volume / plate.Volume, 1, delta=0.002)
++        self.assertAlmostEqual(mesh.Area / plate.Area, 1, delta=0.002)
++        # no triangle of a flat face is turned over
++        flat = [f for f in mesh.Facets if abs(f.Normal.z) > 0.9999]
++        area = sum(f.Area if f.Normal.z > 0 else -f.Area for f in flat)
++        top, bottom = (
++            max((f for f in plate.Faces if abs(f.CenterOfMass.z - z) < 1e-6), key=lambda f: f.Area)
++            for z in (4, 0)
++        )
++        self.assertAlmostEqual(area, top.Area - bottom.Area, delta=0.01 * top.Area)
++        self.assertAlmostEqual(sum(f.Area for f in flat), top.Area + bottom.Area, delta=0.01 * top.Area)
+-- 
+2.43.0
+

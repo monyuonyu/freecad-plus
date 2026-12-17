@@ -1,0 +1,106 @@
+From 5083755e13cee20c6864f00ba220af7034c3ad5d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 03:25:09 +0900
+Subject: [PATCH 1172/1180] Base, Mesh: A mesh written into memory is whole
+
+Mesh.write(Stream=...) lost what came first when it was no text (PLY, STL, BMS: the header or all of
+it) without a word, and a character of several bytes (Japanese) that was cut by the end of the
+buffer. Bytes are written as bytes now, and a cut character waits for its rest.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Base/Stream.cpp              | 36 +++++++++++++++++++++++++++++---
+ src/Mod/Mesh/App/MeshTestsApp.py | 20 ++++++++++++++++++
+ 2 files changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/src/Base/Stream.cpp b/src/Base/Stream.cpp
+index 92af1a552..41b0c8900 100644
+--- a/src/Base/Stream.cpp
++++ b/src/Base/Stream.cpp
+@@ -662,11 +662,39 @@ int PyStreambuf::sync()
+ #endif
+ }
+ 
++namespace
++{
++// The length of str without a UTF-8 character at its end that is not whole
++std::ptrdiff_t wholeCharacters(const char* str, std::ptrdiff_t num)
++{
++    constexpr std::ptrdiff_t longest = 4;
++    for (std::ptrdiff_t back = 1; back <= std::min(longest, num); ++back) {
++        const auto byte = static_cast<unsigned char>(str[num - back]);
++        if ((byte & 0xC0) == 0x80) {
++            continue;  // not the first of its character
++        }
++        const int length = byte >= 0xF0 ? 4 : byte >= 0xE0 ? 3 : byte >= 0xC0 ? 2 : 1;
++        return length > back ? num - back : num;
++    }
++    return num;
++}
++}  // namespace
++
+ bool PyStreambuf::flushBuffer()
+ {
+     std::ptrdiff_t n = pptr() - pbase();
+-    pbump(-n);
+-    return writeStr(pbase(), n);
++    pbump(static_cast<int>(-n));
++    // a character of several bytes that is cut by the end of the buffer goes out with the next ones
++    const std::ptrdiff_t whole = type == BytesIO ? n : wholeCharacters(pbase(), n);
++    bool ok = whole == 0 || writeStr(pbase(), whole);
++    if (whole < n) {
++        if (type == BytesIO) {  // it was found out just now: these are no characters
++            return writeStr(pbase() + whole, n - whole) && ok;
++        }
++        std::memmove(pbase(), pbase() + whole, n - whole);
++        pbump(static_cast<int>(n - whole));
++    }
++    return ok;
+ }
+ 
+ bool PyStreambuf::writeStr(const char* str, std::streamsize num)
+@@ -694,7 +722,9 @@ bool PyStreambuf::writeStr(const char* str, std::streamsize num)
+             return true;
+         }
+         catch (Py::Exception& e) {
+-            if (PyErr_ExceptionMatches(PyExc_TypeError)) {
++            // (bytes that are no text at all fail as a string already, before they are written)
++            if (PyErr_ExceptionMatches(PyExc_TypeError)
++                || PyErr_ExceptionMatches(PyExc_UnicodeDecodeError)) {
+                 e.clear();
+                 arg.setItem(0, Py::Bytes(str, num));
+                 meth.apply(arg);
+diff --git a/src/Mod/Mesh/App/MeshTestsApp.py b/src/Mod/Mesh/App/MeshTestsApp.py
+index 4310179cb..c641b6cec 100644
+--- a/src/Mod/Mesh/App/MeshTestsApp.py
++++ b/src/Mod/Mesh/App/MeshTestsApp.py
+@@ -494,6 +494,26 @@ class ReadFromMemory(unittest.TestCase):
+                 self.assertEqual(mesh.CountFacets, sphere.CountFacets)
+                 self.assertAlmostEqual(mesh.Volume, sphere.Volume, 1)
+ 
++    def test_nothing_is_lost_on_the_way_into_memory(self):
++        """Bytes that are no text were thrown away without a word when they came first, and a
++        Japanese character that was cut by the end of the buffer too"""
++        sphere = Mesh.createSphere(10.0, 20)
++        with tempfile.TemporaryDirectory() as folder:
++            for form, ext in (("PLY", "ply"), ("STL", "stl"), ("BMS", "bms")):
++                path = os.path.join(folder, "球." + ext)
++                sphere.write(path, form)
++                data = io.BytesIO()
++                sphere.write(Stream=data, Format=form)
++                with open(path, "rb") as file:
++                    self.assertEqual(len(data.getvalue()), len(file.read()), form)
++        for shift in range(4):
++            name = "a" * shift + "球体の名前" * 60
++            for target in (io.StringIO(), io.BytesIO()):
++                sphere.write(Stream=target, Format="AST", Name=name)
++                text = target.getvalue()
++                text = text if isinstance(text, str) else text.decode()
++                self.assertIn(name, text)
++
+ 
+ class ModelsOf3MF(unittest.TestCase):
+     """The points and triangles go from the XML straight into the mesh"""
+-- 
+2.43.0
+

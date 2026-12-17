@@ -1,0 +1,320 @@
+From 255ec4d6229842717321764421dc3ce949fcf6c4 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 05:21:34 +0900
+Subject: [PATCH 1177/1180] Part: the tables of the view are made on the other
+ thread too
+
+Cutting a shape into triangles let the window answer, but putting them into
+the nodes of the view did not: 2.5 seconds for a shape of 230 000 faces, under
+0.25 now. The tables do not touch a node, only the copy into the fields does.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/Gui/ViewProviderExt.cpp | 208 ++++++++++++++-------------
+ 1 file changed, 105 insertions(+), 103 deletions(-)
+
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 6b44cf53f..02cf677b6 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -25,7 +25,9 @@
+ #include <algorithm>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <set>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include <Bnd_Box.hxx>
+@@ -1428,57 +1430,32 @@ void ViewProviderPartExt::workAheadDone()
+     MeshTwins::forget();
+ }
+ 
+-void ViewProviderPartExt::setupCoinGeometry(
+-    TopoDS_Shape shape,
+-    SoCoordinate3* coords,
+-    SoBrepFaceSet* faceset,
+-    SoNormal* norm,
+-    SoBrepEdgeSet* lineset,
+-    SoBrepPointSet* nodeset,
+-    double deviation,
+-    double angularDeflection,
+-    bool normalsFromUV
+-)
++namespace
+ {
+-    if (Part::Tools::isShapeEmpty(shape)) {
+-        coords->point.setNum(0);
+-        norm->vector.setNum(0);
+-        faceset->coordIndex.setNum(0);
+-        faceset->partIndex.setNum(0);
+-        lineset->coordIndex.setNum(0);
+-        lineset->setEdgeMapping({});
+-        nodeset->startIndex.setValue(0);
+-        return;
+-    }
+-
+-    // time measurement and book keeping
+-    Base::TimeElapsed startTime;
+-
+-    [[maybe_unused]]
+-    int numTriangles = 0,
+-        numNodes = 0, numNorms = 0, numFaces = 0, numEdges = 0, numLines = 0;
+-
+-    std::set<int> faceEdges;
+-
+-    // the mesh of the faces: made already on another thread when the document was read
+-    // (workAhead), else here
+-    if (!takeMeshedAhead(shape, deviation, angularDeflection)) {
+-        try {
+-            Part::ShapeWork::run("Preparing the view", Part::ShapeWork::isLong({shape}), [&]() {
+-                meshForView(shape, deviation, angularDeflection);
+-            });
+-        }
+-        catch (const Base::AbortException&) {
+-            // Stop was pressed while it was cut into triangles, which went on to its end: the
+-            // shape is there, and is shown
+-        }
+-    }
++// What the nodes of the view hold for a shape
++struct ViewTables
++{
++    std::vector<SbVec3f> verts;
++    std::vector<SbVec3f> norms;
++    std::vector<int32_t> index;
++    std::vector<int32_t> parts;
++    std::vector<int32_t> lines;
++    std::vector<int> lineToEdge;
++    int firstVertex = 0;
++};
+ 
++// The tables of a shape that is meshed. They touch no node, and can be made on another thread:
++// for a shape of 230000 faces they held the window for 2.5 seconds
++ViewTables makeViewTables(TopoDS_Shape shape, bool normalsFromUV)
++{
+     // We must reset the location here because the transformation data
+     // are set in the placement property
+     TopLoc_Location aLoc;
+     shape.Location(aLoc);
+ 
++    int numTriangles = 0, numNodes = 0, numNorms = 0, numFaces = 0;
++    std::unordered_set<int> faceEdges;
++
+     // count triangles and nodes in the mesh
+     TopTools_IndexedMapOfShape faceMap;
+     TopExp::MapShapes(shape, TopAbs_FACE, faceMap);
+@@ -1509,16 +1486,12 @@ void ViewProviderPartExt::setupCoinGeometry(
+ 
+     // key is the edge number, value the coord indexes. This is needed to keep the same order as
+     // the edges.
+-    std::map<int, std::vector<int32_t>> lineSetMap;
+-    std::set<int> edgeIdxSet;
++    std::vector<std::vector<int32_t>> lineSetMap(edgeMap.Extent() + 1);
++    std::vector<bool> edgeDone(edgeMap.Extent() + 1, false);
+     std::set<int> edgeFailed;
+-    std::vector<int32_t> edgeVector;
+ 
+     // count and index the edges
+     for (int i = 1; i <= edgeMap.Extent(); i++) {
+-        edgeIdxSet.insert(i);
+-        numEdges++;
+-
+         const TopoDS_Edge& aEdge = TopoDS::Edge(edgeMap(i));
+         TopLoc_Location aLoc;
+ 
+@@ -1544,22 +1517,16 @@ void ViewProviderPartExt::setupCoinGeometry(
+     TopExp::MapShapes(shape, TopAbs_VERTEX, vertexMap);
+     numNodes += vertexMap.Extent();
+ 
+-    // create memory for the nodes and indexes
+-    coords->point.setNum(numNodes);
+-    norm->vector.setNum(numNorms);
+-    faceset->coordIndex.setNum(numTriangles * 4);
+-    faceset->partIndex.setNum(numFaces);
+-
+-    // get the raw memory for fast fill up
+-    SbVec3f* verts = coords->point.startEditing();
+-    SbVec3f* norms = norm->vector.startEditing();
+-    int32_t* index = faceset->coordIndex.startEditing();
+-    int32_t* parts = faceset->partIndex.startEditing();
+-
+-    // preset the normal vector with null vector
+-    for (int i = 0; i < numNorms; i++) {
+-        norms[i] = SbVec3f(0.0, 0.0, 0.0);
+-    }
++    // the tables, the normal vectors preset with null vectors
++    ViewTables tables;
++    tables.verts.resize(numNodes);
++    tables.norms.resize(numNorms, SbVec3f(0.0, 0.0, 0.0));
++    tables.index.resize(static_cast<std::size_t>(numTriangles) * 4);
++    tables.parts.resize(numFaces);
++    SbVec3f* verts = tables.verts.data();
++    SbVec3f* norms = tables.norms.data();
++    int32_t* index = tables.index.data();
++    int32_t* parts = tables.parts.data();
+ 
+     int ii = 0, faceNodeOffset = 0, faceTriaOffset = 0;
+     for (int i = 1; i <= faceMap.Extent(); i++, ii++) {
+@@ -1680,9 +1647,8 @@ void ViewProviderPartExt::setupCoinGeometry(
+             const TopoDS_Edge& curEdge = TopoDS::Edge(Exp.Current());
+             // get the overall index of this edge
+             int edgeIndex = edgeMap.FindIndex(curEdge);
+-            edgeVector.push_back((int32_t)edgeIndex - 1);
+             // already processed this index ?
+-            if (edgeIdxSet.find(edgeIndex) != edgeIdxSet.end()) {
++            if (!edgeDone[edgeIndex]) {
+ 
+                 // this holds the indices of the edge's triangulation to the current polygon
+                 Handle(Poly_PolygonOnTriangulation)
+@@ -1715,13 +1681,10 @@ void ViewProviderPartExt::setupCoinGeometry(
+                     verts[index] = Base::convertTo<SbVec3f>(p);
+                 }
+ 
+-                // remove the handled edge index from the set
+-                edgeIdxSet.erase(edgeIndex);
++                edgeDone[edgeIndex] = true;
+             }
+         }
+ 
+-        edgeVector.push_back(-1);
+-
+         // counting up the per Face offsets
+         faceNodeOffset += nbNodesInFace;
+         faceTriaOffset += nbTriInFace;
+@@ -1764,7 +1727,7 @@ void ViewProviderPartExt::setupCoinGeometry(
+     }
+ 
+     std::map<int, int> coordsMap;
+-    nodeset->startIndex.setValue(faceNodeOffset);
++    tables.firstVertex = faceNodeOffset;
+     for (int i = 0; i < vertexMap.Extent(); i++) {
+         const TopoDS_Vertex& aVertex = TopoDS::Vertex(vertexMap(i + 1));
+         gp_Pnt pnt = BRep_Tool::Pnt(aVertex);
+@@ -1782,7 +1745,7 @@ void ViewProviderPartExt::setupCoinGeometry(
+     // the edge still has a line entry. Fall back to a zero-length line to preserve the edge
+     // numbering when no usable polygon is available.
+     for (int edgeIndex : edgeFailed) {
+-        if (lineSetMap.find(edgeIndex) != lineSetMap.end()) {
++        if (!lineSetMap[edgeIndex].empty()) {
+             continue;
+         }
+ 
+@@ -1808,46 +1771,85 @@ void ViewProviderPartExt::setupCoinGeometry(
+     // lineSetMap may omit edges that produced no usable polyline. The emitted polyline order
+     // can therefore have gaps with respect to the topological edge numbering, so record the
+     // real edge index of each polyline rather than inferring it from the line index later.
+-    std::vector<int32_t> lineSetCoords;
+-    std::vector<int> lineToEdge;
+-    lineToEdge.reserve(lineSetMap.size());
+-    for (const auto& it : lineSetMap) {
+-        lineSetCoords.insert(lineSetCoords.end(), it.second.begin(), it.second.end());
+-        lineSetCoords.push_back(-1);
+-        lineToEdge.push_back(it.first);
++    for (std::size_t i = 1; i < lineSetMap.size(); i++) {
++        const auto& line = lineSetMap[i];
++        if (!line.empty()) {
++            tables.lines.insert(tables.lines.end(), line.begin(), line.end());
++            tables.lines.push_back(-1);
++            tables.lineToEdge.push_back(static_cast<int>(i));
++        }
++    }
++    return tables;
++}
++
++template<class Field, class Value>
++void fillField(Field& field, const std::vector<Value>& values)
++{
++    field.setNum(static_cast<int>(values.size()));
++    if (!values.empty()) {
++        std::copy(values.begin(), values.end(), field.startEditing());
++        field.finishEditing();
++    }
++}
++}  // namespace
++
++void ViewProviderPartExt::setupCoinGeometry(
++    TopoDS_Shape shape,
++    SoCoordinate3* coords,
++    SoBrepFaceSet* faceset,
++    SoNormal* norm,
++    SoBrepEdgeSet* lineset,
++    SoBrepPointSet* nodeset,
++    double deviation,
++    double angularDeflection,
++    bool normalsFromUV
++)
++{
++    if (Part::Tools::isShapeEmpty(shape)) {
++        coords->point.setNum(0);
++        norm->vector.setNum(0);
++        faceset->coordIndex.setNum(0);
++        faceset->partIndex.setNum(0);
++        lineset->coordIndex.setNum(0);
++        lineset->setEdgeMapping({});
++        nodeset->startIndex.setValue(0);
++        return;
+     }
+-    lineset->setEdgeMapping(std::move(lineToEdge));
+ 
+-    // preset the index vector size
+-    numLines = lineSetCoords.size();
+-    lineset->coordIndex.setNum(numLines);
+-    int32_t* lines = lineset->coordIndex.startEditing();
++    [[maybe_unused]]
++    Base::TimeElapsed startTime;
+ 
+-    int l = 0;
+-    for (auto it = lineSetCoords.begin(); it != lineSetCoords.end(); ++it, l++) {
+-        lines[l] = *it;
++    // the mesh of the faces: made already on another thread when the document was read
++    // (workAhead), else here
++    const bool meshed = takeMeshedAhead(shape, deviation, angularDeflection);
++    std::optional<ViewTables> made;
++    try {
++        Part::ShapeWork::run("Preparing the view", Part::ShapeWork::isLong({shape}), [&]() {
++            if (!meshed) {
++                meshForView(shape, deviation, angularDeflection);
++            }
++            made = makeViewTables(shape, normalsFromUV);
++        });
++    }
++    catch (const Base::AbortException&) {
++        // Stop was pressed while it was cut into triangles, which went on to its end: the
++        // shape is there, and is shown
+     }
++    const ViewTables tables = made ? std::move(*made) : makeViewTables(shape, normalsFromUV);
+ 
+-    // end the editing of the nodes
+-    coords->point.finishEditing();
+-    norm->vector.finishEditing();
+-    faceset->coordIndex.finishEditing();
+-    faceset->partIndex.finishEditing();
+-    lineset->coordIndex.finishEditing();
++    fillField(coords->point, tables.verts);
++    fillField(norm->vector, tables.norms);
++    fillField(faceset->coordIndex, tables.index);
++    fillField(faceset->partIndex, tables.parts);
++    nodeset->startIndex.setValue(tables.firstVertex);
++    lineset->setEdgeMapping(std::vector<int>(tables.lineToEdge));
++    fillField(lineset->coordIndex, tables.lines);
+ 
+ #ifdef FC_DEBUG
+     Base::Console().log(
+         "ViewProvider update time: {:f} s\n",
+         Base::TimeElapsed::diffTimeF(startTime, Base::TimeElapsed())
+     );
+-    Base::Console().log(
+-        "Shape mesh info: Faces:{} Edges:{} Nodes:{} Triangles:{} IdxVec:{}\n",
+-        numFaces,
+-        numEdges,
+-        numNodes,
+-        numTriangles,
+-        numLines
+-    );
+ #endif
+ }
+ 
+-- 
+2.43.0
+

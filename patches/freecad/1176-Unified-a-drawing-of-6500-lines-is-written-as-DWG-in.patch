@@ -1,0 +1,277 @@
+From 21e4e6eb09c2d72856ef471086acdd899b0076e6 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 05:07:20 +0900
+Subject: [PATCH 1176/1180] Unified: a drawing of 6500 lines is written as DWG
+ in 1.5 seconds, not 76
+
+The writers asked for the colour of one object after the other, each time from
+the table of all of them, and from the view data of the document read again.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/BIM/importers/exportIFC.py  |  2 +-
+ src/Mod/Draft/draftfunctions/svg.py |  2 +-
+ src/Mod/Draft/importDXF.py          | 10 ++--
+ src/Mod/Unified/CliExport.py        | 72 +++++++++++++++++++----------
+ src/Mod/Unified/DwgPlan.py          | 16 +++----
+ src/Mod/Unified/KeepGuiData.py      | 22 +++++++++
+ 6 files changed, 83 insertions(+), 41 deletions(-)
+
+diff --git a/src/Mod/BIM/importers/exportIFC.py b/src/Mod/BIM/importers/exportIFC.py
+index 769318bee..b2bb40cb8 100644
+--- a/src/Mod/BIM/importers/exportIFC.py
++++ b/src/Mod/BIM/importers/exportIFC.py
+@@ -3222,7 +3222,7 @@ def create_annotation(anno, ifcfile, context, history, preferences):
+         try:
+             import CliExport
+ 
+-            col = CliExport.line_colors(anno.Document).get(anno.Name)
++            col = CliExport.line_color(anno)
+             if col:
+                 colours["LineColor"] = tuple(col[:3])
+         except ImportError:
+diff --git a/src/Mod/Draft/draftfunctions/svg.py b/src/Mod/Draft/draftfunctions/svg.py
+index 90fb70841..6732066a9 100644
+--- a/src/Mod/Draft/draftfunctions/svg.py
++++ b/src/Mod/Draft/draftfunctions/svg.py
+@@ -390,7 +390,7 @@ def _line_color_without_gui(obj):
+     try:
+         import CliExport
+ 
+-        col = CliExport.line_colors(obj.Document).get(obj.Name)
++        col = CliExport.line_color(obj)
+         if col:
+             return tuple(col[:3])
+     except Exception:  # noqa: BLE001  (not the unified build: no colours kept)
+diff --git a/src/Mod/Draft/importDXF.py b/src/Mod/Draft/importDXF.py
+index 6336e95ce..68985668f 100644
+--- a/src/Mod/Draft/importDXF.py
++++ b/src/Mod/Draft/importDXF.py
+@@ -3845,7 +3845,7 @@ def _layer_color(layer):
+     try:
+         import CliExport
+ 
+-        col = CliExport.line_colors(layer.Document).get(layer.Name)
++        col = CliExport.line_color(layer)
+         if col:
+             return tuple(col[:3])
+     except ImportError:
+@@ -3890,7 +3890,7 @@ def _file_line_color(ob):
+     try:
+         import CliExport
+ 
+-        col = CliExport.line_colors(ob.Document).get(ob.Name)
++        col = CliExport.line_color(ob)
+         return tuple(col[:3]) if col else None
+     except ImportError:
+         return None
+@@ -3910,7 +3910,7 @@ def _object_line_color(ob):
+     try:
+         import CliExport
+ 
+-        col = CliExport.line_colors(ob.Document).get(ob.Name)
++        col = CliExport.line_color(ob)
+         if col:
+             return tuple(col[:3])
+     except ImportError:
+@@ -3948,9 +3948,7 @@ def _face_colours(ob):
+     try:
+         import CliExport
+ 
+-        for o, cols in CliExport.colors(ob.Document):
+-            if o.Name == ob.Name:
+-                return [tuple(c[:3]) for c in cols]
++        return CliExport.face_colors(ob)
+     except Exception:  # noqa: BLE001
+         pass
+     return None
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 173b32fb7..121761988 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -820,34 +820,58 @@ def line_colors(doc):
+             if dn == doc.Name and doc.getObject(name) is not None}  # fmt: skip
+ 
+ 
+-def colors(doc):
+-    """[(object, colours of its faces, or one colour)] of the objects of doc whose colours are known"""
+-    known = {}
++def line_color(obj):
++    """line_colors() of one object, or None (the whole table for each of 6500 lines was a minute
++    of writing a drawing, 2026-12)"""
++    return _line_colors.get((obj.Document.Name, obj.Name))
++
++
++def _kept_shape_colors(doc):
+     try:
+         import KeepGuiData
+ 
+-        known.update(KeepGuiData.shape_colors(doc))
++        return KeepGuiData.shape_colors(doc)
+     except Exception as e:  # noqa: BLE001
+         App.Console.PrintLog("CliExport: no kept view data: %s\n" % e)
+-    for (docname, name), cols in _imported_colors.items():
+-        if docname == doc.Name:
+-            known.setdefault(name, cols)
+-    out = []
+-    for name, cols in known.items():
+-        o = doc.getObject(name)
+-        if o is not None and o.isDerivedFrom("Mesh::Feature") and cols:
+-            # one colour for a mesh (a DAE read without the GUI)
+-            out.append((o, [tuple(cols[0][:3])]))
+-            continue
+-        if o is None or not o.isDerivedFrom("Part::Feature") or not cols:
+-            continue
++        return {}
++
++
++def _fitting(o, cols):
++    """The colours cols as those of the faces of o (one for all of them alike), or None when they
++    are not for it"""
++    if o is None or not cols:
++        return None
++    if o.isDerivedFrom("Mesh::Feature"):
++        # one colour for a mesh (a DAE read without the GUI)
++        return [tuple(cols[0][:3])]
++    if not o.isDerivedFrom("Part::Feature"):
++        return None
++    if len(cols) > 1:
+         faces = o.Shape.countElement("Face") if not o.Shape.isNull() else 0
+-        if len(cols) > 1 and len(cols) != faces:
+-            continue  # the shape has changed since: the colours do not fit
++        if len(cols) != faces:
++            return None  # the shape has changed since: the colours do not fit
+         if len(set(cols)) == 1:
+             cols = cols[:1]
+-        out.append((o, [tuple(c[:3]) for c in cols]))
+-    return out
++    return [tuple(c[:3]) for c in cols]
++
++
++def face_colors(obj):
++    """colors() of one object: the colours of its faces, or one colour; None when not known"""
++    cols = _kept_shape_colors(obj.Document).get(obj.Name)
++    if cols is None:
++        cols = _imported_colors.get((obj.Document.Name, obj.Name))
++    return _fitting(obj, cols)
++
++
++def colors(doc):
++    """[(object, colours of its faces, or one colour)] of the objects of doc whose colours are known"""
++    known = dict(_kept_shape_colors(doc))
++    for (docname, name), cols in _imported_colors.items():
++        if docname == doc.Name:
++            known.setdefault(name, cols)
++    found = [(doc.getObject(name), cols) for name, cols in known.items()]
++    found = [(o, _fitting(o, cols)) for o, cols in found]
++    return [(o, cols) for o, cols in found if cols]
+ 
+ 
+ def colors_with_lines(doc):
+@@ -856,7 +880,7 @@ def colors_with_lines(doc):
+     without a colour; audit 2026-12)"""
+     if doc is None:
+         return None
+-    out = colors(doc)
++    out = {o.Name: (o, cols) for o, cols in colors(doc)}
+     lines = {}
+     try:
+         import KeepGuiData  # the colours of the .FCStd's view data (a drawing saved by the GUI)
+@@ -874,9 +898,9 @@ def colors_with_lines(doc):
+         if o.Shape.countElement("Edge") and not o.Shape.countElement("Face"):
+             # an object of lines: its line colour (the shape colour kept with it is the grey
+             # default of its faces, which it has none of)
+-            out = [(ob, cs) for ob, cs in out if ob.Name != name]
+-            out.append((o, [tuple(col[:3])]))
+-    return out
++            out.pop(name, None)
++            out[name] = (o, [tuple(col[:3])])
++    return list(out.values())
+ 
+ 
+ def draft_layers(doc):
+diff --git a/src/Mod/Unified/DwgPlan.py b/src/Mod/Unified/DwgPlan.py
+index c476fe177..54f851569 100644
+--- a/src/Mod/Unified/DwgPlan.py
++++ b/src/Mod/Unified/DwgPlan.py
+@@ -236,16 +236,14 @@ class _Colors:
+         try:
+             import CliExport
+ 
+-            read_lines = CliExport.line_colors(obj.Document)
+-            read_faces = {o.Name: cols for o, cols in CliExport.colors(obj.Document)}
++            read_line = CliExport.line_color(obj)
++            read_faces = None if line and read_line else CliExport.face_colors(obj)
+         except Exception:  # noqa: BLE001
+-            read_lines, read_faces = {}, {}
+-        if line and obj.Name in read_lines:
+-            return tuple(read_lines[obj.Name][:3])
+-        if not line and read_faces.get(obj.Name):
+-            return tuple(read_faces[obj.Name][0][:3])
+-        if obj.Name in read_lines:
+-            return tuple(read_lines[obj.Name][:3])
++            read_line, read_faces = None, None
++        if not line and read_faces:
++            return tuple(read_faces[0][:3])
++        if read_line:
++            return tuple(read_line[:3])
+         info = self.kept.get(obj.Name, {})
+         order = ("LineColor", "ShapeColor", "PointColor", "TextColor") if line else (
+             "ShapeColor", "LineColor", "PointColor", "TextColor")  # fmt: skip
+diff --git a/src/Mod/Unified/KeepGuiData.py b/src/Mod/Unified/KeepGuiData.py
+index aef067fdb..38c691d72 100644
+--- a/src/Mod/Unified/KeepGuiData.py
++++ b/src/Mod/Unified/KeepGuiData.py
+@@ -71,6 +71,24 @@ def view_data(doc):
+     return d.get("GuiDocument.xml") if d else None
+ 
+ 
++_parsed = {}  # (function, document name) -> (the view data, what the function made of it)
++
++
++def _once(read):
++    """read(doc) once for the view data of a document: it is asked for one object after the other"""
++    import functools
++
++    @functools.wraps(read)
++    def known(doc):
++        data = _keep(doc)
++        entry = _parsed.get((read.__name__, doc.Name))
++        if entry is None or entry[0] is not data:
++            entry = _parsed[(read.__name__, doc.Name)] = (data, read(doc))
++        return entry[1]
++
++    return known
++
++
+ def _packed_rgb(value):
+     """(r, g, b) 0..1 of a packed colour (0xRRGGBBAA)"""
+     v = int(value) & 0xFFFFFFFF
+@@ -118,6 +136,7 @@ def _all_diffuse(raw):
+     return out
+ 
+ 
++@_once
+ def shape_colors(doc):
+     """{object name: [(r, g, b) of each face, or one for the whole shape]} from the kept view data
+     of a document (without the GUI): the diffuse colours of ShapeAppearance"""
+@@ -144,6 +163,7 @@ def shape_colors(doc):
+     return out
+ 
+ 
++@_once
+ def view_colors(doc):
+     """{object name: {"ShapeColor": (r, g, b), "LineColor": ..., "PointColor": ..., "Visibility":
+     bool}} from the kept view data of a document (without the GUI), only what the file has. The
+@@ -209,6 +229,8 @@ class _Observer:
+ 
+     def slotDeletedDocument(self, doc):
+         _kept.pop(doc.Name, None)
++        for key in [key for key in _parsed if key[1] == doc.Name]:
++            del _parsed[key]
+ 
+ 
+ _observer = None
+-- 
+2.43.0
+

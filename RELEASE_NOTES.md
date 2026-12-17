@@ -8,10 +8,10 @@
 | | `FreeCAD_{BASE_VERSION}-{BASE_SHORT}_{TAG}-Windows-x86_64.7z` | 展開して `bin\FreeCAD.exe`（署名なし。SmartScreen は「詳細情報」→「実行」） |
 | Linux（x86_64） | `FreeCAD_{BASE_VERSION}-{BASE_SHORT}_{TAG}-Linux-x86_64.AppImage` | 実行権限を付けて起動。WSL など FUSE の無い所では `--appimage-extract` で展開して `squashfs-root/AppRun` |
 
-チェックサム: 各ファイルの `-SHA256.txt`。設定フォルダは本家とは別（`FreeCAD-ja-unified`）。アンインストールで「ユーザー設定も削除」を選ぶと設定も消える。
+チェックサム: 各ファイルの `-SHA256.txt`。設定フォルダは本家とは別（`freecad-plus`）。アンインストールで「ユーザー設定も削除」を選ぶと設定も消える。
 
-**変更点**: [README の各版の変更](https://github.com/monyuonyu/freecad-ja-unified/blob/main/README.md)。機能の一覧も README にある。
+**変更点**: [README の各版の変更](https://github.com/monyuonyu/freecad-plus/blob/main/README.md)。機能の一覧も README にある。
 AI チャットは自分の Anthropic の API キーで使う（AI が実行するコードは毎回表示され、承認したときだけ動く）。
 
 ---
-FreeCAD {BASE_VERSION} (main, {BASE_SHORT}) + patches {TAG}: one Japanese-first working screen, DWG read/write up to R2018 via the bundled LibreDWG, Jw_cad (JWW) drawings via the bundled jww2dxf, headless rendering/interference/2D export. Windows (installer/7z) and Linux (AppImage); unsigned preview builds. See the [README](https://github.com/monyuonyu/freecad-ja-unified#readme).
+FreeCAD {BASE_VERSION} (main, {BASE_SHORT}) + patches {TAG}: one Japanese-first working screen, DWG read/write up to R2018 via the bundled LibreDWG, Jw_cad (JWW) drawings via the bundled jww2dxf, headless rendering/interference/2D export. Windows (installer/7z) and Linux (AppImage); unsigned preview builds. See the [README](https://github.com/monyuonyu/freecad-plus#readme).
