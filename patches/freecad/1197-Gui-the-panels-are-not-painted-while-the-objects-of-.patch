@@ -1,0 +1,85 @@
+From 7ac11c0240564c51bc5e0189ef8ef5dd9a0d38f3 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 20:58:46 +0900
+Subject: [PATCH 1197/1200] Gui: the panels are not painted while the objects
+ of a file are made
+
+Only the middle of the window was held. The tree was painted again at each
+object, and for any small part of a window with a 3D view the whole of it is
+composed anew: a fifth of the time of that stage of an IFC file of 1000 parts
+on a laptop that draws with its CPU, the window answering in jerks of 0.3 to
+0.5 s (30 to 39 gaps of more than a quarter of a second, 18 to 23 now).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/BackgroundWork.cpp | 32 +++++++++++++++++++++++---------
+ 1 file changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/src/Gui/BackgroundWork.cpp b/src/Gui/BackgroundWork.cpp
+index d50c42053..7e4001a46 100644
+--- a/src/Gui/BackgroundWork.cpp
++++ b/src/Gui/BackgroundWork.cpp
+@@ -6,6 +6,7 @@
+  ****************************************************************************/
+ 
+ #include <QApplication>
++#include <QDockWidget>
+ #include <QElapsedTimer>
+ #include <QEventLoop>
+ #include <QFrame>
+@@ -393,12 +394,22 @@ public:
+     void take()
+     {
+         gate = std::make_unique<Gate>(card, control, true);
+-        middle = getMainWindow() ? getMainWindow()->centralWidget() : nullptr;
+-        if (middle && middle->updatesEnabled()) {
+-            middle->setUpdatesEnabled(false);
+-        }
+-        else {
+-            middle = nullptr;
++        still.clear();
++        if (MainWindow* window = getMainWindow()) {
++            // the middle, and the panels too: the tree was painted again at each object made,
++            // and for any small part of a window with a 3D view the whole of it is composed
++            // anew (a fifth of the time of the reading of an IFC file of 1000 parts on a laptop
++            // that draws with its CPU, and the window answered in jerks of 0.3 to 0.5 s)
++            std::vector<QWidget*> painted {window->centralWidget()};
++            for (QDockWidget* dock : window->findChildren<QDockWidget*>()) {
++                painted.push_back(dock);
++            }
++            for (QWidget* widget : painted) {
++                if (widget && widget->updatesEnabled()) {
++                    widget->setUpdatesEnabled(false);
++                    still.emplace_back(widget);
++                }
++            }
+         }
+         last.start();
+     }
+@@ -409,9 +420,12 @@ public:
+         delete card;
+         card = nullptr;
+         gate.reset();
+-        if (middle) {
+-            middle->setUpdatesEnabled(true);
++        for (const auto& widget : still) {
++            if (widget) {
++                widget->setUpdatesEnabled(true);
++            }
+         }
++        still.clear();
+     }
+ 
+     bool next(double done)
+@@ -458,7 +472,7 @@ private:
+     BackgroundWork::Control control;
+     Card* card {nullptr};
+     std::unique_ptr<Gate> gate;
+-    QPointer<QWidget> middle;
++    std::vector<QPointer<QWidget>> still;  // what is not painted meanwhile
+     QElapsedTimer clock;
+     QElapsedTimer last;
+     long long wait {0};
+-- 
+2.43.0
+

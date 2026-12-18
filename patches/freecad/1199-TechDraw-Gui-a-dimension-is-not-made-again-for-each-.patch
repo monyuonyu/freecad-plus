@@ -1,0 +1,112 @@
+From eb78ecebbcf42a96401768b18ff3b1725795ac3a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 23:33:06 +0900
+Subject: [PATCH 1199/1200] TechDraw, Gui: a dimension is not made again for
+ each property that is read
+
+While a file is read, the text of each dimension of a drawing was made
+again for every property of it that came back (twice in each call), and
+the regular expressions of its format were compiled each time. It is made
+once when the reading ends. A small file is ready before the window is
+drawn once in between: the first drawing waits 0.4 s.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Document.cpp                           |  3 +++
+ src/Mod/TechDraw/App/DimensionFormatter.cpp    |  8 ++++----
+ src/Mod/TechDraw/Gui/ViewProviderDimension.cpp | 11 +++++++++--
+ 3 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/src/Gui/Document.cpp b/src/Gui/Document.cpp
+index 4872f90d7..f842791cc 100644
+--- a/src/Gui/Document.cpp
++++ b/src/Gui/Document.cpp
+@@ -2257,6 +2257,9 @@ void Document::slotFinishRestoreObject(const App::DocumentObject& obj)
+         if (!d->workedAhead) {
+             d->workedAhead = true;
+             workAhead();
++            // (a small file is ready sooner than the window is drawn once: the first
++            //  drawing waits for the longest gap)
++            d->catchUpEvery = 400;
+             d->caughtUp.start();
+         }
+         else if (obj.getDocument()->testStatus(App::Document::Restoring)) {
+diff --git a/src/Mod/TechDraw/App/DimensionFormatter.cpp b/src/Mod/TechDraw/App/DimensionFormatter.cpp
+index 10ad6f115..ac56bd0fa 100644
+--- a/src/Mod/TechDraw/App/DimensionFormatter.cpp
++++ b/src/Mod/TechDraw/App/DimensionFormatter.cpp
+@@ -338,7 +338,7 @@ std::string DimensionFormatter::getFormattedDimensionValue(const Format partial)
+ 
+         // tolerance might start with a plus sign that we don't want, so cut it off
+         // note plus sign is not at pos = 0!
+-        QRegularExpression plus(QStringLiteral("^\\s*\\+"));
++        static const QRegularExpression plus(QStringLiteral("^\\s*\\+"));
+         tolerance.remove(plus);
+ 
+         return (labelText +
+@@ -370,7 +370,7 @@ QString DimensionFormatter::formatValueToSpec(const double value, QString format
+         return QString::fromStdString(printfFormat(f.toStdString(), value));
+     };
+ 
+-    QRegularExpression wrRegExp(QStringLiteral("%(?<dec>.*)(?<spec>[wWrR])"));
++    static const QRegularExpression wrRegExp(QStringLiteral("%(?<dec>.*)(?<spec>[wWrR])"));
+     QRegularExpressionMatch wrMatch = wrRegExp.match(formatSpecifier);
+ 
+     if (! wrMatch.hasMatch()) {
+@@ -423,7 +423,7 @@ QString DimensionFormatter::formatValueToSpec(const double value, QString format
+ bool DimensionFormatter::isNumericFormat(const QString& formatSpecifier) const
+ {
+     //printf double format spec
+-    const QRegularExpression rxFormat(QStringLiteral("%[+-]?[0-9]*\\.*[0-9]*[aefgwAEFGW]"));
++    static const QRegularExpression rxFormat(QStringLiteral("%[+-]?[0-9]*\\.*[0-9]*[aefgwAEFGW]"));
+     QRegularExpressionMatch rxMatch;
+     return formatSpecifier.indexOf(rxFormat, 0, &rxMatch) != -1;
+ }
+@@ -433,7 +433,7 @@ QStringList DimensionFormatter::getPrefixSuffixSpec(const QString& fSpec) const
+ {
+     QStringList result;
+     //find the %x.y tag in FormatSpec
+-    QRegularExpression rxFormat(QStringLiteral("%[+-]?[0-9]*\\.*[0-9]*[aefgrwAEFGRW]")); //printf double format spec
++    static const QRegularExpression rxFormat(QStringLiteral("%[+-]?[0-9]*\\.*[0-9]*[aefgrwAEFGRW]")); //printf double format spec
+     QRegularExpressionMatch rxMatch;
+     int pos = fSpec.indexOf(rxFormat, 0, &rxMatch);
+     if (pos != -1)  {
+diff --git a/src/Mod/TechDraw/Gui/ViewProviderDimension.cpp b/src/Mod/TechDraw/Gui/ViewProviderDimension.cpp
+index f6c828132..42df96893 100644
+--- a/src/Mod/TechDraw/Gui/ViewProviderDimension.cpp
++++ b/src/Mod/TechDraw/Gui/ViewProviderDimension.cpp
+@@ -187,7 +187,9 @@ void ViewProviderDimension::updateData(const App::Property* prop)
+         prop == &(getViewObject()->Inverted) ||
+         prop == &(getViewObject()->ShowSupplementary)) {
+ 
+-        QGIView* qgiv = getQView();
++        // (while the file is read, each of these comes once for each dimension: the
++        //  text is made again every time. It is made once in finishRestoring())
++        QGIView* qgiv = isRestoring() ? nullptr : getQView();
+         if (qgiv) {
+             qgiv->updateView(true);
+         }
+@@ -240,7 +242,7 @@ void ViewProviderDimension::onChanged(const App::Property* prop)
+         (prop == &GapFactorISO) ||
+         prop == &LineSpacingFactorISO ||
+         prop == &AllowSnap)  {
+-        auto* qgiv = getQView();
++        auto* qgiv = isRestoring() ? nullptr : getQView();
+         if (qgiv) {
+             qgiv->updateView(true);
+         }
+@@ -362,6 +364,11 @@ void ViewProviderDimension::finishRestoring()
+     fixArrowSize();
+ 
+     ViewProviderDrawingView::finishRestoring();
++
++    // what was left out while the file was read
++    if (auto* qgiv = getQView()) {
++        qgiv->updateView(true);
++    }
+ }
+ 
+ 
+-- 
+2.43.0
+

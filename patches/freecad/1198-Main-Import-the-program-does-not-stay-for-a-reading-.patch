@@ -1,0 +1,131 @@
+From d6243a9eeb283e12db0bcb8db616cf4d6d3ef0cc Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 21:44:59 +0900
+Subject: [PATCH 1198/1200] Main, Import: the program does not stay for a
+ reading that was left
+
+A reading the user stopped goes on aside to its end, in OCC, where nothing can
+tell it to stop, and the process waited for it after the window was closed
+(2 s, and up to 10 s when a large STEP file was stopped just as it had been
+read; 0.6 s now). What is left aside is counted (App::WorkAside::leftBegins),
+and main() ends the process at once while some goes on: all is saved and
+closed by then.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/WorkAside.cpp            | 22 ++++++++++++++++++++++
+ src/App/WorkAside.h              |  7 +++++++
+ src/Main/MainGui.cpp             | 12 ++++++++++++
+ src/Mod/Import/App/LeftAside.cpp |  2 ++
+ 4 files changed, 43 insertions(+)
+
+diff --git a/src/App/WorkAside.cpp b/src/App/WorkAside.cpp
+index 269ab6fac..8f586e167 100644
+--- a/src/App/WorkAside.cpp
++++ b/src/App/WorkAside.cpp
+@@ -5,6 +5,8 @@
+  *                                                                          *
+  ****************************************************************************/
+ 
++#include <atomic>
++
+ #include <Base/Exception.h>
+ 
+ #include "WorkAside.h"
+@@ -40,6 +42,26 @@ bool WorkAside::Control::stopRequested() const
+     return false;
+ }
+ 
++namespace
++{
++std::atomic<int> leftWorks {0};
++}
++
++void WorkAside::leftBegins()
++{
++    ++leftWorks;
++}
++
++void WorkAside::leftEnds()
++{
++    --leftWorks;
++}
++
++bool WorkAside::leftGoesOn()
++{
++    return leftWorks > 0;
++}
++
+ void WorkAside::stopped()
+ {
+     throw Base::AbortException("Stopped by the user");
+diff --git a/src/App/WorkAside.h b/src/App/WorkAside.h
+index 0aea3bd2f..34ad699f9 100644
+--- a/src/App/WorkAside.h
++++ b/src/App/WorkAside.h
+@@ -58,6 +58,13 @@ public:
+     static bool windowWaits();
+     /// Set by the GUI
+     static void setWindowWaits(std::function<bool()> waits);
++
++    /// Work that was left to go on aside to its end, as it cannot be told to stop (a reading in
++    /// OCC that the user stopped): begun and ended by what leaves it. While some goes on the
++    /// program does not wait for it when it ends (leftGoesOn(), asked by main())
++    static void leftBegins();
++    static void leftEnds();
++    static bool leftGoesOn();
+ };
+ 
+ /// Long work that has to stay on the main thread, as it makes the objects of a document one
+diff --git a/src/Main/MainGui.cpp b/src/Main/MainGui.cpp
+index 9317cbceb..949a52547 100644
+--- a/src/Main/MainGui.cpp
++++ b/src/Main/MainGui.cpp
+@@ -55,6 +55,7 @@
+ #include <App/Application.h>
+ #include <App/SingleWorkbench.h>
+ #include <App/ProgramInformation.h>
++#include <App/WorkAside.h>
+ #include <Base/ConsoleObserver.h>
+ #include <Base/CrashReporter/WindowsCrashReporter.h>
+ #include <Base/Interpreter.h>
+@@ -552,5 +553,16 @@ int main(int argc, char** argv)
+ 
+     Base::Console().log("{} completely terminated\n", App::Application::getExecutableName());
+ 
++    // A reading that was stopped goes on aside to its end, in OCC, where nothing can tell it to
++    // stop: the window was closed and the process stayed for it (10 s after a large STEP file
++    // was stopped just as it had been read). All is saved and closed by now, so the process ends
++    // here and the system takes back what the reading holds
++    if (App::WorkAside::leftGoesOn()) {
++        std::cout.flush();  // (Python has ended: not leaveNow(), which flushes its streams)
++        std::cerr.flush();
++        std::fflush(nullptr);
++        std::_Exit(0);
++    }
++
+     return 0;
+ }
+diff --git a/src/Mod/Import/App/LeftAside.cpp b/src/Mod/Import/App/LeftAside.cpp
+index 067ddb3ae..f18832125 100644
+--- a/src/Mod/Import/App/LeftAside.cpp
++++ b/src/Mod/Import/App/LeftAside.cpp
+@@ -44,6 +44,7 @@ Last& last()
+ void Import::LeftAside::start(std::function<void()> work)
+ {
+     std::lock_guard<std::mutex> lock(last().mutex);
++    App::WorkAside::leftBegins();  // (the program does not wait for it at its end)
+     last().thread = std::thread(
+         [before = std::move(last().thread), work = std::move(work)]() mutable {
+             if (before.joinable()) {
+@@ -55,6 +56,7 @@ void Import::LeftAside::start(std::function<void()> work)
+             catch (...) {  // NOLINT: there is nobody left to tell
+             }
+             work = nullptr;
++            App::WorkAside::leftEnds();
+         }
+     );
+ }
+-- 
+2.43.0
+

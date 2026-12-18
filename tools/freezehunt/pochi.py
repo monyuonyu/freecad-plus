@@ -347,12 +347,43 @@ def step(what, action, settle=0.6, expect=None, answers=()):
     timer.setInterval(400)
     timer.timeout.connect(lambda: seen.extend(dialogs()))
     timer.start()
+    # while the press goes on: the longest time the window did not answer, and whether the card
+    # that says what is being done (with the bar) was seen
+    held = {"last": time.perf_counter(), "max": 0.0, "card": False}
+
+    def beat():
+        now = time.perf_counter()
+        held["max"] = max(held["max"], now - held["last"])
+        held["last"] = now
+        if not held["card"]:
+            from PySide import QtWidgets as _W
+            import FreeCADGui as _G
+            for c in _G.getMainWindow().findChildren(_W.QFrame, "BackgroundWorkCard"):
+                if c.isVisible():
+                    held["card"] = True
+
+    heart = QtCore.QTimer()
+    heart.setProperty("runsWhileHeld", True)
+    heart.setInterval(10)
+    heart.timeout.connect(beat)
+    heart.start()
+    smp = None
+    if os.environ.get("SMP_AT") and os.environ["SMP_AT"] in what:
+        import ctypes
+        smp = ctypes.CDLL("/tmp/np/smp/libsmp4.so")
+        smp.smp_start(2000)
     t = time.perf_counter()
     try:
         action()
     except Exception:
         rec["driver_error"] = traceback.format_exc()[-600:]
     rec["press"] = round(time.perf_counter() - t, 3)
+    if smp:
+        smp.smp_stop(("/tmp/pochi/smp_%d.txt" % state["n"]).encode())
+    beat()
+    heart.stop()
+    rec["held"] = round(held["max"], 3)
+    rec["card"] = held["card"]
     rec["stop"] = round(pump(settle), 3)
     timer.stop()
     seen.extend(dialogs())
