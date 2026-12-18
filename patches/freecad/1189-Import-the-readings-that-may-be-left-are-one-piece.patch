@@ -1,0 +1,464 @@
+From 7544abac0f638497674f4d9079a3771d549361cf Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 16:28:50 +0900
+Subject: [PATCH 1189/1196] Import: the readings that may be left are one piece
+
+The readers of STEP and of IGES each had their flags, their waiting loop,
+their carrying of what was thrown and their giving back. They are in
+Import::LeftAside now (Leavable, run, Progress, GivenBack); a reader says
+what it reads with and what is done last. What is opened and how fast a
+reading stops are as before.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/LeftAside.cpp  |  36 ++++++++++
+ src/Mod/Import/App/LeftAside.h    |  81 ++++++++++++++++++++++
+ src/Mod/Import/App/ReaderIges.cpp | 109 ++++++++----------------------
+ src/Mod/Import/App/ReaderStep.cpp |  94 ++++++++------------------
+ 4 files changed, 171 insertions(+), 149 deletions(-)
+
+diff --git a/src/Mod/Import/App/LeftAside.cpp b/src/Mod/Import/App/LeftAside.cpp
+index d4e43bc1c..aa164783d 100644
+--- a/src/Mod/Import/App/LeftAside.cpp
++++ b/src/Mod/Import/App/LeftAside.cpp
+@@ -5,10 +5,13 @@
+  *                                                                          *
+  ****************************************************************************/
+ 
++#include <chrono>
+ #include <mutex>
+ #include <thread>
+ #include <utility>
+ 
++#include <Base/Exception.h>
++
+ #include "LeftAside.h"
+ 
+ namespace
+@@ -54,3 +57,36 @@ void Import::LeftAside::start(std::function<void()> work)
+         }
+     );
+ }
++
++void Import::LeftAside::run(
++    const std::shared_ptr<Leavable>& state,
++    std::function<void()> work,
++    const std::function<bool()>& stopped,
++    const std::function<void(double)>& shown
++)
++{
++    using namespace std::chrono_literals;
++    start([state, work = std::move(work)]() mutable {
++        try {
++            work();
++        }
++        catch (...) {
++            state->error = std::current_exception();
++        }
++        work = nullptr;
++        state->done = true;
++    });
++    while (!state->done) {
++        if (stopped()) {
++            state->stop = true;
++            throw Base::AbortException("Stopped by the user");
++        }
++        if (shown) {
++            shown(state->position);
++        }
++        std::this_thread::sleep_for(20ms);
++    }
++    if (state->error) {
++        std::rethrow_exception(state->error);
++    }
++}
+diff --git a/src/Mod/Import/App/LeftAside.h b/src/Mod/Import/App/LeftAside.h
+index 206cf3984..24c94cc5c 100644
+--- a/src/Mod/Import/App/LeftAside.h
++++ b/src/Mod/Import/App/LeftAside.h
+@@ -7,7 +7,13 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++#include <exception>
+ #include <functional>
++#include <memory>
++#include <utility>
++
++#include <Message_ProgressIndicator.hxx>
+ 
+ #include <Mod/Import/ImportGlobal.h>
+ 
+@@ -22,6 +28,81 @@ namespace LeftAside
+ /// Runs the work on a thread of its own, after all that was started before it: the readers of
+ /// OCC share what they know of the formats. The end of the program waits for it.
+ ImportExport void start(std::function<void()> work);
++
++/// What is known of a work that may be left. What the work is done with derives from this and is
++/// kept by a shared_ptr, of which the work has one: left, it works with nothing of its caller.
++struct Leavable
++{
++    std::atomic<bool> stop {false};        ///< asked of the work: come to an end
++    std::atomic<bool> done {false};
++    std::atomic<double> position {0.0};    ///< how far it is, 0 to 1
++    std::exception_ptr error;
++};
++
++/// Starts the work aside and waits for it. stopped() is asked every 20 ms; true, the work is told
++/// (Leavable::stop) and left to its end: Base::AbortException. shown(position) is called as
++/// often. What the work threw is thrown here.
++ImportExport void run(
++    const std::shared_ptr<Leavable>& state,
++    std::function<void()> work,
++    const std::function<bool()>& stopped,
++    const std::function<void(double)>& shown = {}
++);
++
++/// The progress of OCC for a work that may be left: it tells the Leavable, and asks it.
++class ImportExport Progress: public Message_ProgressIndicator
++{
++public:
++    explicit Progress(Leavable& state)
++        : state(state)
++    {}
++
++    void Show(const Message_ProgressScope& /*scope*/, const Standard_Boolean /*force*/) override
++    {
++        state.position = GetPosition();
++    }
++
++    Standard_Boolean UserBreak() override
++    {
++        return state.stop.load();
++    }
++
++private:
++    Leavable& state;
++};
++
++/// Gives back aside what a reading was done with when the reading is over, however it ended and
++/// after the work, should that have been left. last(state) comes before it, on that thread.
++template<class State>
++class GivenBack
++{
++public:
++    explicit GivenBack(std::shared_ptr<State>& state, std::function<void(State&)> last = {})
++        : state(state)
++        , last(std::move(last))
++    {}
++
++    ~GivenBack()
++    {
++        try {
++            start([held = std::move(state), last = std::move(last)]() mutable {
++                if (last) {
++                    last(*held);
++                }
++                held.reset();
++            });
++        }
++        catch (...) {  // NOLINT: given back here then
++        }
++    }
++
++    GivenBack(const GivenBack&) = delete;
++    GivenBack& operator=(const GivenBack&) = delete;
++
++private:
++    std::shared_ptr<State>& state;
++    std::function<void(State&)> last;
++};
+ }  // namespace LeftAside
+ 
+ }  // namespace Import
+diff --git a/src/Mod/Import/App/ReaderIges.cpp b/src/Mod/Import/App/ReaderIges.cpp
+index 58ff5e0e3..5648870af 100644
+--- a/src/Mod/Import/App/ReaderIges.cpp
++++ b/src/Mod/Import/App/ReaderIges.cpp
+@@ -49,11 +49,7 @@
+ #include <XSControl_WorkSession.hxx>
+ 
+ 
+-#include <atomic>
+-#include <chrono>
+-#include <exception>
+ #include <memory>
+-#include <thread>
+ 
+ #include "LeftAside.h"
+ #include "ReaderIges.h"
+@@ -181,35 +177,9 @@ namespace
+ // What the reading of a file is done with. It is its thread that keeps it: stopped, OCC goes on
+ // for 2.5 seconds more to put what it has into its document, asking nobody. A reading that is
+ // stopped is left to come to its end by itself.
+-struct Reading
++struct Reading: Import::LeftAside::Leavable
+ {
+     IGESCAFControl_Reader reader;
+-    std::atomic<bool> stop {false};
+-    std::atomic<bool> done {false};
+-    std::atomic<double> position {0.0};
+-    std::exception_ptr error;
+-};
+-
+-// The progress of a reading that may be left: nothing of the one who waits for it is touched
+-class OwnProgress: public Message_ProgressIndicator
+-{
+-public:
+-    explicit OwnProgress(Reading* reading)
+-        : reading(reading)
+-    {}
+-
+-    void Show(const Message_ProgressScope& /*scope*/, const Standard_Boolean /*force*/) override
+-    {
+-        reading->position = GetPosition();
+-    }
+-
+-    Standard_Boolean UserBreak() override
+-    {
+-        return reading->stop.load();
+-    }
+-
+-private:
+-    Reading* reading;
+ };
+ }  // namespace
+ 
+@@ -222,15 +192,14 @@ void readInto(
+     const Base::FileInfo& file
+ )
+ {
+-    Reading* reading = &theReading;
+-    IGESCAFControl_Reader& aReader = reading->reader;
++    IGESCAFControl_Reader& aReader = theReading.reader;
+     if (aReader.ReadFile(name8bit.c_str()) != IFSelect_RetDone) {
+         throw Base::FileException("Cannot read IGES file", file);
+     }
+ 
+-    Handle(OwnProgress) progress = new OwnProgress(reading);
++    Handle(Import::LeftAside::Progress) progress = new Import::LeftAside::Progress(theReading);
+     aReader.Transfer(hDoc, progress->Start());
+-    if (reading->stop) {
++    if (theReading.stop) {
+         return;
+     }
+ 
+@@ -300,34 +269,24 @@ void ReaderIges::read(Handle(TDocStd_Document) hDoc, const Message_ProgressRange
+ 
+     IGESControl_Controller::Init();
+     auto reading = std::make_shared<Reading>();
+-    // What the reader holds is given back aside, however this ends (1.5 seconds for a file of
+-    // 270 MB, which the window waited for), and after the reading, should it have been left.
+-    struct GiveBack
+-    {
+-        std::shared_ptr<Reading>& reading;
+-        ~GiveBack()
+-        {
+-            try {
+-                LeftAside::start([held = std::move(reading)]() mutable {
+-                    // http://opencascade.blogspot.de/2009/03/unnoticeable-memory-leaks-part-2.html
+-                    // (here, not at the end of the reading: one that was stopped left its model
+-                    // with the actor, for good)
+-                    Handle(IGESToBRep_Actor) actor = Handle(IGESToBRep_Actor)::DownCast(
+-                        held->reader.WS()->TransferReader()->Actor()
+-                    );
+-                    if (!actor.IsNull()) {
+-                        actor->SetModel(new IGESData_IGESModel);
+-                    }
+-                    held.reset();
+-                });
+-            }
+-            catch (...) {  // NOLINT: given back here then
+-            }
++    LeftAside::GivenBack<Reading> givenBack {reading, [](Reading& held) {
++        // http://opencascade.blogspot.de/2009/03/unnoticeable-memory-leaks-part-2.html
++        // (here, not at the end of the reading: one that was stopped left its model with the
++        // actor, for good)
++        Handle(IGESToBRep_Actor) actor = Handle(IGESToBRep_Actor)::DownCast(
++            held.reader.WS()->TransferReader()->Actor()
++        );
++        if (!actor.IsNull()) {
++            actor->SetModel(new IGESData_IGESModel);
+         }
+-    } giveBack {reading};
++    }};
+ 
+-    LeftAside::start([reading, hDoc, name8bit, skipBlank, file = file]() {
+-        try {
++    constexpr int steps = 1000;
++    Message_ProgressScope scope(theProgress, nullptr, steps);
++    int shown = 0;
++    LeftAside::run(
++        reading,
++        [reading, hDoc, name8bit, skipBlank, file = file]() {
+             IGESCAFControl_Reader& aReader = reading->reader;
+             // http://www.opencascade.org/org/forum/thread_20603/?forum=3
+             aReader.SetReadVisible(skipBlank);
+@@ -335,26 +294,12 @@ void ReaderIges::read(Handle(TDocStd_Document) hDoc, const Message_ProgressRange
+             aReader.SetNameMode(true);
+             aReader.SetLayerMode(true);
+             readInto(*reading, hDoc, name8bit, file);
++        },
++        [&scope]() { return scope.UserBreak(); },
++        [&scope, &shown](double position) {
++            for (const int now = static_cast<int>(position * steps); shown < now; ++shown) {
++                scope.Next();
++            }
+         }
+-        catch (...) {
+-            reading->error = std::current_exception();
+-        }
+-        reading->done = true;
+-    });
+-
+-    using namespace std::chrono_literals;
+-    constexpr int steps = 1000;
+-    Message_ProgressScope scope(theProgress, nullptr, steps);
+-    for (int shown = 0; !reading->done; std::this_thread::sleep_for(20ms)) {
+-        if (scope.UserBreak()) {
+-            reading->stop = true;
+-            throw Base::AbortException("Stopped by the user");
+-        }
+-        for (const int now = static_cast<int>(reading->position * steps); shown < now; ++shown) {
+-            scope.Next();
+-        }
+-    }
+-    if (reading->error) {
+-        std::rethrow_exception(reading->error);
+-    }
++    );
+ }
+diff --git a/src/Mod/Import/App/ReaderStep.cpp b/src/Mod/Import/App/ReaderStep.cpp
+index cbbd11926..52c286d8d 100644
+--- a/src/Mod/Import/App/ReaderStep.cpp
++++ b/src/Mod/Import/App/ReaderStep.cpp
+@@ -22,13 +22,8 @@
+  **************************************************************************/
+ 
+ 
+-#include <atomic>
+-#include <chrono>
+-#include <exception>
+ #include <istream>
+ #include <memory>
+-#include <mutex>
+-#include <thread>
+ 
+ #include <Message_ProgressScope.hxx>
+ #include <Standard_Version.hxx>
+@@ -61,7 +56,7 @@ namespace
+ // What the reading of a file is done with. It is its thread that keeps it: when the file is read
+ // OCC numbers the entities and lays out what refers to what, 5 to 13 seconds for 300 MB in which
+ // it asks nobody whether to go on. A reading that is stopped is left to come to its end by itself.
+-struct Reading
++struct Reading: Import::LeftAside::Leavable
+ {
+     explicit Reading(const Base::FileInfo& file)
+         : in(file, std::ios::in | std::ios::binary)
+@@ -69,23 +64,8 @@ struct Reading
+ 
+     STEPCAFControl_Reader reader;
+     Base::ifstream in;
+-    std::atomic<bool> stop {false};
+-    std::atomic<bool> done {false};
+     IFSelect_ReturnStatus status {IFSelect_RetVoid};
+-    std::exception_ptr error;
+ };
+-
+-void waitFor(const std::shared_ptr<Reading>& reading, const Message_ProgressScope& scope)
+-{
+-    using namespace std::chrono_literals;
+-    while (!reading->done) {
+-        if (scope.UserBreak()) {
+-            reading->stop = true;
+-            throw Base::AbortException("Stopped by the user");
+-        }
+-        std::this_thread::sleep_for(20ms);
+-    }
+-}
+ }  // namespace
+ #endif
+ 
+@@ -108,52 +88,32 @@ void ReaderStep::read(Handle(TDocStd_Document) hDoc, const Message_ProgressRange
+     if (!reading->in) {
+         throw Base::FileException("Cannot read STEP file", file);
+     }
+-    // what the reader holds is given back aside as well, however this ends
+-    struct GiveBack
+-    {
+-        std::shared_ptr<Reading>& reading;
+-        ~GiveBack()
+-        {
+-            try {
+-                LeftAside::start([held = std::move(reading)]() mutable { held.reset(); });
+-            }
+-            catch (...) {  // NOLINT: given back here then
+-            }
+-        }
+-    } giveBack {reading};
+-    {
+-        LeftAside::start([reading, name8bit, codePage = codePage]() {
+-            try {
+-                STEPCAFControl_Reader& reader = reading->reader;
+-                reader.SetColorMode(true);
+-                reader.SetNameMode(true);
+-                reader.SetLayerMode(true);
+-                reader.SetSHUOMode(true);
+-                Handle(StepData_StepModel) aStepModel = new StepData_StepModel;
+-                aStepModel->InternalParameters.InitFromStatic();
+-                aStepModel->SetSourceCodePage(codePage);
+-                // through a stream that ends when the user stops it: half of the time goes by
+-                // before there is anything to transfer
+-                Base::StoppableStreambuf stoppable(reading->in.rdbuf(), [&reading](double) {
+-                    return reading->stop.load();
+-                });
+-                std::istream stream(&stoppable);
+-                reading->status = reader.ChangeReader().ReadStream(
+-                    name8bit.c_str(),
+-                    aStepModel->InternalParameters,
+-                    stream
+-                );
+-            }
+-            catch (...) {
+-                reading->error = std::current_exception();
+-            }
+-            reading->done = true;
+-        });
+-    }
+-    waitFor(reading, scope);
+-    if (reading->error) {
+-        std::rethrow_exception(reading->error);
+-    }
++    LeftAside::GivenBack<Reading> givenBack {reading};
++    LeftAside::run(
++        reading,
++        [reading, name8bit, codePage = codePage]() {
++            STEPCAFControl_Reader& reader = reading->reader;
++            reader.SetColorMode(true);
++            reader.SetNameMode(true);
++            reader.SetLayerMode(true);
++            reader.SetSHUOMode(true);
++            Handle(StepData_StepModel) aStepModel = new StepData_StepModel;
++            aStepModel->InternalParameters.InitFromStatic();
++            aStepModel->SetSourceCodePage(codePage);
++            // through a stream that ends when the user stops it: half of the time goes by before
++            // there is anything to transfer
++            Base::StoppableStreambuf stoppable(reading->in.rdbuf(), [&reading](double) {
++                return reading->stop.load();
++            });
++            std::istream stream(&stoppable);
++            reading->status = reader.ChangeReader().ReadStream(
++                name8bit.c_str(),
++                aStepModel->InternalParameters,
++                stream
++            );
++        },
++        [&scope]() { return scope.UserBreak(); }
++    );
+     STEPCAFControl_Reader& aReader = reading->reader;
+     // (where the files are that it refers to)
+     aReader.ChangeReader().WS()->SetLoadedFile(name8bit.c_str());
+-- 
+2.43.0
+

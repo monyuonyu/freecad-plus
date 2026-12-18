@@ -1,0 +1,353 @@
+From 5fe285cc356e4f8ca8b103fd5432deb067d55ed1 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 17:46:13 +0900
+Subject: [PATCH 1193/1196] Part, Import, TechDraw: one progress of OCC in
+ place of four
+
+Part::OccProgress hands the progress of an algorithm of OCC to two functions.
+The four classes that did the same, each for its own work, are gone.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/LeftAside.h          | 24 --------------
+ src/Mod/Import/App/ReaderIges.cpp       |  6 +++-
+ src/Mod/Import/Gui/AppImportGuiPy.cpp   | 27 ++++-----------
+ src/Mod/Part/App/CMakeLists.txt         |  1 +
+ src/Mod/Part/App/OccProgress.h          | 44 +++++++++++++++++++++++++
+ src/Mod/Part/App/ShapeWork.cpp          | 34 ++++---------------
+ src/Mod/TechDraw/App/DrawViewPart.cpp   |  2 +-
+ src/Mod/TechDraw/App/GeometryObject.cpp | 15 +++------
+ src/Mod/TechDraw/App/GeometryObject.h   | 15 ++-------
+ 9 files changed, 70 insertions(+), 98 deletions(-)
+ create mode 100644 src/Mod/Part/App/OccProgress.h
+
+diff --git a/src/Mod/Import/App/LeftAside.h b/src/Mod/Import/App/LeftAside.h
+index 24c94cc5c..5ac1587e6 100644
+--- a/src/Mod/Import/App/LeftAside.h
++++ b/src/Mod/Import/App/LeftAside.h
+@@ -13,8 +13,6 @@
+ #include <memory>
+ #include <utility>
+ 
+-#include <Message_ProgressIndicator.hxx>
+-
+ #include <Mod/Import/ImportGlobal.h>
+ 
+ namespace Import
+@@ -49,28 +47,6 @@ ImportExport void run(
+     const std::function<void(double)>& shown = {}
+ );
+ 
+-/// The progress of OCC for a work that may be left: it tells the Leavable, and asks it.
+-class ImportExport Progress: public Message_ProgressIndicator
+-{
+-public:
+-    explicit Progress(Leavable& state)
+-        : state(state)
+-    {}
+-
+-    void Show(const Message_ProgressScope& /*scope*/, const Standard_Boolean /*force*/) override
+-    {
+-        state.position = GetPosition();
+-    }
+-
+-    Standard_Boolean UserBreak() override
+-    {
+-        return state.stop.load();
+-    }
+-
+-private:
+-    Leavable& state;
+-};
+-
+ /// Gives back aside what a reading was done with when the reading is over, however it ended and
+ /// after the work, should that have been left. last(state) comes before it, on that thread.
+ template<class State>
+diff --git a/src/Mod/Import/App/ReaderIges.cpp b/src/Mod/Import/App/ReaderIges.cpp
+index 5648870af..e08da30f0 100644
+--- a/src/Mod/Import/App/ReaderIges.cpp
++++ b/src/Mod/Import/App/ReaderIges.cpp
+@@ -55,6 +55,7 @@
+ #include "ReaderIges.h"
+ #include <Base/Exception.h>
+ #include <App/Application.h>
++#include <Mod/Part/App/OccProgress.h>
+ #include <Mod/Part/App/encodeFilename.h>
+ 
+ using namespace Import;
+@@ -197,7 +198,10 @@ void readInto(
+         throw Base::FileException("Cannot read IGES file", file);
+     }
+ 
+-    Handle(Import::LeftAside::Progress) progress = new Import::LeftAside::Progress(theReading);
++    Handle(Part::OccProgress) progress = new Part::OccProgress(
++        [&theReading] { return theReading.stop.load(); },
++        [&theReading](double position) { theReading.position = position; }
++    );
+     aReader.Transfer(hDoc, progress->Start());
+     if (theReading.stop) {
+         return;
+diff --git a/src/Mod/Import/Gui/AppImportGuiPy.cpp b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+index 6516ea443..d795ce9e1 100644
+--- a/src/Mod/Import/Gui/AppImportGuiPy.cpp
++++ b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+@@ -83,6 +83,7 @@
+ #include <Mod/Part/App/ImportStep.h>
+ #include <Mod/Part/App/Interface.h>
+ #include <Mod/Part/App/OCAF/ImportExportSettings.h>
++#include <Mod/Part/App/OccProgress.h>
+ #include <Mod/Part/App/encodeFilename.h>
+ #include <Mod/Part/Gui/DlgExportStep.h>
+ #include <Mod/Part/Gui/DlgImportStep.h>
+@@ -98,33 +99,17 @@ namespace ImportGui
+ 
+ namespace
+ {
+-// OCC's progress of a reading in the background, to the card of the window (thread-safe: atomics)
+-class WorkProgress: public Message_ProgressIndicator
+-{
+-public:
+-    explicit WorkProgress(Gui::BackgroundWork::Control& control)
+-        : control(control)
+-    {}
+-    Standard_Boolean UserBreak() override
+-    {
+-        return control.stopRequested();
+-    }
+-    void Show(const Message_ProgressScope&, const Standard_Boolean) override
+-    {
+-        control.setProgress(GetPosition());
+-    }
+-
+-private:
+-    Gui::BackgroundWork::Control& control;
+-};
+-
+ // Reads or writes a file on another thread, the window answering meanwhile (a large STEP file
+ // held it for tens of seconds, reading or writing). Whether the user stopped it
+ bool workAside(const QString& title, const std::function<void(const Message_ProgressRange&)>& work)
+ {
+     bool stopped = false;
+     Gui::BackgroundWork::run(title, [&](Gui::BackgroundWork::Control& control) {
+-        Handle(WorkProgress) progress = new WorkProgress(control);
++        // OCC's progress to the card of the window, its Stop to OCC (thread-safe: atomics)
++        Handle(Part::OccProgress) progress = new Part::OccProgress(
++            [&control] { return control.stopRequested(); },
++            [&control](double position) { control.setProgress(position); }
++        );
+         work(Message_ProgressIndicator::Start(progress));
+         stopped = control.stopRequested();
+     });
+diff --git a/src/Mod/Part/App/CMakeLists.txt b/src/Mod/Part/App/CMakeLists.txt
+index 7c7946bd8..1e3c72ef5 100644
+--- a/src/Mod/Part/App/CMakeLists.txt
++++ b/src/Mod/Part/App/CMakeLists.txt
+@@ -604,6 +604,7 @@ SET(Part_SRCS
+     ProgressIndicator.cpp
+     ProgressIndicator.h
+     ShapeWork.cpp
++    OccProgress.h
+     ShapeWork.h
+     Services.cpp
+     Services.h
+diff --git a/src/Mod/Part/App/OccProgress.h b/src/Mod/Part/App/OccProgress.h
+new file mode 100644
+index 000000000..4d0cc16d7
+--- /dev/null
++++ b/src/Mod/Part/App/OccProgress.h
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#ifndef PART_OCCPROGRESS_H
++#define PART_OCCPROGRESS_H
++
++#include <functional>
++#include <utility>
++
++#include <Message_ProgressIndicator.hxx>
++
++namespace Part
++{
++
++/// The progress of an algorithm of OCC, handed to two functions: stopped() is what OCC asks
++/// whether to go on, shown(position) is told how far it is (0 to 1). Both are called from any
++/// of the threads of the algorithm.
++class OccProgress: public Message_ProgressIndicator
++{
++public:
++    explicit OccProgress(std::function<bool()> stopped, std::function<void(double)> shown = {})
++        : stopped(std::move(stopped))
++        , shown(std::move(shown))
++    {}
++
++    void Show(const Message_ProgressScope& /*scope*/, const Standard_Boolean /*force*/) override
++    {
++        if (shown) {
++            shown(GetPosition());
++        }
++    }
++
++    Standard_Boolean UserBreak() override
++    {
++        return stopped && stopped();
++    }
++
++private:
++    std::function<bool()> stopped;
++    std::function<void(double)> shown;
++};
++
++}  // namespace Part
++
++#endif  // PART_OCCPROGRESS_H
+diff --git a/src/Mod/Part/App/ShapeWork.cpp b/src/Mod/Part/App/ShapeWork.cpp
+index 9ac383f1b..1fd2be4cf 100644
+--- a/src/Mod/Part/App/ShapeWork.cpp
++++ b/src/Mod/Part/App/ShapeWork.cpp
+@@ -25,6 +25,7 @@
+ #include <Base/PyObjectBase.h>
+ 
+ #include "OffMainThread.h"
++#include "OccProgress.h"
+ #include "ShapeWork.h"
+ 
+ using namespace Part;
+@@ -38,33 +39,6 @@ constexpr int flatFace = 4;
+ constexpr int freeFormFace = 100;
+ constexpr int loneEdge = 1;
+ 
+-// Hands the progress of OCC to the card and the Stop of the card to OCC. Show() and UserBreak()
+-// come from any of the threads of the algorithm.
+-class AsideIndicator: public Message_ProgressIndicator
+-{
+-public:
+-    AsideIndicator(std::function<bool()> stopped, std::function<void(double)> show)
+-        : stopped(std::move(stopped))
+-        , show(std::move(show))
+-    {}
+-
+-    void Show(const Message_ProgressScope& /*scope*/, const Standard_Boolean /*force*/) override
+-    {
+-        if (show) {
+-            show(GetPosition());
+-        }
+-    }
+-
+-    Standard_Boolean UserBreak() override
+-    {
+-        return stopped() || Base::MemoryGuard::stopAsked();
+-    }
+-
+-private:
+-    std::function<bool()> stopped;
+-    std::function<void(double)> show;
+-};
+-
+ // The work that runs aside on this thread
+ struct Current
+ {
+@@ -92,7 +66,11 @@ void runWith(
+     const ShapeWork::Work& work
+ )
+ {
+-    Handle(AsideIndicator) indicator = new AsideIndicator(stopped, show);
++    // the progress of OCC to the card, the Stop of the card (and too little memory) to OCC
++    Handle(OccProgress) indicator = new OccProgress(
++        [&stopped] { return stopped() || Base::MemoryGuard::stopAsked(); },
++        show
++    );
+     // without an end: a scope that is used up gives ranges that tell nothing of the Stop, and all
+     // but the first algorithm of a work went on to their end (see ShapeWork::next())
+     Message_ProgressScope scope(indicator->Start(), nullptr, 1.0, true);
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.cpp b/src/Mod/TechDraw/App/DrawViewPart.cpp
+index 91b1d6d99..7c1e5c489 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPart.cpp
+@@ -744,7 +744,7 @@ void DrawViewPart::findFacesV26_3(const std::vector<BaseGeomPtr> &goEdges)
+         builder.AddArgument(edge->getOCCEdge());
+     }
+ 
+-    Handle(AbandonedCheck) check = geometryObject->abandonedCheck();
++    Handle(Message_ProgressIndicator) check = geometryObject->abandonedCheck();
+     builder.Perform(check->Start());
+     if (geometryObject->isAbandoned()) {
+         return;
+diff --git a/src/Mod/TechDraw/App/GeometryObject.cpp b/src/Mod/TechDraw/App/GeometryObject.cpp
+index e5ffae78c..1d77f4bef 100644
+--- a/src/Mod/TechDraw/App/GeometryObject.cpp
++++ b/src/Mod/TechDraw/App/GeometryObject.cpp
+@@ -64,6 +64,7 @@
+ #include <chrono>
+ 
+ #include <Base/Console.h>
++#include <Mod/Part/App/OccProgress.h>
+ #include <Mod/Part/App/PartFeature.h>
+ #include <Mod/Part/App/ViewTools.h>
+ 
+@@ -80,18 +81,12 @@ using namespace std;
+ 
+ using DU = DrawUtil;
+ 
+-AbandonedCheck::AbandonedCheck(const std::atomic<bool>& abandoned)
+-    : abandoned(abandoned)
+-{}
+-
+-bool AbandonedCheck::UserBreak()
++opencascade::handle<Message_ProgressIndicator> GeometryObject::abandonedCheck() const
+ {
+-    return abandoned;
++    const std::atomic<bool>* abandoned = &m_abandoned;
++    return new Part::OccProgress([abandoned] { return abandoned->load(); });
+ }
+ 
+-void AbandonedCheck::Show(const Message_ProgressScope& /*scope*/, const bool /*isForce*/)
+-{}
+-
+ GeometryObject::GeometryObject(const string& parent, TechDraw::DrawView* parentObj)
+     : m_parentName(parent), m_parent(parentObj), m_isoCount(0), m_isPersp(false), m_focus(100.0),
+       m_usePolygonHLR(false), m_scrubCount(0)
+@@ -362,7 +357,7 @@ void GeometryObject::projectShapeWithPolygonAlgo(const TopoDS_Shape& input, cons
+             fine.Angle = wideAngle;
+             fine.Relative = false;
+             fine.InParallel = true;
+-            Handle(AbandonedCheck) check = new AbandonedCheck(m_abandoned);
++            Handle(Message_ProgressIndicator) check = abandonedCheck();
+             BRepMesh_IncrementalMesh(inCopy, fine, check->Start());
+         }
+         else {
+diff --git a/src/Mod/TechDraw/App/GeometryObject.h b/src/Mod/TechDraw/App/GeometryObject.h
+index 71222696c..e8ab5a1df 100644
+--- a/src/Mod/TechDraw/App/GeometryObject.h
++++ b/src/Mod/TechDraw/App/GeometryObject.h
+@@ -64,18 +64,6 @@ class Vector;
+ class Face;
+ class Vertex;
+ 
+-//! Stops a calculation of OCC when the geometry it is for was abandoned
+-class TechDrawExport AbandonedCheck: public Message_ProgressIndicator
+-{
+-public:
+-    explicit AbandonedCheck(const std::atomic<bool>& abandoned);
+-    bool UserBreak() override;
+-    void Show(const Message_ProgressScope& scope, bool isForce) override;
+-
+-private:
+-    const std::atomic<bool>& abandoned;
+-};
+-
+ class TechDrawExport GeometryObject
+ {
+ public:
+@@ -90,7 +78,8 @@ public:
+     void abandon() { m_abandoned = true; }
+     bool isAbandoned() const { return m_abandoned; }
+     //! Asks, in a calculation of OCC, whether the geometry was abandoned
+-    opencascade::handle<AbandonedCheck> abandonedCheck() const { return new AbandonedCheck(m_abandoned); }
++    //! Stops a calculation of OCC when this geometry was abandoned
++    opencascade::handle<Message_ProgressIndicator> abandonedCheck() const;
+ 
+     //! Returns 2D bounding box
+     Base::BoundBox3d calcBoundingBox() const;
+-- 
+2.43.0
+

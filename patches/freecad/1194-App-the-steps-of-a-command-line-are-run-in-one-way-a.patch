@@ -1,0 +1,718 @@
+From 044669158d788e5c00147e13447dff3a0c4ec8f7 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 18:16:49 +0900
+Subject: [PATCH 1194/1196] App: the steps of a command line are run in one
+ way, and -o is a function
+
+What is run for an option (--design-check, --mass, --bom...) caught the same
+three errors in ten places and ended the run in seven; they are runCliStep(),
+runAlone() and exitFailed() now. The 170 lines that write the file of -o are a
+function of their own. processCmdLineFiles() has 248 lines, from 556.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/Application.cpp | 577 +++++++++++++++++-----------------------
+ 1 file changed, 237 insertions(+), 340 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index a407e0df2..9e25cea51 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -3679,6 +3679,50 @@ std::string sizeText(std::uintmax_t bytes)
+     return out.str();
+ }
+ 
++// Ends a run that does not go on to a prompt or a window with the exit code 1
++[[noreturn]] void exitFailed()
++{
++    Base::PyGILStateLocker lock;
++    PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
++    throw Base::SystemExitException();
++}
++
++// What is asked alone, before any file (--step-info, --update): its error is said and ends the
++// run with the exit code 1
++void runAlone(const char* what, const std::function<void()>& run)
++{
++    try {
++        run();
++    }
++    catch (const Base::SystemExitException&) {
++        throw;
++    }
++    catch (const Base::PyException& e) {
++        reportScriptError(what, e);
++        exitFailed();
++    }
++}
++
++// Runs Module.cli_main() for the option that asked for it. Failed, the option goes into `failed`
++// and the run goes on with what else was asked
++void runCliStep(const char* module, const char* option, std::list<std::string>& failed)
++{
++    try {
++        runCliMain(module);
++    }
++    catch (const Base::SystemExitException&) {  // it has said why
++        failed.emplace_back(option);
++    }
++    catch (const Base::PyException& e) {
++        reportScriptError(module, e);
++        failed.emplace_back(option);
++    }
++    catch (const Base::Exception& e) {
++        Base::Console().error("{}\n", e.what());
++        failed.emplace_back(option);
++    }
++}
++
+ // The rough estimates asked for (--thermal: ThermalEstimate; --beam, --pullout, --loosening:
+ // QuickStrength; --print-fit: PrintFit), each once; the options that failed go into `failed`
+ bool estimatesAsked(const std::map<std::string, std::string>& cfg)
+@@ -3708,20 +3752,183 @@ void runEstimates(const std::map<std::string, std::string>& cfg, std::list<std::
+         if (std::none_of(est.keys.begin(), est.keys.end(), [&cfg](const char* k) { return cfg.contains(k); })) {
+             continue;
+         }
++        runCliStep(est.module, est.option, failed);
++    }
++}
++
++// -o FILE: writes what the active document has to the file, in the format of its extension.
++// Returns whether the file was written; not written, why was said
++bool writeOutput(const std::string& given)
++{
++    const std::map<std::string, std::string>& cfg = Application::Config();
++    std::string output = given;
++    output = Base::Tools::escapeEncodeFilename(output);
++
++    const Base::FileInfo fi(output);
++    // Some exporters only print an error and return, so check that the file was
++    // actually written (created or modified) before reporting success
++    const fs::path target = Base::FileInfo::stringToPath(given);  // UTF-8, on Windows too
++    std::error_code ec;
++    const bool existedBefore = fs::exists(target, ec);
++    const auto timeBefore = existedBefore ? fs::last_write_time(target, ec) : fs::file_time_type {};
++    bool exported = false;
++    // Each module that writes the format, in turn, until one has written the file: the first
++    // could be one for other objects (STL: FEM's exporter, "No FEM mesh for export selected",
++    // where Mesh writes the parts; reported on 0.8.2)
++    std::vector<std::string> mods = GetApplication().getExportModules(fi.extension());
++    // A project file and a PDF have no exporter: Mod/Unified/CliWriters.py writes them (the
++    // document as read; a drawing of the model). "File format not supported" before
++    // (conversion survey 2026-12)
++    if (mods.empty() && (fi.hasExtension("FCStd") || fi.hasExtension("pdf"))) {
++        mods.emplace_back("CliWriters");
++    }
++    const bool isFolder = fs::is_directory(target, ec);
++    if (!GetApplication().getActiveDocument()) {
++        Base::Console().error("Cannot export to {}: no document is open\n", given);
++    }
++    else if (isFolder) {
++        Base::Console().error("Cannot export to {}: it is a directory (give a file name, "
++                              "e.g. -o {}/model.step)\n", given,
++                              target.has_filename() ? given : target.parent_path().string());
++    }
++    else if (mods.empty()) {
++        Base::Console().error("File format not supported: {}\n", output);
++    }
++    // The folders above the file made when missing, as --render, --export-web and the other
++    // outputs do; removed again if nothing was written (trial report 2026-12, O1)
++    std::vector<fs::path> madeFolders;
++    if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
++        for (fs::path up = fs::absolute(target, ec).parent_path(); !up.empty() && !fs::exists(up, ec);
++             up = up.parent_path()) {
++            madeFolders.push_back(up);
++            if (up == up.parent_path()) {
++                break;
++            }
++        }
++        if (!madeFolders.empty()) {
++            fs::create_directories(madeFolders.front(), ec);
++        }
++    }
++    std::string reasons;
++    // The objects to write: for the 3D formats and DXF those at the top of the tree, as a user
++    // selects them in the GUI (Mod/Unified/CliExport.py). Every object of the document was
++    // given: the features of a body were written next to it (4 solids, 4.1 times the volume)
++    // and the parts of an App::Part twice, once 100 mm off (conversion survey 2026-12-08)
++    // --outputs-cache: the file left as it is when what it is made of did not change
++    // (Mod/Unified/OutputsCache.py); the key is made before the export, which may tessellate
++    bool unchanged = false;
++    if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
+         try {
+-            runCliMain(est.module);
++            Base::PyGILStateLocker lock;
++            const Py::Object result = Base::Interpreter().runStringObject(
++                ("__import__('OutputsCache').cli_output_unchanged('" + output + "')").c_str());
++            unchanged = result.isTrue();
++        }
++        catch (const Base::PyException& e) {
++            if (std::string(e.getErrorType()).find("ModuleNotFoundError") == std::string::npos) {
++                reportScriptError("OutputsCache", e);  // a bug: the file is written, as without
++            }
++        }
++    }
++    if (unchanged) {
++        exported = true;
++        mods.clear();
++    }
++    bool chosen = false;
++    if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
++        try {
++            Base::Interpreter().runString(
++                ("import CliExport\nCliExport.prepare('" + output + "')\n").c_str());
++            chosen = true;
++        }
++        catch (const Base::PyException& e) {
++            reportScriptError("CliExport", e);  // a bug: every object, as before
++        }
++    }
++    for (const auto& mod : GetApplication().getActiveDocument() && !isFolder ? mods : std::vector<std::string> {}) {
++        try {
++            Base::Interpreter().loadModule(mod.c_str());
++            Base::Interpreter().runStringArg("import %s", mod.c_str());
++            // evaluated, not run: an error is said once, in the "Export failed" line below,
++            // not first with its traceback (a DWG with nothing to write; trial report 2026-12)
++            {
++                Base::PyGILStateLocker lock;  // the result is released here
++                Base::Interpreter().runStringObject(
++                    (chosen ? "CliExport.export('" + mod + "', '" + output + "')"
++                            : mod + ".export(App.ActiveDocument.Objects, '" + output + "')").c_str());
++            }
++            exported = fs::exists(target, ec)
++                && (!existedBefore || fs::last_write_time(target, ec) != timeBefore);
++            if (!exported) {
++                reasons += "\n  " + mod + ": the file was not written";
++            }
+         }
+         catch (const Base::SystemExitException&) {
+-            failed.emplace_back(est.option);
++            throw;
+         }
+         catch (const Base::PyException& e) {
+-            reportScriptError(est.module, e);
+-            failed.emplace_back(est.option);
++            const std::string type = e.getErrorType();
++            for (const char* bug : {"TypeError", "AttributeError", "NameError", "KeyError", "IndexError"}) {
++                if (type.find(bug) != std::string::npos) {
++                    reportScriptError(mod, e);  // a bug in the exporter: its traceback
++                    break;
++                }
++            }
++            reasons += "\n  " + mod + ": " + e.what();
+         }
+-        catch (const Base::Exception&) {
+-            failed.emplace_back(est.option);
++        catch (const Base::Exception& e) {
++            reasons += "\n  " + mod + ": " + e.what();
++        }
++        catch (...) {
++            reasons += "\n  " + mod + ": unknown error";
++        }
++        if (exported) {
++            break;
+         }
+     }
++    if (!exported && !reasons.empty()) {
++        Base::Console().error("Export failed: {} was not written{}\n", given, reasons);
++    }
++    if (chosen) {
++        try {
++            Base::PyGILStateLocker lock;  // evaluated: the error is said once, below
++            Base::Interpreter().runStringObject(
++                ("CliExport.finish('" + output + "', " + (exported ? "True" : "False") + ")").c_str());
++        }
++        catch (const Base::PyException& e) {
++            // the file was written but lost what was given (CliExport says what)
++            const std::string type = e.getErrorType();
++            if (type.find("RuntimeError") != std::string::npos) {
++                Base::Console().error("Export failed: {}\n", e.what());
++            }
++            else {
++                reportScriptError("CliExport", e);
++            }
++            exported = false;
++        }
++    }
++    if (exported && !unchanged) {
++        try {
++            Base::Interpreter().runString(
++                ("__import__('OutputsCache').cli_output_written('" + output + "')").c_str());
++        }
++        catch (const Base::PyException&) {  // without the Unified module: nothing recorded
++        }
++    }
++    if (!exported) {
++        for (const auto& folder : madeFolders) {  // the deepest first; only while empty
++            if (!fs::remove(folder, ec)) {
++                break;
++            }
++        }
++    }
++    else if (cfg.contains("RenderProgress") && cfg.at("RenderProgress") == "1" && !unchanged) {
++        // the file and its size in one line (nothing was said on success, 2026-12); on stderr
++        // with the progress, so that stdout stays the output's (a pipe, --json); not with --quiet
++        std::cerr << "書き出した: " << given << "（" << sizeText(fs::file_size(target, ec)) << "）"
++                  << std::endl;
++    }
++    return exported;
+ }
+ }  // namespace
+ 
+@@ -3873,18 +4080,7 @@ void Application::processCmdLineFiles()
+     // --step-info part.step: the file is the option's, nothing is opened
+     if (mConfig.contains("StepInfo")) {
+         mConfig["RunMode"] = "Exit";
+-        try {
+-            runCliMain("StepTools");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            throw;
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("StepTools", e);
+-            Base::PyGILStateLocker lock;
+-            PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
+-            throw Base::SystemExitException();
+-        }
++        runAlone("StepTools", [] { runCliMain("StepTools"); });
+         return;
+     }
+ 
+@@ -3894,9 +4090,7 @@ void Application::processCmdLineFiles()
+         std::list<std::string> estimateFailed;
+         runEstimates(mConfig, estimateFailed);
+         if (!estimateFailed.empty()) {
+-            Base::PyGILStateLocker lock;
+-            PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
+-            throw Base::SystemExitException();
++            exitFailed();
+         }
+         return;
+     }
+@@ -3904,36 +4098,18 @@ void Application::processCmdLineFiles()
+     // --install-launchers [AppImage]: asked alone, before any file
+     if (mConfig.contains("InstallLaunchersAsked")) {
+         mConfig["RunMode"] = "Exit";
+-        try {
++        runAlone("Update", [] {
+             Base::Interpreter().runString("import Update\nUpdate.cli_install()\n");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            throw;
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("Update", e);
+-            Base::PyGILStateLocker lock;
+-            PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
+-            throw Base::SystemExitException();
+-        }
++        });
+         return;
+     }
+ 
+     // --check-update / --update: asked alone, before any file
+     if (mConfig.contains("CheckUpdate") || mConfig.contains("UpdateDir")) {
+         mConfig["RunMode"] = "Exit";
+-        try {
++        runAlone("Update", [] {
+             Base::Interpreter().runString("import Update\nUpdate.cli_main()\n");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            throw;
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("Update", e);
+-            Base::PyGILStateLocker lock;
+-            PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
+-            throw Base::SystemExitException();
+-        }
++        });
+         return;
+     }
+ 
+@@ -4010,9 +4186,7 @@ void Application::processCmdLineFiles()
+             Base::Console().error("One model at a time: {} files were given ({}); run the command once for "
+                                   "each file (a shell loop: for f in *.FCStd; do ...; done)\n",
+                                   models.size(), names);
+-            Base::PyGILStateLocker lock;
+-            PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
+-            throw Base::SystemExitException();
++            exitFailed();
+         }
+         // the opening of the model said with its seconds when a long operation follows (the
+         // progress, on unless --quiet; stderr, stdout stays the output's)
+@@ -4049,9 +4223,7 @@ void Application::processCmdLineFiles()
+             && std::any_of(failed.begin(), failed.end(), [](const std::string& f) {
+                    return !Base::FileInfo(f).exists() || !isScriptFile(Base::FileInfo(f));
+                })) {
+-            Base::PyGILStateLocker lock;
+-            PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
+-            throw Base::SystemExitException();
++            exitFailed();
+         }
+     }
+ 
+@@ -4059,226 +4231,26 @@ void Application::processCmdLineFiles()
+ 
+     // --place / --fit-check: before -o, so that what is written is the part where it was put
+     if (cfg.contains("PlaceSpec") || cfg.contains("FitCheck") || cfg.contains("SnapSpec")) {
+-        try {
+-            runCliMain("MatePlace");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            failed.emplace_back(cfg.contains("PlaceSpec") ? "--place"
+-                                : cfg.contains("SnapSpec") ? "--snap" : "--fit-check");
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("MatePlace", e);
+-            failed.emplace_back("--place");
+-        }
+-        catch (const Base::Exception&) {
+-            failed.emplace_back("--place");
+-        }
++        runCliStep(
++            "MatePlace",
++            cfg.contains("PlaceSpec") ? "--place" : cfg.contains("SnapSpec") ? "--snap" : "--fit-check",
++            failed
++        );
+     }
+ 
+     // --cables: before -o, so that what is written has the cables, and before --design-check
+     if (cfg.contains("CableSpec")) {
+-        try {
+-            runCliMain("CableRoute");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            failed.emplace_back("--cables");
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("CableRoute", e);
+-            failed.emplace_back("--cables");
+-        }
+-        catch (const Base::Exception&) {
+-            failed.emplace_back("--cables");
+-        }
++        runCliStep("CableRoute", "--cables", failed);
+     }
+ 
+     // --bom-fields / --bom: before -o, so that what is written has the fields put on the parts
+     if (cfg.contains("BomFile") || cfg.contains("BomFields")) {
+-        try {
+-            runCliMain("Bom");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            failed.emplace_back(cfg.contains("BomFile") ? "--bom" : "--bom-fields");
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("Bom", e);
+-            failed.emplace_back("--bom");
+-        }
+-        catch (const Base::Exception&) {
+-            failed.emplace_back("--bom");
+-        }
++        runCliStep("Bom", cfg.contains("BomFile") ? "--bom" : "--bom-fields", failed);
+     }
+ 
+     const auto it = cfg.find("SaveFile");
+-    if (it != cfg.end()) {
+-        std::string output = it->second;
+-        output = Base::Tools::escapeEncodeFilename(output);
+-
+-        const Base::FileInfo fi(output);
+-        // Some exporters only print an error and return, so check that the file was
+-        // actually written (created or modified) before reporting success
+-        const fs::path target = Base::FileInfo::stringToPath(it->second);  // UTF-8, on Windows too
+-        std::error_code ec;
+-        const bool existedBefore = fs::exists(target, ec);
+-        const auto timeBefore = existedBefore ? fs::last_write_time(target, ec) : fs::file_time_type {};
+-        bool exported = false;
+-        // Each module that writes the format, in turn, until one has written the file: the first
+-        // could be one for other objects (STL: FEM's exporter, "No FEM mesh for export selected",
+-        // where Mesh writes the parts; reported on 0.8.2)
+-        std::vector<std::string> mods = GetApplication().getExportModules(fi.extension());
+-        // A project file and a PDF have no exporter: Mod/Unified/CliWriters.py writes them (the
+-        // document as read; a drawing of the model). "File format not supported" before
+-        // (conversion survey 2026-12)
+-        if (mods.empty() && (fi.hasExtension("FCStd") || fi.hasExtension("pdf"))) {
+-            mods.emplace_back("CliWriters");
+-        }
+-        const bool isFolder = fs::is_directory(target, ec);
+-        if (!GetApplication().getActiveDocument()) {
+-            Base::Console().error("Cannot export to {}: no document is open\n", it->second);
+-        }
+-        else if (isFolder) {
+-            Base::Console().error("Cannot export to {}: it is a directory (give a file name, "
+-                                  "e.g. -o {}/model.step)\n", it->second,
+-                                  target.has_filename() ? it->second : target.parent_path().string());
+-        }
+-        else if (mods.empty()) {
+-            Base::Console().error("File format not supported: {}\n", output);
+-        }
+-        // The folders above the file made when missing, as --render, --export-web and the other
+-        // outputs do; removed again if nothing was written (trial report 2026-12, O1)
+-        std::vector<fs::path> madeFolders;
+-        if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
+-            for (fs::path up = fs::absolute(target, ec).parent_path(); !up.empty() && !fs::exists(up, ec);
+-                 up = up.parent_path()) {
+-                madeFolders.push_back(up);
+-                if (up == up.parent_path()) {
+-                    break;
+-                }
+-            }
+-            if (!madeFolders.empty()) {
+-                fs::create_directories(madeFolders.front(), ec);
+-            }
+-        }
+-        std::string reasons;
+-        // The objects to write: for the 3D formats and DXF those at the top of the tree, as a user
+-        // selects them in the GUI (Mod/Unified/CliExport.py). Every object of the document was
+-        // given: the features of a body were written next to it (4 solids, 4.1 times the volume)
+-        // and the parts of an App::Part twice, once 100 mm off (conversion survey 2026-12-08)
+-        // --outputs-cache: the file left as it is when what it is made of did not change
+-        // (Mod/Unified/OutputsCache.py); the key is made before the export, which may tessellate
+-        bool unchanged = false;
+-        if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
+-            try {
+-                Base::PyGILStateLocker lock;
+-                const Py::Object result = Base::Interpreter().runStringObject(
+-                    ("__import__('OutputsCache').cli_output_unchanged('" + output + "')").c_str());
+-                unchanged = result.isTrue();
+-            }
+-            catch (const Base::PyException& e) {
+-                if (std::string(e.getErrorType()).find("ModuleNotFoundError") == std::string::npos) {
+-                    reportScriptError("OutputsCache", e);  // a bug: the file is written, as without
+-                }
+-            }
+-        }
+-        if (unchanged) {
+-            exported = true;
+-            mods.clear();
+-        }
+-        bool chosen = false;
+-        if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
+-            try {
+-                Base::Interpreter().runString(
+-                    ("import CliExport\nCliExport.prepare('" + output + "')\n").c_str());
+-                chosen = true;
+-            }
+-            catch (const Base::PyException& e) {
+-                reportScriptError("CliExport", e);  // a bug: every object, as before
+-            }
+-        }
+-        for (const auto& mod : GetApplication().getActiveDocument() && !isFolder ? mods : std::vector<std::string> {}) {
+-            try {
+-                Base::Interpreter().loadModule(mod.c_str());
+-                Base::Interpreter().runStringArg("import %s", mod.c_str());
+-                // evaluated, not run: an error is said once, in the "Export failed" line below,
+-                // not first with its traceback (a DWG with nothing to write; trial report 2026-12)
+-                {
+-                    Base::PyGILStateLocker lock;  // the result is released here
+-                    Base::Interpreter().runStringObject(
+-                        (chosen ? "CliExport.export('" + mod + "', '" + output + "')"
+-                                : mod + ".export(App.ActiveDocument.Objects, '" + output + "')").c_str());
+-                }
+-                exported = fs::exists(target, ec)
+-                    && (!existedBefore || fs::last_write_time(target, ec) != timeBefore);
+-                if (!exported) {
+-                    reasons += "\n  " + mod + ": the file was not written";
+-                }
+-            }
+-            catch (const Base::SystemExitException&) {
+-                throw;
+-            }
+-            catch (const Base::PyException& e) {
+-                const std::string type = e.getErrorType();
+-                for (const char* bug : {"TypeError", "AttributeError", "NameError", "KeyError", "IndexError"}) {
+-                    if (type.find(bug) != std::string::npos) {
+-                        reportScriptError(mod, e);  // a bug in the exporter: its traceback
+-                        break;
+-                    }
+-                }
+-                reasons += "\n  " + mod + ": " + e.what();
+-            }
+-            catch (const Base::Exception& e) {
+-                reasons += "\n  " + mod + ": " + e.what();
+-            }
+-            catch (...) {
+-                reasons += "\n  " + mod + ": unknown error";
+-            }
+-            if (exported) {
+-                break;
+-            }
+-        }
+-        if (!exported && !reasons.empty()) {
+-            Base::Console().error("Export failed: {} was not written{}\n", it->second, reasons);
+-        }
+-        if (chosen) {
+-            try {
+-                Base::PyGILStateLocker lock;  // evaluated: the error is said once, below
+-                Base::Interpreter().runStringObject(
+-                    ("CliExport.finish('" + output + "', " + (exported ? "True" : "False") + ")").c_str());
+-            }
+-            catch (const Base::PyException& e) {
+-                // the file was written but lost what was given (CliExport says what)
+-                const std::string type = e.getErrorType();
+-                if (type.find("RuntimeError") != std::string::npos) {
+-                    Base::Console().error("Export failed: {}\n", e.what());
+-                }
+-                else {
+-                    reportScriptError("CliExport", e);
+-                }
+-                exported = false;
+-            }
+-        }
+-        if (exported && !unchanged) {
+-            try {
+-                Base::Interpreter().runString(
+-                    ("__import__('OutputsCache').cli_output_written('" + output + "')").c_str());
+-            }
+-            catch (const Base::PyException&) {  // without the Unified module: nothing recorded
+-            }
+-        }
+-        if (!exported) {
+-            failed.push_back(it->second);
+-            for (const auto& folder : madeFolders) {  // the deepest first; only while empty
+-                if (!fs::remove(folder, ec)) {
+-                    break;
+-                }
+-            }
+-        }
+-        else if (cfg.contains("RenderProgress") && cfg.at("RenderProgress") == "1" && !unchanged) {
+-            // the file and its size in one line (nothing was said on success, 2026-12); on stderr
+-            // with the progress, so that stdout stays the output's (a pipe, --json); not with --quiet
+-            std::cerr << "書き出した: " << it->second << "（" << sizeText(fs::file_size(target, ec)) << "）"
+-                      << std::endl;
+-        }
++    if (it != cfg.end() && !writeOutput(it->second)) {
++        failed.push_back(it->second);
+     }
+ 
+     if (cfg.contains("GuiScript")) {
+@@ -4302,19 +4274,7 @@ void Application::processCmdLineFiles()
+     }
+ 
+     if (cfg.contains("DesignCheck")) {
+-        try {
+-            runCliMain("DesignCheck");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            failed.emplace_back("--design-check");
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("DesignCheck", e);
+-            failed.emplace_back("--design-check");
+-        }
+-        catch (const Base::Exception&) {
+-            failed.emplace_back("--design-check");
+-        }
++        runCliStep("DesignCheck", "--design-check", failed);
+     }
+ 
+     if (estimatesAsked(cfg)) {
+@@ -4322,67 +4282,19 @@ void Application::processCmdLineFiles()
+     }
+ 
+     if (cfg.contains("MassReport")) {
+-        try {
+-            runCliMain("MassReport");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            failed.emplace_back("--mass");
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("MassReport", e);
+-            failed.emplace_back("--mass");
+-        }
+-        catch (const Base::Exception&) {
+-            failed.emplace_back("--mass");
+-        }
++        runCliStep("MassReport", "--mass", failed);
+     }
+ 
+     if (cfg.contains("AssemblySequence")) {
+-        try {
+-            runCliMain("AssemblySequence");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            failed.emplace_back("--assembly-sequence");
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("AssemblySequence", e);
+-            failed.emplace_back("--assembly-sequence");
+-        }
+-        catch (const Base::Exception&) {
+-            failed.emplace_back("--assembly-sequence");
+-        }
++        runCliStep("AssemblySequence", "--assembly-sequence", failed);
+     }
+ 
+     if (cfg.contains("ExportPlates")) {
+-        try {
+-            runCliMain("PlateCut");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            failed.emplace_back("--export-plates");
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("PlateCut", e);
+-            failed.emplace_back("--export-plates");
+-        }
+-        catch (const Base::Exception&) {
+-            failed.emplace_back("--export-plates");
+-        }
++        runCliStep("PlateCut", "--export-plates", failed);
+     }
+ 
+     if (cfg.contains("ExportMjcf")) {
+-        try {
+-            runCliMain("MjcfExport");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            failed.emplace_back("--export-mjcf");
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("MjcfExport", e);
+-            failed.emplace_back("--export-mjcf");
+-        }
+-        catch (const Base::Exception&) {
+-            failed.emplace_back("--export-mjcf");
+-        }
++        runCliStep("MjcfExport", "--export-mjcf", failed);
+     }
+ 
+     static const char* viewKeys[] = {
+@@ -4398,28 +4310,13 @@ void Application::processCmdLineFiles()
+     if (std::any_of(std::begin(viewKeys), std::end(viewKeys), [&cfg](const char* key) {
+             return cfg.contains(key);
+         })) {
+-        try {
+-            runCliMain("PartViews");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            failed.emplace_back("PartViews");  // it has said why (a wrong output name)
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("PartViews", e);
+-            failed.emplace_back("PartViews");
+-        }
+-        catch (const Base::Exception& e) {
+-            Base::Console().error("{}\n", e.what());
+-            failed.emplace_back("PartViews");
+-        }
++        runCliStep("PartViews", "PartViews", failed);
+     }
+ 
+     // When running non-interactively, a file that could not be processed must not end
+     // in exit code 0, otherwise scripts and CI cannot detect the failure.
+     if (!failed.empty() && mConfig["RunMode"] == "Exit") {
+-        Base::PyGILStateLocker lock;
+-        PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
+-        throw Base::SystemExitException();
++        exitFailed();
+     }
+ }
+ 
+-- 
+2.43.0
+

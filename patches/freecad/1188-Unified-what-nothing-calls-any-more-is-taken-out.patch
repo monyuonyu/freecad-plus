@@ -1,0 +1,356 @@
+From 2fa4cf4329a66318e9ea397e303847058fc393e5 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 16:13:15 +0900
+Subject: [PATCH 1188/1196] Unified: what nothing calls any more is taken out
+
+The overlaps of the design check were measured in another process once:
+_Background, worker_main, _worker_exe, _pair, _pair_compute, _pair_cached,
+_pair_key and _thread_in_hole (which said so itself) were left of it, 150
+lines that nothing called. Also PartsShelf.is_hole, SnapMath.angle_between,
+DesignCheckGui.help_file and SelectionWordsGui.title_label. The comments
+that spoke of the other process speak of the thread.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py       | 158 +--------------------------
+ src/Mod/Unified/DesignCheckGui.py    |  25 +----
+ src/Mod/Unified/PartsShelf.py        |  21 ----
+ src/Mod/Unified/SelectionWordsGui.py |  12 --
+ src/Mod/Unified/SnapMath.py          |   4 -
+ 5 files changed, 6 insertions(+), 214 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 5fce3fc34..cc70133a5 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -252,7 +252,6 @@ def forget_document(name):
+     _FINGERPRINTS.clear()
+ 
+ 
+-
+ # What a feature was made of and stands in the place of: {type: the properties that name it}.
+ # Not the tool of a cut (a screw that cuts its own hole is a part all the same) and not what a
+ # Part::Common is made of (made to see where two parts overlap).
+@@ -1093,19 +1092,6 @@ def _fingerprint_of(s):
+         tuple(round(v, 3) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)),)
+ 
+ 
+-def _pair_key(a, b, opt=None):
+-    fa, fb = _fingerprint(a), _fingerprint(b)
+-    tol = (opt["interference_mm3"], opt["touch_mm"]) if opt else ()
+-    return ((fa, fb) if fa <= fb else (fb, fa)) + tol
+-
+-
+-def _pair_cached(key, need_touch):
+-    hit = _PAIR_CACHE.get(key)
+-    if hit is not None and (hit[2] is not None or not need_touch):
+-        return hit
+-    return None
+-
+-
+ def _remember(key, res):
+     if len(_PAIR_CACHE) > 20000:
+         _PAIR_CACHE.clear()
+@@ -1170,29 +1156,6 @@ def _fitted(a, b, clearance=0.5):
+     return False
+ 
+ 
+-def _thread_in_hole(oa, ob, volume):
+-    """Not used by the check any more (it judged by the volume alone and let a screw head in a
+-    part pass as its thread). A screw of the parts shelf (PartsShelf.py) and a part with its tapped
+-    hole: they overlap by at most the ring between the thread and the tap drill along the screw"""
+-    import math
+-
+-    try:
+-        import PartsShelf
+-    except ImportError:
+-        return False
+-    for screw in (oa, ob):
+-        info = PartsShelf.thread_engagement(screw) if screw is not None else None
+-        if info is None:
+-            continue
+-        d, tap, length = info
+-        if length <= 0:
+-            length = 3 * d  # a nut: its height is less than this
+-        ring = math.pi / 4 * (d * d - tap * tap) * length
+-        if volume <= ring * 1.05 + 1e-3:
+-            return True
+-    return False
+-
+-
+ def _round_faces(solid):
+     """The round faces of a solid: [(face, cylinder, shaft)]; shaft is true for a face around
+     material (a screw's shank), false for a hole"""
+@@ -1428,123 +1391,6 @@ def _common_volume(a, b):
+     return total, (box * (1.0 / total) if box is not None and total > 0 else None)
+ 
+ 
+-def _pair_compute(a, b, need_touch, opt):
+-    """2 つの形の (重なりの体積, 重なりの中心, 接しているか)。重い（形によっては 1 組に数秒）。
+-    体積が None: 測れなかった"""
+-    v, center = _common_volume(a, b)
+-    touch = None
+-    if v is None:
+-        touch = True if need_touch else None  # 測れない組を浮きの根拠にもしない
+-    elif v > opt["interference_mm3"]:
+-        touch = True
+-    elif need_touch:
+-        touch = _touches(a, b, opt["touch_mm"])
+-    return (v, center, touch)
+-
+-
+-def _pair(a, b, need_touch, opt):
+-    key = _pair_key(a, b, opt)
+-    res = _pair_cached(key, need_touch)
+-    if res is None:
+-        res = _pair_compute(a, b, need_touch, opt)
+-        _remember(key, res)
+-    return res
+-
+-
+-def _worker_exe():
+-    """GUI の無い FreeCAD の実行ファイル（配り方によって名前が違う）。無ければ None"""
+-    import os
+-    import sys
+-    bindir = os.path.join(App.getHomePath(), "bin")
+-    names = ("FreeCADCmd.exe", "freecadcmd.exe") if sys.platform == "win32" else ("FreeCADCmd", "freecadcmd")
+-    for name in names:
+-        path = os.path.join(bindir, name)
+-        if os.path.exists(path):
+-            return path
+-    return None
+-
+-
+-class _Background:
+-    """重なりの計算を別のプロセス（GUI の無い FreeCAD）で行う。その間も画面は動き、止めるときはプロセスを
+-    終わらせるだけで済む（同じプロセスで計算すると、計算の間は FreeCAD がマウスの操作を受け付けない）"""
+-
+-    def __init__(self, jobs, opt):
+-        import json
+-        import os
+-        import queue
+-        import subprocess
+-        import tempfile
+-        import threading
+-
+-        self.dir = tempfile.mkdtemp(prefix="designcheck-")
+-        self.proc = None
+-        try:
+-            self._start(jobs, opt, json, os, queue, subprocess, threading)
+-        except Exception:
+-            self.close()
+-            raise
+-
+-    def _start(self, jobs, opt, json, os, queue, subprocess, threading):
+-        import sys
+-        paths = {}
+-        items = []
+-        for a, b, need_touch in jobs:
+-            for s in (a, b):
+-                if id(s) not in paths:
+-                    paths[id(s)] = os.path.join(self.dir, "%d.brep" % len(paths))
+-                    s.exportBrep(paths[id(s)])
+-            items.append({"a": paths[id(a)], "b": paths[id(b)], "touch": need_touch})
+-        jobfile = os.path.join(self.dir, "jobs.json")
+-        with open(jobfile, "w") as f:
+-            json.dump({"opt": opt, "jobs": items}, f)
+-        exe = _worker_exe()
+-        here = os.path.dirname(os.path.abspath(__file__))
+-        code = "import sys; sys.path.insert(0, %r); import DesignCheck; DesignCheck.worker_main(%r)" % (here, jobfile)
+-        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0   # コンソールの窓を出さない
+-        self.proc = subprocess.Popen([exe, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+-                                     stdin=subprocess.DEVNULL, text=True, creationflags=flags)
+-        self.results = queue.Queue()
+-
+-        def read():
+-            for line in self.proc.stdout:
+-                if line.startswith("{"):
+-                    self.results.put(json.loads(line))
+-            self.results.put(None)
+-        threading.Thread(target=read, daemon=True).start()
+-
+-    def close(self):
+-        import shutil
+-        if self.proc is not None:
+-            if self.proc.poll() is None:
+-                self.proc.kill()
+-            try:
+-                self.proc.wait(timeout=5)
+-            except Exception:
+-                pass
+-        shutil.rmtree(self.dir, ignore_errors=True)
+-
+-
+-def worker_main(jobfile):
+-    """別のプロセスでの重なりの計算（_Background から呼ばれる）。1 組ごとに結果を 1 行の JSON で出す"""
+-    import json
+-    import sys
+-    with open(jobfile) as f:
+-        job = json.load(f)
+-    shapes = {}
+-
+-    def load(path):
+-        if path not in shapes:
+-            s = Part.Shape()
+-            s.read(path)
+-            shapes[path] = s
+-        return shapes[path]
+-    for i, j in enumerate(job["jobs"]):
+-        v, center, touch = _pair_compute(load(j["a"]), load(j["b"]), j["touch"], job["opt"])
+-        sys.stdout.write(json.dumps({"i": i, "v": v, "center": None if center is None else list(center),
+-                                     "touch": touch}) + "\n")
+-        sys.stdout.flush()
+-
+-
+ # One measure of the overlaps at a time, and what it found is kept until a check has gone through
+ # it. A check started again (after each recompute) dropped the measure that ran: that one ran on
+ # to its end for nothing, while the new check measured the same pairs from the start (7 screws
+@@ -1687,7 +1533,7 @@ def _wait_a_little(worker, opt):
+ 
+ class Progress:
+     """検査の途中経過（iter_run が yield する）: done / total 組目、いま何をしているか。
+-    waiting が真なら、別のプロセスの計算を待っているだけ（呼ぶ側は少し間を空けてよい）"""
++    waiting が真なら、裏のスレッドの計算を待っているだけ（呼ぶ側は少し間を空けてよい）"""
+ 
+     def __init__(self, done, total, message):
+         self.done = done
+@@ -3786,7 +3632,7 @@ def fix_all(doc, progress=None, **options):
+                 elif progress is not None and progress(r) is False:
+                     return done
+         finally:
+-            steps.close()  # 別のプロセスで計算していれば止める
++            steps.close()  # 裏のスレッドで計算していれば止める
+         todo = [i for i in result
+                 if i.fix is not None and (i.rule, tuple(i.objects)) not in tried]
+         if not todo:
+diff --git a/src/Mod/Unified/DesignCheckGui.py b/src/Mod/Unified/DesignCheckGui.py
+index 307633c1a..eac6b6a44 100644
+--- a/src/Mod/Unified/DesignCheckGui.py
++++ b/src/Mod/Unified/DesignCheckGui.py
+@@ -24,23 +24,6 @@ EXCLUDED_TEXT = "#8a8a8a"     # the excluded lines of the list
+ HELP_URL = "https://github.com/monyuonyu/freecad-plus/blob/main/docs/design-check.md"
+ 
+ 
+-def help_file():
+-    """A local copy of docs/design-check.md, or None"""
+-    import os
+-
+-    # installed beside this module (the copy in the source tree, src/Mod/Unified/design-check.md)
+-    here = os.path.join(os.path.dirname(os.path.abspath(DesignCheck.__file__)), "design-check.md")
+-    if os.path.isfile(here):
+-        return here
+-    for base in (App.getResourceDir(), App.getHomePath()):
+-        for sub in (("doc", "design-check.md"), ("share", "doc", "freecad-plus", "design-check.md"),
+-                    ("doc", "freecad-plus", "design-check.md")):  # fmt: skip
+-            path = os.path.join(base, *sub)
+-            if os.path.isfile(path):
+-                return path
+-    return None
+-
+-
+ def open_help(parent=None):
+     """The help page in the window of the help pages (links to the other pages work), else the
+     page on GitHub in the browser"""
+@@ -590,7 +573,7 @@ class Panel:
+                 self._show(r)
+             return
+         self._show_progress(r)
+-        # 別のプロセスの計算を待っているだけなら、少し間を空けて見に行く
++        # 裏のスレッドの計算を待っているだけなら、少し間を空けて見に行く
+         self._timer.start(30 if r.waiting else 0)
+ 
+     def _show_progress(self, p):
+@@ -629,7 +612,7 @@ class Panel:
+     def _close_steps(self):
+         if self._steps is not None:
+             steps, self._steps = self._steps, None
+-            steps.close()  # 別のプロセスで計算していれば止める
++            steps.close()  # 裏のスレッドで計算していれば止める
+ 
+     def on_cancel(self):
+         self._cancelled = True
+@@ -1075,7 +1058,7 @@ class Indicator:
+             return
+         # 大きなモデルでは重いので、部品がとても多いときは常時の検査を省く（ボタンから手で検査できる）。
+         # 40 では部屋の模型（約 150 部品）で一度も走らず、部材の干渉を 70 件見逃した（0.7.9）。
+-        # 重なりの計算は別のプロセスで、覚えた組は計算し直さない
++        # 重なりの計算は裏のスレッドで、覚えた組は計算し直さない
+         limit = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Unified/DesignCheck").GetInt("AutoMaxParts", 400)
+         try:
+             many = DesignCheck.count_parts(doc) > limit
+@@ -1098,7 +1081,7 @@ class Indicator:
+         running = self.steps is not None
+         if running:
+             steps, self.steps = self.steps, None
+-            steps.close()  # 別のプロセスで計算していれば止める
++            steps.close()  # 裏のスレッドで計算していれば止める
+         if self.button is not None:
+             self.cancel_button.hide()
+             if running:
+diff --git a/src/Mod/Unified/PartsShelf.py b/src/Mod/Unified/PartsShelf.py
+index 42dbf5b14..67725a6f6 100644
+--- a/src/Mod/Unified/PartsShelf.py
++++ b/src/Mod/Unified/PartsShelf.py
+@@ -466,27 +466,6 @@ def _center(curve):
+     return App.Vector(curve.Location if hasattr(curve, "Location") else curve.Center)
+ 
+ 
+-def is_hole(element, solid=None):
+-    """A cylindrical face whose material is outside (a hole), or a circle edge of one"""
+-    import Part
+-
+-    ax = _axis_of(element)
+-    if ax is None:
+-        return False
+-    origin, axis, diameter = ax
+-    if element.ShapeType == "Face":
+-        return _concave(element, origin, axis)
+-    # A circle edge: a hole if the solid has a hole face on it
+-    if solid is None:
+-        return True
+-    for f in solid.Faces:
+-        if isinstance(f.Surface, Part.Cylinder) and abs(2 * f.Surface.Radius - diameter) < 1e-4:
+-            o2, a2, _ = _axis_of(f)
+-            if _coaxial(origin, axis, o2, a2) and _concave(f, o2, a2):
+-                return True
+-    return False
+-
+-
+ def _concave(face, origin, axis):
+     try:
+         u0, u1, v0, v1 = face.ParameterRange
+diff --git a/src/Mod/Unified/SelectionWordsGui.py b/src/Mod/Unified/SelectionWordsGui.py
+index f7d04b0fa..7db4fd54e 100644
+--- a/src/Mod/Unified/SelectionWordsGui.py
++++ b/src/Mod/Unified/SelectionWordsGui.py
+@@ -96,15 +96,3 @@ def install():
+         Gui.Selection.addObserver(_observer)
+     return _observer
+ 
+-
+-def title_label(parent):
+-    """The title of the bar next to the picks"""
+-    text = current_text()
+-    if not text:
+-        return None
+-    label = QtWidgets.QLabel(text, parent)
+-    label.setObjectName("UnifiedPickWords")
+-    label.setStyleSheet("QLabel { font-weight: bold; padding: 0 6px; }")
+-    label.setMaximumWidth(360)
+-    label.setWordWrap(True)
+-    return label
+diff --git a/src/Mod/Unified/SnapMath.py b/src/Mod/Unified/SnapMath.py
+index c81c425e5..efd29b2f3 100644
+--- a/src/Mod/Unified/SnapMath.py
++++ b/src/Mod/Unified/SnapMath.py
+@@ -527,7 +527,3 @@ def round_center_near(face, point, share=0.5):
+ def describe(movable):
+     return movable.obj.Label
+ 
+-
+-def angle_between(a, b):
+-    """Degrees between two directions (for messages and tests)."""
+-    return math.degrees(App.Vector(a).getAngle(App.Vector(b)))
+-- 
+2.43.0
+

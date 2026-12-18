@@ -1,0 +1,187 @@
+From e8c4384eec6efe5eadc558ef2805e311bb4bbbb9 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 18:45:33 +0900
+Subject: [PATCH 1195/1196] App, BIM, Import: an IFC file and a packed STEP
+ file without a window
+
+The check of an IFC file gave JSON that could not be read (the line
+"Imported ..." came before it on stdout) and two warnings of Qt about a timer.
+Without those timers the run ended with a segmentation fault after its work:
+what Python had posted for the main thread was destroyed after Python; it is
+dropped while Python lives. -o part.stpz wrote nothing, and a .stpz could not
+be opened, as stepZ loaded the modules of the window.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/Application.cpp             |  8 +++++++
+ src/Mod/BIM/nativeifc/ifc_import.py | 24 ++++++++++++++++---
+ src/Mod/Import/stepZ.py             | 20 ++++++++++------
+ src/Mod/Unified/TestCliExport.py    | 37 +++++++++++++++++++++++++++++
+ 4 files changed, 79 insertions(+), 10 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 9e25cea51..4eac1848c 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2080,6 +2080,14 @@ bool userParamModified = false;
+ void Application::destruct()
+ {
+     LowMemory::stop();
++    // Without a window nothing sees to the events of the main thread. What Python had posted
++    // there (the QTimer.singleShot(0, ...) of a module made for the window) was destroyed when
++    // the process ended, after Python: a segmentation fault at the very end of a run that had
++    // done its work (an IFC file opened in the console, 2026-12-18). Dropped while Python lives
++    if (!QCoreApplication::instance()) {
++        Base::PyGILStateLocker lock;
++        QCoreApplication::removePostedEvents(nullptr);
++    }
+     // saving system parameter
+     if (_pcSysParamMngr->IgnoreSave()) {
+         Base::Console().warning("Discard system parameter\n");
+diff --git a/src/Mod/BIM/nativeifc/ifc_import.py b/src/Mod/BIM/nativeifc/ifc_import.py
+index 25ac91d2f..6730e3fdd 100644
+--- a/src/Mod/BIM/nativeifc/ifc_import.py
++++ b/src/Mod/BIM/nativeifc/ifc_import.py
+@@ -56,10 +56,21 @@ def open(filename):
+         raise
+     finally:
+         del FreeCAD.IsOpeningIFC
+-    QtCore.QTimer.singleShot(100, unset_modified)
++    _later(unset_modified)
+     return doc
+ 
+ 
++def _later(what):
++    """Does it once the events have been seen to. Without a window nothing sees to events: it is
++    not done, as before, and Qt does not say "startTimer: ... event dispatcher has already been
++    destroyed" each time (trial report 2026-12-18)"""
++
++    if FreeCAD.GuiUp:
++        from PySide import QtCore  # lazy loading
++
++        QtCore.QTimer.singleShot(100, what)
++
++
+ def insert(
+     filename,
+     docname,
+@@ -115,7 +126,7 @@ def insert(
+             if obj.Name not in before:
+                 document.removeObject(obj.Name)
+         raise
+-    QtCore.QTimer.singleShot(100, toggle_lock_on if singledoc else toggle_lock_off)
++    _later(toggle_lock_on if singledoc else toggle_lock_off)
+     # print a reference to the IFC file on the console
+     if FreeCAD.GuiUp and PARAMS.GetBool("IfcFileToConsole", False):
+         if isinstance(prj_obj, FreeCAD.DocumentObject):
+@@ -129,7 +140,14 @@ def insert(
+         FreeCADGui.doCommand(pstr)
+     endtime = "%02d:%02d" % (divmod(round(time.time() - stime, 1), 60))
+     fsize = round(os.path.getsize(filename) / 1048576, 2)
+-    print("Imported", os.path.basename(filename), "(", fsize, "Mb ) in", endtime)
++    # without a window on stderr: stdout is what was asked for (the JSON of --design-check had
++    # this line before it and could not be read; trial report 2026-12-18)
++    import sys
++
++    print(
++        "Imported", os.path.basename(filename), "(", fsize, "Mb ) in", endtime,
++        file=sys.stdout if FreeCAD.GuiUp else sys.stderr,
++    )
+     if FreeCAD.GuiUp and switchwb:
+         FreeCADGui.activateWorkbench("BIMWorkbench")
+     return document
+diff --git a/src/Mod/Import/stepZ.py b/src/Mod/Import/stepZ.py
+index 3779e8239..ef55850d1 100644
+--- a/src/Mod/Import/stepZ.py
++++ b/src/Mod/Import/stepZ.py
+@@ -14,16 +14,19 @@
+ 
+ 
+ import FreeCAD
+-import FreeCADGui
+ import shutil
+ import os
+ import re
+-import ImportGui
+-import PySide
+-from PySide import QtCore
+-from PySide import QtGui
+ import tempfile
+ 
++# without a window the same is read and written by Import ("Cannot load Gui module in console
++# application": -o part.stpz wrote nothing; trial report 2026-12-18)
++if FreeCAD.GuiUp:
++    import FreeCADGui
++    import ImportGui
++else:
++    import Import as ImportGui
++
+ ___stpZversion___ = "1.4.0"
+ # support both gz and zipfile archives
+ # Catia seems to use gz, Inventor zipfile
+@@ -94,9 +97,12 @@ def import_stpz(fn, fc, doc):
+     # ImportGui.insert(filepath)
+     if doc is None:
+         ImportGui.open(tempfilepath)
+-    else:
++    elif FreeCAD.GuiUp:
+         ImportGui.open(tempfilepath, doc.Name)
+-    FreeCADGui.ActiveDocument.ActiveView.sendMessage("ViewFit")
++    else:
++        ImportGui.insert(tempfilepath, doc.Name)
++    if FreeCAD.GuiUp:
++        FreeCADGui.ActiveDocument.ActiveView.sendMessage("ViewFit")
+     try:
+         os.remove(tempfilepath)
+     except OSError:
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 6e65d2ef9..c6e14b0c4 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -391,6 +391,43 @@ class ConvertTest(unittest.TestCase):
+         self.assertAlmostEqual(max(xs), 130, delta=1e-6)
+ 
+ 
++    def test_a_packed_step_is_written_and_read_without_a_window(self):
++        """-o part.stpz wrote nothing: "Cannot load Gui module in console application" (trial
++        report 2026-12-18, U1)"""
++        import gzip
++
++        src = self.save(make_body)
++        out = os.path.join(self.tmp, "箱.stpz")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        with gzip.open(out) as f:
++            self.assertTrue(f.read(13).startswith(b"ISO-10303-21"))
++        back = os.path.join(self.tmp, "back.brep")
++        code, log = convert(out, back)  # read again, without a window too
++        self.assertEqual(code, 0, log)
++        want = 60 * 40 * 20 - 3.141592653589793 * 25 * 20
++        self.assertAlmostEqual(Part.read(back).Volume, want, delta=want * 1e-4)
++
++    def test_the_check_of_an_ifc_file_gives_json_alone_and_ends_well(self):
++        """The JSON had "Imported m.ifc ( ... )" before it and could not be read; Qt said
++        "startTimer: ... event dispatcher has already been destroyed" twice; and without the
++        timers that hid it, the run ended with a segmentation fault after its work (what Python
++        had posted for the main thread was destroyed after Python) (trial report 2026-12-18)"""
++        try:
++            import ifcopenshell  # noqa: F401
++        except ImportError:
++            self.skipTest("no ifcopenshell")
++        src = self.save(make_assembly)
++        ifc = os.path.join(self.tmp, "m.ifc")
++        code, log = convert(src, ifc)
++        self.assertEqual(code, 0, log)
++        proc = subprocess.run([DrawingPdf._freecadcmd(), ifc, "--design-check", "interference"],
++                              capture_output=True, timeout=300, stdin=subprocess.DEVNULL)  # fmt: skip
++        err = proc.stderr.decode("utf-8", "replace")
++        self.assertEqual(proc.returncode, 0, err)
++        self.assertEqual(json.loads(proc.stdout.decode("utf-8"))["checked"], ["A", "B"])
++        self.assertNotIn("startTimer", err)
++
+     def test_assembly_to_brep_and_iges(self):
+         # Part.export took no App::Part: "nothing to export", exit code 1
+         src = self.save(make_assembly)
+-- 
+2.43.0
+

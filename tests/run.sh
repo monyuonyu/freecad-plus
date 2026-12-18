@@ -55,6 +55,14 @@ check "--output の未対応形式は 1"         1 "not supported" -  -- "$CMD" 
 echo "a file" > afile
 check "--output の書き込み失敗は 1"       1 "not written" -    -- "$CMD" in.step -o afile/dir/o.stl
 check "--output は無いフォルダを作る"     0 - -                -- "$CMD" in.step -o made/dir/o.stl
+# 試用レポート 第19版（0.10.50）: 圧縮 STEP、IFC の検査の JSON
+check "--output で圧縮 STEP（.stpz）が書ける" 0 - "Cannot load Gui" -- "$CMD" in.step -o out.stpz
+check ".stpz を開いて変換できる"           0 - -                -- "$CMD" out.stpz -o back.brep
+check "--output で IFC が書ける"           0 - -                -- "$CMD" in.step -o out.ifc
+out=$(timeout 120 "$CMD" out.ifc --design-check interference 2>ifc.err); code=$?
+[ "$code" = 0 ] && [ "$(head -c 1 <<<"$out")" = "{" ] && ! grep -q startTimer ifc.err \
+  && ok "IFC の検査は標準出力が JSON だけ、警告なし" \
+  || ng "IFC の検査は標準出力が JSON だけ、警告なし" "終了コード $code、先頭: $(head -c 40 <<<"$out" | tr '\n' ' ')"
 [ -s made/dir/o.stl ] && ok "--output の無いフォルダの中に書く" || ng "--output の無いフォルダの中に書く" "made/dir/o.stl が無い"
 # 英語の文面は設定の無い HOME と LANG=C で（この PC の設定が日本語だと日本語で出る。それは別の試験）
 check "--help に使い方の例と終了コード"    0 "Exit status" -    -- env LANG=C LC_ALL=C HOME="$T/plainhome" "$CMD" --help

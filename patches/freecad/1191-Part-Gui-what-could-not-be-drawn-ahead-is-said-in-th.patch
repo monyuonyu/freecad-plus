@@ -1,0 +1,86 @@
+From cc9e3a1b9b5357759c54584af2e103780e8a3440 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 17:13:18 +0900
+Subject: [PATCH 1191/1196] Part, Gui: what could not be drawn ahead is said in
+ the log
+
+A view provider that threw while it was drawn ahead was passed over without a
+word. The resolution of the depth buffer of the hidden lines is no more read
+from the environment.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/WorkAhead.cpp                | 10 ++++++++++
+ src/Mod/Part/App/ViewTools.cpp       |  2 +-
+ src/Mod/Part/Gui/ViewProviderExt.cpp | 12 ++++++++++++
+ 3 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/src/Gui/WorkAhead.cpp b/src/Gui/WorkAhead.cpp
+index d693c6ea3..f3f2664b3 100644
+--- a/src/Gui/WorkAhead.cpp
++++ b/src/Gui/WorkAhead.cpp
+@@ -15,6 +15,8 @@
+ 
+ #include <App/Application.h>
+ #include <App/DocumentObserver.h>
++#include <Base/Console.h>
++#include <Base/Exception.h>
+ 
+ #include "Application.h"
+ 
+@@ -200,7 +202,15 @@ std::vector<ViewProviderDocumentObject*> Gui::runWorkAhead(
+                 try {
+                     whenDone(runFor[i]);
+                 }
++                catch (const Base::Exception& e) {
++                    // its view provider draws it when it is shown
++                    Base::Console().log("Work ahead: a part is not drawn: %s\n", e.what());
++                }
++                catch (const std::exception& e) {
++                    Base::Console().log("Work ahead: a part is not drawn: %s\n", e.what());
++                }
+                 catch (...) {
++                    Base::Console().log("Work ahead: a part is not drawn\n");
+                 }
+                 ++drawn;
+                 newParts = true;
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index 0c7351d09..e73f5b785 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -1762,7 +1762,7 @@ Projection Part::ViewTools::projectVisible(
+     // that are on top somewhere over F are the only ones to clip F with.  Before, every
+     // group whose box overlapped F's was clipped against F (minutes for 1000 parts).
+     const double W1 = (xmax - xmin) * sp.S, H1 = (ymax - ymin) * sp.S;
+-    const int res = std::getenv("FC_PV_RES") ? std::atoi(std::getenv("FC_PV_RES")) : 2048;
++    const int res = 2048;  // pixels along the longer side
+     const double ps = std::max({W1, H1, 1.0}) / res;
+     const int RW = std::max(1, (int)std::ceil(W1 / ps) + 1);
+     const int RH = std::max(1, (int)std::ceil(H1 / ps) + 1);
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 4ca7c055f..5b3707d72 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -1070,7 +1070,19 @@ HoldVisuals::~HoldVisuals()
+                 vp->updateData(shape);
+             }
+         }
++        catch (const Base::Exception& e) {
++            // drawn when it is shown or its shape changes
++            Base::Console().log("%s is not drawn ahead: %s\n", vp->getObject()->getNameInDocument(), e.what());
++        }
++        catch (const Standard_Failure& e) {
++            Base::Console().log(
++                "%s is not drawn ahead: %s\n",
++                vp->getObject()->getNameInDocument(),
++                e.GetMessageString()
++            );
++        }
+         catch (...) {
++            Base::Console().log("%s is not drawn ahead\n", vp->getObject()->getNameInDocument());
+         }
+         drawingHeld = false;
+     };
+-- 
+2.43.0
+

@@ -1,0 +1,309 @@
+From acd5762d49c0e3e8c75864fbcd536fc85567e2dc Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 17:29:58 +0900
+Subject: [PATCH 1192/1196] App, Gui: one control of a work aside, and one way
+ to end a stopped work
+
+The control of the card derives from that of the App, so nothing stands
+between the two any more. The exception of a work the user stopped is thrown
+in one place, App::WorkAside::stopped(), in place of thirteen.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/Document.cpp                  |  2 +-
+ src/App/WorkAside.cpp                 |  7 ++++++-
+ src/App/WorkAside.h                   |  2 ++
+ src/Gui/Application.cpp               | 17 +----------------
+ src/Gui/BackgroundWork.h              |  7 ++++---
+ src/Mod/Import/App/LeftAside.cpp      |  3 ++-
+ src/Mod/Import/App/WriterGltf.cpp     |  5 +++--
+ src/Mod/Import/App/WriterIges.cpp     |  3 ++-
+ src/Mod/Import/App/WriterStep.cpp     |  3 ++-
+ src/Mod/Import/Gui/AppImportGuiPy.cpp |  3 ++-
+ src/Mod/Mesh/App/AppMeshPy.cpp        |  2 +-
+ src/Mod/Mesh/App/Importer.cpp         |  2 +-
+ src/Mod/Part/App/AppPartPy.cpp        |  2 +-
+ src/Mod/Part/App/ShapeWork.cpp        |  2 +-
+ 14 files changed, 29 insertions(+), 31 deletions(-)
+
+diff --git a/src/App/Document.cpp b/src/App/Document.cpp
+index 3dc90f0f4..e2297643b 100644
+--- a/src/App/Document.cpp
++++ b/src/App/Document.cpp
+@@ -2226,7 +2226,7 @@ bool Document::saveToFile(const char* filename) const
+                 };
+                 WorkAside::run("Writing %1", originalFileInfo.fileName(), work, true);
+                 if (stopped) {
+-                    throw Base::AbortException("Stopped by the user");
++                    WorkAside::stopped();
+                 }
+             });
+         }
+diff --git a/src/App/WorkAside.cpp b/src/App/WorkAside.cpp
+index a2cc04e34..269ab6fac 100644
+--- a/src/App/WorkAside.cpp
++++ b/src/App/WorkAside.cpp
+@@ -40,6 +40,11 @@ bool WorkAside::Control::stopRequested() const
+     return false;
+ }
+ 
++void WorkAside::stopped()
++{
++    throw Base::AbortException("Stopped by the user");
++}
++
+ void WorkAside::run(const char* what, const std::string& subject, const Work& work, bool held)
+ {
+     const Runner& runner = runnerSet();
+@@ -78,7 +83,7 @@ WorkInSteps::~WorkInSteps() = default;
+ void WorkInSteps::next(double done)
+ {
+     if (backend && !backend->next(done)) {
+-        throw Base::AbortException("Stopped by the user");
++        WorkAside::stopped();
+     }
+ }
+ 
+diff --git a/src/App/WorkAside.h b/src/App/WorkAside.h
+index 56333e12d..0aea3bd2f 100644
+--- a/src/App/WorkAside.h
++++ b/src/App/WorkAside.h
+@@ -37,6 +37,8 @@ public:
+     };
+ 
+     using Work = std::function<void(Control&)>;
++    /// The one way to end work that the user stopped: throws Base::AbortException
++    [[noreturn]] static void stopped();
+     /// what: the title in English with %1 for the subject, translated in the context
+     /// "Gui::BackgroundWork" (e.g. "Writing %1"); subject: what it is done to (a file name)
+     using Runner = std::function<
+diff --git a/src/Gui/Application.cpp b/src/Gui/Application.cpp
+index 42020ec32..79b26791d 100644
+--- a/src/Gui/Application.cpp
++++ b/src/Gui/Application.cpp
+@@ -534,22 +534,7 @@ Application::Application(bool GUIenabled)
+                 title = title.arg(QString::fromStdString(subject));
+             }
+             BackgroundWork::run(title, [&](BackgroundWork::Control& control) {
+-                struct Bridge: App::WorkAside::Control
+-                {
+-                    explicit Bridge(BackgroundWork::Control& c)
+-                        : c(c)
+-                    {}
+-                    void setProgress(double value) override
+-                    {
+-                        c.setProgress(value);
+-                    }
+-                    bool stopRequested() const override
+-                    {
+-                        return c.stopRequested();
+-                    }
+-                    BackgroundWork::Control& c;
+-                } bridge(control);
+-                work(bridge);
++                work(control);
+             }, held);
+         });
+         App::WorkAside::setWindowWaits(&BackgroundWork::windowWaits);
+diff --git a/src/Gui/BackgroundWork.h b/src/Gui/BackgroundWork.h
+index c7dd9cbc9..77094dbdb 100644
+--- a/src/Gui/BackgroundWork.h
++++ b/src/Gui/BackgroundWork.h
+@@ -15,6 +15,7 @@
+ 
+ #include <QString>
+ 
++#include <App/WorkAside.h>
+ #include <FCGlobal.h>
+ 
+ namespace Gui
+@@ -29,17 +30,17 @@ class GuiExport BackgroundWork
+ {
+ public:
+     /// What the work sees of the window: how far it is, and whether it was asked to stop
+-    class GuiExport Control
++    class GuiExport Control: public App::WorkAside::Control
+     {
+     public:
+         /// 0..1, or below 0 when it is not known
+-        void setProgress(double value);
++        void setProgress(double value) override;
+         double progress() const;
+         /// What is done now (shown under the title of the card)
+         void setStep(const QString& text);
+         QString step() const;
+         /// The user pressed the button to stop: the work ends as soon as it can
+-        bool stopRequested() const;
++        bool stopRequested() const override;
+         void requestStop();
+ 
+     private:
+diff --git a/src/Mod/Import/App/LeftAside.cpp b/src/Mod/Import/App/LeftAside.cpp
+index aa164783d..067ddb3ae 100644
+--- a/src/Mod/Import/App/LeftAside.cpp
++++ b/src/Mod/Import/App/LeftAside.cpp
+@@ -10,6 +10,7 @@
+ #include <thread>
+ #include <utility>
+ 
++#include <App/WorkAside.h>
+ #include <Base/Exception.h>
+ 
+ #include "LeftAside.h"
+@@ -79,7 +80,7 @@ void Import::LeftAside::run(
+     while (!state->done) {
+         if (stopped()) {
+             state->stop = true;
+-            throw Base::AbortException("Stopped by the user");
++            App::WorkAside::stopped();
+         }
+         if (shown) {
+             shown(state->position);
+diff --git a/src/Mod/Import/App/WriterGltf.cpp b/src/Mod/Import/App/WriterGltf.cpp
+index 740190ca5..632a38201 100644
+--- a/src/Mod/Import/App/WriterGltf.cpp
++++ b/src/Mod/Import/App/WriterGltf.cpp
+@@ -42,6 +42,7 @@
+ #include <XCAFDoc_ShapeTool.hxx>
+ 
+ #include "WriterGltf.h"
++#include <App/WorkAside.h>
+ #include <Base/Exception.h>
+ #include <Mod/Part/App/Tools.h>
+ #include <Mod/Part/App/encodeFilename.h>
+@@ -99,7 +100,7 @@ void WriterGltf::write(Handle(TDocStd_Document) hDoc, const Message_ProgressRang
+     Message_ProgressScope steps(theProgress, nullptr, 2);
+     triangulate(hDoc, steps.Next());
+     if (steps.UserBreak()) {
+-        throw Base::AbortException("Stopped by the user");
++        App::WorkAside::stopped();
+     }
+     // a .glb under another name until it is whole: a file that is there stays when it is stopped
+     // (a .gltf names the .bin beside it, so it has its own name from the start)
+@@ -127,7 +128,7 @@ void WriterGltf::write(Handle(TDocStd_Document) hDoc, const Message_ProgressRang
+             target.deleteFile();
+         }
+         if (steps.UserBreak()) {
+-            throw Base::AbortException("Stopped by the user");
++            App::WorkAside::stopped();
+         }
+         throw Base::FileException("Cannot save to file: ", file);
+     }
+diff --git a/src/Mod/Import/App/WriterIges.cpp b/src/Mod/Import/App/WriterIges.cpp
+index 94fdb5dc2..301cd2aba 100644
+--- a/src/Mod/Import/App/WriterIges.cpp
++++ b/src/Mod/Import/App/WriterIges.cpp
+@@ -61,6 +61,7 @@
+ 
+ #include "Tools.h"
+ #include "WriterIges.h"
++#include <App/WorkAside.h>
+ #include <Base/Exception.h>
+ #include <App/Application.h>
+ #include <Mod/Part/App/encodeFilename.h>
+@@ -345,7 +346,7 @@ void WriterIges::write(Handle(TDocStd_Document) hDoc, const Message_ProgressRang
+     std::vector<std::pair<std::string, std::vector<TopoDS_Shape>>> layers = layerShapes(hDoc);
+     writer.Transfer(hDoc, theProgress);
+     if (theProgress.UserBreak()) {
+-        throw Base::AbortException("Stopped by the user");
++        App::WorkAside::stopped();
+     }
+     // the layers as levels, named by a level to layer map (406 form 24): OCC numbered only the
+     // layers named by a number and found no entity of a solid written as a solid (MSBO), so no
+diff --git a/src/Mod/Import/App/WriterStep.cpp b/src/Mod/Import/App/WriterStep.cpp
+index 41c757c0f..f1f905298 100644
+--- a/src/Mod/Import/App/WriterStep.cpp
++++ b/src/Mod/Import/App/WriterStep.cpp
+@@ -43,6 +43,7 @@
+ 
+ #include "WriterStep.h"
+ #include "Tools.h"
++#include <App/WorkAside.h>
+ #include <Base/Exception.h>
+ #include <App/Application.h>
+ #include <Mod/Part/App/encodeFilename.h>
+@@ -156,7 +157,7 @@ void WriterStep::write(Handle(TDocStd_Document) hDoc, const Message_ProgressRang
+     convertOffsetSurfaces(hDoc);
+     writer.Transfer(hDoc, STEPControl_AsIs, nullptr, theProgress);
+     if (theProgress.UserBreak()) {
+-        throw Base::AbortException("Stopped by the user");
++        App::WorkAside::stopped();
+     }
+ 
+     APIHeaderSection_MakeHeader makeHeader(writer.ChangeWriter().Model());
+diff --git a/src/Mod/Import/Gui/AppImportGuiPy.cpp b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+index 41bc5c445..6516ea443 100644
+--- a/src/Mod/Import/Gui/AppImportGuiPy.cpp
++++ b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+@@ -59,6 +59,7 @@
+ #include "OCAFBrowser.h"
+ 
+ #include "dxf/ImpExpDxfGui.h"
++#include <App/WorkAside.h>
+ #include <App/Document.h>
+ #include <App/DocumentObjectPy.h>
+ #include <Base/Console.h>
+@@ -138,7 +139,7 @@ void readAside(const Base::FileInfo& file, const std::function<void(const Messag
+         read
+     );
+     if (stopped) {
+-        throw Base::AbortException("Stopped by the user");
++        App::WorkAside::stopped();
+     }
+ }
+ 
+diff --git a/src/Mod/Mesh/App/AppMeshPy.cpp b/src/Mod/Mesh/App/AppMeshPy.cpp
+index b52973b4d..7b2d99d47 100644
+--- a/src/Mod/Mesh/App/AppMeshPy.cpp
++++ b/src/Mod/Mesh/App/AppMeshPy.cpp
+@@ -354,7 +354,7 @@ private:
+             if (!unwritten) {
+                 Base::FileInfo(outputFileName).deleteFile();
+             }
+-            throw Base::AbortException("Stopped by the user");
++            App::WorkAside::stopped();
+         }
+ 
+         return Py::None();
+diff --git a/src/Mod/Mesh/App/Importer.cpp b/src/Mod/Mesh/App/Importer.cpp
+index 0e5b050af..703954d28 100644
+--- a/src/Mod/Mesh/App/Importer.cpp
++++ b/src/Mod/Mesh/App/Importer.cpp
+@@ -71,7 +71,7 @@ void Importer::read(const std::string& fileName)
+         }
+     );
+     if (stopped) {
+-        throw Base::AbortException("Stopped by the user");
++        App::WorkAside::stopped();
+     }
+ }
+ 
+diff --git a/src/Mod/Part/App/AppPartPy.cpp b/src/Mod/Part/App/AppPartPy.cpp
+index 21380ebd4..aaaa14b98 100644
+--- a/src/Mod/Part/App/AppPartPy.cpp
++++ b/src/Mod/Part/App/AppPartPy.cpp
+@@ -997,7 +997,7 @@ private:
+             stopped = control.stopRequested();
+         });
+         if (stopped) {
+-            throw Base::AbortException("Stopped by the user");
++            App::WorkAside::stopped();
+         }
+         return shape;
+     }
+diff --git a/src/Mod/Part/App/ShapeWork.cpp b/src/Mod/Part/App/ShapeWork.cpp
+index cb8f81e70..9ac383f1b 100644
+--- a/src/Mod/Part/App/ShapeWork.cpp
++++ b/src/Mod/Part/App/ShapeWork.cpp
+@@ -78,7 +78,7 @@ thread_local Current* current = nullptr;
+ void throwIfStopped(const std::function<bool()>& stopped)
+ {
+     if (stopped()) {
+-        throw Base::AbortException("User aborted");
++        App::WorkAside::stopped();
+     }
+     if (Base::MemoryGuard::stopAsked()) {
+         throw Base::LowMemoryException(Base::MemoryGuard::lastWords());
+-- 
+2.43.0
+
