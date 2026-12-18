@@ -1,0 +1,222 @@
+From 6566f7e5a1d792fdcb35000ef7eb8a8907621e9d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 19 Dec 2026 03:42:59 +0900
+Subject: [PATCH 1203/1203] Gui: the icons drawn from SVG are kept on the disk
+
+Every start read, parsed and drew some hundreds of SVG icons again (a
+tenth of a start that is not the first). What was drawn is kept in one
+file of the cache folder, found by the SVG text and the size, read once
+and written when the program ends and has drawn a new one. The main
+window looks the same to the byte with and without it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/BitmapFactory.cpp | 157 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 156 insertions(+), 1 deletion(-)
+
+diff --git a/src/Gui/BitmapFactory.cpp b/src/Gui/BitmapFactory.cpp
+index b6517e3de..972b6ca5c 100644
+--- a/src/Gui/BitmapFactory.cpp
++++ b/src/Gui/BitmapFactory.cpp
+@@ -22,6 +22,11 @@
+ 
+ #include <QApplication>
+ #include <QBitmap>
++#include <QCryptographicHash>
++#include <QDataStream>
++#include <QHash>
++#include <QMutex>
++#include <QSaveFile>
+ #include <QDir>
+ #include <QDirIterator>
+ #include <QFile>
+@@ -35,6 +40,7 @@
+ #include <QSvgRenderer>
+ #include <QStyleOption>
+ 
++#include <cstring>
+ #include <string>
+ #include <tuple>
+ #include <Inventor/fields/SoSFImage.h>
+@@ -62,6 +68,144 @@ public:
+ };
+ }  // namespace Gui
+ 
++namespace
++{
++// The icons that were drawn from SVG are kept on the disk. Every start read, parsed and drew
++// some hundreds of them again (a tenth of the time of a start). They are in one file that is
++// read once, and written when the program ends and has drawn one that was not in it. An icon
++// is found by what its SVG text is (after the colours were replaced) and its size, so a file
++// that changed is drawn again.
++class DrawnIcons
++{
++public:
++    static DrawnIcons& instance()
++    {
++        static DrawnIcons it;
++        return it;
++    }
++
++    static QByteArray key(const QByteArray& svg, const QSize& size)
++    {
++        QCryptographicHash hash(QCryptographicHash::Sha1);
++        hash.addData(svg);
++        return hash.result() + QByteArray::number(size.width()) + 'x'
++            + QByteArray::number(size.height());
++    }
++
++    static bool kept(const QSize& size)
++    {
++        // (a splash image is not an icon)
++        return size.width() > 0 && size.height() > 0 && size.width() <= largest
++            && size.height() <= largest;
++    }
++
++    bool find(const QByteArray& key, QImage& image)
++    {
++        QMutexLocker lock(&mutex);
++        load();
++        auto it = icons.constFind(key);
++        if (it == icons.constEnd()) {
++            return false;
++        }
++        image = it.value();
++        return true;
++    }
++
++    void add(const QByteArray& key, const QImage& image)
++    {
++        QMutexLocker lock(&mutex);
++        if (bytes + image.sizeInBytes() > most) {
++            return;
++        }
++        icons.insert(key, image);
++        bytes += image.sizeInBytes();
++        grew = true;
++    }
++
++    void save()
++    {
++        QMutexLocker lock(&mutex);
++        if (!grew) {
++            return;
++        }
++        grew = false;
++        QSaveFile file(path());  // (written beside it and put in its place: never half a file)
++        if (!file.open(QIODevice::WriteOnly)) {
++            return;
++        }
++        QDataStream out(&file);
++        out.setVersion(QDataStream::Qt_6_0);
++        out << magic << QByteArray(QT_VERSION_STR) << static_cast<quint32>(icons.size());
++        for (auto it = icons.constBegin(); it != icons.constEnd(); ++it) {
++            const QImage& image = it.value();
++            out << it.key() << static_cast<qint32>(image.width())
++                << static_cast<qint32>(image.height())
++                << QByteArray::fromRawData(
++                       reinterpret_cast<const char*>(image.constBits()),
++                       static_cast<qsizetype>(image.sizeInBytes())
++                   );
++        }
++        file.commit();
++    }
++
++private:
++    static QString path()
++    {
++        return QDir(QString::fromStdString(App::Application::getUserCachePath()))
++            .filePath(QStringLiteral("icons-drawn.bin"));
++    }
++
++    void load()
++    {
++        if (loaded) {
++            return;
++        }
++        loaded = true;
++        QFile file(path());
++        if (file.size() > 2 * most || !file.open(QIODevice::ReadOnly)) {
++            return;
++        }
++        QDataStream in(&file);
++        in.setVersion(QDataStream::Qt_6_0);
++        quint32 isMagic = 0;
++        quint32 count = 0;
++        QByteArray qt;
++        in >> isMagic >> qt >> count;
++        // (another Qt may draw them differently)
++        if (in.status() != QDataStream::Ok || isMagic != magic || qt != QByteArray(QT_VERSION_STR)) {
++            return;
++        }
++        for (quint32 i = 0; i < count; ++i) {
++            QByteArray key;
++            QByteArray bits;
++            qint32 width = 0;
++            qint32 height = 0;
++            in >> key >> width >> height >> bits;
++            if (in.status() != QDataStream::Ok || !kept(QSize(width, height))) {
++                break;
++            }
++            QImage image(width, height, QImage::Format_ARGB32_Premultiplied);
++            if (image.isNull() || image.sizeInBytes() != bits.size()) {
++                break;
++            }
++            std::memcpy(image.bits(), bits.constData(), static_cast<std::size_t>(bits.size()));
++            bytes += image.sizeInBytes();
++            icons.insert(key, image);
++        }
++    }
++
++    static constexpr quint32 magic = 0x46434931;  // "FCI1"
++    static constexpr int largest = 256;
++    static constexpr qint64 most = 48 * 1024 * 1024;
++
++    QMutex mutex;
++    QHash<QByteArray, QImage> icons;
++    qint64 bytes = 0;
++    bool loaded = false;
++    bool grew = false;
++};
++}  // namespace
++
+ BitmapFactoryInst* BitmapFactoryInst::_pcSingleton = nullptr;
+ 
+ BitmapFactoryInst& BitmapFactoryInst::instance()
+@@ -93,6 +237,7 @@ BitmapFactoryInst& BitmapFactoryInst::instance()
+ 
+ void BitmapFactoryInst::destruct()
+ {
++    DrawnIcons::instance().save();
+     if (_pcSingleton) {
+         delete _pcSingleton;
+     }
+@@ -598,7 +743,14 @@ QPixmap BitmapFactoryInst::pixmapFromSvg(
+     }
+     QByteArray contents = stringContents.toUtf8();
+ 
+-    QImage image(size.toSize(), QImage::Format_ARGB32_Premultiplied);
++    const QSize pixels = size.toSize();
++    const bool kept = DrawnIcons::kept(pixels);
++    const QByteArray drawn = kept ? DrawnIcons::key(contents, pixels) : QByteArray();
++    if (QImage before; kept && DrawnIcons::instance().find(drawn, before)) {
++        return QPixmap::fromImage(before);
++    }
++
++    QImage image(pixels, QImage::Format_ARGB32_Premultiplied);
+     image.fill(0x00000000);
+ 
+     QPainter p(&image);
+@@ -611,6 +763,9 @@ QPixmap BitmapFactoryInst::pixmapFromSvg(
+     svg.render(&p);
+     p.end();
+ 
++    if (kept) {
++        DrawnIcons::instance().add(drawn, image);
++    }
+     return QPixmap::fromImage(image);
+ }
+ 
+-- 
+2.43.0
+
