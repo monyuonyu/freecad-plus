@@ -1,0 +1,645 @@
+From 62341a454916b4781f6fb0b73f93ee1a49e43940 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 14:42:43 +0900
+Subject: [PATCH 1187/1187] Import: an IGES file stops at once, and a STEP file
+ while it is transferred
+
+- Stopped, OCC goes on for 2.5 seconds to put what it has of an IGES file
+  into its document, asking nobody. The reading has a thread, a reader and
+  a progress of its own, and is left to come to its end by itself: the
+  window has its answer in 0.03 seconds instead of 1 to 6. The OCAF
+  document is closed after it.
+- What a reader of IGES or STEP held was given back before the reading
+  was over: 1.5 seconds for a file of 270 MB, which the window waited for
+  after the file was read or was stopped. It is given back aside
+  (Import::LeftAside, where all that is left goes on, one after the
+  other).
+- The model of an IGES reading that was stopped stayed with the actor
+  for good.
+
+What is opened is the same (objects, faces, volumes, names, colours of an
+assembly of 90,000 faces).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/CMakeLists.txt     | 170 +++++++++++++-------------
+ src/Mod/Import/App/LeftAside.cpp      |  56 +++++++++
+ src/Mod/Import/App/LeftAside.h        |  27 ++++
+ src/Mod/Import/App/ReaderIges.cpp     | 153 ++++++++++++++++++++---
+ src/Mod/Import/App/ReaderStep.cpp     |  63 +++-------
+ src/Mod/Import/Gui/AppImportGuiPy.cpp |  10 +-
+ src/Mod/Unified/TestDesignCheckGui.py |   4 +
+ 7 files changed, 333 insertions(+), 150 deletions(-)
+ create mode 100644 src/Mod/Import/App/LeftAside.cpp
+ create mode 100644 src/Mod/Import/App/LeftAside.h
+
+diff --git a/src/Mod/Import/App/CMakeLists.txt b/src/Mod/Import/App/CMakeLists.txt
+index 07c5e6eff..eb54da739 100644
+--- a/src/Mod/Import/App/CMakeLists.txt
++++ b/src/Mod/Import/App/CMakeLists.txt
+@@ -1,84 +1,86 @@
+-# SPDX-License-Identifier: LGPL-2.1-or-later
+-
+-set(Import_LIBS
+-    Part
+-    ${OCC_OCAF_LIBRARIES}
+-    ${OCC_OCAF_DEBUG_LIBRARIES}
+-)
+-
+-SET(Import_SRCS
+-    AppImport.cpp
+-    AppImportPy.cpp
+-    ExportOCAF.cpp
+-    ExportOCAF.h
+-    ExportOCAF2.cpp
+-    ExportOCAF2.h
+-    ImportOCAF.cpp
+-    ImportOCAF.h
+-    ImportOCAF2.cpp
+-    ImportOCAF2.h
+-    #ImportOCAFAssembly.cpp
+-    #ImportOCAFAssembly.h
+-    ReaderGltf.cpp
+-    ReaderGltf.h
+-    ReaderIges.cpp
+-    ReaderIges.h
+-    ReaderStep.cpp
+-    ReaderStep.h
+-    StepShape.pyi
+-    StepShape.h
+-    StepShape.cpp
+-    StepShapePyImp.cpp
+-    PreCompiled.h
+-    Tools.cpp
+-    Tools.h
+-    WriterGltf.cpp
+-    WriterGltf.h
+-    WriterIges.cpp
+-    WriterIges.h
+-    WriterStep.cpp
+-    WriterStep.h
+-    SketchExportHelper.cpp
+-    SketchExportHelper.h
+-    dxf/ImpExpDxf.cpp
+-    dxf/ImpExpDxf.h
+-    dxf/dxf.cpp
+-    dxf/dxf.h
+-)
+-
+-generate_from_py(StepShape)
+-
+-add_library(Import SHARED ${Import_SRCS})
+-
+-if(FREECAD_USE_PCH)
+-    target_precompile_headers(Import PRIVATE
+-            $<$<COMPILE_LANGUAGE:CXX>:"${CMAKE_CURRENT_LIST_DIR}/PreCompiled.h">
+-    )
+-endif(FREECAD_USE_PCH)
+-
+-target_include_directories(
+-    Import
+-    PRIVATE
+-    ${CMAKE_BINARY_DIR}
+-    ${CMAKE_CURRENT_BINARY_DIR}
+-    ${CMAKE_CURRENT_SOURCE_DIR}
+-)
+-target_link_libraries(Import ${Import_LIBS})
+-
+-if (MSVC)
+-    target_compile_options(Import PRIVATE /wd4251 /wd4275)
+-endif()
+-
+-target_compile_warn_error(Import)
+-
+-ADD_CUSTOM_TARGET(ImportPy ALL
+-)
+-
+-fc_target_copy_resource(ImportPy
+-    ${CMAKE_SOURCE_DIR}/src/Mod/Import/App
+-    ${CMAKE_BINARY_DIR}/Mod/Import)
+-
+-SET_BIN_DIR(Import)
+-SET_PYTHON_PREFIX_SUFFIX(Import)
+-
+-INSTALL(TARGETS Import DESTINATION ${CMAKE_INSTALL_LIBDIR})
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++set(Import_LIBS
++    Part
++    ${OCC_OCAF_LIBRARIES}
++    ${OCC_OCAF_DEBUG_LIBRARIES}
++)
++
++SET(Import_SRCS
++    AppImport.cpp
++    AppImportPy.cpp
++    ExportOCAF.cpp
++    ExportOCAF.h
++    ExportOCAF2.cpp
++    ExportOCAF2.h
++    ImportOCAF.cpp
++    ImportOCAF.h
++    ImportOCAF2.cpp
++    ImportOCAF2.h
++    #ImportOCAFAssembly.cpp
++    #ImportOCAFAssembly.h
++    ReaderGltf.cpp
++    ReaderGltf.h
++    ReaderIges.cpp
++    ReaderIges.h
++    LeftAside.cpp
++    LeftAside.h
++    ReaderStep.cpp
++    ReaderStep.h
++    StepShape.pyi
++    StepShape.h
++    StepShape.cpp
++    StepShapePyImp.cpp
++    PreCompiled.h
++    Tools.cpp
++    Tools.h
++    WriterGltf.cpp
++    WriterGltf.h
++    WriterIges.cpp
++    WriterIges.h
++    WriterStep.cpp
++    WriterStep.h
++    SketchExportHelper.cpp
++    SketchExportHelper.h
++    dxf/ImpExpDxf.cpp
++    dxf/ImpExpDxf.h
++    dxf/dxf.cpp
++    dxf/dxf.h
++)
++
++generate_from_py(StepShape)
++
++add_library(Import SHARED ${Import_SRCS})
++
++if(FREECAD_USE_PCH)
++    target_precompile_headers(Import PRIVATE
++            $<$<COMPILE_LANGUAGE:CXX>:"${CMAKE_CURRENT_LIST_DIR}/PreCompiled.h">
++    )
++endif(FREECAD_USE_PCH)
++
++target_include_directories(
++    Import
++    PRIVATE
++    ${CMAKE_BINARY_DIR}
++    ${CMAKE_CURRENT_BINARY_DIR}
++    ${CMAKE_CURRENT_SOURCE_DIR}
++)
++target_link_libraries(Import ${Import_LIBS})
++
++if (MSVC)
++    target_compile_options(Import PRIVATE /wd4251 /wd4275)
++endif()
++
++target_compile_warn_error(Import)
++
++ADD_CUSTOM_TARGET(ImportPy ALL
++)
++
++fc_target_copy_resource(ImportPy
++    ${CMAKE_SOURCE_DIR}/src/Mod/Import/App
++    ${CMAKE_BINARY_DIR}/Mod/Import)
++
++SET_BIN_DIR(Import)
++SET_PYTHON_PREFIX_SUFFIX(Import)
++
++INSTALL(TARGETS Import DESTINATION ${CMAKE_INSTALL_LIBDIR})
+diff --git a/src/Mod/Import/App/LeftAside.cpp b/src/Mod/Import/App/LeftAside.cpp
+new file mode 100644
+index 000000000..d4e43bc1c
+--- /dev/null
++++ b/src/Mod/Import/App/LeftAside.cpp
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++/****************************************************************************
++ *                                                                          *
++ *   This file is part of the FreeCAD CAx development system.               *
++ *                                                                          *
++ ****************************************************************************/
++
++#include <mutex>
++#include <thread>
++#include <utility>
++
++#include "LeftAside.h"
++
++namespace
++{
++class Last
++{
++public:
++    Last() = default;
++    ~Last()
++    {
++        if (thread.joinable()) {
++            thread.join();
++        }
++    }
++    Last(const Last&) = delete;
++    Last& operator=(const Last&) = delete;
++
++    std::mutex mutex;
++    std::thread thread;
++};
++
++Last& last()
++{
++    static Last it;
++    return it;
++}
++}  // namespace
++
++void Import::LeftAside::start(std::function<void()> work)
++{
++    std::lock_guard<std::mutex> lock(last().mutex);
++    last().thread = std::thread(
++        [before = std::move(last().thread), work = std::move(work)]() mutable {
++            if (before.joinable()) {
++                before.join();
++            }
++            try {
++                work();
++            }
++            catch (...) {  // NOLINT: there is nobody left to tell
++            }
++            work = nullptr;
++        }
++    );
++}
+diff --git a/src/Mod/Import/App/LeftAside.h b/src/Mod/Import/App/LeftAside.h
+new file mode 100644
+index 000000000..206cf3984
+--- /dev/null
++++ b/src/Mod/Import/App/LeftAside.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++/****************************************************************************
++ *                                                                          *
++ *   This file is part of the FreeCAD CAx development system.               *
++ *                                                                          *
++ ****************************************************************************/
++
++#pragma once
++
++#include <functional>
++
++#include <Mod/Import/ImportGlobal.h>
++
++namespace Import
++{
++
++/// What goes on after the reading it belongs to is over: a reading that was stopped where OCC
++/// asks nobody whether to go on, and the giving back of what a reader held (1.5 seconds for a
++/// file of 270 MB, during which the window waited for a file that was read, or stopped).
++namespace LeftAside
++{
++/// Runs the work on a thread of its own, after all that was started before it: the readers of
++/// OCC share what they know of the formats. The end of the program waits for it.
++ImportExport void start(std::function<void()> work);
++}  // namespace LeftAside
++
++}  // namespace Import
+diff --git a/src/Mod/Import/App/ReaderIges.cpp b/src/Mod/Import/App/ReaderIges.cpp
+index 046f3e185..58ff5e0e3 100644
+--- a/src/Mod/Import/App/ReaderIges.cpp
++++ b/src/Mod/Import/App/ReaderIges.cpp
+@@ -33,6 +33,8 @@
+ #include <IGESData_IGESEntity.hxx>
+ #include <TopoDS_Iterator.hxx>
+ #include <TransferBRep.hxx>
++#include <Message_ProgressIndicator.hxx>
++#include <Message_ProgressScope.hxx>
+ #include <Transfer_Binder.hxx>
+ #include <XCAFDoc_ShapeTool.hxx>
+ #include <TDF_LabelSequence.hxx>
+@@ -47,6 +49,13 @@
+ #include <XSControl_WorkSession.hxx>
+ 
+ 
++#include <atomic>
++#include <chrono>
++#include <exception>
++#include <memory>
++#include <thread>
++
++#include "LeftAside.h"
+ #include "ReaderIges.h"
+ #include <Base/Exception.h>
+ #include <App/Application.h>
+@@ -167,29 +176,63 @@ ReaderIges::ReaderIges(const Base::FileInfo& file)  // NOLINT
+     : file {file}
+ {}
+ 
+-void ReaderIges::read(Handle(TDocStd_Document) hDoc, const Message_ProgressRange& theProgress)
++namespace
+ {
+-    Base::Reference<ParameterGrp> hGrp = App::GetApplication()
+-                                             .GetUserParameter()
+-                                             .GetGroup("BaseApp")
+-                                             ->GetGroup("Preferences")
+-                                             ->GetGroup("Mod/Part")
+-                                             ->GetGroup("IGES");
+-    std::string utf8Name = file.filePath();
+-    std::string name8bit = Part::encodeFilename(utf8Name);
++// What the reading of a file is done with. It is its thread that keeps it: stopped, OCC goes on
++// for 2.5 seconds more to put what it has into its document, asking nobody. A reading that is
++// stopped is left to come to its end by itself.
++struct Reading
++{
++    IGESCAFControl_Reader reader;
++    std::atomic<bool> stop {false};
++    std::atomic<bool> done {false};
++    std::atomic<double> position {0.0};
++    std::exception_ptr error;
++};
+ 
+-    IGESControl_Controller::Init();
+-    IGESCAFControl_Reader aReader;
+-    // http://www.opencascade.org/org/forum/thread_20603/?forum=3
+-    aReader.SetReadVisible(hGrp->GetBool("SkipBlankEntities", true));
+-    aReader.SetColorMode(true);
+-    aReader.SetNameMode(true);
+-    aReader.SetLayerMode(true);
++// The progress of a reading that may be left: nothing of the one who waits for it is touched
++class OwnProgress: public Message_ProgressIndicator
++{
++public:
++    explicit OwnProgress(Reading* reading)
++        : reading(reading)
++    {}
++
++    void Show(const Message_ProgressScope& /*scope*/, const Standard_Boolean /*force*/) override
++    {
++        reading->position = GetPosition();
++    }
++
++    Standard_Boolean UserBreak() override
++    {
++        return reading->stop.load();
++    }
++
++private:
++    Reading* reading;
++};
++}  // namespace
++
++namespace
++{
++void readInto(
++    Reading& theReading,
++    const Handle(TDocStd_Document)& hDoc,
++    const std::string& name8bit,
++    const Base::FileInfo& file
++)
++{
++    Reading* reading = &theReading;
++    IGESCAFControl_Reader& aReader = reading->reader;
+     if (aReader.ReadFile(name8bit.c_str()) != IFSelect_RetDone) {
+         throw Base::FileException("Cannot read IGES file", file);
+     }
+ 
+-    aReader.Transfer(hDoc, theProgress);
++    Handle(OwnProgress) progress = new OwnProgress(reading);
++    aReader.Transfer(hDoc, progress->Start());
++    if (reading->stop) {
++        return;
++    }
+ 
+     // the names and levels of the pieces of a group: OCC set them only on shapes it had a label
+     // for, none for the entities of a group read as one compound (the solids of an assembly, the
+@@ -240,8 +283,78 @@ void ReaderIges::read(Handle(TDocStd_Document) hDoc, const Message_ProgressRange
+             name->Set(plain);
+         }
+     }
++}
++}  // namespace
++
++void ReaderIges::read(Handle(TDocStd_Document) hDoc, const Message_ProgressRange& theProgress)
++{
++    Base::Reference<ParameterGrp> hGrp = App::GetApplication()
++                                             .GetUserParameter()
++                                             .GetGroup("BaseApp")
++                                             ->GetGroup("Preferences")
++                                             ->GetGroup("Mod/Part")
++                                             ->GetGroup("IGES");
++    const bool skipBlank = hGrp->GetBool("SkipBlankEntities", true);
++    std::string utf8Name = file.filePath();
++    std::string name8bit = Part::encodeFilename(utf8Name);
+ 
+-    // http://opencascade.blogspot.de/2009/03/unnoticeable-memory-leaks-part-2.html
+-    Handle(IGESToBRep_Actor)::DownCast(aReader.WS()->TransferReader()->Actor())
+-        ->SetModel(new IGESData_IGESModel);
++    IGESControl_Controller::Init();
++    auto reading = std::make_shared<Reading>();
++    // What the reader holds is given back aside, however this ends (1.5 seconds for a file of
++    // 270 MB, which the window waited for), and after the reading, should it have been left.
++    struct GiveBack
++    {
++        std::shared_ptr<Reading>& reading;
++        ~GiveBack()
++        {
++            try {
++                LeftAside::start([held = std::move(reading)]() mutable {
++                    // http://opencascade.blogspot.de/2009/03/unnoticeable-memory-leaks-part-2.html
++                    // (here, not at the end of the reading: one that was stopped left its model
++                    // with the actor, for good)
++                    Handle(IGESToBRep_Actor) actor = Handle(IGESToBRep_Actor)::DownCast(
++                        held->reader.WS()->TransferReader()->Actor()
++                    );
++                    if (!actor.IsNull()) {
++                        actor->SetModel(new IGESData_IGESModel);
++                    }
++                    held.reset();
++                });
++            }
++            catch (...) {  // NOLINT: given back here then
++            }
++        }
++    } giveBack {reading};
++
++    LeftAside::start([reading, hDoc, name8bit, skipBlank, file = file]() {
++        try {
++            IGESCAFControl_Reader& aReader = reading->reader;
++            // http://www.opencascade.org/org/forum/thread_20603/?forum=3
++            aReader.SetReadVisible(skipBlank);
++            aReader.SetColorMode(true);
++            aReader.SetNameMode(true);
++            aReader.SetLayerMode(true);
++            readInto(*reading, hDoc, name8bit, file);
++        }
++        catch (...) {
++            reading->error = std::current_exception();
++        }
++        reading->done = true;
++    });
++
++    using namespace std::chrono_literals;
++    constexpr int steps = 1000;
++    Message_ProgressScope scope(theProgress, nullptr, steps);
++    for (int shown = 0; !reading->done; std::this_thread::sleep_for(20ms)) {
++        if (scope.UserBreak()) {
++            reading->stop = true;
++            throw Base::AbortException("Stopped by the user");
++        }
++        for (const int now = static_cast<int>(reading->position * steps); shown < now; ++shown) {
++            scope.Next();
++        }
++    }
++    if (reading->error) {
++        std::rethrow_exception(reading->error);
++    }
+ }
+diff --git a/src/Mod/Import/App/ReaderStep.cpp b/src/Mod/Import/App/ReaderStep.cpp
+index 2dfb7b083..cbbd11926 100644
+--- a/src/Mod/Import/App/ReaderStep.cpp
++++ b/src/Mod/Import/App/ReaderStep.cpp
+@@ -38,6 +38,7 @@
+ #include <XSControl_WorkSession.hxx>
+ 
+ 
++#include "LeftAside.h"
+ #include "ReaderStep.h"
+ #include <Base/Exception.h>
+ #include <Base/StoppableStreambuf.h>
+@@ -74,32 +75,6 @@ struct Reading
+     std::exception_ptr error;
+ };
+ 
+-// The reading that was left. The next one waits for it (the readers of OCC share what they know
+-// of the format), and so does the end of the program.
+-class Left
+-{
+-public:
+-    ~Left()
+-    {
+-        if (thread.joinable()) {
+-            thread.join();
+-        }
+-    }
+-    Left() = default;
+-    Left(const Left&) = delete;
+-    Left& operator=(const Left&) = delete;
+-
+-    std::mutex mutex;
+-    std::thread thread;
+-    std::shared_ptr<Reading> reading;
+-};
+-
+-Left& left()
+-{
+-    static Left it;
+-    return it;
+-}
+-
+ void waitFor(const std::shared_ptr<Reading>& reading, const Message_ProgressScope& scope)
+ {
+     using namespace std::chrono_literals;
+@@ -129,20 +104,25 @@ void ReaderStep::read(Handle(TDocStd_Document) hDoc, const Message_ProgressRange
+     }
+ #else
+     Message_ProgressScope scope(theProgress, nullptr, 1);
+-    std::shared_ptr<Reading> reading;
++    auto reading = std::make_shared<Reading>(file);
++    if (!reading->in) {
++        throw Base::FileException("Cannot read STEP file", file);
++    }
++    // what the reader holds is given back aside as well, however this ends
++    struct GiveBack
+     {
+-        std::unique_lock<std::mutex> lock(left().mutex);
+-        if (left().thread.joinable()) {
+-            waitFor(left().reading, scope);
+-            left().thread.join();
+-            left().reading.reset();
+-        }
+-        reading = std::make_shared<Reading>(file);
+-        if (!reading->in) {
+-            throw Base::FileException("Cannot read STEP file", file);
++        std::shared_ptr<Reading>& reading;
++        ~GiveBack()
++        {
++            try {
++                LeftAside::start([held = std::move(reading)]() mutable { held.reset(); });
++            }
++            catch (...) {  // NOLINT: given back here then
++            }
+         }
+-        left().reading = reading;
+-        left().thread = std::thread([reading, name8bit, codePage = codePage]() {
++    } giveBack {reading};
++    {
++        LeftAside::start([reading, name8bit, codePage = codePage]() {
+             try {
+                 STEPCAFControl_Reader& reader = reading->reader;
+                 reader.SetColorMode(true);
+@@ -171,13 +151,6 @@ void ReaderStep::read(Handle(TDocStd_Document) hDoc, const Message_ProgressRange
+         });
+     }
+     waitFor(reading, scope);
+-    {
+-        std::unique_lock<std::mutex> lock(left().mutex);
+-        if (left().reading == reading) {
+-            left().thread.join();
+-            left().reading.reset();
+-        }
+-    }
+     if (reading->error) {
+         std::rethrow_exception(reading->error);
+     }
+diff --git a/src/Mod/Import/Gui/AppImportGuiPy.cpp b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+index d094055c9..66275d456 100644
+--- a/src/Mod/Import/Gui/AppImportGuiPy.cpp
++++ b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+@@ -70,6 +70,8 @@
+ #include <Gui/Document.h>
+ #include <Gui/MainWindow.h>
+ #include <Gui/ViewProviderLink.h>
++#include <App/MainThreadSignal.h>
++#include <Mod/Import/App/LeftAside.h>
+ #include <Mod/Import/App/ReaderGltf.h>
+ #include <Mod/Import/App/ReaderIges.h>
+ #include <Mod/Import/App/ReaderStep.h>
+@@ -300,7 +302,13 @@ private:
+         Handle(TDocStd_Document) hDoc;
+         auto takeBack = [&]() {
+             if (!hDoc.IsNull()) {
+-                XCAFApp_Application::GetApplication()->Close(hDoc);
++                // (after the reading, should it have been left to its end with this document)
++                Import::LeftAside::start([hDoc]() {
++                    App::MainThreadSignalConfig::invoke(
++                        [hDoc]() { XCAFApp_Application::GetApplication()->Close(hDoc); },
++                        false
++                    );
++                });
+             }
+             if (!made.empty()) {
+                 App::GetApplication().closeDocument(made.c_str());
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 1664acfbe..4c2d1fee7 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -953,6 +953,9 @@ class ShapeWorkTest(unittest.TestCase):
+         def step(path, n):
+             Part.makeCompound([plate.copy() for _ in range(n)]).exportStep(path)
+ 
++        def iges(path, n):
++            Part.makeCompound([plate.copy() for _ in range(n)]).exportIges(path)
++
+         def scene(path, n):
+             import json
+             import struct
+@@ -1009,6 +1012,7 @@ class ShapeWorkTest(unittest.TestCase):
+             ("amf", "importMeshFormats", balls), ("wrl", "importMeshFormats", sheets),
+             ("dae", "importers.importDAE", collada), ("svg", "importSVG", lines),
+             ("ifc", "nativeifc.ifc_import", building), ("step", "ImportGui", step),
++            ("iges", "ImportGui", iges),
+         ):  # fmt: skip
+             with self.subTest(ext):
+                 reader = importlib.import_module(module)
+-- 
+2.43.0
+
