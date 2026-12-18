@@ -1,0 +1,200 @@
+From 95fcde04aea94d3cc09446702cb8c701f9fc259f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 11:43:13 +0900
+Subject: [PATCH 1185/1186] Import: a STEP file stops at once, also right after
+ it is read
+
+When the last of the file is read OCC numbers the entities and lays out
+what refers to what, 5 to 13 seconds for 300 MB in which it asks nobody
+whether to go on. The reading has a thread and what it needs of its own:
+stopped, it is left to come to its end by itself and the window has its
+answer in 0.05 seconds. The next STEP file waits for it (a wait that can
+be stopped), and so does the end of the program.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/ReaderStep.cpp | 142 +++++++++++++++++++++++++-----
+ 1 file changed, 122 insertions(+), 20 deletions(-)
+
+diff --git a/src/Mod/Import/App/ReaderStep.cpp b/src/Mod/Import/App/ReaderStep.cpp
+index d325f2efa..2dfb7b083 100644
+--- a/src/Mod/Import/App/ReaderStep.cpp
++++ b/src/Mod/Import/App/ReaderStep.cpp
+@@ -22,7 +22,13 @@
+  **************************************************************************/
+ 
+ 
++#include <atomic>
++#include <chrono>
++#include <exception>
+ #include <istream>
++#include <memory>
++#include <mutex>
++#include <thread>
+ 
+ #include <Message_ProgressScope.hxx>
+ #include <Standard_Version.hxx>
+@@ -48,44 +54,140 @@ ReaderStep::ReaderStep(const Base::FileInfo& file)  // NOLINT
+ #endif
+ }
+ 
++#if OCC_VERSION_HEX >= 0x070800
++namespace
++{
++// What the reading of a file is done with. It is its thread that keeps it: when the file is read
++// OCC numbers the entities and lays out what refers to what, 5 to 13 seconds for 300 MB in which
++// it asks nobody whether to go on. A reading that is stopped is left to come to its end by itself.
++struct Reading
++{
++    explicit Reading(const Base::FileInfo& file)
++        : in(file, std::ios::in | std::ios::binary)
++    {}
++
++    STEPCAFControl_Reader reader;
++    Base::ifstream in;
++    std::atomic<bool> stop {false};
++    std::atomic<bool> done {false};
++    IFSelect_ReturnStatus status {IFSelect_RetVoid};
++    std::exception_ptr error;
++};
++
++// The reading that was left. The next one waits for it (the readers of OCC share what they know
++// of the format), and so does the end of the program.
++class Left
++{
++public:
++    ~Left()
++    {
++        if (thread.joinable()) {
++            thread.join();
++        }
++    }
++    Left() = default;
++    Left(const Left&) = delete;
++    Left& operator=(const Left&) = delete;
++
++    std::mutex mutex;
++    std::thread thread;
++    std::shared_ptr<Reading> reading;
++};
++
++Left& left()
++{
++    static Left it;
++    return it;
++}
++
++void waitFor(const std::shared_ptr<Reading>& reading, const Message_ProgressScope& scope)
++{
++    using namespace std::chrono_literals;
++    while (!reading->done) {
++        if (scope.UserBreak()) {
++            reading->stop = true;
++            throw Base::AbortException("Stopped by the user");
++        }
++        std::this_thread::sleep_for(20ms);
++    }
++}
++}  // namespace
++#endif
++
+ void ReaderStep::read(Handle(TDocStd_Document) hDoc, const Message_ProgressRange& theProgress)
+ {
+     std::string utf8Name = file.filePath();
+     std::string name8bit = Part::encodeFilename(utf8Name);
++#if OCC_VERSION_HEX < 0x070800
+     STEPCAFControl_Reader aReader;
+     aReader.SetColorMode(true);
+     aReader.SetNameMode(true);
+     aReader.SetLayerMode(true);
+     aReader.SetSHUOMode(true);
+-#if OCC_VERSION_HEX < 0x070800
+     if (aReader.ReadFile(name8bit.c_str()) != IFSelect_RetDone) {
+-#else
+-    Handle(StepData_StepModel) aStepModel = new StepData_StepModel;
+-    aStepModel->InternalParameters.InitFromStatic();
+-    aStepModel->SetSourceCodePage(codePage);
+-    // through a stream that ends when the user stops it: half of the time goes by before there is
+-    // anything to transfer
+-    Base::ifstream in(file, std::ios::in | std::ios::binary);
+-    if (!in) {
+         throw Base::FileException("Cannot read STEP file", file);
+     }
++#else
+     Message_ProgressScope scope(theProgress, nullptr, 1);
+-    Base::StoppableStreambuf stoppable(in.rdbuf(), [&scope](double) { return scope.UserBreak(); });
+-    std::istream stream(&stoppable);
+-    const IFSelect_ReturnStatus status = aReader.ChangeReader().ReadStream(
+-        name8bit.c_str(),
+-        aStepModel->InternalParameters,
+-        stream
+-    );
+-    if (scope.UserBreak()) {
+-        throw Base::AbortException("Stopped by the user");
++    std::shared_ptr<Reading> reading;
++    {
++        std::unique_lock<std::mutex> lock(left().mutex);
++        if (left().thread.joinable()) {
++            waitFor(left().reading, scope);
++            left().thread.join();
++            left().reading.reset();
++        }
++        reading = std::make_shared<Reading>(file);
++        if (!reading->in) {
++            throw Base::FileException("Cannot read STEP file", file);
++        }
++        left().reading = reading;
++        left().thread = std::thread([reading, name8bit, codePage = codePage]() {
++            try {
++                STEPCAFControl_Reader& reader = reading->reader;
++                reader.SetColorMode(true);
++                reader.SetNameMode(true);
++                reader.SetLayerMode(true);
++                reader.SetSHUOMode(true);
++                Handle(StepData_StepModel) aStepModel = new StepData_StepModel;
++                aStepModel->InternalParameters.InitFromStatic();
++                aStepModel->SetSourceCodePage(codePage);
++                // through a stream that ends when the user stops it: half of the time goes by
++                // before there is anything to transfer
++                Base::StoppableStreambuf stoppable(reading->in.rdbuf(), [&reading](double) {
++                    return reading->stop.load();
++                });
++                std::istream stream(&stoppable);
++                reading->status = reader.ChangeReader().ReadStream(
++                    name8bit.c_str(),
++                    aStepModel->InternalParameters,
++                    stream
++                );
++            }
++            catch (...) {
++                reading->error = std::current_exception();
++            }
++            reading->done = true;
++        });
++    }
++    waitFor(reading, scope);
++    {
++        std::unique_lock<std::mutex> lock(left().mutex);
++        if (left().reading == reading) {
++            left().thread.join();
++            left().reading.reset();
++        }
+     }
++    if (reading->error) {
++        std::rethrow_exception(reading->error);
++    }
++    STEPCAFControl_Reader& aReader = reading->reader;
+     // (where the files are that it refers to)
+     aReader.ChangeReader().WS()->SetLoadedFile(name8bit.c_str());
+-    if (status != IFSelect_RetDone) {
+-#endif
++    if (reading->status != IFSelect_RetDone) {
+         throw Base::FileException("Cannot read STEP file", file);
+     }
++#endif
+ 
+ #if OCC_VERSION_HEX < 0x070800
+     aReader.Transfer(hDoc, theProgress);
+-- 
+2.43.0
+

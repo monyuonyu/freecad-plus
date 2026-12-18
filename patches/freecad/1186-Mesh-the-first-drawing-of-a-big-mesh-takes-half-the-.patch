@@ -1,0 +1,121 @@
+From 00f57f451c94a81e3887c3fc9086bfbd20fca574 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 12:02:22 +0900
+Subject: [PATCH 1186/1186] Mesh: the first drawing of a big mesh takes half
+ the time
+
+Without a crease angle (as meshes are shown) every triangle is lit by its
+own normal. Coin worked those out as if they were smoothed, vertex by
+vertex, in the middle of the first drawing: 0.5 of the 1.0 seconds in
+which the window stood still after a mesh of 1.5 million triangles was
+opened. They are the cross products of the triangles, taken while the
+arrays are filled. The picture is the same to the pixel.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Mesh/Gui/SoFCIndexedFaceSet.cpp | 40 +++++++++++++++++++++----
+ 1 file changed, 35 insertions(+), 5 deletions(-)
+
+diff --git a/src/Mod/Mesh/Gui/SoFCIndexedFaceSet.cpp b/src/Mod/Mesh/Gui/SoFCIndexedFaceSet.cpp
+index 3f2b2f360..9ca0cb8dd 100644
+--- a/src/Mod/Mesh/Gui/SoFCIndexedFaceSet.cpp
++++ b/src/Mod/Mesh/Gui/SoFCIndexedFaceSet.cpp
+@@ -48,12 +48,15 @@
+ #include <Inventor/bundles/SoMaterialBundle.h>
+ #include <Inventor/bundles/SoTextureCoordinateBundle.h>
+ #include <Inventor/elements/SoCoordinateElement.h>
++#include <Inventor/elements/SoCreaseAngleElement.h>
+ #include <Inventor/elements/SoGLCacheContextElement.h>
+ #include <Inventor/elements/SoGLCoordinateElement.h>
+ #include <Inventor/elements/SoGLLazyElement.h>
+ #include <Inventor/elements/SoMaterialBindingElement.h>
+ #include <Inventor/elements/SoNormalBindingElement.h>
++#include <Inventor/elements/SoNormalElement.h>
+ #include <Inventor/elements/SoProjectionMatrixElement.h>
++#include <Inventor/elements/SoShapeHintsElement.h>
+ #include <Inventor/elements/SoViewingMatrixElement.h>
+ #include <Inventor/errors/SoDebugError.h>
+ #include <Inventor/nodes/SoCoordinate3.h>
+@@ -760,9 +763,27 @@ void SoFCIndexedFaceSet::generateGLArrays(SoGLRenderAction* action)
+     const int32_t* mindices = nullptr;
+     SbBool normalCacheUsed {};
+ 
+-    SbBool sendNormals = true;
+-
+     SoState* state = action->getState();
++
++    // Without a crease angle every triangle is lit by its own normal. Coin works them out as if
++    // they were smoothed, vertex by vertex, in the middle of the first drawing: half a second in
++    // which the window stood still for 1.5 million triangles. They are the cross products.
++    SoShapeHintsElement::VertexOrdering ordering {};
++    SoShapeHintsElement::ShapeType shapeType {};
++    SoShapeHintsElement::FaceType faceType {};
++    SoShapeHintsElement::get(state, ordering, shapeType, faceType);
++    const bool flat = SoCreaseAngleElement::get(state) == 0.0F
++        && SoNormalElement::getInstance(state)->getNum() == 0
++        && ordering != SoShapeHintsElement::CLOCKWISE;
++    SbBool sendNormals = !flat;
++    SbVec3f own(0.0F, 0.0F, 1.0F);
++    auto ownNormal = [&own](const SbVec3f* points, const int32_t* at) {
++        own = (points[at[1]] - points[at[0]]).cross(points[at[2]] - points[at[0]]);
++        if (own.normalize() == 0.0F) {
++            own.setValue(0.0F, 0.0F, 1.0F);
++        }
++    };
++
+     this->getVertexData(
+         state,
+         coords,
+@@ -818,13 +839,16 @@ void SoFCIndexedFaceSet::generateGLArrays(SoGLRenderAction* action)
+             float t = transp ? transp[0] : 0;
+             for (std::size_t i = 0; i < numTria; i++) {
+                 const SbColor& c = pcolors[i];
++                if (flat) {
++                    ownNormal(points, cindices + index);
++                }
+                 for (int j = 0; j < 3; j++) {
+                     face_vertices.push_back(c[0]);
+                     face_vertices.push_back(c[1]);
+                     face_vertices.push_back(c[2]);
+                     face_vertices.push_back(t);
+ 
+-                    const SbVec3f& n = normals[nindices[index]];
++                    const SbVec3f& n = flat ? own : normals[nindices[index]];
+                     face_vertices.push_back(n[0]);
+                     face_vertices.push_back(n[1]);
+                     face_vertices.push_back(n[2]);
+@@ -859,6 +883,9 @@ void SoFCIndexedFaceSet::generateGLArrays(SoGLRenderAction* action)
+             int index = 0;
+             float t = transp ? transp[0] : 0;
+             for (std::size_t i = 0; i < numTria; i++) {
++                if (flat) {
++                    ownNormal(points, cindices + index);
++                }
+                 for (int j = 0; j < 3; j++) {
+                     const SbColor& c = pcolors[mindices[index]];
+                     face_vertices.push_back(c[0]);
+@@ -866,7 +893,7 @@ void SoFCIndexedFaceSet::generateGLArrays(SoGLRenderAction* action)
+                     face_vertices.push_back(c[2]);
+                     face_vertices.push_back(t);
+ 
+-                    const SbVec3f& n = normals[nindices[index]];
++                    const SbVec3f& n = flat ? own : normals[nindices[index]];
+                     face_vertices.push_back(n[0]);
+                     face_vertices.push_back(n[1]);
+                     face_vertices.push_back(n[2]);
+@@ -894,8 +921,11 @@ void SoFCIndexedFaceSet::generateGLArrays(SoGLRenderAction* action)
+             int32_t vertex = 0;
+             int index = 0;
+             for (std::size_t i = 0; i < numTria; i++) {
++                if (flat) {
++                    ownNormal(points, cindices + index);
++                }
+                 for (int j = 0; j < 3; j++) {
+-                    const SbVec3f& n = normals[nindices[index]];
++                    const SbVec3f& n = flat ? own : normals[nindices[index]];
+                     face_vertices.push_back(n[0]);
+                     face_vertices.push_back(n[1]);
+                     face_vertices.push_back(n[2]);
+-- 
+2.43.0
+
