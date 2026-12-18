@@ -1,0 +1,1079 @@
+From 9e0fd42c0a1a69fda344c3a12b3914f31586ff98 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 19 Dec 2026 06:32:56 +0900
+Subject: [PATCH 1204/1204] Gui, App: the recovery copy gives way to what the
+ user does
+
+The recovery copy of a model of 600 parts held the window for 0.7 s each
+time it was written (2.7 s the first time): 0.1 s of work on the main
+thread, the rest waiting for the threads that compare the shapes with
+what was written before. That comparison cannot be left out (a shape is
+changed where it is by later operations), and the threads cannot go on
+while the user changes the model.
+
+So the copy that is written in a pause of the user now lets the window
+answer while it waits, and is given up at the first key, press of the
+mouse or turn of the wheel: those come, with all that follows them, as
+soon as its threads have stopped (0.05 to 0.2 s), given to the window
+again as they came from the keyboard and the mouse, so shortcuts,
+commands of one key and fields get them as always. The copy is written
+in the next pause; a minute after the first time it gave way it is
+written to its end as before.
+
+- BackgroundWork::runGivingWay(), and FreeCADGui.runAside(title, work,
+  True) for Python
+- the copy is written beside the one before and replaces it when it is
+  whole: one given up or failed half way leaves that one to recover from
+- a file that was given up is not deflated for nothing
+- what was typed while a recompute held the window is posted with a high
+  priority, before what the user did some milliseconds later
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/App/RecoverySnapshot.cpp                  |  62 +++-
+ src/App/RecoverySnapshot.h                    |   8 +
+ src/Base/Writer.cpp                           |   9 +-
+ src/Gui/ApplicationPy.cpp                     |  10 +-
+ src/Gui/AutoSaver.cpp                         |  82 ++++-
+ src/Gui/AutoSaver.h                           |  11 +-
+ src/Gui/BackgroundWork.cpp                    | 298 ++++++++++++++++--
+ src/Gui/BackgroundWork.h                      |  14 +
+ src/Gui/FreeCADGui.module.pyi                 |   8 +-
+ .../translations/UnifiedWording_ja.ts         |   7 +
+ src/Mod/Unified/TestDesignCheckGui.py         | 147 +++++++++
+ 11 files changed, 611 insertions(+), 45 deletions(-)
+
+diff --git a/src/App/RecoverySnapshot.cpp b/src/App/RecoverySnapshot.cpp
+index 364f717ed..ed1e71f40 100644
+--- a/src/App/RecoverySnapshot.cpp
++++ b/src/App/RecoverySnapshot.cpp
+@@ -19,7 +19,10 @@
+  *                                                                            *
+  ******************************************************************************/
+ 
++#include <chrono>
++#include <filesystem>
+ #include <sstream>
++#include <thread>
+ #include <utility>
+ 
+ #include <Base/Exception.h>
+@@ -120,25 +123,56 @@ void writeUncompressedRecoverySnapshot(const App::Document& doc, bool saveBinary
+     writeRecoverySnapshotContents(doc, writer);
+ }
+ 
+-void writeCompressedRecoverySnapshot(const App::Document& doc, bool saveBinaryBrep)
++void writeCompressedRecoverySnapshot(const App::Document& doc,
++                                     const App::RecoverySnapshotSaveOptions& options)
+ {
+     std::string fileName = doc.TransientDir.getValue();
+     fileName += "/fc_recovery_file.fcstd";
+ 
+-    Base::FileInfo fileInfo(fileName);
+-    Base::ofstream file(fileInfo, std::ios::out | std::ios::binary);
+-    if (!file.is_open()) {
+-        throw Base::FileException("Failed to open auto-recovery archive", fileInfo);
++    // Written beside the one before, which it replaces when it is whole: a snapshot that is given
++    // up or fails half way (and the program ending while it is written) leaves that one to
++    // recover from.
++    Base::FileInfo fileInfo(fileName + ".part");
++    const std::filesystem::path part = Base::FileInfo::stringToPath(fileInfo.filePath());
++    try {
++        {
++            Base::ofstream file(fileInfo, std::ios::out | std::ios::binary);
++            if (!file.is_open()) {
++                throw Base::FileException("Failed to open auto-recovery archive", fileInfo);
++            }
++
++            Base::ZipWriter writer(file);
++            if (options.saveBinaryBrep) {
++                writer.setMode("BinaryBrep");
++            }
++
++            writer.setComment("AutoRecovery file");
++            writer.setLevel(1);  // Prefer lower latency over compression ratio for autosave.
++            if (options.whileWaiting) {
++                writer.setWaiter(options.whileWaiting);
++            }
++            writeRecoverySnapshotContents(doc, writer);
++        }
++        // (on Windows a scanner may hold the new file for a moment)
++        const std::filesystem::path whole = Base::FileInfo::stringToPath(fileName);
++        std::error_code failed;
++        constexpr int tries = 5;
++        for (int i = 0; i < tries; ++i) {
++            std::filesystem::rename(part, whole, failed);
++            if (!failed) {
++                break;
++            }
++            std::this_thread::sleep_for(std::chrono::milliseconds(40));
++        }
++        if (failed) {
++            throw Base::FileException("Failed to put the auto-recovery archive in its place", fileInfo);
++        }
+     }
+-
+-    Base::ZipWriter writer(file);
+-    if (saveBinaryBrep) {
+-        writer.setMode("BinaryBrep");
++    catch (...) {
++        std::error_code ignored;
++        std::filesystem::remove(part, ignored);
++        throw;
+     }
+-
+-    writer.setComment("AutoRecovery file");
+-    writer.setLevel(1);  // Prefer lower latency over compression ratio for autosave.
+-    writeRecoverySnapshotContents(doc, writer);
+ }
+ 
+ }  // namespace
+@@ -168,7 +202,7 @@ bool writeRecoverySnapshotToTransientDir(const Document& doc,
+         return true;
+     }
+ 
+-    writeCompressedRecoverySnapshot(doc, options.saveBinaryBrep);
++    writeCompressedRecoverySnapshot(doc, options);
+     return true;
+ }
+ 
+diff --git a/src/App/RecoverySnapshot.h b/src/App/RecoverySnapshot.h
+index 215df69ef..16cebcbdb 100644
+--- a/src/App/RecoverySnapshot.h
++++ b/src/App/RecoverySnapshot.h
+@@ -23,6 +23,9 @@
+ 
+ #include "ExportInfo.h"
+ 
++#include <chrono>
++#include <functional>
++
+ namespace App
+ {
+ class Document;
+@@ -32,6 +35,11 @@ struct AppExport RecoverySnapshotSaveOptions
+     bool compressed {true};
+     bool saveBinaryBrep {true};
+     bool saveThumbnail {false};
++    /// Called on the thread that saves while the files made on other threads (the shapes) are
++    /// waited for, with what waits a time for them and tells how much is made (0..1): the window
++    /// can answer meanwhile. It may throw to give the snapshot up: the one before stays as it is.
++    /// (Compressed only.)
++    std::function<void(const std::function<double(std::chrono::milliseconds)>&)> whileWaiting;
+ };
+ 
+ AppExport bool writeRecoverySnapshotToTransientDir(
+diff --git a/src/Base/Writer.cpp b/src/Base/Writer.cpp
+index 9250f5eb6..aa737043a 100644
+--- a/src/Base/Writer.cpp
++++ b/src/Base/Writer.cpp
+@@ -456,7 +456,8 @@ void ZipWriter::writeFiles()
+             jobs.push_back(&a);
+         }
+     }
+-    auto make = [modes = getModes(), level = level](const Ahead& a) {
++    std::atomic<bool> stop {false};
++    auto make = [modes = getModes(), level = level, &stop](const Ahead& a) {
+         Made made;
+         if (a.kept.get && (made.file = a.kept.get(level))) {
+             return made;
+@@ -467,6 +468,11 @@ void ZipWriter::writeFiles()
+         out.Stream().setf(std::ios::fixed, std::ios::floatfield);
+         out.setModes(modes);
+         a.job(out);
++        if (stop) {
++            // given up (the user came back while a recovery copy was written): not deflated
++            // for nothing, the thread is waited for
++            throw Base::AbortException();
++        }
+         made.file = packed(out.getString(), level);
+         made.errors = out.getErrors();
+         if (a.kept.set && made.errors.empty()) {
+@@ -478,7 +484,6 @@ void ZipWriter::writeFiles()
+     // one written: with many small files between the large ones, those took up all the places and
+     // the large ones were made one at a time.) What waits to be written is deflated: little.
+     std::atomic<size_t> next {0};
+-    std::atomic<bool> stop {false};
+     std::mutex mutex;
+     std::condition_variable progress;
+     size_t finished = 0;
+diff --git a/src/Gui/ApplicationPy.cpp b/src/Gui/ApplicationPy.cpp
+index 6dd5ab889..8d61446a4 100644
+--- a/src/Gui/ApplicationPy.cpp
++++ b/src/Gui/ApplicationPy.cpp
+@@ -2161,7 +2161,8 @@ PyObject* ApplicationPy::sRunAside(PyObject* /*self*/, PyObject* args)
+ {
+     const char* title = "";
+     PyObject* work = nullptr;
+-    if (!PyArg_ParseTuple(args, "sO", &title, &work)) {
++    int givesWay = 0;
++    if (!PyArg_ParseTuple(args, "sO|p", &title, &work, &givesWay)) {
+         return nullptr;
+     }
+     if (!PyCallable_Check(work)) {
+@@ -2208,7 +2209,12 @@ PyObject* ApplicationPy::sRunAside(PyObject* /*self*/, PyObject* args)
+             // Python let go while the window waits, so that the work runs. What runs Python on
+             // this thread meanwhile (a timer, a selection observer) takes it again
+             Base::PyGILStateRelease release;
+-            BackgroundWork::run(QString::fromUtf8(title), run);
++            if (givesWay) {
++                BackgroundWork::runGivingWay(QString::fromUtf8(title), run);
++            }
++            else {
++                BackgroundWork::run(QString::fromUtf8(title), run);
++            }
+         }
+         sys.callMemberFunction("setswitchinterval", interval);
+         if (errorType) {
+diff --git a/src/Gui/AutoSaver.cpp b/src/Gui/AutoSaver.cpp
+index 7f35ce6c1..e67e09627 100644
+--- a/src/Gui/AutoSaver.cpp
++++ b/src/Gui/AutoSaver.cpp
+@@ -29,15 +29,21 @@
+ #include <QGuiApplication>
+ #include <QThread>
+ 
++#include <chrono>
++#include <functional>
++#include <optional>
++
+ #include <App/Application.h>
+ #include <App/Document.h>
+ #include <App/RecoverySnapshot.h>
+ #include <Base/Console.h>
++#include <Base/Exception.h>
+ #include <Base/TimeInfo.h>
+ #include <Base/Tools.h>
+ 
+ #include "WorkAhead.h"
+ #include "AutoSaver.h"
++#include "BackgroundWork.h"
+ #include "Application.h"
+ #include "Document.h"
+ #include "MainWindow.h"
+@@ -198,7 +204,38 @@ void AutoSaver::saveDocument(const std::string& name, AutoSaveProperty& saver)
+     options.saveBinaryBrep = !this->compressed || hGrp->GetBool("SaveBinaryBrep", true);
+     options.saveThumbnail = false;
+ 
+-    Gui::WaitCursor wc;
++    // In a pause the window answers while the shapes are waited for, and the first key or press
++    // has the copy given up: what the user does comes first. (The window was held 0.7 s for a
++    // model of 600 parts, each time; 2.7 s the first time.)
++    const bool givesWay = inAPause && this->compressed && !BackgroundWork::isRunning()
++        && QGuiApplication::mouseButtons() == Qt::NoButton && !QApplication::activeModalWidget()
++        && !QApplication::activePopupWidget()
++        && (!givingWaySince.isValid() || givingWaySince.elapsed() < LongestWait);
++    bool gaveWay = false;
++    if (givesWay) {
++        const QString title = tr("Writing the recovery copy");
++        options.whileWaiting =
++            [&gaveWay, title](const std::function<double(std::chrono::milliseconds)>& wait) {
++                BackgroundWork::runGivingWay(title, [&](BackgroundWork::Control& control) {
++                    constexpr std::chrono::milliseconds step {20};
++                    for (double made = wait(step); made < 1.0; made = wait(step)) {
++                        control.setProgress(made);
++                        if (control.stopRequested()) {
++                            gaveWay = true;
++                            return;
++                        }
++                    }
++                });
++                if (gaveWay) {
++                    throw Base::AbortException();
++                }
++            };
++    }
++
++    std::optional<Gui::WaitCursor> wc;
++    if (!givesWay) {
++        wc.emplace();  // (it drops what is typed and pressed)
++    }
+     getMainWindow()->showMessage(tr("Wait until the auto-recovery file has been saved…"), 5000);
+     // qApp->processEvents();
+ 
+@@ -206,10 +243,33 @@ void AutoSaver::saveDocument(const std::string& name, AutoSaveProperty& saver)
+     try {
+         App::writeRecoverySnapshotToTransientDir(*doc, options);
+     }
++    catch (const Base::AbortException&) {
++        if (!gaveWay) {
++            saver.restoreFailedSaveAttempt();
++            throw;
++        }
++        // (the document may have gone meanwhile)
++        const auto it = saverMap.find(name);
++        if (it != saverMap.end() && it->second == &saver) {
++            saver.restoreFailedSaveAttempt();
++            if (!givingWaySince.isValid()) {
++                givingWaySince.start();
++            }
++            waitForAPause(name);
++        }
++        return;
++    }
+     catch (...) {
+         saver.restoreFailedSaveAttempt();
+         throw;
+     }
++    givingWaySince.invalidate();
++    {
++        const auto it = saverMap.find(name);
++        if (it == saverMap.end() || it->second != &saver) {
++            return;
++        }
++    }
+ 
+     Base::Console().log(
+         "Save auto-recovery file in {:f}s\n",
+@@ -238,12 +298,26 @@ void AutoSaver::saveInAPause(const QString& documentName)
+     }
+     if (due.empty()) {
+         dueSince.start();
++    }
++    waitForAPause(name);
++}
++
++void AutoSaver::waitForAPause(const std::string& name)
++{
++    if (due.empty()) {
+         qApp->installEventFilter(this);
+         pause.start(std::min(PauseOfTheUser, timeout / 4));
+     }
+     due.insert(name);
+ }
+ 
++bool AutoSaver::waitsForAPause() const
++{
++    // (a copy that gave way is not begun again while the user goes on: for a minute more)
++    return dueSince.elapsed() < LongestWait
++        || (givingWaySince.isValid() && givingWaySince.elapsed() < LongestWait);
++}
++
+ bool AutoSaver::eventFilter(QObject* watched, QEvent* event)
+ {
+     switch (event->type()) {
+@@ -254,7 +328,7 @@ bool AutoSaver::eventFilter(QObject* watched, QEvent* event)
+         case QEvent::Wheel:
+         case QEvent::TouchUpdate:
+         case QEvent::InputMethod:
+-            if (!due.empty() && dueSince.elapsed() < LongestWait) {
++            if (!due.empty() && waitsForAPause()) {
+                 pause.start();
+             }
+             break;
+@@ -267,16 +341,18 @@ bool AutoSaver::eventFilter(QObject* watched, QEvent* event)
+ void AutoSaver::pauseCame()
+ {
+     // (a button held still is a drag that goes on)
+-    if (QGuiApplication::mouseButtons() != Qt::NoButton && dueSince.elapsed() < LongestWait) {
++    if (QGuiApplication::mouseButtons() != Qt::NoButton && waitsForAPause()) {
+         pause.start();
+         return;
+     }
+     qApp->removeEventFilter(this);
+     const auto names = std::move(due);
+     due.clear();
++    inAPause = true;
+     for (const auto& name : names) {
+         flushPendingSave(QString::fromStdString(name));
+     }
++    inAPause = false;
+ }
+ 
+ // ----------------------------------------------------------------------------
+diff --git a/src/Gui/AutoSaver.h b/src/Gui/AutoSaver.h
+index ac2a92305..26468cbb5 100644
+--- a/src/Gui/AutoSaver.h
++++ b/src/Gui/AutoSaver.h
+@@ -125,8 +125,7 @@ protected:
+ 
+ public Q_SLOTS:
+     // A document whose time has come is written as the user pauses, not in the middle of a drag or
+-    // of a word: the window does not answer while it is written (half a second and more for a
+-    // large model).  After a minute without a pause it is written all the same.
++    // of a word.  After a minute without a pause it is written all the same.
+     void saveInAPause(const QString& documentName);
+     void flushPendingSave(const QString& documentName);
+ 
+@@ -136,9 +135,17 @@ private:
+     std::map<std::string, AutoSaveProperty*> saverMap;
+ 
+     void pauseCame();
++    void waitForAPause(const std::string& name);
++    bool waitsForAPause() const;
+     std::set<std::string> due;
+     QTimer pause;
+     QElapsedTimer dueSince;
++    // Written in a pause, the copy gives way to the user who goes on meanwhile (the shapes of a
++    // large model are compared for 0.7 s, and written for seconds the first time): it is given
++    // up and written in the next pause. Not for longer than a minute: then it is written to its
++    // end as before.
++    bool inAPause {false};
++    QElapsedTimer givingWaySince;
+ };
+ 
+ }  // namespace Gui
+diff --git a/src/Gui/BackgroundWork.cpp b/src/Gui/BackgroundWork.cpp
+index 7e4001a46..f92c65eba 100644
+--- a/src/Gui/BackgroundWork.cpp
++++ b/src/Gui/BackgroundWork.cpp
+@@ -20,6 +20,8 @@
+ #include <QThread>
+ #include <QTimer>
+ #include <QVBoxLayout>
++#include <QWheelEvent>
++#include <QWindow>
+ 
+ #include <algorithm>
+ #include <cstring>
+@@ -40,6 +42,36 @@
+ 
+ using namespace Gui;
+ 
++// (exported by QtGui for QtTest, which declares them the same way)
++Q_GUI_EXPORT void qt_handleMouseEvent(
++    QWindow* window,
++    const QPointF& local,
++    const QPointF& global,
++    Qt::MouseButtons state,
++    Qt::MouseButton button,
++    QEvent::Type type,
++    Qt::KeyboardModifiers mods,
++    int timestamp
++);
++Q_GUI_EXPORT void qt_handleWheelEvent(
++    QWindow* window,
++    const QPointF& local,
++    const QPointF& global,
++    QPoint pixelDelta,
++    QPoint angleDelta,
++    Qt::KeyboardModifiers mods,
++    Qt::ScrollPhase phase
++);
++Q_GUI_EXPORT void qt_handleKeyEvent(
++    QWindow* window,
++    QEvent::Type type,
++    int key,
++    Qt::KeyboardModifiers modifiers,
++    const QString& text,
++    bool autorepeat,
++    ushort count
++);
++
+ namespace
+ {
+ 
+@@ -196,15 +228,49 @@ class Typed
+ public:
+     static void keep(QObject* to, const QKeyEvent* key)
+     {
+-        constexpr std::size_t most = 200;
+         if (key->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) {
+             return;  // a shortcut is for what was on the screen then
+         }
+-        if (kept().size() < most) {
+-            kept().push_back({to, std::unique_ptr<QEvent>(key->clone())});
+-        }
+-        if (kept().size() == 1) {
+-            later();
++        keepAny(to, key);
++    }
++
++    /// Whatever its keys (sent to a widget itself, for work that gives way)
++    static void keepAny(QObject* to, const QEvent* event)
++    {
++        add({to, std::unique_ptr<QEvent>(event->clone()), false});
++    }
++
++    /// A key, a press or release of the mouse or a turn of the wheel as the window got it, for
++    /// work that gives way: it is given to the window again as it came from the keyboard or the
++    /// mouse, so what it is (a shortcut, a command of one key, a letter of the field it is typed
++    /// in) and where it goes is found out then, by all that finds it out. (Sent as a copy, the
++    /// wheel did not reach the field of a number: Qt hands on only what came from outside.)
++    static void keepForWindow(QWindow* window, const QEvent* event)
++    {
++        add({window, std::unique_ptr<QEvent>(event->clone()), true});
++    }
++
++    /// They go on now, before anything that comes after them (work that gave way has ended:
++    /// what the user did next, some milliseconds later, must not come first)
++    static void now()
++    {
++        // (a key may start the next recompute, which keeps the ones after it again)
++        auto keys = std::move(kept());
++        kept().clear();
++        for (auto& key : keys) {
++            if (!key.to) {
++                continue;
++            }
++            if (key.asTyped) {
++                QCoreApplication::postEvent(
++                    again(),
++                    new Again(static_cast<QWindow*>(key.to.data()), std::move(key.event)),
++                    Qt::HighEventPriority
++                );
++            }
++            else {
++                QCoreApplication::postEvent(key.to, key.event.release(), Qt::HighEventPriority);
++            }
+         }
+     }
+ 
+@@ -213,7 +279,107 @@ private:
+     {
+         QPointer<QObject> to;
+         std::unique_ptr<QEvent> event;
++        bool asTyped;
++    };
++
++    // A key that waits its turn among what is posted, and is typed again then
++    class Again: public QEvent
++    {
++    public:
++        Again(QWindow* window, std::unique_ptr<QEvent> key)
++            : QEvent(kind())
++            , window(window)
++            , key(std::move(key))
++        {}
++        static QEvent::Type kind()
++        {
++            static const auto type = static_cast<QEvent::Type>(QEvent::registerEventType());
++            return type;
++        }
++        QPointer<QWindow> window;
++        std::unique_ptr<QEvent> key;
+     };
++    class Typist: public QObject
++    {
++    protected:
++        void customEvent(QEvent* event) override
++        {
++            if (event->type() != Again::kind()) {
++                return;
++            }
++            auto again = static_cast<Again*>(event);
++            if (!again->window) {
++                return;
++            }
++            QWindow* window = again->window;
++            switch (again->key->type()) {
++                case QEvent::KeyPress:
++                case QEvent::KeyRelease: {
++                    auto key = static_cast<QKeyEvent*>(again->key.get());
++                    qt_handleKeyEvent(
++                        window,
++                        key->type(),
++                        key->key(),
++                        key->modifiers(),
++                        key->text(),
++                        key->isAutoRepeat(),
++                        static_cast<ushort>(key->count())
++                    );
++                    break;
++                }
++                case QEvent::MouseButtonPress:
++                case QEvent::MouseButtonRelease: {
++                    auto mouse = static_cast<QMouseEvent*>(again->key.get());
++                    qt_handleMouseEvent(
++                        window,
++                        mouse->position(),
++                        mouse->globalPosition(),
++                        mouse->buttons(),
++                        mouse->button(),
++                        mouse->type(),
++                        mouse->modifiers(),
++                        static_cast<int>(mouse->timestamp())
++                    );
++                    break;
++                }
++                case QEvent::Wheel: {
++                    auto wheel = static_cast<QWheelEvent*>(again->key.get());
++                    qt_handleWheelEvent(
++                        window,
++                        wheel->position(),
++                        wheel->globalPosition(),
++                        wheel->pixelDelta(),
++                        wheel->angleDelta(),
++                        wheel->modifiers(),
++                        wheel->phase()
++                    );
++                    break;
++                }
++                default:
++                    break;
++            }
++        }
++    };
++    static QObject* again()
++    {
++        static QPointer<QObject> typist;
++        if (!typist) {
++            typist = new Typist();
++            typist->setParent(qApp);
++        }
++        return typist;
++    }
++
++    static void add(Key key)
++    {
++        constexpr std::size_t most = 200;
++        if (kept().size() < most) {
++            kept().push_back(std::move(key));
++        }
++        if (kept().size() == 1) {
++            later();
++        }
++    }
+ 
+     static std::deque<Key>& kept()
+     {
+@@ -229,14 +395,7 @@ private:
+                 later();
+                 return;
+             }
+-            // (a key may start the next recompute, which keeps the ones after it again)
+-            auto keys = std::move(kept());
+-            kept().clear();
+-            for (auto& key : keys) {
+-                if (key.to) {
+-                    QCoreApplication::postEvent(key.to, key.event.release());
+-                }
+-            }
++            now();
+         });
+     }
+ };
+@@ -245,13 +404,16 @@ private:
+ // turned and zoomed, the card can be pressed, Esc stops the work. In the middle of a change
+ // of a document also nothing can be picked in the 3D views, as the panels write what is picked into the
+ // document; what is typed comes after it.
++// Work that gives way (nobody asked for it: the recovery copy) is asked to stop by the first key or
++// press, which come after it with all that follows: nothing the user does is lost or waits for it.
+ class Gate: public QObject
+ {
+ public:
+-    Gate(Card*& card, BackgroundWork::Control& control, bool held)
++    Gate(Card*& card, BackgroundWork::Control& control, bool held, bool givesWay = false)
+         : card(card)
+         , control(control)
+         , held(held)
++        , givesWay(givesWay)
+     {
+         qApp->installEventFilter(this);
+         qApp->setProperty(heldProperty, held);
+@@ -265,6 +427,15 @@ public:
+                 timer->start();
+             }
+         }
++        if (closeAsked) {
++            if (QPointer<MainWindow> window = getMainWindow()) {
++                QTimer::singleShot(0, window, [window]() {
++                    if (window) {
++                        window->close();
++                    }
++                });
++            }
++        }
+     }
+ 
+ protected:
+@@ -272,7 +443,12 @@ protected:
+     {
+         switch (event->type()) {
+             case QEvent::KeyPress:
+-                if (static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape) {
++                if (givesWay) {
++                    keepKey(watched, event);
++                    gaveWay = true;
++                    control.requestStop();
++                }
++                else if (static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape) {
+                     if (card) {
+                         card->stop();
+                     }
+@@ -285,30 +461,72 @@ protected:
+                 }
+                 return true;
+             case QEvent::KeyRelease:
+-                if (held && static_cast<QKeyEvent*>(event)->key() != Qt::Key_Escape) {
++                if (givesWay) {
++                    keepKey(watched, event);
++                }
++                else if (held && static_cast<QKeyEvent*>(event)->key() != Qt::Key_Escape) {
+                     Typed::keep(watched, static_cast<QKeyEvent*>(event));
+                 }
+                 return true;
+             case QEvent::ShortcutOverride:
+                 // no shortcut is looked for: the key comes as a key (the digits of a length are
+-                // also shortcuts of the standard views)
++                // also shortcuts of the standard views). For work that gives way it is typed
++                // again afterwards, and looked for then.
+                 event->accept();
+                 return true;
+             case QEvent::Shortcut:
+             case QEvent::ContextMenu:
+                 return true;
++            case QEvent::Wheel: {
++                // (it turns the numbers of a field too: only the 3D views are zoomed meanwhile)
++                if (!givesWay || !watched->isWindowType()) {
++                    return false;
++                }
++                auto wheel = static_cast<QWheelEvent*>(event);
++                if (in3DView(QApplication::widgetAt(wheel->globalPosition().toPoint()))) {
++                    return false;
++                }
++                giveWay(qobject_cast<QWindow*>(watched), event);
++                return true;
++            }
+             case QEvent::Close:
+                 // the main window closed while the work goes on: not now
+                 if (watched == getMainWindow()) {
++                    if (givesWay) {
++                        closeAsked = true;  // (after it)
++                        control.requestStop();
++                    }
+                     event->ignore();
+                     return true;
+                 }
+                 return false;
++            case QEvent::MouseMove:
++                // (between a press that waits and what comes after it)
++                return givesWay && gaveWay && watched->isWindowType();
+             case QEvent::MouseButtonPress:
+             case QEvent::MouseButtonRelease:
+             case QEvent::MouseButtonDblClick: {
+                 if (watched->isWindowType()) {
+-                    return false;  // it hands it on to the widget, which comes here again
++                    if (!givesWay) {
++                        return false;  // it hands it on to the widget, which comes here again
++                    }
++                    // as the window got it, so it comes to the window again afterwards
++                    auto mouse = static_cast<QMouseEvent*>(event);
++                    const bool press = event->type() != QEvent::MouseButtonRelease;
++                    if (press) {
++                        onTheCard = onCard(QApplication::widgetAt(mouse->globalPosition().toPoint()));
++                    }
++                    if (onTheCard) {
++                        return false;
++                    }
++                    // (the second press of two makes the double click again)
++                    if (event->type() == QEvent::MouseButtonPress) {
++                        giveWay(qobject_cast<QWindow*>(watched), event);
++                    }
++                    else if (event->type() == QEvent::MouseButtonRelease) {
++                        Typed::keepForWindow(qobject_cast<QWindow*>(watched), event);
++                    }
++                    return true;
+                 }
+                 auto widget = qobject_cast<QWidget*>(watched);
+                 if (onCard(widget)) {
+@@ -365,9 +583,31 @@ private:
+         return false;
+     }
+ 
++    static void keepKey(QObject* to, const QEvent* event)
++    {
++        auto key = static_cast<const QKeyEvent*>(event);
++        if (auto window = qobject_cast<QWindow*>(to)) {
++            Typed::keepForWindow(window, key);
++        }
++        else {
++            Typed::keepAny(to, key);  // (sent to the widget itself)
++        }
++    }
++
++    void giveWay(QWindow* to, const QEvent* event)
++    {
++        Typed::keepForWindow(to, event);
++        gaveWay = true;
++        control.requestStop();
++    }
++
+     Card*& card;
+     BackgroundWork::Control& control;
+     bool held;
++    bool givesWay;
++    bool gaveWay = false;
++    bool onTheCard = false;
++    bool closeAsked = false;
+     std::vector<QPointer<QTimer>> stopped;
+ };
+ 
+@@ -568,6 +808,21 @@ void BackgroundWork::run(
+     const std::function<void(Control&)>& work,
+     bool held
+ )
++{
++    runFor(title, work, held, false);
++}
++
++void BackgroundWork::runGivingWay(const QString& title, const std::function<void(Control&)>& work)
++{
++    runFor(title, work, true, true);
++}
++
++void BackgroundWork::runFor(
++    const QString& title,
++    const std::function<void(Control&)>& work,
++    bool held,
++    bool givesWay
++)
+ {
+     Control control;
+     QCoreApplication* app = QCoreApplication::instance();
+@@ -604,7 +859,7 @@ void BackgroundWork::run(
+ 
+     Card* card = nullptr;
+     {
+-        Gate gate(card, control, held);
++        Gate gate(card, control, held, givesWay);
+         QTimer tick;
+         tick.setInterval(100);
+         QObject::connect(&tick, &QTimer::timeout, [&]() {
+@@ -630,6 +885,9 @@ void BackgroundWork::run(
+     worker.join();
+     delete card;
+     --depth;
++    if (givesWay) {
++        Typed::now();
++    }
+     // the window answered all along: not a freeze of the command that waited here
+     FreezeMeter::excuse(clock.elapsed());
+     if (stepping) {
+diff --git a/src/Gui/BackgroundWork.h b/src/Gui/BackgroundWork.h
+index 77094dbdb..070884106 100644
+--- a/src/Gui/BackgroundWork.h
++++ b/src/Gui/BackgroundWork.h
+@@ -57,6 +57,12 @@ public:
+     static void
+     run(const QString& title, const std::function<void(Control&)>& work, bool held = false);
+ 
++    /// As run() with held, for work that nobody asked for and that can be done again later (the
++    /// recovery copy): the first key or press asks it to stop (Control::stopRequested()), and
++    /// they come, with all that follows them, as soon as it has ended. Nothing the user does is
++    /// lost, and it waits no longer than the work takes to stop.
++    static void runGivingWay(const QString& title, const std::function<void(Control&)>& work);
++
+     /// Work that has to stay on the main thread, as it makes the objects of a document one after
+     /// the other: between its steps the window answers for a moment, with the same card and
+     /// button as run(). What could change the documents waits until the end; the 3D views are
+@@ -89,6 +95,14 @@ public:
+     /// Whether the window is held now by a recompute or a command and could answer instead: on
+     /// the main thread, with nothing being dragged and no other work waited for
+     static bool windowWaits();
++
++private:
++    static void runFor(
++        const QString& title,
++        const std::function<void(Control&)>& work,
++        bool held,
++        bool givesWay
++    );
+ };
+ 
+ }  // namespace Gui
+diff --git a/src/Gui/FreeCADGui.module.pyi b/src/Gui/FreeCADGui.module.pyi
+index c7b741690..bed5fd064 100644
+--- a/src/Gui/FreeCADGui.module.pyi
++++ b/src/Gui/FreeCADGui.module.pyi
+@@ -641,7 +641,7 @@ def clearElementColorOverride(target: object, /) -> None:
+     """Clear secondary element color overrides from one Coin node or path."""
+     ...
+ 
+-def runAside(title: str, work: object, /) -> object:
++def runAside(title: str, work: object, gives_way: bool = False, /) -> object:
+     """Run work(control) on another thread and return what it returns, the window answering
+     meanwhile: it paints, its 3D views turn, a card shows title, how long it has taken and a button
+     to stop; input that could change the documents waits. control.stopRequested() is true once the
+@@ -649,7 +649,11 @@ def runAside(title: str, work: object, /) -> object:
+     Python is let go while waiting, so work runs; what holds the window is work that does not let
+     go of Python (Part's booleans and distances do, off the main thread). The work must not change
+     the documents or touch the window. What it raises is raised here. Without the window, or
+-    within another, it runs straight away."""
++    within another, it runs straight away.
++    gives_way: for work that nobody asked for and that can be done again later (a copy written
++    in a pause): the first key, press of the mouse or turn of the wheel outside the 3D views sets
++    control.stopRequested(), and comes, with all that follows it, as soon as the work has
++    returned. Nothing the user does is lost, and it waits no longer than the work takes to stop."""
+     ...
+ 
+ def runInSteps(title: str, work: object, /) -> object:
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 385d1eafd..c3d1afe8e 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13519,6 +13519,13 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>この実行の --ignore-pairs のファイル（モデルには無い）</translation>
+     </message>
+ </context>
++<context>
++    <name>Gui::AutoSaver</name>
++    <message>
++        <source>Writing the recovery copy</source>
++        <translation>回復用の写しを書いています</translation>
++    </message>
++</context>
+ <context>
+     <name>Gui::BackgroundWork</name>
+     <message>
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 4c2d1fee7..64f63926d 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -456,6 +456,153 @@ class RunAsideTest(unittest.TestCase):
+             presser.stop()
+ 
+ 
++class RunAsideGivingWayTest(unittest.TestCase):
++    """FreeCADGui.runAside(title, work, True): work that nobody asked for (the recovery copy
++    written in a pause) gives way to what the user does, and loses nothing of it"""
++
++    def setUp(self):
++        self.window = Gui.getMainWindow()
++        self.edit = QtWidgets.QLineEdit(self.window)
++        self.edit.setGeometry(300, 300, 200, 30)
++        self.button = QtWidgets.QPushButton("press", self.window)
++        self.button.setGeometry(300, 340, 200, 30)
++        self.pressed = []
++        self.button.clicked.connect(lambda: self.pressed.append(1))
++        for widget in (self.edit, self.button):
++            widget.show()
++            widget.raise_()
++        self.window.activateWindow()
++        self._settle()
++
++    def tearDown(self):
++        self.edit.deleteLater()
++        self.button.deleteLater()
++        self._settle()
++
++    @staticmethod
++    def _settle():
++        import time
++
++        for _ in range(20):
++            QtWidgets.QApplication.processEvents()
++            time.sleep(0.01)
++
++    @staticmethod
++    def _work(control):
++        import time
++
++        end = time.perf_counter() + 20
++        while not control.stopRequested() and time.perf_counter() < end:
++            time.sleep(0.005)
++        return control.stopRequested()
++
++    @staticmethod
++    def _while_it_runs(what):
++        timer = QtCore.QTimer()
++        timer.setProperty("runsWhileHeld", True)
++        timer.setSingleShot(True)
++        timer.setInterval(300)
++        timer.timeout.connect(what)
++        timer.start()
++        return timer
++
++    def test_without_the_user_it_runs_to_its_end(self):
++        import time
++
++        def work(control):
++            time.sleep(0.3)
++            return control.stopRequested()
++
++        self.assertFalse(Gui.runAside("aside", work, True))
++
++    def test_a_key_stops_it_and_is_typed_afterwards(self):
++        import time
++
++        self.edit.setFocus()
++        seen = {}
++
++        def type_it():
++            # (as the keyboard gives it to the window)
++            QtTest.QTest.keyClick(self.window.windowHandle(), QtCore.Qt.Key_A)
++            seen["meanwhile"] = self.edit.text()
++
++        timer = self._while_it_runs(type_it)
++        start = time.perf_counter()
++        self.assertTrue(Gui.runAside("aside", self._work, True))
++        self.assertLess(time.perf_counter() - start, 10)
++        self.assertEqual(seen.get("meanwhile"), "")
++        self._settle()
++        self.assertEqual(self.edit.text(), "a")
++        timer.stop()
++
++    def test_a_press_stops_it_and_comes_afterwards(self):
++        import time
++
++        seen = {}
++        at = self.button.mapTo(self.window, self.button.rect().center())
++
++        def press_it():
++            QtTest.QTest.mouseClick(
++                self.window.windowHandle(), QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, at
++            )
++            seen["meanwhile"] = len(self.pressed)
++
++        timer = self._while_it_runs(press_it)
++        start = time.perf_counter()
++        self.assertTrue(Gui.runAside("aside", self._work, True))
++        self.assertLess(time.perf_counter() - start, 10)
++        self.assertEqual(seen.get("meanwhile"), 0)
++        self._settle()
++        self.assertEqual(len(self.pressed), 1)
++        timer.stop()
++
++    def test_a_shortcut_stops_it_and_comes_afterwards(self):
++        import time
++
++        self.window.setFocus()
++        fired = []
++        shortcut = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Alt+Shift+F9"), self.window)
++        shortcut.setContext(QtCore.Qt.ApplicationShortcut)
++        shortcut.activated.connect(lambda: fired.append(1))
++        seen = {}
++
++        def type_it():
++            QtTest.QTest.keyClick(
++                self.window.windowHandle(),
++                QtCore.Qt.Key_F9,
++                QtCore.Qt.ControlModifier | QtCore.Qt.AltModifier | QtCore.Qt.ShiftModifier,
++            )
++            seen["meanwhile"] = len(fired)
++
++        timer = self._while_it_runs(type_it)
++        try:
++            self.assertTrue(Gui.runAside("aside", self._work, True))
++            self.assertEqual(seen.get("meanwhile"), 0)
++            self._settle()
++            self.assertEqual(len(fired), 1)
++        finally:
++            timer.stop()
++            shortcut.setParent(None)
++            shortcut.deleteLater()
++
++    def test_asked_for_work_keeps_its_ways(self):
++        """Without gives_way a key does not stop the work (Esc and the button do)"""
++        import time
++
++        self.edit.setFocus()
++
++        def type_it():
++            QtTest.QTest.keyClick(self.window.windowHandle(), QtCore.Qt.Key_A)
++
++        def work(control):
++            time.sleep(0.8)
++            return control.stopRequested()
++
++        timer = self._while_it_runs(type_it)
++        self.assertFalse(Gui.runAside("aside", work))
++        timer.stop()
++
++
+ class _FusedByPython:
+     """A feature that fuses its two sources as the BOPTools do"""
+ 
+-- 
+2.43.0
+
