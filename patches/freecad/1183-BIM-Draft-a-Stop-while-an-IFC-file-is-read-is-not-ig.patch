@@ -1,0 +1,99 @@
+From 36bfd2dcba62639cee7d0749aa50b3f382fd9f47 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 09:04:16 +0900
+Subject: [PATCH 1183/1184] BIM, Draft: a Stop while an IFC file is read is not
+ ignored
+
+- aside(): what was read is thrown away when it was stopped in the last
+  of it. The reading of the IFC file had no place to ask, and the opening
+  went on to the shapes.
+- ifcopenshell.open() cannot be stopped (half a minute for 300 MB): it is
+  left to its end on its thread, and the opening ends at once.
+- The opening of a STEP file is in the test of the files that stop.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/BIM/nativeifc/ifc_tools.py    | 24 +++++++++++++++++++++++-
+ src/Mod/Draft/importDXF.py            |  5 ++++-
+ src/Mod/Unified/TestDesignCheckGui.py |  5 ++++-
+ 3 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/BIM/nativeifc/ifc_tools.py b/src/Mod/BIM/nativeifc/ifc_tools.py
+index 54e664d07..a6eeddd49 100644
+--- a/src/Mod/BIM/nativeifc/ifc_tools.py
++++ b/src/Mod/BIM/nativeifc/ifc_tools.py
+@@ -125,9 +125,31 @@ def loading(ifcfile, step):
+ def open_ifcfile(filename):
+     """ifcopenshell.open(), the window answering meanwhile"""
+ 
++    import threading
++
+     from importDXF import aside
+ 
+-    return aside("Reading %1", filename, lambda check: ifcopenshell.open(filename))
++    def read(check):
++        # It cannot be stopped (half a minute for 300 MB): then it is left to its end, for nothing
++        made = []
++
++        def work():
++            try:
++                made.append((ifcopenshell.open(filename), None))
++            except BaseException as error:
++                made.append((None, error))
++
++        thread = threading.Thread(target=work, daemon=True)
++        thread.start()
++        while thread.is_alive():
++            thread.join(0.05)
++            check()
++        ifcfile, error = made.pop()
++        if error:
++            raise error
++        return ifcfile
++
++    return aside("Reading %1", filename, read)
+ 
+ 
+ def create_document(document, filename=None, shapemode=0, strategy=0, silent=False):
+diff --git a/src/Mod/Draft/importDXF.py b/src/Mod/Draft/importDXF.py
+index 834e04c35..05b8fd60a 100644
+--- a/src/Mod/Draft/importDXF.py
++++ b/src/Mod/Draft/importDXF.py
+@@ -3977,7 +3977,10 @@ def aside(title, filename, work):
+             if done is not None:
+                 control.setProgress(done)
+ 
+-        return work(check)
++        made = work(check)
++        if title == "Reading %1":
++            check()  # (stopped in the last of it. What is written by then is there)
++        return made
+ 
+     text = FreeCAD.Qt.translate("Gui::BackgroundWork", title)
+     return FreeCADGui.runAside(text.replace("%1", os.path.basename(filename)), run)
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index b3fb1f504..1664acfbe 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -950,6 +950,9 @@ class ShapeWorkTest(unittest.TestCase):
+         def solids(path, n):
+             Part.makeCompound([plate.copy() for _ in range(n)]).exportBrep(path)
+ 
++        def step(path, n):
++            Part.makeCompound([plate.copy() for _ in range(n)]).exportStep(path)
++
+         def scene(path, n):
+             import json
+             import struct
+@@ -1005,7 +1008,7 @@ class ShapeWorkTest(unittest.TestCase):
+             ("stl", "Mesh", balls), ("brep", "Part", solids), ("glb", "importGltf", scene),
+             ("amf", "importMeshFormats", balls), ("wrl", "importMeshFormats", sheets),
+             ("dae", "importers.importDAE", collada), ("svg", "importSVG", lines),
+-            ("ifc", "nativeifc.ifc_import", building),
++            ("ifc", "nativeifc.ifc_import", building), ("step", "ImportGui", step),
+         ):  # fmt: skip
+             with self.subTest(ext):
+                 reader = importlib.import_module(module)
+-- 
+2.43.0
+

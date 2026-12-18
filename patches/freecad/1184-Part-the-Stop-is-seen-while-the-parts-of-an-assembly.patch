@@ -1,0 +1,145 @@
+From dd5d177a4d844ac6732d5f83a0aeedf65746eadd Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 09:44:28 +0900
+Subject: [PATCH 1184/1184] Part: the Stop is seen while the parts of an
+ assembly are meshed for the view
+
+OCC asks whether to go on only while it cuts the faces. Before that it
+lays out all of the shape and cuts all of its edges: 6 seconds for an
+assembly of 90,000 faces in which the Stop was not seen. The parts of a
+compound are meshed some 3,000 faces at a time, the Stop seen between
+them. The triangles are the same (2,511,888 for that assembly), the time
+no longer (11.7 -> 10.4 s). The second pass over the faces Delabella
+left has the progress as well.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/Tools.cpp | 86 ++++++++++++++++++++++++++++++++++----
+ 1 file changed, 79 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Part/App/Tools.cpp b/src/Mod/Part/App/Tools.cpp
+index 8f837cfff..163fa2cf6 100644
+--- a/src/Mod/Part/App/Tools.cpp
++++ b/src/Mod/Part/App/Tools.cpp
+@@ -24,6 +24,8 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <vector>
++#include <BRep_Builder.hxx>
+ #include <BRep_Tool.hxx>
+ #include <BRepAdaptor_Curve.hxx>
+ #include <BRepAdaptor_Surface.hxx>
+@@ -72,6 +74,8 @@
+ #include <TColStd_Array1OfInteger.hxx>
+ #include <TColgp_Array1OfPnt.hxx>
+ #include <TopoDS.hxx>
++#include <TopoDS_Compound.hxx>
++#include <TopoDS_Iterator.hxx>
+ #if OCC_VERSION_HEX < 0x070600
+ # include <Adaptor3d_HCurveOnSurface.hxx>
+ # include <GeomAdaptor_HCurve.hxx>
+@@ -706,17 +710,36 @@ private:
+ };
+ }  // namespace
+ 
+-void Part::Tools::meshShapeForView(
++namespace
++{
++// The shapes a compound is made of, compounds in it opened
++void piecesOf(const TopoDS_Shape& shape, std::vector<TopoDS_Shape>& pieces)
++{
++    if (shape.ShapeType() != TopAbs_COMPOUND) {
++        pieces.push_back(shape);
++        return;
++    }
++    for (TopoDS_Iterator it(shape); it.More(); it.Next()) {
++        piecesOf(it.Value(), pieces);
++    }
++}
++
++int facesOf(const TopoDS_Shape& shape)
++{
++    int faces = 0;
++    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
++        ++faces;
++    }
++    return faces;
++}
++
++void meshForViewAtOnce(
+     const TopoDS_Shape& shape,
+     const IMeshTools_Parameters& params,
+     const Message_ProgressRange& range
+ )
+ {
+-    if (params.MeshAlgo != IMeshTools_MeshAlgoType_DEFAULT || !useDelabella()) {
+-        BRepMesh_IncrementalMesh(shape, params, range);
+-        return;
+-    }
+-    Message_ProgressScope scope(range, nullptr, 1);
++    Message_ProgressScope scope(range, nullptr, 2);
+     Handle(BRepMesh_Context) context = new BRepMesh_Context(IMeshTools_MeshAlgoType_Watson);
+     context->SetFaceDiscret(new BRepMesh_FaceDiscret(new FlatFacesFaster));
+     BRepMesh_IncrementalMesh mesher;
+@@ -727,7 +750,56 @@ void Part::Tools::meshShapeForView(
+         // the faces that are done are kept
+         IMeshTools_Parameters use = params;
+         use.MeshAlgo = IMeshTools_MeshAlgoType_Watson;
+-        BRepMesh_IncrementalMesh(shape, use);
++        BRepMesh_IncrementalMesh(shape, use, scope.Next());
++    }
++}
++
++// OCC asks whether to go on only while it cuts the faces: before that it lays out all of the
++// shape and cuts all of its edges, 6 seconds for 90,000 faces in which a Stop is not seen. The
++// parts of an assembly are cut some thousands of faces at a time, the Stop seen between them.
++constexpr int facesAtOnce = 3000;
++}  // namespace
++
++void Part::Tools::meshShapeForView(
++    const TopoDS_Shape& shape,
++    const IMeshTools_Parameters& params,
++    const Message_ProgressRange& range
++)
++{
++    if (params.MeshAlgo != IMeshTools_MeshAlgoType_DEFAULT || !useDelabella()) {
++        BRepMesh_IncrementalMesh(shape, params, range);
++        return;
++    }
++    std::vector<TopoDS_Shape> pieces;
++    if (!shape.IsNull() && !params.Relative) {
++        piecesOf(shape, pieces);
++    }
++    if (pieces.size() < 2) {
++        meshForViewAtOnce(shape, params, range);
++        return;
++    }
++    std::vector<int> faces;
++    int all = 0;
++    for (const auto& piece : pieces) {
++        faces.push_back(facesOf(piece));
++        all += faces.back();
++    }
++    if (all <= facesAtOnce) {
++        meshForViewAtOnce(shape, params, range);
++        return;
++    }
++    Message_ProgressScope scope(range, nullptr, all);
++    BRep_Builder builder;
++    for (std::size_t from = 0; from < pieces.size() && scope.More();) {
++        TopoDS_Compound some;
++        builder.MakeCompound(some);
++        int count = 0;
++        do {
++            builder.Add(some, pieces[from]);
++            count += faces[from];
++            ++from;
++        } while (from < pieces.size() && count < facesAtOnce);
++        meshForViewAtOnce(some, params, scope.Next(std::max(count, 1)));
+     }
+ }
+ 
+-- 
+2.43.0
+

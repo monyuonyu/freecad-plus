@@ -1,0 +1,448 @@
+From 2b760c86fe911f4f9d06887d62e9107c30526854 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 09:04:15 +0900
+Subject: [PATCH 1182/1184] Part, Import: every algorithm of a work can be
+ stopped; BREP and STEP stop while they are read
+
+- Part::ShapeWork gave the whole of its progress to the first algorithm of
+  a work. The ranges of those after it were empty, and an empty range
+  tells nothing of the Stop: the second boolean operation of a work, or
+  the meshing after a file was read, went on to their end. The progress
+  has no end now, the first has nine tenths of it.
+- A BREP file: its reading and the meshing for the view are one work that
+  stops (it took up to 17 seconds, or the Stop of the last part was
+  ignored and the file opened).
+- A STEP file is read from a stream that ends when asked to.
+- STEP, IGES, glTF: stopped, the document made for the file is closed, and
+  what came into one that was there is taken out. The OCAF document is
+  closed as well.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Import/App/ReaderStep.cpp     | 30 ++++++++++++++-
+ src/Mod/Import/Gui/AppImportGuiPy.cpp | 40 ++++++++++++++++++-
+ src/Mod/Part/App/AppPartPy.cpp        | 16 +++++++-
+ src/Mod/Part/App/ShapeWork.cpp        | 55 ++++++++++++++++++++++-----
+ src/Mod/Part/App/ShapeWork.h          | 14 +++++++
+ src/Mod/Part/App/TopoShape.cpp        |  6 ++-
+ src/Mod/Part/Gui/AppPartGui.cpp       |  2 +
+ src/Mod/Part/Gui/ViewProviderExt.cpp  | 33 ++++++++++++++--
+ src/Mod/Part/Gui/ViewProviderExt.h    |  3 ++
+ 9 files changed, 182 insertions(+), 17 deletions(-)
+
+diff --git a/src/Mod/Import/App/ReaderStep.cpp b/src/Mod/Import/App/ReaderStep.cpp
+index aada8b625..d325f2efa 100644
+--- a/src/Mod/Import/App/ReaderStep.cpp
++++ b/src/Mod/Import/App/ReaderStep.cpp
+@@ -22,6 +22,9 @@
+  **************************************************************************/
+ 
+ 
++#include <istream>
++
++#include <Message_ProgressScope.hxx>
+ #include <Standard_Version.hxx>
+ #include <STEPCAFControl_Reader.hxx>
+ #include <Transfer_TransientProcess.hxx>
+@@ -31,6 +34,8 @@
+ 
+ #include "ReaderStep.h"
+ #include <Base/Exception.h>
++#include <Base/StoppableStreambuf.h>
++#include <Base/Stream.h>
+ #include <Mod/Part/App/encodeFilename.h>
+ 
+ using namespace Import;
+@@ -58,10 +63,33 @@ void ReaderStep::read(Handle(TDocStd_Document) hDoc, const Message_ProgressRange
+     Handle(StepData_StepModel) aStepModel = new StepData_StepModel;
+     aStepModel->InternalParameters.InitFromStatic();
+     aStepModel->SetSourceCodePage(codePage);
+-    if (aReader.ReadFile(name8bit.c_str(), aStepModel->InternalParameters) != IFSelect_RetDone) {
++    // through a stream that ends when the user stops it: half of the time goes by before there is
++    // anything to transfer
++    Base::ifstream in(file, std::ios::in | std::ios::binary);
++    if (!in) {
++        throw Base::FileException("Cannot read STEP file", file);
++    }
++    Message_ProgressScope scope(theProgress, nullptr, 1);
++    Base::StoppableStreambuf stoppable(in.rdbuf(), [&scope](double) { return scope.UserBreak(); });
++    std::istream stream(&stoppable);
++    const IFSelect_ReturnStatus status = aReader.ChangeReader().ReadStream(
++        name8bit.c_str(),
++        aStepModel->InternalParameters,
++        stream
++    );
++    if (scope.UserBreak()) {
++        throw Base::AbortException("Stopped by the user");
++    }
++    // (where the files are that it refers to)
++    aReader.ChangeReader().WS()->SetLoadedFile(name8bit.c_str());
++    if (status != IFSelect_RetDone) {
+ #endif
+         throw Base::FileException("Cannot read STEP file", file);
+     }
+ 
++#if OCC_VERSION_HEX < 0x070800
+     aReader.Transfer(hDoc, theProgress);
++#else
++    aReader.Transfer(hDoc, scope.Next());
++#endif
+ }
+diff --git a/src/Mod/Import/Gui/AppImportGuiPy.cpp b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+index 428b1c820..d094055c9 100644
+--- a/src/Mod/Import/Gui/AppImportGuiPy.cpp
++++ b/src/Mod/Import/Gui/AppImportGuiPy.cpp
+@@ -37,6 +37,9 @@
+ #endif
+ 
+ #include <functional>
++#include <set>
++#include <string>
++#include <vector>
+ #include <QCoreApplication>
+ #include <Message_ProgressIndicator.hxx>
+ #include <OSD_Exception.hxx>
+@@ -289,20 +292,48 @@ private:
+         std::string Utf8Name = std::string(Name);
+         PyMem_Free(Name);
+ 
++        // stopped, nothing of it stays: not the document made for it, nor what came into one that
++        // was there
++        std::string made;
++        App::Document* pcDoc = nullptr;
++        std::set<App::DocumentObject*> before;
++        Handle(TDocStd_Document) hDoc;
++        auto takeBack = [&]() {
++            if (!hDoc.IsNull()) {
++                XCAFApp_Application::GetApplication()->Close(hDoc);
++            }
++            if (!made.empty()) {
++                App::GetApplication().closeDocument(made.c_str());
++                return;
++            }
++            std::vector<std::string> names;
++            for (auto* obj : pcDoc->getObjects()) {
++                if (!before.contains(obj)) {
++                    names.emplace_back(obj->getNameInDocument());
++                }
++            }
++            for (auto it = names.rbegin(); it != names.rend(); ++it) {
++                if (pcDoc->getObject(it->c_str())) {
++                    pcDoc->removeObject(it->c_str());
++                }
++            }
++        };
++
+         try {
+             Base::FileInfo file(Utf8Name.c_str());
+ 
+-            App::Document* pcDoc = nullptr;
+             if (DocName) {
+                 pcDoc = App::GetApplication().getDocument(DocName);
+             }
+             if (!pcDoc) {
+                 // Named after the file, as a document opened from a FreeCAD file is
+                 pcDoc = App::GetApplication().newDocument("Unnamed", file.fileNamePure().c_str());
++                made = pcDoc->getName();
+             }
++            const auto objects = pcDoc->getObjects();
++            before.insert(objects.begin(), objects.end());
+ 
+             Handle(XCAFApp_Application) hApp = XCAFApp_Application::GetApplication();
+-            Handle(TDocStd_Document) hDoc;
+             hApp->NewDocument(TCollection_ExtendedString("MDTV-CAF"), hDoc);
+             ImportOCAFGui ocaf(hDoc, pcDoc, file.fileNamePure());
+             ocaf.setImportOptions(ImportOCAFGui::customImportOptions());
+@@ -453,6 +484,11 @@ private:
+         catch (Standard_Failure& e) {
+             throw Py::Exception(Base::PyExc_FC_GeneralError, e.GetMessageString());
+         }
++        catch (const Base::AbortException& e) {
++            takeBack();
++            e.setPyException();
++            throw Py::Exception();
++        }
+         catch (const Base::Exception& e) {
+             e.setPyException();
+             throw Py::Exception();
+diff --git a/src/Mod/Part/App/AppPartPy.cpp b/src/Mod/Part/App/AppPartPy.cpp
+index 61b626f42..23b3df482 100644
+--- a/src/Mod/Part/App/AppPartPy.cpp
++++ b/src/Mod/Part/App/AppPartPy.cpp
+@@ -978,8 +978,22 @@ private:
+     {
+         TopoShape shape;
+         bool stopped = false;
++        const auto prepareForView = ShapeWork::preparationForView();
+         App::WorkAside::run("Reading %1", file.fileName(), [&](App::WorkAside::Control& control) {
+-            shape.read(file.filePath().c_str());
++            try {
++                ShapeWork::runWithin(control, [&]() {
++                    shape.read(file.filePath().c_str());
++                    ShapeWork::checkStop();
++                    if (!shape.isNull()) {
++                        prepareForView(shape.getShape());
++                    }
++                });
++            }
++            catch (const Base::AbortException&) {
++                if (!control.stopRequested()) {
++                    throw;
++                }
++            }
+             stopped = control.stopRequested();
+         });
+         if (stopped) {
+diff --git a/src/Mod/Part/App/ShapeWork.cpp b/src/Mod/Part/App/ShapeWork.cpp
+index 4ec163e04..cb8f81e70 100644
+--- a/src/Mod/Part/App/ShapeWork.cpp
++++ b/src/Mod/Part/App/ShapeWork.cpp
+@@ -5,6 +5,8 @@
+  *                                                                          *
+  ****************************************************************************/
+ 
++#include <utility>
++
+ #include <BRepCheck_Analyzer.hxx>
+ #include <BRep_Tool.hxx>
+ #include <Geom_BSplineSurface.hxx>
+@@ -69,6 +71,7 @@ struct Current
+     std::function<bool()> stopped;
+     Message_ProgressScope* scope;
+     bool settled = false;
++    bool begun = false;
+ };
+ thread_local Current* current = nullptr;
+ 
+@@ -90,7 +93,9 @@ void runWith(
+ )
+ {
+     Handle(AsideIndicator) indicator = new AsideIndicator(stopped, show);
+-    Message_ProgressScope scope(indicator->Start(), nullptr, 1.0);
++    // without an end: a scope that is used up gives ranges that tell nothing of the Stop, and all
++    // but the first algorithm of a work went on to their end (see ShapeWork::next())
++    Message_ProgressScope scope(indicator->Start(), nullptr, 1.0, true);
+     Current here {stopped, &scope};
+     struct Set
+     {
+@@ -172,14 +177,41 @@ void ShapeWork::run(const char* what, const std::string& subject, bool aside, co
+             work();
+             return;
+         }
+-        runWith(
+-            [&control]() { return control.stopRequested(); },
+-            [&control](double position) { control.setProgress(position); },
+-            work
+-        );
++        runWithin(control, work);
+     }, true);
+ }
+ 
++void ShapeWork::runWithin(App::WorkAside::Control& control, const Work& work)
++{
++    runWith(
++        [&control]() { return control.stopRequested(); },
++        [&control](double position) { control.setProgress(position); },
++        work
++    );
++}
++
++namespace
++{
++std::function<ShapeWork::Preparation()>& preparationMaker()
++{
++    static std::function<ShapeWork::Preparation()> maker;
++    return maker;
++}
++}  // namespace
++
++void ShapeWork::setPreparationForView(std::function<Preparation()> maker)
++{
++    preparationMaker() = std::move(maker);
++}
++
++ShapeWork::Preparation ShapeWork::preparationForView()
++{
++    if (preparationMaker()) {
++        return preparationMaker()();
++    }
++    return [](const TopoDS_Shape&) {};
++}
++
+ void ShapeWork::runStoppable(const std::atomic<bool>& stop, const Work& work)
+ {
+     runWith([&stop]() { return stop.load(); }, {}, work);
+@@ -187,9 +219,14 @@ void ShapeWork::runStoppable(const std::atomic<bool>& stop, const Work& work)
+ 
+ Message_ProgressRange ShapeWork::next()
+ {
+-    // (after the first, which has the whole of the bar, the ranges have no length; they still
+-    // tell of the Stop)
+-    return current ? current->scope->Next() : Message_ProgressRange();
++    if (!current) {
++        return Message_ProgressRange();
++    }
++    // the first has most of the bar, as most works are one algorithm; those after it share what
++    // is left, each half of it
++    constexpr double most = 9.0;
++    const bool first = !std::exchange(current->begun, true);
++    return current->scope->Next(first ? most : 1.0);
+ }
+ 
+ void ShapeWork::settle()
+diff --git a/src/Mod/Part/App/ShapeWork.h b/src/Mod/Part/App/ShapeWork.h
+index 41234e6dc..1acd2f05e 100644
+--- a/src/Mod/Part/App/ShapeWork.h
++++ b/src/Mod/Part/App/ShapeWork.h
+@@ -15,6 +15,8 @@
+ #include <Message_ProgressRange.hxx>
+ #include <TopoDS_Shape.hxx>
+ 
++#include <App/WorkAside.h>
++
+ #include <Mod/Part/PartGlobal.h>
+ 
+ namespace Part
+@@ -40,6 +42,18 @@ public:
+     static void run(const char* what, bool aside, const Work& work);
+     static void run(const char* what, const std::string& subject, bool aside, const Work& work);
+ 
++    /// For what App::WorkAside runs already: the work, with its stop and its bar for next() and
++    /// checkStop()
++    static void runWithin(App::WorkAside::Control& control, const Work& work);
++
++    /// What cuts a shape into the triangles that a new view of it will want, to be called on any
++    /// thread: for a shape that is read from a file, where the reading can still be stopped. To be
++    /// asked for on the main thread (it knows the preferences). PartGui makes it, without it it
++    /// does nothing.
++    using Preparation = std::function<void(const TopoDS_Shape&)>;
++    static Preparation preparationForView();
++    static void setPreparationForView(std::function<Preparation()> maker);
++
+     /// Runs the work on this very thread, a thread of one's own, as one that ends early once stop
+     /// is set: the boolean operations in it ask for it, and checkStop().
+     static void runStoppable(const std::atomic<bool>& stop, const Work& work);
+diff --git a/src/Mod/Part/App/TopoShape.cpp b/src/Mod/Part/App/TopoShape.cpp
+index 246a6a30e..b4d2bc0fd 100644
+--- a/src/Mod/Part/App/TopoShape.cpp
++++ b/src/Mod/Part/App/TopoShape.cpp
+@@ -868,13 +868,17 @@ void TopoShape::importBrep(std::istream& str, int indicator)
+         brep.exceptions(std::istream::failbit | std::istream::badbit);
+         BRep_Builder aBuilder;
+         TopoDS_Shape aShape;
+-        BRepTools::Read(aShape, brep, aBuilder);
++        BRepTools::Read(aShape, brep, aBuilder, ShapeWork::next());
++        ShapeWork::checkStop();
+         this->_Shape = aShape;
+     }
+     catch (Standard_Failure& e) {
+         brep.imbue(locale);
+         throw Base::CADKernelError(e.GetMessageString());
+     }
++    catch (const Base::AbortException&) {
++        throw;
++    }
+     catch (const std::exception& e) {
+         brep.imbue(locale);
+         throw Base::CADKernelError(e.what());
+diff --git a/src/Mod/Part/Gui/AppPartGui.cpp b/src/Mod/Part/Gui/AppPartGui.cpp
+index 2f9a46a83..23a90a796 100644
+--- a/src/Mod/Part/Gui/AppPartGui.cpp
++++ b/src/Mod/Part/Gui/AppPartGui.cpp
+@@ -61,6 +61,7 @@
+ #include "ViewProviderCurveNet.h"
+ #include "ViewProviderCylinderParametric.h"
+ #include "ViewProviderEllipseParametric.h"
++#include <Mod/Part/App/ShapeWork.h>
+ #include "HoldVisuals.h"
+ #include "ViewProviderExt.h"
+ #include "ViewProviderExtrusion.h"
+@@ -207,6 +208,7 @@ PyMOD_INIT_FUNC(PartGui)
+ 
+     // the shapes of a recompute meshed on all the cores at its end, not one after the other
+     PartGui::holdVisualsWhileRecomputing();
++    Part::ShapeWork::setPreparationForView(&PartGui::ViewProviderPartExt::meshingForNewView);
+ 
+     Gui::BitmapFactory().addPath(QStringLiteral(":/icons/booleans"));
+     Gui::BitmapFactory().addPath(QStringLiteral(":/icons/create"));
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 02cf677b6..4ca7c055f 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -972,14 +972,29 @@ void ViewProviderPartExt::unsetHighlightedPoints()
+     PointColorArray.touch();
+ }
+ 
++namespace
++{
++// Deviation and angular deflection of the preferences
++std::pair<double, double> defaultDeflections()
++{
++    ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
++        "User parameter:BaseApp/Preferences/Mod/Part"
++    );
++    // (as the properties have them)
++    return {
++        static_cast<float>(hGrp->GetFloat("MeshDeviation", 0.2)),
++        static_cast<float>(hGrp->GetFloat("MeshAngularDeflection", 28.5))
++    };
++}
++}  // namespace
++
+ bool ViewProviderPartExt::loadParameter()
+ {
+     bool changed = false;
+     ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
+         "User parameter:BaseApp/Preferences/Mod/Part"
+     );
+-    float deviation = hGrp->GetFloat("MeshDeviation", 0.2);
+-    float angularDeflection = hGrp->GetFloat("MeshAngularDeflection", 28.5);
++    const auto [deviation, angularDeflection] = defaultDeflections();
+     NormalsFromUV = hGrp->GetBool("NormalsFromUVNodes", NormalsFromUV);
+ 
+     if (Deviation.getValue() != deviation) {
+@@ -1333,7 +1348,19 @@ void ViewProviderPartExt::meshForView(TopoDS_Shape& shape, double deviation, dou
+     BRepTools::Clean(shape, Standard_True);
+ #endif
+ 
+-    Part::Tools::meshShapeForView(shape, meshParams);
++    Part::Tools::meshShapeForView(shape, meshParams, Part::ShapeWork::next());
++}
++
++std::function<void(const TopoDS_Shape&)> ViewProviderPartExt::meshingForNewView()
++{
++    const auto [deviation, angularDeflection] = defaultDeflections();
++    return [deviation = deviation, angularDeflection = angularDeflection](const TopoDS_Shape& shape) {
++        TopoDS_Shape meshed = shape;
++        meshForView(meshed, deviation, angularDeflection);
++        Part::ShapeWork::checkStop();
++        std::lock_guard<std::mutex> lock(meshedAheadMutex);
++        meshedAhead[shape.TShape().get()] = {shape.TShape(), deviation, angularDeflection};
++    };
+ }
+ 
+ bool ViewProviderPartExt::takeMeshedAhead(const TopoDS_Shape& shape, double deviation, double angularDeflection)
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.h b/src/Mod/Part/Gui/ViewProviderExt.h
+index 90d926c39..f5deead31 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.h
++++ b/src/Mod/Part/Gui/ViewProviderExt.h
+@@ -27,6 +27,7 @@
+ #include "SoFCShapeObject.h"
+ 
+ 
++#include <functional>
+ #include <map>
+ 
+ #include <App/PropertyUnits.h>
+@@ -114,6 +115,8 @@ public:
+     static double deflectionForView(const TopoDS_Shape& shape, double deviation);
+     /// The mesh of a shape for the view (deviation and angular deflection as the properties)
+     static void meshForView(TopoDS_Shape& shape, double deviation, double angularDeflection);
++    /// What meshes a shape as the view provider it will get wants it (Part::ShapeWork)
++    static std::function<void(const TopoDS_Shape&)> meshingForNewView();
+     /// Whether the shape was meshed so by workAhead (and still is): then not meshed again
+     static bool takeMeshedAhead(const TopoDS_Shape& shape, double deviation, double angularDeflection);
+     //@}
+-- 
+2.43.0
+

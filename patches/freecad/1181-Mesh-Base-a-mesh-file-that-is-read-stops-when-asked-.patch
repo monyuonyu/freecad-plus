@@ -1,0 +1,332 @@
+From f47afb76d63b4267eb55e58f43509f569d3541f2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Fri, 18 Dec 2026 09:04:15 +0900
+Subject: [PATCH 1181/1184] Mesh, Base: a mesh file that is read stops when
+ asked to, and OBJ in half the time
+
+The Stop of the card was seen when all of the file was read: 6 seconds
+for an OBJ of 60 MB, 3 for a 3MF. The readers take the file from a
+stream now that ends when it is asked to (Base::StoppableStreambuf), in
+any of the formats, and it tells how far the reading is.
+
+The lines of an OBJ are split into the strings that are there instead of
+by a tokenizer of boost: the same mesh in 2.4 seconds instead of 5.1.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Base/CMakeLists.txt                |  1 +
+ src/Base/StoppableStreambuf.h          | 85 ++++++++++++++++++++++++++
+ src/Mod/Mesh/App/Core/IO/ReaderOBJ.cpp | 22 ++++++-
+ src/Mod/Mesh/App/Core/MeshIO.cpp       | 18 +++++-
+ src/Mod/Mesh/App/Core/MeshIO.h         | 11 ++++
+ src/Mod/Mesh/App/Importer.cpp          | 14 ++++-
+ src/Mod/Mesh/App/Mesh.cpp              |  8 ++-
+ src/Mod/Mesh/App/Mesh.h                |  8 ++-
+ 8 files changed, 160 insertions(+), 7 deletions(-)
+ create mode 100644 src/Base/StoppableStreambuf.h
+
+diff --git a/src/Base/CMakeLists.txt b/src/Base/CMakeLists.txt
+index 5e7708630..c48d630cb 100644
+--- a/src/Base/CMakeLists.txt
++++ b/src/Base/CMakeLists.txt
+@@ -352,6 +352,7 @@ SET(FreeCADBase_HPP_SRCS
+     ServiceProvider.h
+     Sequencer.h
+     SmartPtrPy.h
++    StoppableStreambuf.h
+     Stream.h
+     StringUtils.h
+     Swap.h
+diff --git a/src/Base/StoppableStreambuf.h b/src/Base/StoppableStreambuf.h
+new file mode 100644
+index 000000000..414aa868e
+--- /dev/null
++++ b/src/Base/StoppableStreambuf.h
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// SPDX-FileNotice: Part of the FreeCAD project.
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <functional>
++#include <ios>
++#include <streambuf>
++#include <utility>
++
++namespace Base
++{
++
++/** A file to be read by whoever takes a stream, until it is asked to stop: then the file is at its
++ *  end, whatever its format, and what comes of it is to be thrown away. (A reader that looks for
++ *  the stop itself does so when all is read: that took seconds to a minute.)
++ *  The stopper is asked for each piece of the file, and told how far it is (0 to 1).
++ */
++class StoppableStreambuf: public std::streambuf
++{
++public:
++    StoppableStreambuf(std::streambuf* file, std::function<bool(double)> stopper)
++        : file {file}
++        , stopper {std::move(stopper)}
++    {
++        size = file->pubseekoff(0, std::ios::end, std::ios::in);
++        file->pubseekpos(0, std::ios::in);
++    }
++
++protected:
++    int_type underflow() override
++    {
++        if (gptr() < egptr()) {
++            return traits_type::to_int_type(*gptr());
++        }
++        if (stopped || stopper(size > 0 ? double(done) / double(size) : -1.0)) {
++            stopped = true;
++            return traits_type::eof();
++        }
++        // some of the last ones stay, to be put back
++        const std::streamsize kept = std::min<std::streamsize>(gptr() - eback(), putBack);
++        std::copy(gptr() - kept, gptr(), buffer.data() + putBack - kept);
++        char* begin = buffer.data() + putBack;
++        const std::streamsize count
++            = file->sgetn(begin, static_cast<std::streamsize>(buffer.size()) - putBack);
++        setg(begin - kept, begin, begin + count);
++        done += count;
++        return count > 0 ? traits_type::to_int_type(*gptr()) : traits_type::eof();
++    }
++
++    pos_type seekoff(off_type off, std::ios::seekdir dir, std::ios::openmode mode) override
++    {
++        if (dir == std::ios::cur) {
++            const off_type here = done - (egptr() - gptr());
++            if (off == 0) {
++                return here;
++            }
++            return seekpos(here + off, mode);
++        }
++        return seekpos(dir == std::ios::end ? size + off : off, mode);
++    }
++
++    pos_type seekpos(pos_type pos, std::ios::openmode /*mode*/) override
++    {
++        const pos_type there = file->pubseekpos(pos, std::ios::in);
++        if (there != pos_type(off_type(-1))) {
++            done = there;
++            setg(buffer.data(), buffer.data(), buffer.data());
++        }
++        return there;
++    }
++
++private:
++    static constexpr std::streamsize putBack = 16;
++    std::array<char, 65536> buffer {};
++    std::streambuf* file;
++    std::function<bool(double)> stopper;
++    off_type size = 0;
++    off_type done = 0;  // how much of the file was taken
++    bool stopped = false;
++};
++
++}  // namespace Base
+diff --git a/src/Mod/Mesh/App/Core/IO/ReaderOBJ.cpp b/src/Mod/Mesh/App/Core/IO/ReaderOBJ.cpp
+index 9ac47a93d..ab1e3cc2e 100644
+--- a/src/Mod/Mesh/App/Core/IO/ReaderOBJ.cpp
++++ b/src/Mod/Mesh/App/Core/IO/ReaderOBJ.cpp
+@@ -22,6 +22,7 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <algorithm>
+ #include <boost/algorithm/string.hpp>
+ #include <boost/lexical_cast.hpp>
+ #include <boost/tokenizer.hpp>
+@@ -73,9 +74,7 @@ public:
+             return;
+         }
+ 
+-        boost::char_separator<char> sep(" /\t");
+-        boost::tokenizer<boost::char_separator<char>> tokens(line, sep);
+-        token_results.assign(tokens.begin(), tokens.end());
++        Split(line);
+         if (token_results.size() < 2) {
+             return;
+         }
+@@ -136,6 +135,23 @@ public:
+     }
+ 
+ private:
++    void Split(const std::string& line)
++    {
++        // into the strings that are there (a tokenizer of boost took most of the time of a file)
++        constexpr const char* separators = " /\t";
++        std::size_t count = 0;
++        std::size_t begin = line.find_first_not_of(separators);
++        while (begin != std::string::npos) {
++            const std::size_t end = std::min(line.find_first_of(separators, begin), line.size());
++            if (count == token_results.size()) {
++                token_results.emplace_back();
++            }
++            token_results[count++].assign(line, begin, end - begin);
++            begin = line.find_first_not_of(separators, end);
++        }
++        token_results.resize(count);
++    }
++
+     bool Ignore(const std::string& line) const
+     {
+         // clang-format off
+diff --git a/src/Mod/Mesh/App/Core/MeshIO.cpp b/src/Mod/Mesh/App/Core/MeshIO.cpp
+index 9b21f7a4d..cbaeeb41f 100644
+--- a/src/Mod/Mesh/App/Core/MeshIO.cpp
++++ b/src/Mod/Mesh/App/Core/MeshIO.cpp
+@@ -28,6 +28,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <iomanip>
++#include <memory>
+ #include <sstream>
+ #include <string_view>
+ 
+@@ -60,6 +61,7 @@
+ #include <Base/Placement.h>
+ #include <Base/Reader.h>
+ #include <Base/Sequencer.h>
++#include <Base/StoppableStreambuf.h>
+ #include <Base/Stream.h>
+ #include <Base/Tools.h>
+ #include <Base/Writer.h>
+@@ -242,7 +244,18 @@ bool MeshInput::LoadAny(const char* FileName)
+         throw Base::FileReadPermissionException(FileName);
+     }
+ 
+-    Base::ifstream str(fi, std::ios::in | std::ios::binary);
++    Base::ifstream in(fi, std::ios::in | std::ios::binary);
++    std::istream str(in.rdbuf());
++    str.setstate(in.rdstate());
++    std::unique_ptr<Base::StoppableStreambuf> stoppable;
++    bool stopped = false;
++    if (_stopper && in) {
++        stoppable = std::make_unique<Base::StoppableStreambuf>(in.rdbuf(), [this, &stopped](double done) {
++            stopped = stopped || _stopper(done);
++            return stopped;
++        });
++        str.rdbuf(stoppable.get());
++    }
+ 
+     if (fi.hasExtension("bms")) {
+         _rclMesh.Read(str);
+@@ -274,6 +287,9 @@ bool MeshInput::LoadAny(const char* FileName)
+             ok = Load3MF(str);
+         }
+         catch (const zipios::FCollException&) {
++            if (stopped) {
++                return false;
++            }
+             ZipFixer zip(FileName);
+             ok = Load3MF(zip.getStream());
+         }
+diff --git a/src/Mod/Mesh/App/Core/MeshIO.h b/src/Mod/Mesh/App/Core/MeshIO.h
+index fb95cd16e..40567ceff 100644
+--- a/src/Mod/Mesh/App/Core/MeshIO.h
++++ b/src/Mod/Mesh/App/Core/MeshIO.h
+@@ -27,6 +27,8 @@
+ #include <App/Material.h>
+ #include <Base/Matrix.h>
+ 
++#include <functional>
++
+ #include "MeshKernel.h"
+ 
+ 
+@@ -124,6 +126,14 @@ public:
+         return _objectName;
+     }
+ 
++    /// Asked now and then while LoadAny() reads: once it says so the file ends where it is, and
++    /// what comes of it is to be thrown away. It is also told how far it is, from 0 to 1
++    using Stopper = std::function<bool(double)>;
++    void SetStopper(Stopper stopper)
++    {
++        _stopper = std::move(stopper);
++    }
++
+     /// Loads the file, decided by extension
+     bool LoadAny(const char* FileName);
+     /// Loads from a stream and the given format
+@@ -167,6 +177,7 @@ private:
+     Material* _material;
+     std::string _objectName;
+     std::vector<std::string> _groupNames;
++    Stopper _stopper;
+ };
+ 
+ /**
+diff --git a/src/Mod/Mesh/App/Importer.cpp b/src/Mod/Mesh/App/Importer.cpp
+index 110b4885e..0e5b050af 100644
+--- a/src/Mod/Mesh/App/Importer.cpp
++++ b/src/Mod/Mesh/App/Importer.cpp
+@@ -54,7 +54,19 @@ void Importer::read(const std::string& fileName)
+         "Reading %1",
+         fileTitle,
+         [&](App::WorkAside::Control& control) {
+-            loaded = mesh.load(fileName.c_str(), &mat, &name);
++            auto stopper = [&control](double done) {
++                control.setProgress(done);
++                return control.stopRequested();
++            };
++            try {
++                loaded = mesh.load(fileName.c_str(), &mat, &name, stopper);
++            }
++            catch (...) {
++                // (the file ended in the middle: that is no news)
++                if (!control.stopRequested()) {
++                    throw;
++                }
++            }
+             stopped = control.stopRequested();
+         }
+     );
+diff --git a/src/Mod/Mesh/App/Mesh.cpp b/src/Mod/Mesh/App/Mesh.cpp
+index 4e1894c63..50b559c73 100644
+--- a/src/Mod/Mesh/App/Mesh.cpp
++++ b/src/Mod/Mesh/App/Mesh.cpp
+@@ -459,10 +459,16 @@ void MeshObject::save(
+     aWriter.SaveFormat(str, f);
+ }
+ 
+-bool MeshObject::load(const char* file, MeshCore::Material* mat, std::string* name)
++bool MeshObject::load(
++    const char* file,
++    MeshCore::Material* mat,
++    std::string* name,
++    const std::function<bool(double)>& stopper
++)
+ {
+     MeshCore::MeshKernel kernel;
+     MeshCore::MeshInput aReader(kernel, mat);
++    aReader.SetStopper(stopper);
+     if (!aReader.LoadAny(file)) {
+         return false;
+     }
+diff --git a/src/Mod/Mesh/App/Mesh.h b/src/Mod/Mesh/App/Mesh.h
+index 5e7b333c2..13de6b3bd 100644
+--- a/src/Mod/Mesh/App/Mesh.h
++++ b/src/Mod/Mesh/App/Mesh.h
+@@ -215,7 +215,13 @@ public:
+         const MeshCore::Material* mat = nullptr,
+         const char* objectname = nullptr
+     ) const;
+-    bool load(const char* file, MeshCore::Material* mat = nullptr, std::string* name = nullptr);
++    /// stopper: see MeshCore::MeshInput::SetStopper()
++    bool load(
++        const char* file,
++        MeshCore::Material* mat = nullptr,
++        std::string* name = nullptr,
++        const std::function<bool(double)>& stopper = {}
++    );
+     bool load(
+         std::istream&,
+         MeshCore::MeshIO::Format f,
+-- 
+2.43.0
+
