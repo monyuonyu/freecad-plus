@@ -1,0 +1,926 @@
+From 6172303ee133803f6ae5b32facfe682c30c7cf3a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 19 Dec 2026 08:18:19 +0900
+Subject: [PATCH 1206/1208] Part: what is under the cursor is found without
+ going through every triangle
+
+What is under the cursor is asked for at every move of the mouse (for the
+preselection, and once more for the arrow of push/pull), and Coin goes through
+every triangle, piece of an edge and vertex of every part whose box the ray
+passes the general way: each corner is copied, with its detail, into working
+data that is looked up anew every time, in a dictionary behind a lock.
+
+What the ray may hit is now told with plain arithmetic first (PickRay), and
+only that is handed to Coin, which decides as before: the triangles that may be
+hit one by one, the edges and the vertices of a part all or none. Nothing Coin
+would hit is left out - what its ray, in double precision, can differ by from
+the one seen here is allowed for - so what is picked is what was picked, to the
+last digit (PickedTheSameTestCases compares the two ways at 1,300 points, from
+four directions, with parts turned, made larger and stretched).
+
+View/PickTrianglesQuickly (on) turns it off.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Part/Gui/AppPartGui.cpp     |  16 +++
+ src/Mod/Part/Gui/CMakeLists.txt     |   2 +
+ src/Mod/Part/Gui/PickRay.cpp        | 187 ++++++++++++++++++++++++++++
+ src/Mod/Part/Gui/PickRay.h          |  62 +++++++++
+ src/Mod/Part/Gui/SoBrepEdgeSet.cpp  | 154 +++++++++++++++++++++++
+ src/Mod/Part/Gui/SoBrepEdgeSet.h    |   3 +
+ src/Mod/Part/Gui/SoBrepFaceSet.cpp  | 123 ++++++++++++++++++
+ src/Mod/Part/Gui/SoBrepFaceSet.h    |   2 +
+ src/Mod/Part/Gui/SoBrepPointSet.cpp |  33 +++++
+ src/Mod/Part/Gui/SoBrepPointSet.h   |   1 +
+ src/Mod/Part/TestPartGui.py         | 108 ++++++++++++++++
+ 11 files changed, 691 insertions(+)
+ create mode 100644 src/Mod/Part/Gui/PickRay.cpp
+ create mode 100644 src/Mod/Part/Gui/PickRay.h
+
+diff --git a/src/Mod/Part/Gui/AppPartGui.cpp b/src/Mod/Part/Gui/AppPartGui.cpp
+index 23a90a796..5a0029e87 100644
+--- a/src/Mod/Part/Gui/AppPartGui.cpp
++++ b/src/Mod/Part/Gui/AppPartGui.cpp
+@@ -37,6 +37,7 @@
+ #include <Mod/Part/App/PreviewExtension.h>
+ 
+ #include "FarFaces.h"
++#include "PickRay.h"
+ #include "MeshTwins.h"
+ #include "AttacherTexts.h"
+ #include "PropertyEnumAttacherItem.h"
+@@ -116,6 +117,13 @@ public:
+             "How many shapes, meshed ahead for the view, took the mesh of a shape of the\n"
+             "same geometry (the same part placed again) since the program started."
+         );
++        add_varargs_method(
++            "sparedWhenPicking",
++            &Module::sparedWhenPicking,
++            "sparedWhenPicking() -> int\n"
++            "How many triangles, pieces of edges and vertices were not handed to Coin when\n"
++            "what is under the cursor was looked for, since the program started."
++        );
+         add_varargs_method(
+             "sparedWhenSmall",
+             &Module::sparedWhenSmall,
+@@ -169,6 +177,14 @@ private:
+         return result;
+     }
+ 
++    Py::Object sparedWhenPicking(const Py::Tuple& args)
++    {
++        if (!PyArg_ParseTuple(args.ptr(), "")) {
++            throw Py::Exception();
++        }
++        return Py::asObject(PyLong_FromLongLong(PickRay::spared()));
++    }
++
+     Py::Object sparedWhenSmall(const Py::Tuple& args)
+     {
+         if (!PyArg_ParseTuple(args.ptr(), "")) {
+diff --git a/src/Mod/Part/Gui/CMakeLists.txt b/src/Mod/Part/Gui/CMakeLists.txt
+index ce1aab32f..7a6103196 100644
+--- a/src/Mod/Part/Gui/CMakeLists.txt
++++ b/src/Mod/Part/Gui/CMakeLists.txt
+@@ -190,6 +190,8 @@ SET(PartGui_SRCS
+     ViewProviderExt.h
+     FarFaces.cpp
+     FarFaces.h
++    PickRay.cpp
++    PickRay.h
+     HoldVisuals.h
+     MeshTwins.cpp
+     MeshTwins.h
+diff --git a/src/Mod/Part/Gui/PickRay.cpp b/src/Mod/Part/Gui/PickRay.cpp
+new file mode 100644
+index 000000000..ac0c49132
+--- /dev/null
++++ b/src/Mod/Part/Gui/PickRay.cpp
+@@ -0,0 +1,187 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++
++#include <Inventor/SbLine.h>
++#include <Inventor/SbMatrix.h>
++#include <Inventor/SbViewVolume.h>
++#include <Inventor/SbViewportRegion.h>
++#include <Inventor/actions/SoRayPickAction.h>
++#include <Inventor/elements/SoModelMatrixElement.h>
++#include <Inventor/elements/SoViewVolumeElement.h>
++#include <Inventor/elements/SoViewportRegionElement.h>
++#include <Inventor/misc/SoState.h>
++
++#include <App/Application.h>
++#include <Base/Parameter.h>
++
++#include "PickRay.h"
++
++using namespace PartGui;
++
++namespace
++{
++// what the ray Coin decides with, and the corners in double precision, can differ by: as a part
++// of how far from the origin all of it is
++constexpr double apart = 1e-5;
++
++std::atomic<long long> sparedCount {0};
++
++inline double dot(const double a[3], const double b[3])
++{
++    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
++}
++
++inline void cross(const double a[3], const double b[3], double out[3])
++{
++    out[0] = a[1] * b[2] - a[2] * b[1];
++    out[1] = a[2] * b[0] - a[0] * b[2];
++    out[2] = a[0] * b[1] - a[1] * b[0];
++}
++
++inline double sum(const double a[3])
++{
++    return std::fabs(a[0]) + std::fabs(a[1]) + std::fabs(a[2]);
++}
++}  // namespace
++
++bool PickRay::enabled()
++{
++    static ParameterGrp::handle group = App::GetApplication().GetParameterGroupByPath(
++        "User parameter:BaseApp/Preferences/View"
++    );
++    return group->GetBool("PickTrianglesQuickly", true);
++}
++
++long long PickRay::spared()
++{
++    return sparedCount;
++}
++
++void PickRay::count(long long n)
++{
++    sparedCount += n;
++}
++
++PickRay::PickRay(SoRayPickAction* action)
++{
++    const SbLine& line = action->getLine();
++    for (int i = 0; i < 3; ++i) {
++        orig[i] = line.getPosition()[i];
++        dir[i] = line.getDirection()[i];
++    }
++    origSize = std::max({std::fabs(orig[0]), std::fabs(orig[1]), std::fabs(orig[2])});
++
++    // How near the ray has to come to an edge or a vertex, as SoRayPickAction works it out (in
++    // the coordinates of the world): a part turned and moved, or made larger alike in all
++    // directions, has that length in its own coordinates too.
++    SoState* state = action->getState();
++    const SbMatrix& matrix = SoModelMatrixElement::get(state);
++    double axis[3][3];
++    double length[3];
++    for (int i = 0; i < 3; ++i) {
++        for (int j = 0; j < 3; ++j) {
++            axis[i][j] = matrix[i][j];
++        }
++        length[i] = std::sqrt(dot(axis[i], axis[i]));
++    }
++    const double larger = std::max({length[0], length[1], length[2]});
++    const double smaller = std::min({length[0], length[1], length[2]});
++    constexpr double alike = 1e-4;
++    if (!(smaller > 0.0) || larger - smaller > alike * larger
++        || std::fabs(dot(axis[0], axis[1])) > alike * larger * larger
++        || std::fabs(dot(axis[0], axis[2])) > alike * larger * larger
++        || std::fabs(dot(axis[1], axis[2])) > alike * larger * larger) {
++        return;
++    }
++    const SbViewVolume& volume = SoViewVolumeElement::get(state);
++    const SbVec2s pixels = SoViewportRegionElement::get(state).getViewportSizePixels();
++    if (pixels[1] < 1 || !(volume.getHeight() > 0.0F) || !(volume.getDepth() > 0.0F)) {
++        return;
++    }
++    const double radius = action->getRadius();
++    const double start = double(volume.getHeight()) / double(pixels[1]) * radius;
++    double growth = 0.0;
++    if (volume.getProjectionType() == SbViewVolume::PERSPECTIVE) {
++        const double near = volume.getNearDist();
++        if (!(near > 0.0)) {
++            return;
++        }
++        const double farHeight = double(volume.getHeight()) * (near + double(volume.getDepth())) / near;
++        growth = (farHeight / double(pixels[1]) * radius - start) / double(volume.getDepth());
++        // the cone is narrow: what is allowed for below holds for that only
++        constexpr double narrow = 0.25;
++        if (!(growth >= 0.0) || growth > narrow) {
++            return;
++        }
++    }
++    // twice as near as Coin asks for: where along the ray it measures is not where it is
++    // measured here (the point of the ray nearest to the line the piece is on, which may be
++    // off the piece)
++    radiusAtStart = 2.0 * start / smaller;
++    radiusGrowth = 2.0 * growth;
++    radiusKnown = true;
++}
++
++bool PickRay::mayHit(const SbVec3f& a, const SbVec3f& b, const SbVec3f& c) const
++{
++    // as SoRayPickAction::intersect() decides, without the division
++    const double v0[3] {a[0], a[1], a[2]};
++    const double edge1[3] {double(b[0]) - v0[0], double(b[1]) - v0[1], double(b[2]) - v0[2]};
++    const double edge2[3] {double(c[0]) - v0[0], double(c[1]) - v0[1], double(c[2]) - v0[2]};
++    double pvec[3];
++    cross(dir, edge2, pvec);
++    const double det = dot(edge1, pvec);
++    const double tvec[3] {orig[0] - v0[0], orig[1] - v0[1], orig[2] - v0[2]};
++    const double size1 = sum(edge1);
++    const double size2 = sum(edge2);
++    const double slack = apart * (origSize + sum(v0) + size1 + size2);
++    const double sign = det < 0.0 ? -1.0 : 1.0;
++    const double all = det * sign;
++    const double u = dot(tvec, pvec) * sign;
++    const double slackU = slack * size2;
++    if (!(u >= -slackU && u <= all + slackU)) {
++        return false;
++    }
++    double qvec[3];
++    cross(tvec, edge1, qvec);
++    const double v = dot(dir, qvec) * sign;
++    const double slackV = slack * size1;
++    return v >= -slackV && u + v <= all + slackU + slackV;
++}
++
++bool PickRay::mayHit(const SbVec3f& a, const SbVec3f& b) const
++{
++    // how far the piece is from the ray, at its nearest
++    const double from[3] {double(a[0]) - orig[0], double(a[1]) - orig[1], double(a[2]) - orig[2]};
++    const double along[3] {double(b[0]) - a[0], double(b[1]) - a[1], double(b[2]) - a[2]};
++    const double fromOn = dot(from, dir);
++    const double alongOn = dot(along, dir);
++    const double fromOff[3] {
++        from[0] - fromOn * dir[0],
++        from[1] - fromOn * dir[1],
++        from[2] - fromOn * dir[2]
++    };
++    const double alongOff[3] {
++        along[0] - alongOn * dir[0],
++        along[1] - alongOn * dir[1],
++        along[2] - alongOn * dir[2]
++    };
++    const double span = dot(alongOff, alongOff);
++    double at = 0.0;
++    if (span > 0.0) {
++        at = std::clamp(-dot(fromOff, alongOff) / span, 0.0, 1.0);
++    }
++    const double off[3] {
++        fromOff[0] + at * alongOff[0],
++        fromOff[1] + at * alongOff[1],
++        fromOff[2] + at * alongOff[2]
++    };
++    const double farthest = std::max({fromOn, fromOn + alongOn, 0.0});
++    const double pa[3] {a[0], a[1], a[2]};
++    const double near = radiusAtStart + radiusGrowth * farthest
++        + apart * (origSize + sum(pa) + sum(along));
++    return dot(off, off) <= near * near;
++}
+diff --git a/src/Mod/Part/Gui/PickRay.h b/src/Mod/Part/Gui/PickRay.h
+new file mode 100644
+index 000000000..5aa0add43
+--- /dev/null
++++ b/src/Mod/Part/Gui/PickRay.h
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <Inventor/SbVec3f.h>
++
++class SoRayPickAction;
++
++namespace PartGui
++{
++
++/** The ray of a pick in the coordinates of the shape it has come to, to tell sooner what it cannot
++ * hit.
++ *
++ * What is under the cursor is asked for at every move of the mouse, and Coin goes through every
++ * triangle, piece of an edge and vertex of every part whose box the ray passes the general way:
++ * each corner is copied, with its detail, into working data that is looked up anew every time (in
++ * a dictionary, behind a lock). With 600 parts of 3,000,000 triangles that kept the main thread
++ * busy for 0.14 s at a move where the parts are dense. Here what the ray may hit is told with
++ * plain arithmetic first, and only that is handed to Coin - which decides as before, so what is
++ * picked is what was picked. Nothing Coin would hit is left out: what its ray (in double
++ * precision) can differ by from the one seen here is allowed for.
++ */
++class PickRay
++{
++public:
++    explicit PickRay(SoRayPickAction* action);
++
++    /// Whether it is done at all (a user parameter)
++    static bool enabled();
++    /// How many triangles, pieces of edges and vertices were not handed to Coin since the
++    /// program started
++    static long long spared();
++    static void count(long long n);
++
++    /// Whether the ray may pass through the triangle
++    bool mayHit(const SbVec3f& a, const SbVec3f& b, const SbVec3f& c) const;
++
++    /** Whether how near the ray has to come to an edge or a vertex can be told (not when the part
++     * is stretched) */
++    bool hasRadius() const
++    {
++        return radiusKnown;
++    }
++    /// Whether the ray may come near enough to the piece of an edge to pick it
++    bool mayHit(const SbVec3f& a, const SbVec3f& b) const;
++    /// Whether the ray may come near enough to the vertex to pick it
++    bool mayHit(const SbVec3f& p) const
++    {
++        return mayHit(p, p);
++    }
++
++private:
++    double orig[3] {};
++    double dir[3] {};
++    double origSize = 0.0;
++    bool radiusKnown = false;
++    double radiusAtStart = 0.0;   // how near, where the ray starts
++    double radiusGrowth = 0.0;    // and how much more for each unit along it
++};
++
++}  // namespace PartGui
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+index ebe314705..9a748f1ee 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+@@ -24,17 +24,25 @@
+ #include <FCConfig.h>
+ 
+ #include <algorithm>
++#include <vector>
+ #include <limits>
+ #include <Inventor/SoPickedPoint.h>
+ #include <Inventor/SoPrimitiveVertex.h>
++#include <Inventor/bundles/SoTextureCoordinateBundle.h>
++#include <Inventor/caches/SoBoundingBoxCache.h>
+ #include <Inventor/actions/SoGetBoundingBoxAction.h>
+ #include <Inventor/actions/SoGLRenderAction.h>
++#include <Inventor/actions/SoRayPickAction.h>
+ #include <Inventor/details/SoLineDetail.h>
++#include <Inventor/details/SoPointDetail.h>
+ #include <Inventor/elements/SoCoordinateElement.h>
+ #include <Inventor/elements/SoDepthBufferElement.h>
+ #include <Inventor/elements/SoLazyElement.h>
+ #include <Inventor/elements/SoMaterialBindingElement.h>
++#include <Inventor/elements/SoNormalBindingElement.h>
++#include <Inventor/elements/SoNormalElement.h>
+ #include <Inventor/elements/SoOverrideElement.h>
++#include <Inventor/elements/SoPickStyleElement.h>
+ #include <Inventor/elements/SoShapeStyleElement.h>
+ #include <Inventor/elements/SoTextureEnabledElement.h>
+ #include <Inventor/errors/SoDebugError.h>
+@@ -46,6 +54,7 @@
+ #include <Gui/Selection/Selection.h>
+ #include <Base/Color.h>
+ #include "FarFaces.h"
++#include "PickRay.h"
+ #include "SoBrepEdgeSet.h"
+ #include "ViewProviderExt.h"
+ 
+@@ -476,6 +485,151 @@ void SoBrepEdgeSet::GLRender(SoGLRenderAction* action)
+     }
+ }
+ 
++bool SoBrepEdgeSet::pickPieces(SoRayPickAction* action)
++{
++    // see PickRay
++    constexpr int few = 64;
++    const int count = coordIndex.getNum();
++    SoState* state = action->getState();
++    if (count < few || !PickRay::enabled() || vertexProperty.getValue()
++        || SoPickStyleElement::get(state) != SoPickStyleElement::SHAPE
++        || SoMaterialBindingElement::get(state) != SoMaterialBindingElement::OVERALL) {
++        return false;
++    }
++    {
++        SoTextureCoordinateBundle textures(action, FALSE, FALSE);
++        if (textures.needCoordinates()) {
++            return false;
++        }
++    }
++    const SoCoordinateElement* coords = nullptr;
++    const SbVec3f* normals = nullptr;
++    const int32_t* cindices = nullptr;
++    const int32_t* nindices = nullptr;
++    const int32_t* tindices = nullptr;
++    const int32_t* mindices = nullptr;
++    int numindices = 0;
++    SbBool normalCacheUsed = FALSE;
++    getVertexData(
++        state,
++        coords,
++        normals,
++        cindices,
++        nindices,
++        tindices,
++        mindices,
++        numindices,
++        TRUE,
++        normalCacheUsed
++    );
++    if (normalCacheUsed) {
++        readUnlockNormalCache();
++        return false;
++    }
++    if (!coords || !coords->is3D() || !cindices || numindices != count) {
++        return false;
++    }
++    int normalCount = 0;
++    if (normals) {
++        // each corner has the normal of the face beside it
++        if (SoNormalBindingElement::get(state) != SoNormalBindingElement::PER_VERTEX_INDEXED) {
++            return false;
++        }
++        const SoNormalElement* element = SoNormalElement::getInstance(state);
++        normalCount = element ? element->getNum() : 0;
++        if (!nindices) {
++            nindices = cindices;
++        }
++    }
++    computeObjectSpaceRay(action);
++    const PickRay ray(action);
++    if (!ray.hasRadius()) {
++        return false;
++    }
++    // as SoShape::rayPick(): a ray that passes beside the box of the edges picks none of them,
++    // however near it comes (when Coin keeps that box)
++    const SoBoundingBoxCache* kept = getBoundingBoxCache();
++    if (kept && kept->isValid(state)) {
++        const SbBox3f& box = kept->getProjectedBox();
++        if (box.isEmpty() || !action->intersect(box, TRUE)) {
++            return true;
++        }
++    }
++    const SbVec3f* points = coords->getArrayPtr3();
++    const int pointCount = coords->getNum();
++
++    struct Piece
++    {
++        int line;  // which line it is of, and which piece of all of them
++        int part;
++        int from;  // where in the index its two ends are
++    };
++    std::vector<Piece> hit;
++    int line = 0;
++    int part = 0;
++    int ends = 0;  // of the line gone along
++    for (int i = 0; i < count; ++i) {
++        const int32_t at = cindices[i];
++        if (at >= pointCount) {
++            return false;  // the general way tells what is wrong with it
++        }
++        if (at < 0) {
++            if (ends < 2) {
++                return false;  // not a line: the general way
++            }
++            ends = 0;
++            ++line;
++            continue;
++        }
++        if (ends > 0) {
++            if (ray.mayHit(points[cindices[i - 1]], points[at])) {
++                if (normals
++                    && (nindices[i - 1] < 0 || nindices[i] < 0 || nindices[i - 1] >= normalCount
++                        || nindices[i] >= normalCount)) {
++                    return false;
++                }
++                hit.push_back({line, part, i - 1});
++            }
++            ++part;
++        }
++        ++ends;
++    }
++    if (ends == 1) {
++        return false;
++    }
++
++    // as SoIndexedLineSet::generatePrimitives() hands over a piece of a line
++    SoPrimitiveVertex vertex;
++    SoPointDetail pointDetail;
++    SoLineDetail lineDetail;
++    vertex.setDetail(&pointDetail);
++    vertex.setNormal(SbVec3f(0.0F, 0.0F, 1.0F));
++    beginShape(action, LINES, &lineDetail);
++    for (const Piece& piece : hit) {
++        lineDetail.setLineIndex(piece.line);
++        lineDetail.setPartIndex(piece.part);
++        for (int i = piece.from; i < piece.from + 2; ++i) {
++            if (normals) {
++                pointDetail.setNormalIndex(nindices[i]);
++                vertex.setNormal(normals[nindices[i]]);
++            }
++            pointDetail.setCoordinateIndex(cindices[i]);
++            vertex.setPoint(points[cindices[i]]);
++            shapeVertex(&vertex);
++        }
++    }
++    endShape();
++    PickRay::count(part - static_cast<long long>(hit.size()));
++    return true;
++}
++
++void SoBrepEdgeSet::rayPick(SoRayPickAction* action)
++{
++    if (!pickPieces(action)) {
++        inherited::rayPick(action);
++    }
++}
++
+ void SoBrepEdgeSet::GLRenderBelowPath(SoGLRenderAction* action)
+ {
+     inherited::GLRenderBelowPath(action);
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.h b/src/Mod/Part/Gui/SoBrepEdgeSet.h
+index 6fb88bbdb..55b77ee04 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.h
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.h
+@@ -97,6 +97,9 @@ protected:
+     ) override;
+ 
+     void getBoundingBox(SoGetBoundingBoxAction* action) override;
++    void rayPick(SoRayPickAction* action) override;
++    /// Hands Coin only the pieces of edges the ray may pick; false: nothing was handed over
++    bool pickPieces(SoRayPickAction* action);
+ 
+ private:
+     struct SelContext;
+diff --git a/src/Mod/Part/Gui/SoBrepFaceSet.cpp b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+index e26af2629..b72c6e817 100644
+--- a/src/Mod/Part/Gui/SoBrepFaceSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+@@ -22,6 +22,8 @@
+  ******************************************************************************/
+ 
+ #include <algorithm>
++#include <cmath>
++#include <cstddef>
+ #include <limits>
+ #include <set>
+ #include <vector>
+@@ -31,12 +33,15 @@
+ #include <Inventor/actions/SoGLRenderAction.h>
+ #include <Inventor/actions/SoRayPickAction.h>
+ #include <Inventor/bundles/SoMaterialBundle.h>
++#include <Inventor/bundles/SoTextureCoordinateBundle.h>
+ #include <Inventor/details/SoFaceDetail.h>
++#include <Inventor/details/SoPointDetail.h>
+ #include <Inventor/elements/SoCoordinateElement.h>
+ #include <Inventor/elements/SoDepthBufferElement.h>
+ #include <Inventor/elements/SoLazyElement.h>
+ #include <Inventor/elements/SoMaterialBindingElement.h>
+ #include <Inventor/elements/SoNormalBindingElement.h>
++#include <Inventor/elements/SoNormalElement.h>
+ #include <Inventor/elements/SoOverrideElement.h>
+ #include <Inventor/elements/SoShapeStyleElement.h>
+ #include <Inventor/elements/SoTextureEnabledElement.h>
+@@ -53,6 +58,7 @@
+ #include <Gui/Inventor/So3DAnnotation.h>
+ 
+ #include "FarFaces.h"
++#include "PickRay.h"
+ #include "SoBrepFaceSet.h"
+ #include "ViewProviderExt.h"
+ 
+@@ -815,8 +821,125 @@ void SoBrepFaceSet::GLRenderBelowPath(SoGLRenderAction* action)
+     inherited::GLRenderBelowPath(action);
+ }
+ 
++bool SoBrepFaceSet::pickTriangles(SoRayPickAction* action)
++{
++    // see PickRay
++    const int count = coordIndex.getNum();
++    constexpr int few = 4 * 64;
++    if (count < few || count % 4 != 0 || vertexProperty.getValue() || !PickRay::enabled()) {
++        return false;
++    }
++    SoState* state = action->getState();
++    if (SoNormalBindingElement::get(state) != SoNormalBindingElement::PER_VERTEX_INDEXED) {
++        return false;
++    }
++    bool materialPerFace = false;
++    switch (SoMaterialBindingElement::get(state)) {
++        case SoMaterialBindingElement::OVERALL:
++            break;
++        case SoMaterialBindingElement::PER_PART:
++        case SoMaterialBindingElement::PER_FACE:
++            materialPerFace = true;
++            break;
++        default:
++            return false;
++    }
++    {
++        SoTextureCoordinateBundle textures(action, FALSE, FALSE);
++        if (textures.needCoordinates()) {
++            return false;
++        }
++    }
++    const SoCoordinateElement* coords = nullptr;
++    const SbVec3f* normals = nullptr;
++    const int32_t* cindices = nullptr;
++    const int32_t* nindices = nullptr;
++    const int32_t* tindices = nullptr;
++    const int32_t* mindices = nullptr;
++    int numindices = 0;
++    SbBool normalCacheUsed = FALSE;
++    getVertexData(
++        state,
++        coords,
++        normals,
++        cindices,
++        nindices,
++        tindices,
++        mindices,
++        numindices,
++        TRUE,
++        normalCacheUsed
++    );
++    if (normalCacheUsed) {
++        readUnlockNormalCache();
++        return false;
++    }
++    if (!coords || !coords->is3D() || !normals || !cindices || numindices != count) {
++        return false;
++    }
++    const SoNormalElement* normalElement = SoNormalElement::getInstance(state);
++    const int pointCount = coords->getNum();
++    const int normalCount = normalElement ? normalElement->getNum() : 0;
++    if (!nindices) {
++        nindices = cindices;
++    }
++    const SbVec3f* points = coords->getArrayPtr3();
++    const int triangles = count / 4;
++
++    const PickRay ray(action);
++    std::vector<int> hit;
++    for (int t = 0; t < triangles; ++t) {
++        const int32_t* corner = cindices + static_cast<std::ptrdiff_t>(t) * 4;
++        if (corner[0] < 0 || corner[1] < 0 || corner[2] < 0 || corner[3] >= 0
++            || corner[0] >= pointCount || corner[1] >= pointCount || corner[2] >= pointCount) {
++            return false;  // not triangles only: the general way
++        }
++        if (ray.mayHit(points[corner[0]], points[corner[1]], points[corner[2]])) {
++            hit.push_back(t);
++        }
++    }
++    for (int t : hit) {
++        const int32_t* normal = nindices + static_cast<std::ptrdiff_t>(t) * 4;
++        if (normal[0] < 0 || normal[1] < 0 || normal[2] < 0 || normal[0] >= normalCount
++            || normal[1] >= normalCount || normal[2] >= normalCount) {
++            return false;
++        }
++    }
++
++    // as SoIndexedFaceSet::generatePrimitives() hands over a triangle
++    SoPrimitiveVertex vertex;
++    SoPointDetail pointDetail;
++    SoFaceDetail faceDetail;
++    vertex.setDetail(&pointDetail);
++    beginShape(action, TRIANGLES, &faceDetail);
++    for (int t : hit) {
++        const int32_t* corner = cindices + static_cast<std::ptrdiff_t>(t) * 4;
++        const int32_t* normal = nindices + static_cast<std::ptrdiff_t>(t) * 4;
++        faceDetail.setFaceIndex(t);
++        faceDetail.setPartIndex(t);
++        if (materialPerFace) {
++            pointDetail.setMaterialIndex(t);
++            vertex.setMaterialIndex(t);
++        }
++        for (int i = 0; i < 3; ++i) {
++            pointDetail.setNormalIndex(normal[i]);
++            vertex.setNormal(normals[normal[i]]);
++            pointDetail.setCoordinateIndex(corner[i]);
++            vertex.setPoint(points[corner[i]]);
++            shapeVertex(&vertex);
++        }
++    }
++    endShape();
++    PickRay::count(triangles - static_cast<long long>(hit.size()));
++    return true;
++}
++
+ void SoBrepFaceSet::generatePrimitives(SoAction* action)
+ {
++    if (action->isOfType(SoRayPickAction::getClassTypeId())
++        && pickTriangles(static_cast<SoRayPickAction*>(action))) {
++        return;
++    }
+     inherited::generatePrimitives(action);
+ }
+ 
+diff --git a/src/Mod/Part/Gui/SoBrepFaceSet.h b/src/Mod/Part/Gui/SoBrepFaceSet.h
+index 0368fda7f..cd7f85b69 100644
+--- a/src/Mod/Part/Gui/SoBrepFaceSet.h
++++ b/src/Mod/Part/Gui/SoBrepFaceSet.h
+@@ -112,6 +112,8 @@ protected:
+         SoPickedPoint* pp
+     ) override;
+     void generatePrimitives(SoAction* action) override;
++    /// Hands Coin only the triangles the ray may hit; false: nothing was handed over
++    bool pickTriangles(SoRayPickAction* action);
+     void getBoundingBox(SoGetBoundingBoxAction* action) override;
+ 
+ private:
+diff --git a/src/Mod/Part/Gui/SoBrepPointSet.cpp b/src/Mod/Part/Gui/SoBrepPointSet.cpp
+index 7a28c8ee5..f092187ec 100644
+--- a/src/Mod/Part/Gui/SoBrepPointSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepPointSet.cpp
+@@ -27,6 +27,7 @@
+ #include <limits>
+ #include <Inventor/actions/SoGetBoundingBoxAction.h>
+ #include <Inventor/actions/SoGLRenderAction.h>
++#include <Inventor/actions/SoRayPickAction.h>
+ #include <Inventor/details/SoPointDetail.h>
+ #include <Inventor/elements/SoCoordinateElement.h>
+ #include <Inventor/elements/SoDepthBufferElement.h>
+@@ -42,6 +43,7 @@
+ #include <Gui/Selection/SoFCUnifiedSelection.h>
+ #include <Gui/Inventor/So3DAnnotation.h>
+ 
++#include "PickRay.h"
+ #include "ViewProviderExt.h"
+ #include "SoBrepPointSet.h"
+ 
+@@ -315,6 +317,37 @@ void SoBrepPointSet::GLRenderBelowPath(SoGLRenderAction* action)
+     inherited::GLRenderBelowPath(action);
+ }
+ 
++void SoBrepPointSet::generatePrimitives(SoAction* action)
++{
++    // a pick the ray of which comes near none of the vertices: nothing to hand to Coin (see
++    // PickRay)
++    constexpr int few = 32;
++    if (action->isOfType(SoRayPickAction::getClassTypeId()) && PickRay::enabled()
++        && !vertexProperty.getValue()) {
++        const SoCoordinateElement* coords = SoCoordinateElement::getInstance(action->getState());
++        const int first = startIndex.getValue();
++        int count = numPoints.getValue();
++        if (coords && coords->is3D() && first >= 0) {
++            if (count < 0) {
++                count = coords->getNum() - first;
++            }
++            const PickRay ray(static_cast<SoRayPickAction*>(action));
++            if (count >= few && first + count <= coords->getNum() && ray.hasRadius()) {
++                const SbVec3f* points = coords->getArrayPtr3();
++                bool may = false;
++                for (int i = first; i < first + count && !may; ++i) {
++                    may = ray.mayHit(points[i]);
++                }
++                if (!may) {
++                    PickRay::count(count);
++                    return;
++                }
++            }
++        }
++    }
++    inherited::generatePrimitives(action);
++}
++
+ void SoBrepPointSet::getBoundingBox(SoGetBoundingBoxAction* action)
+ {
+ 
+diff --git a/src/Mod/Part/Gui/SoBrepPointSet.h b/src/Mod/Part/Gui/SoBrepPointSet.h
+index 0c603cf7a..f62f4cee5 100644
+--- a/src/Mod/Part/Gui/SoBrepPointSet.h
++++ b/src/Mod/Part/Gui/SoBrepPointSet.h
+@@ -67,6 +67,7 @@ protected:
+     void doAction(SoAction* action) override;
+ 
+     void getBoundingBox(SoGetBoundingBoxAction* action) override;
++    void generatePrimitives(SoAction* action) override;
+ 
+ private:
+     using SelContext = Gui::SoFCSelectionContext;
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index b3efa511d..f5abf2748 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -822,6 +822,114 @@ class SmallOnTheScreenTestCases(unittest.TestCase):
+         self.assertEqual(triangles(self.part), before)
+ 
+ 
++class PickedTheSameTestCases(unittest.TestCase):
++    """What is under the cursor is found by handing Coin only the triangles, edges and vertices
++    the ray may hit (with 600 parts of 3,000,000 triangles each move of the mouse took 0.14 s
++    where the parts are dense) - and what is found is, to the last digit, what Coin finds when it
++    goes through all of them"""
++
++    def setUp(self):
++        self.view = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/View")
++        self.before = self.view.GetBool("PickTrianglesQuickly", True)
++        self.addCleanup(self.view.SetBool, "PickTrianglesQuickly", self.before)
++        self.doc = FreeCAD.newDocument("PickedTheSame")
++        # also when what follows fails: a document left open is in the way of the tests after
++        self.addCleanup(FreeCAD.closeDocument, self.doc.Name)
++        fine = self.doc.addObject("Part::Feature", "Fine")
++        fine.Shape = SmallOnTheScreenTestCases.rings(4)
++        ball = self.doc.addObject("Part::Sphere", "Ball")
++        ball.Radius = 9
++        ball.Placement = FreeCAD.Placement(
++            FreeCAD.Vector(20, 20, 14), FreeCAD.Rotation(FreeCAD.Vector(1, 2, 3), 37)
++        )
++        cut = self.doc.addObject("Part::Feature", "Holes")
++        box = Part.makeBox(30, 30, 30)
++        for i in range(3):
++            for j in range(3):
++                box = box.cut(Part.makeCylinder(3, 30, FreeCAD.Vector(5 + 10 * i, 5 + 10 * j, 0)))
++        cut.Shape = box
++        cut.Placement = FreeCAD.Placement(
++            FreeCAD.Vector(45, -10, 5), FreeCAD.Rotation(FreeCAD.Vector(0, 1, 1), 25)
++        )
++        # the same shape made larger (alike in all directions) and stretched
++        larger = self.doc.addObject("App::Link", "Larger")
++        larger.LinkedObject = ball
++        larger.ScaleVector = FreeCAD.Vector(1.7, 1.7, 1.7)
++        larger.Placement = FreeCAD.Placement(FreeCAD.Vector(-30, 5, 0), FreeCAD.Rotation(10, 20, 30))
++        stretched = self.doc.addObject("App::Link", "Stretched")
++        stretched.LinkedObject = ball
++        stretched.ScaleVector = FreeCAD.Vector(1, 2.5, 0.6)
++        stretched.Placement = FreeCAD.Placement(FreeCAD.Vector(10, 60, 0), FreeCAD.Rotation(40, 5, 70))
++        self.doc.recompute()
++        self.gui = FreeCADGui.ActiveDocument.ActiveView
++        animated = self.gui.isAnimationEnabled()
++        self.gui.setAnimationEnabled(False)
++        # before the document is closed (what is added last is done first)
++        self.addCleanup(self.gui.setAnimationEnabled, animated)
++        SmallOnTheScreenTestCases.events()
++
++    def picked(self, quickly, points):
++        self.view.SetBool("PickTrianglesQuickly", quickly)
++        found = []
++        for point in points:
++            hits = self.gui.getObjectsInfo(point) or []
++            found.append([(h["Object"], h["Component"], h["x"], h["y"], h["z"]) for h in hits])
++        return found
++
++    def same(self, camera, direction):
++        self.gui.setCameraType(camera)
++        getattr(self.gui, direction)()
++        self.gui.fitAll()
++        SmallOnTheScreenTestCases.events()
++        width, height = self.gui.getSize()
++        points = [
++            (int(width * (i + 0.5) / 40), int(height * (j + 0.5) / 30))
++            for i in range(40)
++            for j in range(30)
++        ]
++        # and where edges and vertices are, exactly
++        for name in ("Holes", "Ball", "Larger", "Stretched"):
++            obj = self.doc.getObject(name)
++            shape = Part.getShape(obj)
++            for vertex in shape.Vertexes[:12]:
++                points.append(tuple(self.gui.getPointOnViewport(vertex.Point)))
++            for edge in shape.Edges[:24]:
++                points.append(tuple(self.gui.getPointOnViewport(edge.valueAt(
++                    (edge.FirstParameter + edge.LastParameter) / 2
++                ))))
++        spared = PartGui.sparedWhenPicking()
++        quick = self.picked(True, points)
++        self.assertGreater(PartGui.sparedWhenPicking() - spared, 100000, "it is done at all")
++        spared = PartGui.sparedWhenPicking()
++        all_of_them = self.picked(False, points)
++        self.assertEqual(PartGui.sparedWhenPicking(), spared)
++        kinds = {}
++        for hits in all_of_them:
++            for hit in hits:
++                kind = hit[1].rstrip("0123456789")
++                kinds[kind] = kinds.get(kind, 0) + 1
++        for kind in ("Face", "Edge", "Vertex"):
++            self.assertGreater(kinds.get(kind, 0), 20, "{}: {}".format(kind, kinds))
++        for name in ("Fine", "Ball", "Holes", "Larger", "Stretched"):
++            self.assertTrue(
++                any(hit[0] == name for hits in all_of_them for hit in hits), name
++            )
++        for point, one, other in zip(points, quick, all_of_them):
++            self.assertEqual(one, other, "at {}".format(point))
++
++    def testOrthographic(self):
++        self.same("Orthographic", "viewIsometric")
++
++    def testOrthographicFromTheFront(self):
++        self.same("Orthographic", "viewFront")
++
++    def testPerspective(self):
++        self.same("Perspective", "viewIsometric")
++
++    def testPerspectiveFromBelow(self):
++        self.same("Perspective", "viewBottom")
++
++
+ class ProgressBarOfShortWorkTestCases(unittest.TestCase):
+     """A boolean operation reports its progress. One that is over in a moment leaves the window
+     as it is: the bar does not come up and go again and the status bar keeps its text. Every
+-- 
+2.43.0
+

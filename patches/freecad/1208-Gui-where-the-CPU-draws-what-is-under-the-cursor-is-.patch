@@ -1,0 +1,241 @@
+From 6a7805252e80f7cb33b98b26b68b02054e2aeb1e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 19 Dec 2026 10:19:04 +0900
+Subject: [PATCH 1208/1208] Gui: where the CPU draws, what is under the cursor
+ is named when the mouse rests
+
+What is under the cursor is written to the status bar with where exactly the
+cursor is on it, so the line changed at every move of the mouse. A label whose
+text changes has the status bar laid out anew, and that has the whole window
+put together again - twice - which takes 20 ms and more each time where the CPU
+does it, the main thread waiting meanwhile. A box alone in the view, and each
+move of the mouse over it took 25 ms to 45 ms, with nothing drawn in the view.
+
+Where the CPU draws (Multisample::isSoftwareRenderer), the line is now written
+when the mouse has rested for 80 ms, and not at all when the cursor has left
+what it was on by then. The words for it (a call into Python) are found only
+then as well. 100 moves over one face of a box: 4.6 s -> 0.1 s.
+
+View/PreselectionInfoAtRest: 1 everywhere, 0 nowhere.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Selection/Selection.cpp | 91 +++++++++++++++++++++++++++++++--
+ src/Mod/Part/TestPartGui.py     | 77 ++++++++++++++++++++++++++++
+ 2 files changed, 164 insertions(+), 4 deletions(-)
+
+diff --git a/src/Gui/Selection/Selection.cpp b/src/Gui/Selection/Selection.cpp
+index 55009779a..aef7e3704 100644
+--- a/src/Gui/Selection/Selection.cpp
++++ b/src/Gui/Selection/Selection.cpp
+@@ -28,6 +28,7 @@
+ #include <set>
+ 
+ #include <QApplication>
++#include <QTimer>
+ 
+ #include <App/Application.h>
+ #include <App/Datums.h>
+@@ -52,6 +53,7 @@
+ #include "Macro.h"
+ #include "MainWindow.h"
+ #include "MDIView.h"
++#include "Multisample.h"
+ #include "SelectionFilter.h"
+ #include "SelectionFilterPy.h"
+ #include "SelectionObserverPython.h"
+@@ -1222,6 +1224,82 @@ QString getPreselectionInfo(
+     return message;
+ }
+ 
++namespace
++{
++/** What is under the cursor is written to the status bar with where exactly the cursor is on it:
++ * a line that changes at every move of the mouse. A line of the window that changes has the whole
++ * window put together again, and where the CPU does that it takes 20 ms and more, the main thread
++ * waiting meanwhile - a box alone in the view, and each move of the mouse over it took 25 ms.
++ * There the line is written when the mouse rests. (View/PreselectionInfoAtRest: 1 everywhere,
++ * 0 nowhere; unset: where the CPU draws.)
++ */
++class PreselectionInfoAtRest: public QObject
++{
++public:
++    static bool wanted()
++    {
++        static ParameterGrp::handle group = App::GetApplication().GetParameterGroupByPath(
++            "User parameter:BaseApp/Preferences/View"
++        );
++        const long set = group->GetInt("PreselectionInfoAtRest", -1);
++        return set < 0 ? Multisample::isSoftwareRenderer() : set > 0;
++    }
++
++    static PreselectionInfoAtRest& instance()
++    {
++        static auto* only = new PreselectionInfoAtRest(QCoreApplication::instance());
++        return *only;
++    }
++
++    void show(const char* document, const char* object, const char* sub, float x, float y, float z, double precision)
++    {
++        documentName = document ? document : "";
++        objectName = object ? object : "";
++        subElementName = sub ? sub : "";
++        at = {x, y, z};
++        this->precision = precision;
++        rest.start();
++    }
++
++private:
++    explicit PreselectionInfoAtRest(QObject* parent)
++        : QObject(parent)
++    {
++        constexpr int restMs = 80;
++        rest.setSingleShot(true);
++        rest.setInterval(restMs);
++        connect(&rest, &QTimer::timeout, this, [this] { write(); });
++    }
++
++    void write()
++    {
++        // not when the cursor has left it meanwhile
++        const SelectionChanges& now = Selection().getPreselection();
++        if (!getMainWindow() || !now.pDocName || !now.pObjectName || !now.pSubName
++            || documentName != now.pDocName || objectName != now.pObjectName
++            || subElementName != now.pSubName) {
++            return;
++        }
++        getMainWindow()->showMessage(getPreselectionInfo(
++            documentName.c_str(),
++            objectName.c_str(),
++            subElementName.c_str(),
++            at[0],
++            at[1],
++            at[2],
++            precision
++        ));
++    }
++
++    QTimer rest;
++    std::string documentName;
++    std::string objectName;
++    std::string subElementName;
++    std::array<float, 3> at {};
++    double precision {0.0};
++};
++}  // namespace
++
+ void printPreselectionInfo(
+     const char* documentName,
+     const char* objectName,
+@@ -1232,11 +1310,16 @@ void printPreselectionInfo(
+     double precision
+ )
+ {
+-    if (getMainWindow()) {
+-        QString message
+-            = getPreselectionInfo(documentName, objectName, subElementName, x, y, z, precision);
+-        getMainWindow()->showMessage(message);
++    if (!getMainWindow()) {
++        return;
++    }
++    if (PreselectionInfoAtRest::wanted()) {
++        PreselectionInfoAtRest::instance().show(documentName, objectName, subElementName, x, y, z, precision);
++        return;
+     }
++    QString message
++        = getPreselectionInfo(documentName, objectName, subElementName, x, y, z, precision);
++    getMainWindow()->showMessage(message);
+ }
+ }  // namespace Gui
+ 
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 90d02cfe9..11745e1ef 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -1437,6 +1437,83 @@ class HoverDrawnAtRestTestCases(unittest.TestCase):
+             FreeCADGui.Control.closeDialog()
+ 
+ 
++class PreselectionInfoAtRestTestCases(unittest.TestCase):
++    """What is under the cursor is written to the status bar with where the cursor is on it, so
++    the line changed at every move of the mouse - and a line that changes has the whole window
++    put together again (20 ms and more where the CPU does that; a box alone in the view, and
++    each move of the mouse over it took 25 ms to 45 ms). Where the CPU draws, the line is
++    written when the mouse rests."""
++
++    def setUp(self):
++        self.params = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/View")
++        unset = -12345
++        for name in ("PreselectionInfoAtRest", "HoverDrawnAtRestAbove"):
++            before = self.params.GetInt(name, unset)
++            if before == unset:
++                self.addCleanup(self.params.RemInt, name)
++            else:
++                self.addCleanup(self.params.SetInt, name, before)
++        # the view drawn as before: only the line is looked at here
++        self.params.SetInt("HoverDrawnAtRestAbove", -1)
++        self.doc = FreeCAD.newDocument("PreselectionInfoAtRest")
++        self.addCleanup(FreeCAD.closeDocument, self.doc.Name)
++        box = self.doc.addObject("Part::Feature", "Box")
++        box.Shape = Part.makeBox(10, 10, 10)
++        self.doc.recompute()
++        self.view = FreeCADGui.ActiveDocument.ActiveView
++        self.view.setCameraType("Orthographic")
++        self.view.viewIsometric()
++        FreeCADGui.SendMsgToActiveView("ViewFit")
++        self.addCleanup(FreeCADGui.Selection.clearPreselection)
++        self.port = self.view.graphicsView().viewport()
++        self.window = FreeCADGui.getMainWindow()
++        self.line = self.window.findChild(QtWidgets.QLabel, "actionLabel")
++        self.assertIsNotNone(self.line)
++        DrawnOnlyForAChangeTestCases.pump(1.0)
++
++    def moved(self, times):
++        """The mouse is moved about on one face of the box, without a rest; the texts the line
++        had meanwhile"""
++        from PySide6 import QtTest
++
++        width, height = self.port.width(), self.port.height()
++        QtTest.QTest.mouseMove(self.port, QtCore.QPoint(6, height - 8))
++        DrawnOnlyForAChangeTestCases.pump(0.5)
++        self.window.showMessage("", 0)
++        texts = set()
++        for i in range(times):
++            at = QtCore.QPoint(width // 2 + i % 5, height // 2 + i % 3)
++            QtTest.QTest.mouseMove(self.port, at)
++            QtWidgets.QApplication.processEvents()
++            QtWidgets.QApplication.processEvents()
++            texts.add(self.line.text())
++        return texts
++
++    def testWrittenWhenTheMouseRests(self):
++        self.params.SetInt("PreselectionInfoAtRest", 1)
++        # not at every move (once perhaps: a move that takes long to handle is a rest)
++        self.assertLessEqual(len(self.moved(30) - {""}), 2)
++        self.assertEqual(FreeCADGui.Selection.getPreselection().ObjectName, "Box")
++        DrawnOnlyForAChangeTestCases.pump(0.5)
++        self.assertNotEqual(self.line.text(), "")
++
++    def testNotWrittenWhenTheCursorHasLeft(self):
++        from PySide6 import QtTest
++
++        self.params.SetInt("PreselectionInfoAtRest", 1)
++        self.moved(10)
++        QtTest.QTest.mouseMove(self.port, QtCore.QPoint(6, self.port.height() - 8))
++        QtWidgets.QApplication.processEvents()
++        self.window.showMessage("", 0)
++        DrawnOnlyForAChangeTestCases.pump(0.5)
++        self.assertEqual(self.line.text(), "")
++
++    def testAsBeforeWhenTurnedOff(self):
++        self.params.SetInt("PreselectionInfoAtRest", 0)
++        texts = self.moved(30)
++        self.assertGreater(len(texts - {""}), 3, "where the cursor is, at every move")
++
++
+ class HeavySceneIsNotAnimatedTestCases(unittest.TestCase):
+     """A move of the camera goes straight to its end when the scene is too heavy to animate.
+ 
+-- 
+2.43.0
+

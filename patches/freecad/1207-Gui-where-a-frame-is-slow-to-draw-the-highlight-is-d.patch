@@ -1,0 +1,270 @@
+From c62d5ea90e878b49ed3437e3aea828e92567c347 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 19 Dec 2026 09:55:56 +0900
+Subject: [PATCH 1207/1208] Gui: where a frame is slow to draw, the highlight
+ is drawn when the mouse rests
+
+A heavy model drawn by the CPU takes a third of a second a frame, and the
+highlight that follows the cursor had the view drawn again for every face the
+cursor came over: the mouse moved across the model kept the window busy all the
+way. While the mouse is only moved over a view whose last frame took 100 ms or
+more - nothing pressed, no modifier held, no task panel open, nothing edited,
+no animation - what asks for the view to be drawn now waits until the mouse has
+rested for 60 ms (counted from when the move was handled: finding what is under
+the cursor takes a good part of that time where the model is heavy). The
+highlight is there when the hand stops; a click picks what is under it as
+before, that never went by what was drawn.
+
+With 600 parts, the mouse taken across the model in 120 moves: the longest the
+window did not answer 0.5 s -> 0.15 s, the main thread busy 3.6 s -> 2.6 s.
+
+View/HoverDrawnAtRestAbove is how many ms a frame has to take (100; negative:
+never).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/View3DInventorViewer.cpp | 97 ++++++++++++++++++++++++++++++++
+ src/Mod/Part/TestPartGui.py      | 91 ++++++++++++++++++++++++++++++
+ 2 files changed, 188 insertions(+)
+
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index bd66e09fa..6678b9f16 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -63,6 +63,7 @@
+ #include <Inventor/errors/SoDebugError.h>
+ #include <Inventor/events/SoEvent.h>
+ #include <Inventor/events/SoKeyboardEvent.h>
++#include <Inventor/events/SoLocation2Event.h>
+ #include <Inventor/events/SoMotion3Event.h>
+ #include <Inventor/manips/SoClipPlaneManip.h>
+ #include <Inventor/nodes/SoAnnotation.h>
+@@ -97,6 +98,7 @@
+ # define HAS_QTBUG_95434
+ #endif
+ #include <QKeyEvent>
++#include <QApplication>
+ #include <QMessageBox>
+ #include <QMimeData>
+ #include <QFont>
+@@ -129,6 +131,7 @@
+ #include "Application.h"
+ #include "Camera.h"
+ #include "Command.h"
++#include "Control.h"
+ #include "Document.h"
+ #include "GLPainter.h"
+ #include "RubberbandOverlay.h"
+@@ -195,6 +198,97 @@ private:
+ 
+ namespace
+ {
++/** A heavy model drawn by the CPU takes a third of a second a frame, and the highlight that
++ * follows the cursor had the view drawn again for every face the cursor came over: the mouse
++ * moved across the model kept the window busy all the way. While the mouse is only moved (nothing
++ * pressed, no tool at work, nothing edited) over a view that is slow to draw, what asks for it to
++ * be drawn waits until the mouse rests - the highlight is there when the hand stops.
++ * View/HoverDrawnAtRestAbove is how many ms a frame has to take for that (100; negative: never).
++ */
++class HoverAtRest: public QObject
++{
++public:
++    explicit HoverAtRest(View3DInventorViewer* viewer)
++        : QObject(viewer)
++        , viewer(viewer)
++    {
++        setObjectName(name());
++        constexpr int restMs = 60;
++        rest.setSingleShot(true);
++        rest.setInterval(restMs);
++        connect(&rest, &QTimer::timeout, this, [this] { release(); });
++    }
++
++    static QString name()
++    {
++        return QStringLiteral("HoverAtRest");
++    }
++
++    /// The mouse was moved, and only that
++    void moved()
++    {
++        if (!held) {
++            held = true;
++            viewer->holdRedraw(true);
++        }
++        rest.start();
++    }
++
++    /// What the move had done is done: the rest is counted from here. (Where the model is heavy,
++    /// finding what is under the cursor takes a good part of the time the mouse may rest.)
++    static void handled(View3DInventorViewer* viewer)
++    {
++        auto* hover = static_cast<HoverAtRest*>(
++            viewer->findChild<QObject*>(name(), Qt::FindDirectChildrenOnly)
++        );
++        if (hover && hover->held) {
++            hover->rest.start();
++        }
++    }
++
++    /// The mouse rests, or something else is done
++    void release()
++    {
++        rest.stop();
++        if (held) {
++            held = false;
++            viewer->holdRedraw(false);
++        }
++    }
++
++    static void seen(View3DInventorViewer* viewer, const SoEvent* event)
++    {
++        static ParameterGrp::handle group = App::GetApplication().GetParameterGroupByPath(
++            "User parameter:BaseApp/Preferences/View"
++        );
++        constexpr long slow = 100;
++        const long above = group->GetInt("HoverDrawnAtRestAbove", slow);
++        auto* hover = static_cast<HoverAtRest*>(
++            viewer->findChild<QObject*>(name(), Qt::FindDirectChildrenOnly)
++        );
++        const bool onlyMoved = above >= 0 && event
++            && event->isOfType(SoLocation2Event::getClassTypeId())
++            && QApplication::mouseButtons() == Qt::NoButton
++            && QApplication::keyboardModifiers() == Qt::NoModifier
++            && viewer->lastFrameTook() >= above && !viewer->isEditingViewProvider()
++            && !viewer->isAnimating() && !Gui::Control().activeDialog();
++        if (onlyMoved) {
++            if (!hover) {
++                hover = new HoverAtRest(viewer);
++            }
++            hover->moved();
++        }
++        else if (hover) {
++            hover->release();
++        }
++    }
++
++private:
++    View3DInventorViewer* viewer;
++    QTimer rest;
++    bool held {false};
++};
++
+ constexpr qint64 DimensionPaneUpdateIntervalMs = 100;
+ 
+ struct DimensionPaneState
+@@ -3703,6 +3797,9 @@ bool View3DInventorViewer::processSoEvent(const SoEvent* ev)
+ {
+     ZoneScoped;
+ 
++    HoverAtRest::seen(this, ev);
++    const auto handled = qScopeGuard([this] { HoverAtRest::handled(this); });
++
+     if (naviCubeEnabled && naviCube->processSoEvent(ev)) {
+         return true;
+     }
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index f5abf2748..90d02cfe9 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -1346,6 +1346,97 @@ class DrawnOnlyForAChangeTestCases(unittest.TestCase):
+         self.assertEqual(self.drawings(hideAndShow), 0)
+ 
+ 
++class HoverDrawnAtRestTestCases(unittest.TestCase):
++    """Where a frame takes long to draw (a heavy model drawn by the CPU: a third of a second),
++    the highlight that follows the cursor had the view drawn again for every face the cursor came
++    over. While the mouse is only moved, the view is now drawn when the mouse rests."""
++
++    def setUp(self):
++        from pivy import coin
++
++        self.params = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/View")
++        unset = -12345
++        before = self.params.GetInt("HoverDrawnAtRestAbove", unset)
++        if before == unset:
++            self.addCleanup(self.params.RemInt, "HoverDrawnAtRestAbove")
++        else:
++            self.addCleanup(self.params.SetInt, "HoverDrawnAtRestAbove", before)
++        self.doc = FreeCAD.newDocument("HoverDrawnAtRest")
++        self.addCleanup(FreeCAD.closeDocument, self.doc.Name)
++        box = self.doc.addObject("Part::Feature", "Box")
++        box.Shape = Part.makeBox(10, 10, 10)
++        self.doc.recompute()
++        self.view = FreeCADGui.ActiveDocument.ActiveView
++        self.view.setCameraType("Orthographic")
++        self.view.viewIsometric()
++        FreeCADGui.SendMsgToActiveView("ViewFit")
++        self.drawn = []
++
++        def count(data, action):
++            if action.isOfType(coin.SoGLRenderAction.getClassTypeId()):
++                self.drawn.append(1)
++
++        self.counter = coin.SoCallback()
++        self.counter.setCallback(count, None)
++        self.view.getSceneGraph().addChild(self.counter)
++        self.addCleanup(FreeCADGui.Selection.clearPreselection)
++        self.port = self.view.graphicsView().viewport()
++        self.pump(1.0)
++
++    @staticmethod
++    def pump(seconds):
++        DrawnOnlyForAChangeTestCases.pump(seconds)
++
++    def across(self, times):
++        """The mouse goes from beside the box onto it and back, without a rest; how often the
++        view was drawn meanwhile"""
++        from PySide6 import QtTest
++
++        width, height = self.port.width(), self.port.height()
++        beside = QtCore.QPoint(6, height - 8)
++        on = QtCore.QPoint(width // 2, height // 2)
++        QtTest.QTest.mouseMove(self.port, beside)
++        self.pump(0.6)
++        del self.drawn[:]
++        for i in range(times):
++            QtTest.QTest.mouseMove(self.port, on if i % 2 == 0 else beside)
++            QtWidgets.QApplication.processEvents()
++            QtWidgets.QApplication.processEvents()
++        return len(self.drawn)
++
++    def testDrawnWhenTheMouseRests(self):
++        self.params.SetInt("HoverDrawnAtRestAbove", 0)
++        self.assertEqual(self.across(21), 0)
++        self.pump(0.6)
++        self.assertIn(len(self.drawn), (1, 2))
++        self.assertEqual(FreeCADGui.Selection.getPreselection().ObjectName, "Box")
++
++    def testAsBeforeWhereAFrameIsQuick(self):
++        # a frame of one box does not take a minute
++        self.params.SetInt("HoverDrawnAtRestAbove", 60000)
++        self.assertGreater(self.across(21), 5)
++
++    def testAsBeforeWhenTurnedOff(self):
++        self.params.SetInt("HoverDrawnAtRestAbove", -1)
++        self.assertGreater(self.across(21), 5)
++
++    def testAsBeforeWhileAToolIsAtWork(self):
++        class Panel:
++            def __init__(self):
++                self.form = QtWidgets.QWidget()
++
++            def getStandardButtons(self):
++                return QtWidgets.QDialogButtonBox.Close
++
++        self.params.SetInt("HoverDrawnAtRestAbove", 0)
++        FreeCADGui.Control.showDialog(Panel())
++        try:
++            self.pump(0.3)
++            self.assertGreater(self.across(21), 5)
++        finally:
++            FreeCADGui.Control.closeDialog()
++
++
+ class HeavySceneIsNotAnimatedTestCases(unittest.TestCase):
+     """A move of the camera goes straight to its end when the scene is too heavy to animate.
+ 
+-- 
+2.43.0
+

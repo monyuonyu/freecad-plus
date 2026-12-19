@@ -1,0 +1,120 @@
+From 574a4b442349c53b2cebad924e4e0a9cacff256a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 19 Dec 2026 07:17:04 +0900
+Subject: [PATCH 1205/1208] Unified: the cursor moving over a face no longer
+ has the 3D view drawn again
+
+The arrow of push/pull under the cursor was hidden, or shown where it already
+was, at every move of the mouse. A Coin field written to notifies also when the
+value is the one it had, so each move had the whole scene drawn again: with 600
+parts drawn by the CPU, 40 moves over the model drew it 31 times (40 times with
+the preselection off) and kept the main thread busy for 8.8 s. The nodes are
+now written to only when the arrow changes: 7 times (6), 3.0 s.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/PushPullGui.py        | 11 +++++-
+ src/Mod/Unified/TestDesignCheckGui.py | 54 +++++++++++++++++++++++++++
+ 2 files changed, 64 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Unified/PushPullGui.py b/src/Mod/Unified/PushPullGui.py
+index 5fec28372..c4e1f7b7e 100644
+--- a/src/Mod/Unified/PushPullGui.py
++++ b/src/Mod/Unified/PushPullGui.py
+@@ -199,6 +199,7 @@ class Arrow:
+         self.base = None
+         self.direction = None
+         self.length = 0.0
++        self.shown = None  # what the nodes were last set to; None: hidden
+ 
+     def show(self, base, direction, hot=False):
+         from pivy import coin
+@@ -206,6 +207,12 @@ class Arrow:
+         self.base = App.Vector(base)
+         self.direction = App.Vector(direction)
+         self.length = HANDLE_PX / _px_per_mm(self.view, self.base, self.direction)
++        # a node written to has the whole view drawn again, also when the value is the one it had:
++        # the cursor moving over one face must not do that
++        shown = (tuple(self.base), tuple(self.direction), self.length, bool(hot))
++        if shown == self.shown:
++            return
++        self.shown = shown
+         self.transform.translation.setValue(tuple(self.base))
+         self.transform.rotation.setValue(coin.SbRotation(coin.SbVec3f(0, 1, 0), coin.SbVec3f(*tuple(self.direction))))
+         self.transform.scaleFactor.setValue(self.length, self.length, self.length)
+@@ -213,7 +220,9 @@ class Arrow:
+         self.switch.whichChild = 0
+ 
+     def hide(self):
+-        self.switch.whichChild = -1
++        if self.shown is not None:
++            self.switch.whichChild = -1
++            self.shown = None
+         self.base = None
+ 
+     def visible(self):
+diff --git a/src/Mod/Unified/TestDesignCheckGui.py b/src/Mod/Unified/TestDesignCheckGui.py
+index 64f63926d..c18b30755 100644
+--- a/src/Mod/Unified/TestDesignCheckGui.py
++++ b/src/Mod/Unified/TestDesignCheckGui.py
+@@ -1629,3 +1629,57 @@ class WaitsWhileDrawnTest(unittest.TestCase):
+             QtWidgets.QApplication.processEvents()
+         self.assertFalse(worker.is_alive())
+         self.assertEqual(done["found"], alone)
++
++
++class PushPullArrowQuietTest(unittest.TestCase):
++    """The arrow of push/pull under the cursor: the cursor moving over one face left it where it
++    was, and yet its nodes were written to at every move - which has the whole 3D view drawn again
++    (a third of a second each time with 600 parts where the CPU does the drawing)."""
++
++    def setUp(self):
++        self.doc = App.newDocument("PushPullArrowQuiet")
++        self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++        self.view = Gui.getDocument(self.doc.Name).ActiveView
++        QtWidgets.QApplication.processEvents()
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def test_the_nodes_are_written_to_only_when_the_arrow_changes(self):
++        from pivy import coin
++
++        import PushPullGui
++
++        arrow = PushPullGui.Arrow(self.view)
++        touched = []
++        sensor = coin.SoNodeSensor(lambda data, s: touched.append(1), None)
++        sensor.setPriority(0)
++        sensor.attach(arrow.root)
++        try:
++            arrow.hide()
++            self.assertEqual(len(touched), 0, "hiding what is hidden")
++            arrow.show(App.Vector(5, 5, 10), App.Vector(0, 0, 1))
++            self.assertGreater(len(touched), 0)
++            self.assertTrue(arrow.visible())
++            del touched[:]
++            for _ in range(5):
++                arrow.show(App.Vector(5, 5, 10), App.Vector(0, 0, 1))
++            self.assertEqual(len(touched), 0, "shown again where it is")
++            arrow.show(App.Vector(5, 5, 10), App.Vector(0, 0, 1), True)
++            self.assertGreater(len(touched), 0, "the colour changes when the cursor is on it")
++            del touched[:]
++            arrow.show(App.Vector(5, 0, 5), App.Vector(0, -1, 0))
++            self.assertGreater(len(touched), 0, "another face")
++            del touched[:]
++            arrow.hide()
++            self.assertGreater(len(touched), 0)
++            self.assertFalse(arrow.visible())
++            del touched[:]
++            arrow.hide()
++            self.assertEqual(len(touched), 0)
++            arrow.show(App.Vector(5, 0, 5), App.Vector(0, -1, 0))
++            self.assertGreater(len(touched), 0, "shown again after it was hidden")
++        finally:
++            sensor.detach()
++            arrow.remove()
+-- 
+2.43.0
+
