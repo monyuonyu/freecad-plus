@@ -1,0 +1,417 @@
+From fd26fc8c319ce1d271579677a6d7cf9ea9bd728d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 19 Dec 2026 12:53:59 +0900
+Subject: [PATCH 1209/1209] Part: while the view is turned or moved, small
+ parts are drawn coarser still
+
+A part small on the screen is drawn with the points nearer than half a
+pixel made one. Of a model of 600 parts a picture still had 480 000
+triangles then, a third of them in 270 parts too small to be worth it,
+and while the view was dragged each picture took 0.35 s where the CPU
+draws.
+
+While the view is being turned, moved or zoomed by dragging, the points
+nearer than two pixels are made one, in parts a tenth as large too: what
+is built for that is kept beside what is drawn at rest, so neither is
+built again when the motion starts or ends. 90 000 triangles are left,
+and a picture is drawn in 0.20 s. The picture drawn when the button is
+let go is the one drawn before.
+
+This is done where the CPU draws (View/CoarserWhileViewTurned: 1 always,
+0 never).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/View3DInventorViewer.cpp   |   3 +
+ src/Mod/Part/Gui/FarFaces.cpp      |  42 ++++++++--
+ src/Mod/Part/Gui/FarFaces.h        |  25 +++++-
+ src/Mod/Part/Gui/SoBrepEdgeSet.cpp |   9 ++-
+ src/Mod/Part/Gui/SoBrepEdgeSet.h   |   1 +
+ src/Mod/Part/Gui/SoBrepFaceSet.cpp |   9 ++-
+ src/Mod/Part/Gui/SoBrepFaceSet.h   |   1 +
+ src/Mod/Part/TestPartGui.py        | 119 +++++++++++++++++++++++++++++
+ 8 files changed, 193 insertions(+), 16 deletions(-)
+
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index 6678b9f16..d1c03e5bd 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -3023,6 +3023,9 @@ bool View3DInventorViewer::dumpToFile(SoNode* node, const char* filename, bool b
+ void View3DInventorViewer::interactionStartCB(void* ud, SoQTQuarterAdaptor* viewer)
+ {
+     Q_UNUSED(ud)
++    // what is drawn coarser while the view is turned asks who draws: found out here, not in
++    // the middle of a picture (a context of its own may be made for it)
++    Multisample::isSoftwareRenderer();
+     SoGLRenderAction* glra = viewer->getSoRenderManager()->getGLRenderAction();
+     SoFCInteractiveElement::set(glra->getState(), viewer->getSceneGraph(), true);
+ }
+diff --git a/src/Mod/Part/Gui/FarFaces.cpp b/src/Mod/Part/Gui/FarFaces.cpp
+index 849833646..0c9379a54 100644
+--- a/src/Mod/Part/Gui/FarFaces.cpp
++++ b/src/Mod/Part/Gui/FarFaces.cpp
+@@ -26,6 +26,8 @@
+ 
+ #include <App/Application.h>
+ #include <Base/Parameter.h>
++#include <Gui/Multisample.h>
++#include <Gui/SoFCInteractiveElement.h>
+ 
+ #include "FarFaces.h"
+ 
+@@ -145,6 +147,28 @@ long long FarShape::spared()
+     return sparedCount;
+ }
+ 
++bool FarShape::inMotion(SoState* state)
++{
++    // (set before the first picture of the motion is drawn: who draws is known by then, and is
++    // not asked for with a context of its own in the middle of a picture)
++    if (!Gui::SoFCInteractiveElement::get(state)) {
++        return false;
++    }
++    static ParameterGrp::handle group = App::GetApplication().GetParameterGroupByPath(
++        "User parameter:BaseApp/Preferences/View"
++    );
++    const long wanted = group->GetInt("CoarserWhileViewTurned", -1);
++    return wanted < 0 ? Gui::Multisample::isSoftwareRenderer() : wanted > 0;
++}
++
++bool FarShape::few(int indexCount, int atRest) const
++{
++    // (in motion a screw of 600 triangles, some pixels wide, is worth it too: 270 of them were
++    // a third of the picture)
++    constexpr int smaller = 10;
++    return indexCount < (what == For::ViewInMotion ? atRest / smaller : atRest);
++}
++
+ void FarShape::count(long long n)
+ {
+     sparedCount += n;
+@@ -237,7 +261,9 @@ bool FarShape::ready(SoState* state, const int32_t* coordIndex, int coordIndexCo
+     if (!plain) {
+         return false;
+     }
+-    const double cell = halfPixel(state);
++    // (in motion: two pixels)
++    constexpr double coarserInMotion = 4.0;
++    const double cell = (what == For::ViewInMotion ? coarserInMotion : 1.0) * halfPixel(state);
+     if (!(cell > 0.0)) {
+         return false;
+     }
+@@ -262,8 +288,9 @@ bool FarShape::ready(SoState* state, const int32_t* coordIndex, int coordIndexCo
+     return true;
+ }
+ 
+-FarFaces::FarFaces()
+-    : faces(new SoIndexedFaceSet)
++FarFaces::FarFaces(For what)
++    : FarShape(what)
++    , faces(new SoIndexedFaceSet)
+     , vertices(new SoVertexProperty)
+ {
+     faces->ref();
+@@ -350,7 +377,7 @@ bool FarFaces::render(
+ {
+     partTriangles = triangles;
+     partCount = parts;
+-    if (coordIndexCount < fewIndices || partCount < 1 || !enabled()
++    if (few(coordIndexCount, fewIndices) || partCount < 1 || !enabled()
+         || !ready(action->getState(), coordIndex, coordIndexCount, true)) {
+         return false;
+     }
+@@ -361,8 +388,9 @@ bool FarFaces::render(
+     return true;
+ }
+ 
+-FarLines::FarLines()
+-    : lines(new SoIndexedLineSet)
++FarLines::FarLines(For what)
++    : FarShape(what)
++    , lines(new SoIndexedLineSet)
+     , vertices(new SoVertexProperty)
+ {
+     lines->ref();
+@@ -439,7 +467,7 @@ bool FarLines::build(double cell)
+ 
+ bool FarLines::render(SoGLRenderAction* action, const int32_t* coordIndex, int coordIndexCount)
+ {
+-    if (coordIndexCount < fewLineIndices || !enabled()) {
++    if (few(coordIndexCount, fewLineIndices) || !enabled()) {
+         return false;
+     }
+     // the lines are lit as the faces beside them are, when there are normals
+diff --git a/src/Mod/Part/Gui/FarFaces.h b/src/Mod/Part/Gui/FarFaces.h
+index 4403e0fd6..75ad06e11 100644
+--- a/src/Mod/Part/Gui/FarFaces.h
++++ b/src/Mod/Part/Gui/FarFaces.h
+@@ -24,11 +24,24 @@ namespace PartGui
+  * of drawing a model of 330 parts.  Here the points nearer to each other than half a pixel are
+  * made one, and the triangles and lines that are then no more are left out.  What is picked,
+  * measured or drawn on paper is not touched: this is for the screen alone.
++ *
++ * While the view is being turned or moved, and the CPU draws, the points nearer than two pixels
++ * are made one, in small parts too: of the 480 000 triangles a picture of that model still had,
++ * 90 000 are left, and a picture while dragging is drawn in 0.20 s for 0.35 s.  The picture
++ * drawn when the view comes to rest is the finer one.
+  */
+ class FarShape
+ {
+ public:
+-    FarShape() = default;
++    /// The picture it is built for: of a view at rest, or of one being turned or moved
++    enum class For
++    {
++        ViewAtRest,
++        ViewInMotion
++    };
++    explicit FarShape(For what)
++        : what(what)
++    {}
+     virtual ~FarShape() = default;
+     FarShape(const FarShape&) = delete;
+     FarShape& operator=(const FarShape&) = delete;
+@@ -39,6 +52,9 @@ public:
+     static bool enabled();
+     /// How many triangles and segments of lines were not drawn for it since the program started
+     static long long spared();
++    /** Whether the picture being drawn is one of a view being turned or moved that is to be drawn
++     * coarser (a user parameter; left to itself: where the CPU draws) */
++    static bool inMotion(SoState* state);
+ 
+ protected:
+     struct Source
+@@ -63,6 +79,8 @@ protected:
+     /// Whether the index is as build() wants it
+     virtual bool usable() const = 0;
+ 
++    /// Whether a part of so many numbers is drawn as it is (atRest: the least worth it there)
++    bool few(int indexCount, int atRest) const;
+     Source source;
+     long long less = 0;  // triangles or segments spared by what is built
+     static void count(long long n);
+@@ -71,6 +89,7 @@ private:
+     /// The length, in the coordinates of the part, of half a pixel; 0 when it cannot be told
+     double halfPixel(SoState* state) const;
+ 
++    For what;
+     SbBox3f box;
+     bool plain = false;
+     // the points are joined in cells of 2^level; what is built, and the largest found useless
+@@ -84,7 +103,7 @@ private:
+ class FarFaces: public FarShape
+ {
+ public:
+-    FarFaces();
++    explicit FarFaces(For what = For::ViewAtRest);
+     ~FarFaces() override;
+ 
+     /** Draws the faces so if that is worth it, else returns false and has drawn nothing.
+@@ -111,7 +130,7 @@ private:
+ class FarLines: public FarShape
+ {
+ public:
+-    FarLines();
++    explicit FarLines(For what = For::ViewAtRest);
+     ~FarLines() override;
+ 
+     /// Draws the lines so if that is worth it, else returns false and has drawn nothing
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+index 9a748f1ee..096ff4a9c 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+@@ -313,10 +313,13 @@ bool SoBrepEdgeSet::drawFar(SoGLRenderAction* action)
+         || SoLazyElement::getTransparency(state, 0) > 0.0F) {
+         return false;
+     }
+-    if (!farLines) {
+-        farLines = std::make_unique<FarLines>();
++    const bool inMotion = FarShape::inMotion(state);
++    auto& fewer = inMotion ? farLinesInMotion : farLines;
++    if (!fewer) {
++        using For = FarShape::For;
++        fewer = std::make_unique<FarLines>(inMotion ? For::ViewInMotion : For::ViewAtRest);
+     }
+-    return farLines->render(action, coordIndex.getValues(0), coordIndex.getNum());
++    return fewer->render(action, coordIndex.getValues(0), coordIndex.getNum());
+ }
+ 
+ void SoBrepEdgeSet::GLRender(SoGLRenderAction* action)
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.h b/src/Mod/Part/Gui/SoBrepEdgeSet.h
+index 55b77ee04..571448aa0 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.h
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.h
+@@ -131,6 +131,7 @@ private:
+     bool drawFar(SoGLRenderAction* action);
+     FarLines* farPicked();
+     std::unique_ptr<FarLines> farLines;
++    std::unique_ptr<FarLines> farLinesInMotion;  // while the view is turned or moved
+     std::unique_ptr<FarLines> farOverlay;  // when it is picked or under the cursor as a whole
+ };
+ 
+diff --git a/src/Mod/Part/Gui/SoBrepFaceSet.cpp b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+index b72c6e817..d066e0ca1 100644
+--- a/src/Mod/Part/Gui/SoBrepFaceSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+@@ -804,10 +804,13 @@ bool SoBrepFaceSet::drawFar(SoGLRenderAction* action)
+         || SoLazyElement::getTransparency(state, 0) > 0.0F) {
+         return false;
+     }
+-    if (!farFaces) {
+-        farFaces = std::make_unique<FarFaces>();
++    const bool inMotion = FarShape::inMotion(state);
++    auto& fewer = inMotion ? farFacesInMotion : farFaces;
++    if (!fewer) {
++        using For = FarShape::For;
++        fewer = std::make_unique<FarFaces>(inMotion ? For::ViewInMotion : For::ViewAtRest);
+     }
+-    return farFaces->render(
++    return fewer->render(
+         action,
+         coordIndex.getValues(0),
+         coordIndex.getNum(),
+diff --git a/src/Mod/Part/Gui/SoBrepFaceSet.h b/src/Mod/Part/Gui/SoBrepFaceSet.h
+index cd7f85b69..daca118cb 100644
+--- a/src/Mod/Part/Gui/SoBrepFaceSet.h
++++ b/src/Mod/Part/Gui/SoBrepFaceSet.h
+@@ -163,6 +163,7 @@ private:
+ 
+     // drawn instead when small on the screen
+     std::unique_ptr<FarFaces> farFaces;
++    std::unique_ptr<FarFaces> farFacesInMotion;  // while the view is turned or moved
+ 
+     // backreference to viewprovider that owns this node
+     ViewProviderPartExt* viewProvider = nullptr;
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 11745e1ef..20d26155d 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -822,6 +822,125 @@ class SmallOnTheScreenTestCases(unittest.TestCase):
+         self.assertEqual(triangles(self.part), before)
+ 
+ 
++class CoarserWhileViewTurnedTestCases(unittest.TestCase):
++    """While the view is being turned or moved, where the CPU draws, the parts small on the
++    screen are drawn coarser still, and the small ones of them too (a picture of 600 parts
++    was drawn in 0.20 s for 0.35 s); the picture drawn when the view comes to rest is the one
++    it was before"""
++
++    def setUp(self):
++        try:
++            from PySide import QtTest
++        except ImportError:
++            from PySide6 import QtTest
++
++        self.press = QtTest.QTest.mousePress
++        self.release = QtTest.QTest.mouseRelease
++        self.wait = QtTest.QTest.qWait
++        self.view = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/View")
++        self.doc = FreeCAD.newDocument("CoarserWhileViewTurned")
++        self.addCleanup(FreeCAD.closeDocument, self.doc.Name)
++        self.part = self.doc.addObject("Part::Feature", "Fine")
++        self.part.Shape = SmallOnTheScreenTestCases.rings(8)
++        self.small = self.doc.addObject("Part::Feature", "Small")
++        # 1000 triangles: fewer than what is worth it at rest
++        ball = Part.makeSphere(3, FreeCAD.Vector(-16, -16, 8))
++        self.small.Shape = Part.makeBox(8, 8, 8, FreeCAD.Vector(-20, -20, 0)).cut(ball)
++        self.doc.recompute()
++        self.gui = FreeCADGui.ActiveDocument.ActiveView
++        self.gui.setAnimationEnabled(False)
++        self.gui.setNavigationType("Gui::CADNavigationStyle")
++        self.gui.setCameraType("Orthographic")
++        self.gui.viewIsometric()
++        self.gui.fitAll()
++        self.events()
++        self.gui.getCameraNode().height.setValue(12 * self.gui.getCameraNode().height.getValue())
++        self.wanted(1)
++        self.viewport = self.gui.graphicsView().viewport()
++        self.middle = QtCore.QPoint(self.viewport.width() // 2, self.viewport.height() // 2)
++        self.events()
++
++    def wanted(self, value):
++        before = self.view.GetInt("CoarserWhileViewTurned", -1)
++        self.view.SetInt("CoarserWhileViewTurned", value)
++        if before < 0:
++            self.addCleanup(self.view.RemInt, "CoarserWhileViewTurned")
++        else:
++            self.addCleanup(self.view.SetInt, "CoarserWhileViewTurned", before)
++
++    @staticmethod
++    def events():
++        for _ in range(8):
++            QtWidgets.QApplication.processEvents()
++
++    def spared(self):
++        """Triangles and lines not drawn in one picture: the least of some (one more picture may
++        be drawn for something else in between)"""
++        some = []
++        for _ in range(3):
++            self.wait(60)
++            before = PartGui.sparedWhenSmall()
++            self.gui.redraw()
++            self.wait(60)  # (a picture asked for right after another is drawn a little later)
++            some.append(PartGui.sparedWhenSmall() - before)
++        return min(some)
++
++    def held(self):
++        """The middle button held down: the view is being moved"""
++        self.press(self.viewport, QtCore.Qt.MiddleButton, QtCore.Qt.NoModifier, self.middle)
++        self.addCleanup(self.letGo)
++        self.events()
++
++    def letGo(self):
++        self.release(self.viewport, QtCore.Qt.MiddleButton, QtCore.Qt.NoModifier, self.middle)
++        self.events()
++
++    def picture(self):
++        self.events()
++        return self.gui.graphicsView().grab().toImage()
++
++    def testCoarserWhileMoved(self):
++        atRest = self.spared()
++        self.assertGreater(atRest, 10000)
++        self.held()
++        self.assertGreater(self.spared(), atRest + 1000)
++
++    def testTheSmallPartsToo(self):
++        self.part.ViewObject.Visibility = False
++        self.assertEqual(self.spared(), 0)
++        self.held()
++        self.assertGreater(self.spared(), 100)
++
++    def testAtRestItIsAsBefore(self):
++        atRest = self.spared()
++        before = self.picture()
++        camera = self.gui.getCamera()
++        self.held()
++        self.assertGreater(self.spared(), atRest)
++        self.letGo()
++        self.gui.setCamera(camera)  # (a click of that button puts what is under it in the middle)
++        self.assertEqual(self.spared(), atRest)
++        differ, drawn = SmallOnTheScreenTestCases.different(self, before, self.picture())
++        self.assertGreater(drawn, 200)
++        self.assertEqual(differ, 0)
++
++    def testLooksMuchTheSame(self):
++        before = self.picture()
++        self.held()
++        self.spared()
++        moved = self.picture()
++        different = SmallOnTheScreenTestCases.different
++        differ, drawn = different(self, before, moved)
++        self.assertGreater(drawn, 200)
++        self.assertLess(differ, 0.25 * drawn)
++
++    def testNotWhereItIsNotWanted(self):
++        self.wanted(0)
++        atRest = self.spared()
++        self.held()
++        self.assertEqual(self.spared(), atRest)
++
++
+ class PickedTheSameTestCases(unittest.TestCase):
+     """What is under the cursor is found by handing Coin only the triangles, edges and vertices
+     the ray may hit (with 600 parts of 3,000,000 triangles each move of the mouse took 0.14 s
+-- 
+2.43.0
+
