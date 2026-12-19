@@ -1,0 +1,357 @@
+From aa8940c09538611e8bf3ac7d232d8c1b57fa7da3 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sat, 19 Dec 2026 18:30:09 +0900
+Subject: [PATCH 1211/1212] Unified: a failed export keeps the file that was
+ there, and a broken shape is an error at once
+
+A part whose size or place is not a number (inf, NaN) made the drawing never
+come back and the STEP export crash; now every export says which part it is
+and ends with exit code 1. The file that was at the output path is set aside
+and put back when the export fails. --mass and --design-check-out write .json
+only, so the model is not written over. The password of the system proxy is
+shown as *** in the settings. The band says how to measure only for Measure.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CliExport.py           | 64 ++++++++++++++++++++++++--
+ src/Mod/Unified/CliWriters.py          | 15 ++++++
+ src/Mod/Unified/DesignCheck.py         |  4 ++
+ src/Mod/Unified/MassReport.py          |  7 ++-
+ src/Mod/Unified/NetworkSettings.py     | 10 +++-
+ src/Mod/Unified/TestCliExport.py       | 60 ++++++++++++++++++++++++
+ src/Mod/Unified/TestNetworkSettings.py | 11 +++++
+ src/Mod/Unified/UnifiedChrome.py       |  7 ++-
+ src/Mod/Unified/UnifiedPreferences.py  |  2 +-
+ 9 files changed, 172 insertions(+), 8 deletions(-)
+
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 121761988..92de91df3 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -698,9 +698,30 @@ def _annotations_as_shapes(doc, objs, path):
+ selected = []
+ 
+ 
++def _before(path):
++    """Where the file that was at path waits while the export runs"""
++    return path + ".~before"
++
++
++def report_file(option, out):
++    """The file a report (--mass, --design-check-out) is written to: a .json file. Raises
++    ValueError for anything else, so that the model itself is not written over when it is given by
++    mistake (--mass model.FCStd left a JSON file in its place; trial report 2026-12)"""
++    if os.path.splitext(out)[1].lower() != ".json":
++        raise ValueError("%s: %s: the report is written as .json" % (option, out))
++    return out
++
++
+ def prepare(path):
+     """Choose the objects to write to path (the active document); kept in `selected`"""
+     global selected
++    if os.path.isfile(path):
++        # the file that is there is set aside, and put back by finish() when the export fails or
++        # writes a file that lost the model (it was removed with it; trial report 2026-12)
++        try:
++            os.replace(path, _before(path))
++        except OSError:
++            pass
+     doc = App.ActiveDocument
+     if doc is not None and from_gltf():
+         join_gltf_nodes(doc, path)
+@@ -916,10 +937,33 @@ def draft_layers(doc):
+     return out or None
+ 
+ 
++def finite(objs):
++    """Raises RuntimeError for a part whose size or place is not a number (inf, NaN): a broken
++    shape, which --design-check names too. The exporters crashed on these, did not come back, or
++    wrote a file with NAN in it as if it were fine (trial report 2026-12)."""
++    import math
++
++    for o in objs:
++        shape = None if _is_datum(o) else _shape(o)  # an axis or a plane has no end
++        if shape is None or shape.isNull():
++            continue
++        box = shape.BoundBox
++        sizes = (box.XMin, box.YMin, box.ZMin, box.XMax, box.YMax, box.ZMax)
++        if not shape.countElement("Vertex"):
++            continue  # nothing in it (the block of a table read from a DXF): not broken
++        if not box.isValid() or not all(math.isfinite(v) and abs(v) < 1e99 for v in sizes):
++            raise RuntimeError(
++                "%s cannot be written: its size or its place is not a number (a broken shape; "
++                "--design-check says what is wrong with it)" % o.Label
++            )
++
++
+ def export(module, path):
+     """Write `selected` to path with the exporter of module (a module name)"""
+     import importlib
+ 
++    finite(selected)
++
+     ext = os.path.splitext(path)[1].lower().lstrip(".")
+     if module == "importSVG":
+         # a 3D model as the hidden-line view of --export-svg; a drawing by importSVG also without
+@@ -1156,10 +1200,22 @@ def finish(path, written=True):
+             name = _temporary.pop()
+             if doc is not None and doc.getObject(name) is not None:
+                 doc.removeObject(name)
+-    if problem:
+-        # not left behind as if it were the result (as the DWG export writes no file then)
++    kept = os.path.isfile(_before(path))
++    if problem or not written:
++        # not left behind as if it were the result (as the DWG export writes no file then); the
++        # file that was there before is back
+         try:
+-            os.remove(path)
++            if kept:
++                os.replace(_before(path), path)
++            elif problem:
++                os.remove(path)
+         except OSError:
+             pass
+-        raise RuntimeError("%s: %s; the file was removed" % (path, problem))
++    elif kept:
++        try:
++            os.remove(_before(path))
++        except OSError:
++            pass
++    if problem:
++        raise RuntimeError("%s: %s; %s" % (path, problem, "the file that was there is kept as it was"
++                                           if kept else "the file was removed"))  # fmt: skip
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index 2f43d2122..12e0673d5 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -516,6 +516,20 @@ def _paper_of(page):
+     return "A3"
+ 
+ 
++def _drawable(objs):
++    """Raises RuntimeError for a model the views cannot be made of: a part whose size or place is
++    not a number (CliExport.finite), or a model too small to see. TechDraw did not come back
++    from these (trial report 2026-12)."""
++    CliExport.finite(objs)
++    largest = 0.0
++    for o in objs:
++        shape = CliExport._shape(o)
++        if shape is not None and not shape.isNull():
++            largest = max(largest, shape.BoundBox.DiagonalLength)
++    if largest < 1e-6:
++        raise RuntimeError("cannot draw the model: it is smaller than 0.000001 mm")
++
++
+ def _model_pdf(doc, path, line_width=None, check_layout=False, dimensions=None):
+     """A three-view drawing of the 3D model, written as PDF (-o x.pdf, and --export-drawings of a
+     model without drawing pages), or as SVG when path ends in .svg. dimensions: the automatic sizes (default: unless
+@@ -533,6 +547,7 @@ def _model_pdf(doc, path, line_width=None, check_layout=False, dimensions=None):
+     shapes = [s for s in shapes if s is not None and (s.countElement("Face") or s.countElement("Edge"))]
+     if not shapes:
+         raise RuntimeError("nothing to draw: no object with a shape or a mesh")
++    _drawable(objs)
+     coarse = DrawingAuto.many_faces(objs)
+     before = {o.Name for o in doc.Objects}
+     folder = tempfile.mkdtemp(prefix="fc-pdf-")
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index d25f6ae1e..b8ba79d5a 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -5933,6 +5933,10 @@ def cli_main():
+     strict = App.ConfigGet("DesignCheckStrict") == "1"
+     no_ignore = App.ConfigGet("DesignCheckNoIgnore") == "1"
+     out_file = App.ConfigGet("DesignCheckOut")
++    if out_file:
++        import CliExport
++
++        CliExport.report_file("--design-check-out", out_file)
+     pairs_file = App.ConfigGet("DesignCheckIgnorePairs")
+     options = {}
+     if pairs_file:
+diff --git a/src/Mod/Unified/MassReport.py b/src/Mod/Unified/MassReport.py
+index b27008158..7eb15be53 100644
+--- a/src/Mod/Unified/MassReport.py
++++ b/src/Mod/Unified/MassReport.py
+@@ -355,6 +355,10 @@ def cli_main():
+     dmap = App.ConfigGet("MassDensity")
+     out = App.ConfigGet("MassReport")
+     cache = key = None
++    if out and out not in ("-", "1"):
++        import CliExport
++
++        CliExport.report_file("--mass", out)
+     if out and out not in ("-", "1") and App.ConfigGet("CliJson") != "1":
+         # --outputs-cache: the JSON file left as it is when nothing it comes from changed (the
+         # table on stdout is not printed then: the file has it)
+@@ -376,8 +380,9 @@ def cli_main():
+         raise RuntimeError("--mass: no solid parts in %s" % doc.Label)
+     if out and out not in ("-", "1"):
+         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
++        written = json.dumps(rep, ensure_ascii=False, indent=1)  # whole, or no file at all
+         with open(out, "w", encoding="utf-8") as f:
+-            json.dump(rep, f, ensure_ascii=False, indent=1)
++            f.write(written)
+     if App.ConfigGet("CliJson") == "1":
+         print(json.dumps(rep, ensure_ascii=False, indent=1))
+     else:
+diff --git a/src/Mod/Unified/NetworkSettings.py b/src/Mod/Unified/NetworkSettings.py
+index 21f9824b7..19d7226ed 100644
+--- a/src/Mod/Unified/NetworkSettings.py
++++ b/src/Mod/Unified/NetworkSettings.py
+@@ -162,6 +162,14 @@ def windows_pac_only():
+         return False
+ 
+ 
++def shown(url):
++    """url as it may be shown: the password of the proxy as ***（画面の共有や画像で漏れないように。
++    http://user:pass@host:8080 → http://user:***@host:8080）"""
++    import re
++
++    return re.sub(r"(://[^/@:]*):[^/@]*@", r"\1:***@", url or "")
++
++
+ def current_proxy():
+     """いま当たっているプロキシ（apply() の後の環境変数）。無ければ空"""
+     return os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or \
+@@ -205,7 +213,7 @@ def check(proxy=None, timeout=CHECK_TIMEOUT, target=CHECK_HOST):
+     try:
+         phost, pport = u.hostname or "", u.port or 8080
+     except ValueError:
+-        return False, "プロキシの書き方が正しくありません: %s" % proxy
++        return False, "プロキシの書き方が正しくありません: %s" % shown(proxy)
+     name = "%s:%d" % (phost, pport)
+     try:
+         sock = socket.create_connection((phost, pport), timeout)
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index c6e14b0c4..6da47aff1 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -569,6 +569,7 @@ class LossTest(unittest.TestCase):
+             self.assertEqual(code, 0, log)
+             self.assertIn("as flat triangles", log)
+             out = os.path.join(self.tmp, "l." + ext)
++            os.remove(out)  # a file that was there before is kept (KeptFileTest)
+             code, log = convert(src, out, "--set-config", "DrawingMeshLinesOff=1")
+             self.assertEqual(code, 1, log)
+             self.assertIn("without triangles", log)
+@@ -588,6 +589,65 @@ class LossTest(unittest.TestCase):
+         self.assertEqual(code, 0, log)
+ 
+ 
++class KeptFileTest(unittest.TestCase):
++    """What was there before stays when an export fails, and a broken shape is an error at once
++    (trial report 2026-12: the file was removed; a part at infinity never came back as PDF)"""
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.doc = App.newDocument("CliExportKept")
++        self.doc.addObject("Part::Feature", "Good").Shape = Part.makeBox(5, 5, 5)
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.tmp)
++
++    def saved(self, name):
++        self.doc.recompute()
++        path = os.path.join(self.tmp, name + ".FCStd")
++        self.doc.saveAs(path)
++        return path
++
++    def test_a_part_at_infinity_is_an_error_and_the_old_file_stays(self):
++        far = self.doc.addObject("Part::Feature", "Far")
++        far.Shape = Part.makeBox(10, 10, 10)
++        far.Placement.Base = V(float("inf"), 0, 0)
++        src = self.saved("far")
++        for ext in ("pdf", "svg", "step", "stl", "obj"):
++            out = os.path.join(self.tmp, "keep." + ext)
++            with open(out, "w") as f:
++                f.write("what was there")
++            code, log = convert(src, out)
++            self.assertEqual(code, 1, ext + log)
++            self.assertIn("not a number", log, ext)
++            with open(out) as f:
++                self.assertEqual(f.read(), "what was there", ext)
++            self.assertEqual([n for n in os.listdir(self.tmp) if "before" in n], [], ext)
++
++    def test_a_good_export_replaces_the_old_file(self):
++        src = self.saved("good")
++        out = os.path.join(self.tmp, "new.step")
++        with open(out, "w") as f:
++            f.write("what was there")
++        code, log = convert(src, out)
++        self.assertEqual(code, 0, log)
++        with open(out, "rb") as f:
++            self.assertTrue(f.read().startswith(b"ISO-10303-21"))
++        self.assertEqual([n for n in os.listdir(self.tmp) if "before" in n], [])
++
++    def test_a_report_is_not_written_over_the_model(self):
++        src = self.saved("model")
++        with open(src, "rb") as f:
++            before = f.read()
++        for option in (["--mass", src], ["--design-check", "--design-check-out", src]):
++            proc = subprocess.run([DrawingPdf._freecadcmd(), src] + option, capture_output=True, timeout=300,
++                                  stdin=subprocess.DEVNULL)  # fmt: skip
++            self.assertEqual(proc.returncode, 1, option)
++            self.assertIn(b"written as .json", proc.stdout + proc.stderr, option)
++            with open(src, "rb") as f:
++                self.assertEqual(f.read(), before, option)
++
++
+ class MeshToBrepTest(unittest.TestCase):
+     """A mesh to STEP/IGES/BREP: it was "nothing to export", exit code 1"""
+ 
+diff --git a/src/Mod/Unified/TestNetworkSettings.py b/src/Mod/Unified/TestNetworkSettings.py
+index 6e630222c..80ac1c0ab 100644
+--- a/src/Mod/Unified/TestNetworkSettings.py
++++ b/src/Mod/Unified/TestNetworkSettings.py
+@@ -244,5 +244,16 @@ class TestKeys(unittest.TestCase):
+         self.assertFalse(self.b.is_auth_error(["箱を作りました"]))
+ 
+ 
++class TestShown(unittest.TestCase):
++    """画面に出すプロキシは、パスワードを伏せる（設定の画面にそのまま出ていた。試用レポート 2026-12）"""
++
++    def test_password_is_hidden(self):
++        self.assertEqual(NetworkSettings.shown("http://user:secret@proxy.example:8080"),
++                         "http://user:***@proxy.example:8080")  # fmt: skip
++        self.assertEqual(NetworkSettings.shown("http://proxy.example:8080"), "http://proxy.example:8080")
++        self.assertEqual(NetworkSettings.shown("proxy.example:8080"), "proxy.example:8080")
++        self.assertEqual(NetworkSettings.shown(""), "")
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 9c9ae631f..de35ba756 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -1782,7 +1782,12 @@ class StepBand(QtWidgets.QToolBar):
+                             # the one button of the panel that leaves it, in its own words
+                             # (Measure: "Close", and the band had no button at all)
+                             self.widgetForAction(action).setText(has[False].text().replace("&", ""))
+-                            if not hint.text():
++                            # only Measure is told how to measure: every panel with one
++                            # button had this line ("Using “the place to draw on”", then
++                            # "Click what to measure"; trial report 2026-12)
++                            measuring = panel_heading() == QtCore.QCoreApplication.translate(
++                                "MeasureGui::TaskMeasure", "Measurement")
++                            if measuring and not hint.text():
+                                 hint.setText(translate("Unified", "Click what to measure; hold Ctrl for the second and later picks"))
+                                 hint_action.setVisible(True)
+                 except RuntimeError:
+diff --git a/src/Mod/Unified/UnifiedPreferences.py b/src/Mod/Unified/UnifiedPreferences.py
+index 1efe5d3fc..5911ac106 100644
+--- a/src/Mod/Unified/UnifiedPreferences.py
++++ b/src/Mod/Unified/UnifiedPreferences.py
+@@ -81,7 +81,7 @@ class NetworkPage:
+         if self.system.isChecked():
+             url, _no = NetworkSettings.system_proxy()
+             self.detected.setText(
+-                translate("UnifiedNetwork", "System proxy: {0}").format(url) if url
++                translate("UnifiedNetwork", "System proxy: {0}").format(NetworkSettings.shown(url)) if url
+                 else translate("UnifiedNetwork", "System proxy: none (connects directly)"))
+             self.detected.show()
+         else:
+-- 
+2.43.0
+
