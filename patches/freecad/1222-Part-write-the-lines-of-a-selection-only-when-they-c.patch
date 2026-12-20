@@ -1,0 +1,174 @@
+From 9ea77107eb7919ed99d18eb0bcbde95c1fa3fafe Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 21 Dec 2026 02:38:06 +0900
+Subject: [PATCH 1222/1222] Part: write the lines of a selection only when they
+ change
+
+A selection was drawn again on every frame by writing its lines into
+an overlay node, and each write made Coin prepare them again. With 600
+parts chosen, turning the view took about three times as long. The
+overlay lines, faces and points are now written only when they differ
+from what the node already holds. A test checks that the colour of a
+chosen object and of a link to it still follows the selection.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Part/Gui/SoBrepEdgeSet.cpp  | 16 +++++--
+ src/Mod/Part/Gui/SoBrepFaceSet.cpp  | 10 ++++-
+ src/Mod/Part/Gui/SoBrepPointSet.cpp | 14 ++++--
+ src/Mod/Unified/TestEditionGui.py   | 69 +++++++++++++++++++++++++++++
+ 4 files changed, 99 insertions(+), 10 deletions(-)
+
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+index 096ff4a9c..1756b12af 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+@@ -173,10 +173,18 @@ static void renderOverlayLines(
+     // setValues() does not shrink the field, so rewrite the overlay index
+     // array to the exact size to avoid stale segments from the previous
+     // highlight.
+-    lineSet->coordIndex.setNum(static_cast<int>(lineIndices.size()));
+-    int32_t* coordIndex = lineSet->coordIndex.startEditing();
+-    std::copy(lineIndices.begin(), lineIndices.end(), coordIndex);
+-    lineSet->coordIndex.finishEditing();
++    // A selection is drawn again on every frame with the same lines, and
++    // writing the field each time makes Coin prepare the lines again, which
++    // made turning the view about three times slower with many parts chosen.
++    // So write it only when the lines are different.
++    const int count = static_cast<int>(lineIndices.size());
++    if (lineSet->coordIndex.getNum() != count
++        || !std::equal(lineIndices.begin(), lineIndices.end(), lineSet->coordIndex.getValues(0))) {
++        lineSet->coordIndex.setNum(count);
++        int32_t* coordIndex = lineSet->coordIndex.startEditing();
++        std::copy(lineIndices.begin(), lineIndices.end(), coordIndex);
++        lineSet->coordIndex.finishEditing();
++    }
+     lineSet->GLRender(action);
+ 
+     state->pop();
+diff --git a/src/Mod/Part/Gui/SoBrepFaceSet.cpp b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+index d066e0ca1..7e9382d8b 100644
+--- a/src/Mod/Part/Gui/SoBrepFaceSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+@@ -154,8 +154,14 @@ static void renderOverlayFaces(
+     const uint32_t packed = color.getPackedValue(0.0f);
+     SoLazyElement::setPacked(state, faceSet, 1, &packed, false);
+ 
+-    faceSet->coordIndex.setNum(static_cast<int32_t>(coordIndex.size()));
+-    faceSet->coordIndex.setValues(0, static_cast<int32_t>(coordIndex.size()), coordIndex.data());
++    // Written only when it changes: writing it on every frame makes Coin
++    // prepare the faces again (see renderOverlayLines in SoBrepEdgeSet.cpp).
++    const auto count = static_cast<int32_t>(coordIndex.size());
++    if (faceSet->coordIndex.getNum() != count
++        || !std::equal(coordIndex.begin(), coordIndex.end(), faceSet->coordIndex.getValues(0))) {
++        faceSet->coordIndex.setNum(count);
++        faceSet->coordIndex.setValues(0, count, coordIndex.data());
++    }
+     faceSet->GLRender(action);
+ 
+     state->pop();
+diff --git a/src/Mod/Part/Gui/SoBrepPointSet.cpp b/src/Mod/Part/Gui/SoBrepPointSet.cpp
+index f092187ec..a0fab1c5d 100644
+--- a/src/Mod/Part/Gui/SoBrepPointSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepPointSet.cpp
+@@ -136,10 +136,16 @@ static void renderOverlayPoints(
+ 
+     // setValues() does not shrink the field, so rewrite the overlay index array
+     // to the exact size to avoid stale points from the previous overlay render.
+-    pointSet->coordIndex.setNum(static_cast<int>(pointIndices.size()));
+-    int32_t* coordIndex = pointSet->coordIndex.startEditing();
+-    std::copy(pointIndices.begin(), pointIndices.end(), coordIndex);
+-    pointSet->coordIndex.finishEditing();
++    // Written only when it changes: writing it on every frame makes Coin
++    // prepare the points again (see renderOverlayLines in SoBrepEdgeSet.cpp).
++    const int count = static_cast<int>(pointIndices.size());
++    if (pointSet->coordIndex.getNum() != count
++        || !std::equal(pointIndices.begin(), pointIndices.end(), pointSet->coordIndex.getValues(0))) {
++        pointSet->coordIndex.setNum(count);
++        int32_t* coordIndex = pointSet->coordIndex.startEditing();
++        std::copy(pointIndices.begin(), pointIndices.end(), coordIndex);
++        pointSet->coordIndex.finishEditing();
++    }
+     pointSet->GLRender(action);
+ 
+     state->pop();
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index 10153edec..6ba74d67a 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -435,3 +435,72 @@ class FollowGuiTest(unittest.TestCase):
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++class SelectionDrawnFromCacheTest(unittest.TestCase):
++    """The 3D view keeps its render caches while parts are selected (all 600 parts selected drew 3
++    times slower than none, 2026-12-21): the colours must still follow the selection, frame
++    after frame, and a linked copy must not take the colour of the part it shows"""
++
++    def setUp(self):
++        import Part
++
++        self.doc = App.newDocument("選択の色")
++        self.box = self.doc.addObject("Part::Feature", "Box")
++        self.box.Shape = Part.makeBox(10, 10, 10)
++        self.link = self.doc.addObject("App::Link", "Link")
++        self.link.LinkedObject = self.box
++        self.link.Placement.Base = App.Vector(30, 0, 0)
++        self.doc.recompute()
++        self.view = Gui.ActiveDocument.ActiveView
++        self.view.viewIsometric()
++        self.view.fitAll()
++        Gui.Selection.clearSelection()
++
++    def tearDown(self):
++        Gui.Selection.clearSelection()
++        App.closeDocument(self.doc.Name)
++
++    def _gl(self):
++        from PySide6.QtOpenGLWidgets import QOpenGLWidget
++
++        mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
++        sub = mdi.activeSubWindow().widget()
++        return [w for w in sub.findChildren(QOpenGLWidget) if w.width() > 100][0]
++
++    def _colour_at(self, obj):
++        """The colour drawn at the middle of obj, after a few frames (the caches are built)"""
++        gl = self._gl()
++        for _ in range(3):
++            gl.repaint()
++            QtWidgets.QApplication.processEvents()
++        img = gl.grabFramebuffer()
++        centre = obj.Shape.BoundBox.Center if hasattr(obj, "Shape") else None
++        if obj is self.link:
++            centre = self.box.Shape.BoundBox.Center + self.link.Placement.Base
++        x, y = self.view.getPointOnViewport(centre)
++        dpr = gl.devicePixelRatioF()
++        return img.pixelColor(int(x * dpr), img.height() - 1 - int(y * dpr)).name()
++
++    @staticmethod
++    def _near(a, b, tolerance=48):
++        from PySide import QtGui
++
++        ca, cb = QtGui.QColor(a), QtGui.QColor(b)
++        return max(abs(ca.red() - cb.red()), abs(ca.green() - cb.green()), abs(ca.blue() - cb.blue())) <= tolerance
++
++    def test_colours_follow_the_selection_with_the_caches(self):
++        self.view.setAnimationEnabled(False)
++        plain_box, plain_link = self._colour_at(self.box), self._colour_at(self.link)
++        Gui.Selection.addSelection(self.box)
++        chosen = self._colour_at(self.box)
++        self.assertFalse(self._near(chosen, plain_box), (chosen, plain_box))
++        again = self._colour_at(self.box)  # frames later, from the caches
++        self.assertTrue(self._near(again, chosen), (again, chosen))
++        self.assertTrue(self._near(self._colour_at(self.link), plain_link))  # the copy is not selected
++        Gui.Selection.clearSelection()
++        cleared = self._colour_at(self.box)
++        self.assertTrue(self._near(cleared, plain_box), (cleared, plain_box, chosen))
++        Gui.Selection.addSelection(self.link)
++        self.assertFalse(self._near(self._colour_at(self.link), plain_link))
++        self.assertTrue(self._near(self._colour_at(self.box), plain_box))  # the part shown by the link is not
+-- 
+2.43.0
+
