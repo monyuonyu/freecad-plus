@@ -62,3 +62,5 @@ FreeCADCmd model.FCStd --render iso.png --view iso
 `FreeCADCmd` は、AppImage のランチャーでは `freecadcmd-plus` です（[更新とランチャー](update.md)）。
 
 不具合の報告と変更点の一覧: https://github.com/monyuonyu/freecad-plus
+
+freecad-plus が手を入れていない本家の機能（作業台ごとの細かい道具など）は、本家 FreeCAD の Wiki（英語）にあります: https://wiki.freecad.org/
