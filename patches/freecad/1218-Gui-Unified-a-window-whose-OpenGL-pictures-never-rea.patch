@@ -1,0 +1,335 @@
+From c4e3447dac6432c5909250ad7b24136b4da6180c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 20 Dec 2026 19:39:07 +0900
+Subject: [PATCH 1218/1219] Gui, Unified: a window whose OpenGL pictures never
+ reach the screen can be drawn on the processor
+
+On an AMD Radeon 680M (driver 32.0.21037.3009) every window holding an OpenGL surface stayed
+white on the screen, even a bare QOpenGLWindow; the main window holds a hidden QOpenGLWidget
+from the start, so freecad-plus showed a white window only.
+
+- StartupProcess: AA_UseDesktopOpenGL was set unconditionally, and on Windows it wins over
+  AA_UseSoftwareOpenGL and QT_OPENGL, so the preference "Use software OpenGL" did nothing.
+  Ask for the desktop OpenGL only when nothing else was asked for.
+- ScreenCheck (Windows): a few seconds after start, compare what Qt drew with what the screen
+  shows; when the screen is one colour, ask in a small window (raster, so it is seen) whether
+  the window is white, and switch to software OpenGL and open again. A no is remembered for the
+  same driver.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/StartupProcess.cpp                    |  10 +-
+ src/Mod/Unified/CMakeLists.txt                |   2 +-
+ .../Gui/Resources/translations/Unified_ja.ts  |  20 ++
+ src/Mod/Unified/InitGui.py                    |   3 +
+ src/Mod/Unified/ScreenCheck.py                | 173 ++++++++++++++++++
+ src/Mod/Unified/TestEditionGui.py             |  25 +++
+ 6 files changed, 230 insertions(+), 3 deletions(-)
+ create mode 100644 src/Mod/Unified/ScreenCheck.py
+
+diff --git a/src/Gui/StartupProcess.cpp b/src/Gui/StartupProcess.cpp
+index 9ca63dbb4..eddf543ac 100644
+--- a/src/Gui/StartupProcess.cpp
++++ b/src/Gui/StartupProcess.cpp
+@@ -68,7 +68,6 @@ StartupProcess::StartupProcess() = default;
+ void StartupProcess::setupApplication()
+ {
+     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
+-    QCoreApplication::setAttribute(Qt::AA_UseDesktopOpenGL);
+ 
+     // Automatic scaling for legacy apps (disable once all parts of GUI are aware of HiDpi)
+     ParameterGrp::handle hDPI = App::GetApplication().GetParameterGroupByPath(
+@@ -94,9 +93,16 @@ void StartupProcess::setupApplication()
+         "User parameter:BaseApp/Preferences/OpenGL"
+     );
+     bool useSoftwareOpenGL = hOpenGL->GetBool("UseSoftwareOpenGL", false);
+-    if (useSoftwareOpenGL) {
++    // On Windows Qt prefers AA_UseDesktopOpenGL over AA_UseSoftwareOpenGL when both are set, and
++    // the attribute also overrides QT_OPENGL: the preference and QT_OPENGL=software had no effect.
++    // Ask for the desktop OpenGL only when nothing else was asked for.
++    const QByteArray openGLEnv = qgetenv("QT_OPENGL").toLower();
++    if (useSoftwareOpenGL || openGLEnv == "software") {
+         QApplication::setAttribute(Qt::AA_UseSoftwareOpenGL);
+     }
++    else if (openGLEnv.isEmpty()) {
++        QCoreApplication::setAttribute(Qt::AA_UseDesktopOpenGL);
++    }
+     // By default (on platforms that support it, see docs for
+     // Qt::AA_CompressHighFrequencyEvents) QT applies compression
+     // for high frequency events (mouse move, touch, window resizes)
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 416edbdc8..fb49b6017 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -65,7 +65,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/base.txt)
+ endif()
+ 
+ if(BUILD_GUI)
+-    list(APPEND Unified_Scripts InitGui.py UnifiedCommands.py DesignCheckGui.py ViewOnOpen.py CheckOnSave.py AIChatGui.py UnifiedPreferences.py AIChat.svg LooseOutline.py
++    list(APPEND Unified_Scripts InitGui.py UnifiedCommands.py DesignCheckGui.py ViewOnOpen.py ScreenCheck.py CheckOnSave.py AIChatGui.py UnifiedPreferences.py AIChat.svg LooseOutline.py
+         CommandAliases.py CommandSearchGui.py CommandCatalogGen.py
+         UnifiedChrome.py OtherTools.svg UnifiedSettings.py Search.svg DwgPlanGui.py)
+ endif(BUILD_GUI)
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 4e1a1d9e6..d7a5889be 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1641,6 +1641,26 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+ </context>
+ <context>
+     <name>Unified</name>
++    <message>
++        <source>Is the window white?</source>
++        <translation>窓が真っ白ですか？</translation>
++    </message>
++    <message>
++        <source>The window of freecad-plus may be showing nothing but white.</source>
++        <translation>freecad-plus の窓が、真っ白のまま何も映っていないかもしれません。</translation>
++    </message>
++    <message>
++        <source>The pictures drawn with the graphics card (OpenGL) do not seem to reach the screen on this PC. Drawing them on the processor instead shows the window, though the 3D view is slower. freecad-plus opens again to change this. To change it back: ☰ → Settings → All preferences… → Display → 3D View → Use software OpenGL.</source>
++        <translation>この PC では、グラフィックス（OpenGL）で描いた絵が画面に届いていないようです。CPU で描く方式にすると窓が映るようになります（3D 表示は遅くなります）。切り替えるために freecad-plus を開き直します。元に戻すには ☰ → 設定 → 詳しい設定（すべて）… → 表示 → 3D ビュー →「ソフトウェア OpenGL を使用」。</translation>
++    </message>
++    <message>
++        <source>It is white: draw on the processor</source>
++        <translation>真っ白です: CPU で描く</translation>
++    </message>
++    <message>
++        <source>I can see it</source>
++        <translation>普通に見えています</translation>
++    </message>
+     <message>
+         <source>The shape of {0} part(s) could not be read from the file, so they are not shown: {1}</source>
+         <translation>{0} 個の部品の形をファイルから読めなかったため、表示されていません: {1}</translation>
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index 4976619c0..a6e58357a 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -86,6 +86,9 @@ class UnifiedWorkbench(Workbench):
+         UnifiedFiles.install()
+ 
+         UnifiedChrome.install()
++        import ScreenCheck  # Windows: the OpenGL pictures that never reach the screen (a white window)
++
++        ScreenCheck.install()
+ 
+         # 作った順の木の「ここまで有効」の青い線（ドラッグで途中に足す・一番下へ戻すと全部有効）
+         import HistoryLineGui
+diff --git a/src/Mod/Unified/ScreenCheck.py b/src/Mod/Unified/ScreenCheck.py
+new file mode 100644
+index 000000000..0aacc4bde
+--- /dev/null
++++ b/src/Mod/Unified/ScreenCheck.py
+@@ -0,0 +1,173 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Notices on Windows when the pictures drawn with OpenGL never reach the screen, and offers to
++draw on the processor instead.
++
++Seen on 2026-12-20 with an AMD Radeon 680M (driver 32.0.21037.3009): every window that holds an
++OpenGL surface stayed plain white on the screen, even a bare QOpenGLWindow that only clears to
++blue, while Qt drew the main window correctly (QWidget.grab() had all of it). The whole window of
++FreeCAD holds a hidden QOpenGLWidget from the start, so the user saw a white window and nothing
++else. Drawing on the processor (opengl32sw) reaches the screen on the same machine.
++
++The check compares what Qt drew with what the screen shows. A screen that is one colour while
++Qt drew something is the sign. A wrong guess would make the 3D view slow for no reason, so it
++asks first, in a small window of its own (which does not use OpenGL, so it is seen), and
++remembers a "no" for the same graphics driver.
++"""
++
++import sys
++
++import FreeCAD as App
++
++PARAM = "User parameter:BaseApp/Preferences/OpenGL"
++FIRST_LOOK_MS = 4000  # the start page and the first paints are done by then
++RETRY_MS = 2000
++TRIES = 5
++
++
++def one_colour(img, margin=8, step=17, share=0.995) -> bool:
++    """True when nearly all of the sampled pixels inside the margins have the same colour."""
++    from PySide import QtGui
++
++    img = img.convertToFormat(QtGui.QImage.Format_RGB32)
++    seen = {}
++    n = 0
++    for y in range(margin, img.height() - margin, step):
++        for x in range(margin, img.width() - margin, step):
++            px = img.pixel(x, y) & 0xFFFFFF
++            seen[px] = seen.get(px, 0) + 1
++            n += 1
++    return n > 0 and max(seen.values()) >= n * share
++
++
++def pictures_lost(on_screen, drawn) -> bool:
++    """The screen shows one colour although Qt drew more than one."""
++    return one_colour(on_screen) and not one_colour(drawn)
++
++
++def _uncovered(mw) -> bool:
++    """The main window is in front and nothing lies over it (other windows would spoil the look)."""
++    import ctypes
++    from ctypes import wintypes
++
++    user32 = ctypes.windll.user32
++    user32.WindowFromPoint.argtypes = [wintypes.POINT]
++    user32.WindowFromPoint.restype = wintypes.HWND
++    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
++    user32.GetAncestor.restype = wintypes.HWND
++    hwnd = int(mw.winId())
++    g = mw.geometry()
++    dpr = mw.devicePixelRatioF()
++    for i in range(5):
++        for j in range(5):
++            x = round((g.x() + (2 * i + 1) * g.width() / 10) * dpr)
++            y = round((g.y() + (2 * j + 1) * g.height() / 10) * dpr)
++            hit = user32.WindowFromPoint(wintypes.POINT(x, y))
++            if not hit or user32.GetAncestor(hit, 2) != hwnd:  # GA_ROOT
++                return False
++    return True
++
++
++def _driver() -> str:
++    """The renderer and version of OpenGL, to remember a "no" for this driver only."""
++    try:
++        import ctypes
++        from PySide import QtGui
++
++        # the contexts are shared (AA_ShareOpenGLContexts), so the shared one tells the driver
++        ctx = QtGui.QOpenGLContext.globalShareContext()
++        if ctx is None:
++            return ""
++        surface = QtGui.QOffscreenSurface()
++        surface.setFormat(ctx.format())
++        surface.create()
++        gl = ctypes.windll.opengl32
++        gl.glGetString.restype = ctypes.c_char_p
++        if not ctx.makeCurrent(surface):
++            return ""
++        try:  # PySide's QOpenGLFunctions has no glGetString; opengl32 answers for the current context
++            return " ".join((gl.glGetString(n) or b"").decode("latin-1") for n in (0x1F01, 0x1F02))
++        finally:
++            ctx.doneCurrent()
++            surface.destroy()
++    except Exception as e:
++        App.Console.PrintLog("ScreenCheck: no OpenGL renderer name (%r)\n" % (e,))
++    return ""
++
++
++def _restart():
++    from PySide import QtCore
++    import FreeCADGui as Gui
++
++    app = QtCore.QCoreApplication.instance()
++    QtCore.QProcess.startDetached(app.applicationFilePath(), app.arguments()[1:])
++    Gui.getMainWindow().close()
++
++
++def _ask(driver):
++    import FreeCADGui as Gui
++    from PySide import QtWidgets
++
++    translate = App.Qt.translate
++    box = QtWidgets.QMessageBox(Gui.getMainWindow())
++    box.setIcon(QtWidgets.QMessageBox.Question)
++    box.setWindowTitle(translate("Unified", "Is the window white?"))
++    box.setText(translate("Unified", "The window of freecad-plus may be showing nothing but white."))
++    box.setInformativeText(translate(
++        "Unified",
++        "The pictures drawn with the graphics card (OpenGL) do not seem to reach the screen on "
++        "this PC. Drawing them on the processor instead shows the window, though the 3D view is "
++        "slower. freecad-plus opens again to change this. To change it back: ☰ → Settings → "
++        "All preferences… → Display → 3D View → Use software OpenGL."))
++    yes = box.addButton(translate("Unified", "It is white: draw on the processor"), QtWidgets.QMessageBox.AcceptRole)
++    box.addButton(translate("Unified", "I can see it"), QtWidgets.QMessageBox.RejectRole)
++    box.setDefaultButton(yes)
++    box.exec()
++    p = App.ParamGet(PARAM)
++    if box.clickedButton() is yes:
++        p.SetBool("UseSoftwareOpenGL", True)
++        App.saveParameter()
++        _restart()
++    else:
++        p.SetString("ScreenCheckDeclined", driver)
++
++
++def check(tries_left=TRIES):
++    from PySide import QtCore, QtGui
++    import FreeCADGui as Gui
++
++    mw = Gui.getMainWindow()
++    p = App.ParamGet(PARAM)
++    if p.GetBool("UseSoftwareOpenGL", False) or not p.GetBool("ScreenCheck", True):
++        return
++    if not mw.isVisible() or mw.isMinimized() or not mw.isActiveWindow() or not _uncovered(mw):
++        App.Console.PrintLog("ScreenCheck: the window is not in front and uncovered (visible %s, active %s)\n"
++                             % (mw.isVisible(), mw.isActiveWindow()))
++        if tries_left > 1:
++            QtCore.QTimer.singleShot(RETRY_MS, lambda: check(tries_left - 1))
++        return
++    g = mw.geometry()
++    on_screen = QtGui.QGuiApplication.screenAt(g.center()) or QtGui.QGuiApplication.primaryScreen()
++    sg = on_screen.geometry()
++    # only the part of the window that is on the screen and not under the taskbar
++    seen = g.intersected(on_screen.availableGeometry())
++    if seen.width() < 100 or seen.height() < 100:
++        return
++    shot = on_screen.grabWindow(0, seen.x() - sg.x(), seen.y() - sg.y(), seen.width(), seen.height()).toImage()
++    drawn = mw.grab(QtCore.QRect(mw.mapFromGlobal(seen.topLeft()), seen.size())).toImage()
++    if not pictures_lost(shot, drawn):
++        App.Console.PrintLog("ScreenCheck: the screen shows the window (one colour: screen %s, drawn %s)\n"
++                             % (one_colour(shot), one_colour(drawn)))
++        return
++    driver = _driver()
++    if driver and p.GetString("ScreenCheckDeclined", "") == driver:
++        return
++    App.Console.PrintWarning("The window drawn with OpenGL does not reach the screen (%s)\n" % driver)
++    _ask(driver)
++
++
++def install():
++    if sys.platform != "win32":
++        return
++    from PySide import QtCore
++
++    QtCore.QTimer.singleShot(FIRST_LOOK_MS, check)
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index b0b22cf92..79af774cf 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -167,6 +167,31 @@ class KeysOfTheMenuTest(unittest.TestCase):
+         QtTest.QTest.qWait(300)
+         self.assertEqual(done, ["preferences"])
+ 
++    def testScreenCheckTellsAWhiteScreen(self):
++        """A screen of one colour while Qt drew more is the sign that OpenGL never reached it"""
++        from PySide import QtGui
++        import ScreenCheck
++
++        white = QtGui.QImage(300, 200, QtGui.QImage.Format_RGB32)
++        white.fill(QtGui.QColor("white"))
++        drawn = QtGui.QImage(white)
++        p = QtGui.QPainter(drawn)
++        p.fillRect(20, 20, 200, 60, QtGui.QColor("#3060c0"))
++        p.drawText(30, 150, "押し出す")
++        p.end()
++        self.assertTrue(ScreenCheck.one_colour(white))
++        self.assertFalse(ScreenCheck.one_colour(drawn))
++        self.assertTrue(ScreenCheck.pictures_lost(white, drawn))
++        self.assertFalse(ScreenCheck.pictures_lost(drawn, drawn))  # what Qt drew is on the screen
++        self.assertFalse(ScreenCheck.pictures_lost(white, white))  # an empty window that is empty
++        # a thin frame of another colour at the edges (a window border) does not count
++        framed = QtGui.QImage(white)
++        p = QtGui.QPainter(framed)
++        p.setPen(QtGui.QColor("black"))
++        p.drawRect(0, 0, 299, 199)
++        p.end()
++        self.assertTrue(ScreenCheck.one_colour(framed))
++
+     def testF1OpensTheHelpPages(self):
+         import HelpPages
+ 
+-- 
+2.43.0
+
