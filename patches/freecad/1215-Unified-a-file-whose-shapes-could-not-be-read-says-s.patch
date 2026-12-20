@@ -1,0 +1,140 @@
+From 00ec407544d972066d2e1ee1ce93da4d9fed1310 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 20 Dec 2026 11:41:22 +0900
+Subject: [PATCH 1215/1216] Unified: a file whose shapes could not be read says
+ so on opening
+
+A part whose shape in the FCStd file was damaged opened as if it were fine,
+with a white view and one English line in the report view. The status bar and
+the report view now name the parts that are not shown.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Gui/Resources/translations/Unified_ja.ts  |  4 ++
+ src/Mod/Unified/TestKeepGuiData.py            | 29 +++++++++++
+ src/Mod/Unified/ViewOnOpen.py                 | 50 +++++++++++++++++++
+ 3 files changed, 83 insertions(+)
+
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 1bfddb693..4e1a1d9e6 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1641,6 +1641,10 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+ </context>
+ <context>
+     <name>Unified</name>
++    <message>
++        <source>The shape of {0} part(s) could not be read from the file, so they are not shown: {1}</source>
++        <translation>{0} 個の部品の形をファイルから読めなかったため、表示されていません: {1}</translation>
++    </message>
+     <message>
+         <source>The flat shape drawn here is made a solid afterwards, with “Pad”.&lt;br&gt;&lt;b&gt;1.&lt;/b&gt; Draw the shape with the tools above&lt;br&gt;&lt;b&gt;2.&lt;/b&gt; Give the sizes with “Dimension”&lt;br&gt;&lt;b&gt;3.&lt;/b&gt; “✓ Done”&lt;br&gt;&lt;span style=&apos;color:#5a6572&apos;&gt;A line turns green when nothing of it can move any more. A sketch can be ended before that.&lt;/span&gt;</source>
+         <translation>ここで描いた平らな形を、あとで「押し出す」で立体にします。&lt;br&gt;&lt;b&gt;1.&lt;/b&gt; 上の道具で形を描く&lt;br&gt;&lt;b&gt;2.&lt;/b&gt; 「寸法」で大きさを決める&lt;br&gt;&lt;b&gt;3.&lt;/b&gt; 「✓ 終わる」&lt;br&gt;&lt;span style=&apos;color:#5a6572&apos;&gt;大きさと位置がすべて決まった線は緑になります。決まる前でも終われます。&lt;/span&gt;</translation>
+diff --git a/src/Mod/Unified/TestKeepGuiData.py b/src/Mod/Unified/TestKeepGuiData.py
+index a7bda763b..4f6caf52c 100644
+--- a/src/Mod/Unified/TestKeepGuiData.py
++++ b/src/Mod/Unified/TestKeepGuiData.py
+@@ -82,3 +82,32 @@ class KeepGuiDataTest(unittest.TestCase):
+         doc.addObject("Part::Box", "Box")
+         self.assertIsNone(KeepGuiData.view_data(doc))
+         App.closeDocument(doc.Name)
++
++
++class ShapesNotReadTest(unittest.TestCase):
++    """A part whose shape in the file cannot be read is named (it opened without a word, with a
++    white view; trial report 2026-12)"""
++
++    def test_a_broken_shape_is_named(self):
++        import Part
++        import ViewOnOpen
++
++        folder = tempfile.mkdtemp()
++        good, broken = os.path.join(folder, "良い.FCStd"), os.path.join(folder, "壊れ.FCStd")
++        doc = App.newDocument("ShapesNotRead")
++        doc.addObject("Part::Feature", "箱").Shape = Part.makeBox(1, 2, 3)
++        doc.addObject("Part::Box", "Box")
++        doc.recompute()
++        doc.saveAs(good)
++        App.closeDocument(doc.Name)
++        with zipfile.ZipFile(good) as src, zipfile.ZipFile(broken, "w", zipfile.ZIP_DEFLATED) as out:
++            for info in src.infolist():
++                data = src.read(info.filename)
++                out.writestr(info, b"garbage\n" if info.filename.endswith(".brp") else data)
++        doc = App.openDocument(good)
++        self.assertEqual(ViewOnOpen.shapes_not_read(doc), [])
++        App.closeDocument(doc.Name)
++        doc = App.openDocument(broken)
++        self.assertEqual(sorted(ViewOnOpen.shapes_not_read(doc)), ["Box", "箱"])
++        App.closeDocument(doc.Name)
++
+diff --git a/src/Mod/Unified/ViewOnOpen.py b/src/Mod/Unified/ViewOnOpen.py
+index 297c9424c..0eb1f1e36 100644
+--- a/src/Mod/Unified/ViewOnOpen.py
++++ b/src/Mod/Unified/ViewOnOpen.py
+@@ -151,6 +151,7 @@ def _settle_quietly(name):
+         if g is None or not g.mdiViewsOfType("Gui::View3DInventor"):
+             return  # stays pending: looked at when its view is shown
+         _pending.discard(name)
++        say_shapes_not_read(name)
+         r = settle(name)
+         if dbg:
+             open(dbg, "a").write("settle %s -> %d views\n" % (name, len(r)))
+@@ -158,6 +159,55 @@ def _settle_quietly(name):
+         App.Console.PrintLog("ViewOnOpen: {}\n".format(e))
+ 
+ 
++def shapes_not_read(doc):
++    """The labels of the parts whose shape is in the file but could not be read from it: the file
++    opened as if it were fine, with a white view and one English line in the report view
++    ("Failed to load BRep file"; trial report 2026-12)"""
++    import zipfile
++
++    if not doc.FileName:
++        return []
++    try:
++        with zipfile.ZipFile(doc.FileName) as z:
++            stored = set()
++            for n in z.namelist():
++                # FreeCAD writes the names in UTF-8 without saying so: zipfile reads them as cp437
++                try:
++                    stored.add(n.encode("cp437").decode("utf-8"))
++                except (UnicodeEncodeError, UnicodeDecodeError):
++                    stored.add(n)
++    except (OSError, zipfile.BadZipFile):
++        return []
++    out = []
++    for o in doc.Objects:
++        if not o.isDerivedFrom("Part::Feature") or not o.Shape.isNull():
++            continue
++        if any("%s.%s" % (o.Name, ext) in stored for ext in ("Shape.brp", "Shape.bin", "Shape.brep")):
++            out.append(o.Label)
++    return out
++
++
++def say_shapes_not_read(name):
++    """Say on the screen which parts lost their shape when the file was opened"""
++    try:
++        labels = shapes_not_read(App.getDocument(name))
++    except Exception as e:  # noqa: BLE001  (only a message)
++        App.Console.PrintLog("ViewOnOpen: shapes not looked at: {}\n".format(e))
++        return
++    if not labels:
++        return
++    import FreeCADGui as Gui
++
++    text = App.Qt.translate(
++        "Unified", "The shape of {0} part(s) could not be read from the file, so they are not shown: {1}"
++    ).format(len(labels), "、".join(labels[:5]) + (" …" if len(labels) > 5 else ""))
++    App.Console.PrintWarning(text + "\n")
++    try:
++        Gui.getMainWindow().statusBar().showMessage(text, 30000)
++    except Exception:  # noqa: BLE001  (no window: the report view has it)
++        pass
++
++
+ class _Observer:
+     """Only once per document, right after it was opened: a camera the user zoomed in to look at
+     a detail is not taken away later"""
+-- 
+2.43.0
+

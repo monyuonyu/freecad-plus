@@ -1,0 +1,283 @@
+From d3c625392e1bee6392072e2d68d42ac97158ff01 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 20 Dec 2026 11:34:13 +0900
+Subject: [PATCH 1213/1216] BIM: curved solids that IfcOpenShell does not read
+ back are written as triangles
+
+A sphere and a torus written as an IfcAdvancedBrep were read back as nothing,
+a cone as one face, and the hole of a plate read from IGES smaller: the parts
+were gone from the IFC file read again without a word. The serialized B-rep is
+now read back by IfcOpenShell before it is used; when it does not come back
+with the volume of the shape, the part is written as triangles, coarse enough
+for the reader to sew them into a solid again. Reading an IFC file warns of the
+elements with a body that became no shape.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/BIM/importers/exportIFC.py | 81 +++++++++++++++++++++++++++++-
+ src/Mod/Unified/CliExport.py       | 37 ++++++++++++++
+ src/Mod/Unified/TestCliExport.py   | 57 ++++++++++++++++++---
+ 3 files changed, 166 insertions(+), 9 deletions(-)
+
+diff --git a/src/Mod/BIM/importers/exportIFC.py b/src/Mod/BIM/importers/exportIFC.py
+index b2bb40cb8..5c2d39654 100644
+--- a/src/Mod/BIM/importers/exportIFC.py
++++ b/src/Mod/BIM/importers/exportIFC.py
+@@ -2404,6 +2404,9 @@ def getRepresentation(
+                     from ifcopenshell import geom
+ 
+                     serialized = False
++                    # curved faces IfcOpenShell did not read back: triangles, as many as the
++                    # reader still makes a solid of (it sews 20 000 faces at most)
++                    readBackFailed = False
+                     if (
+                         hasattr(geom, "serialise")
+                         and obj.isDerivedFrom("Part::Feature")
+@@ -2426,6 +2429,9 @@ def getRepresentation(
+                                     # IfcOpenShell v0.6.0
+                                     # Serialization.cpp:IfcUtil::IfcBaseClass* IfcGeom::serialise(const std::string& schema_name, const TopoDS_Shape& shape, bool advanced)
+                                     p = geom.serialise(preferences["SCHEMA"], brep_data)
++                                if p and not _readsBack(clean, preferences["SCHEMA"]):
++                                    p = None
++                                    readBackFailed = True
+                                 if not p:
+                                     # surfaces the serializer has no entity for (the surfaces of
+                                     # revolution of an IGES part): its faces as B-spline surfaces,
+@@ -2436,11 +2442,17 @@ def getRepresentation(
+                                             p = geom.serialise(nurbs.exportBrepToString())
+                                         except TypeError:
+                                             p = geom.serialise(preferences["SCHEMA"], nurbs.exportBrepToString())
+-                                        if p:
++                                        if p and _readsBack(nurbs, preferences["SCHEMA"]):
+                                             clean = nurbs
+                                             FreeCAD.Console.PrintMessage(
+                                                 "IFC: %s written with its faces as B-spline surfaces "
+                                                 "(surfaces IFC's writer has no entity for)\n" % obj.Label)
++                                        elif p:
++                                            p = None
++                                            readBackFailed = True
++                                            FreeCAD.Console.PrintMessage(
++                                                "IFC: %s written as triangles (its curved faces as B-spline "
++                                                "surfaces could not be read back)\n" % obj.Label)
+                                     except Exception as e:  # noqa: BLE001
+                                         FreeCAD.Console.PrintLog("IFC: %s not as B-splines: %s\n" % (obj.Label, e))
+                             if p:
+@@ -2534,7 +2546,10 @@ def getRepresentation(
+                                         # a part of 20 mm 4 triangles (survey 2026-12), and from
+                                         # 0.001 the angle between two triangles follows too, which
+                                         # made 630 of a circle
+-                                        tris = fcsolid.tessellate(tessellation)
++                                        if readBackFailed:
++                                            tris = _coarseTriangles(fcsolid)
++                                        else:
++                                            tris = fcsolid.tessellate(tessellation)
+                                         factor = preferences["SCALE_FACTOR"]
+                                         tris = (
+                                             [(p.x * factor, p.y * factor, p.z * factor) for p in tris[0]],
+@@ -2775,6 +2790,68 @@ def _faceColours(obj, orig, shape, colors):
+     return out
+ 
+ 
++def _coarseTriangles(shape):
++    """(points, triangles) of shape in mm, a thousandth of its size from the true faces and 0.2
++    rad between two triangles: a sphere is about 2 000 triangles and 0.7 % less volume. Its
++    tessellate(1) made 8 000 of a ball of 10 mm, and 32 000 of a torus, which the reader did
++    not sew into a solid any more"""
++    import MeshPart
++
++    mesh = MeshPart.meshFromShape(Shape=shape, LinearDeflection=max(0.05, shape.BoundBox.DiagonalLength / 1000),
++                                  AngularDeflection=0.2, Relative=False)  # fmt: skip
++    points, triangles = mesh.Topology
++    return [FreeCAD.Vector(*p) for p in points], triangles
++
++
++def _enclosed(points, indices):
++    """The volume the triangles (three indices each into points) enclose"""
++    volume = 0.0
++    for k in range(0, len(indices), 3):
++        a, b, c = (points[indices[k + j]] for j in range(3))
++        volume += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
++                   + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0  # fmt: skip
++    return volume
++
++
++def _readsBack(shape, schema):
++    """Whether the IfcAdvancedBrep the serializer made of shape is read back as the same solid:
++    IfcOpenShell made nothing of a sphere or a torus written so, and a cone came back as one face
++    (trial report 2026-12: the parts were gone from the IFC file read again). The volume of the
++    triangles it makes is compared with the volume of shape (both in metres)."""
++    try:
++        import ifcopenshell
++        import ifcopenshell.geom
++
++        # written again for this: the product of the serializer added to a second file crashed
++        # when it was added to the file being exported afterwards
++        try:
++            product = ifcopenshell.geom.serialise(shape.exportBrepToString())
++        except TypeError:
++            product = ifcopenshell.geom.serialise(schema, shape.exportBrepToString())
++        if not product:
++            return False
++        scratch = ifcopenshell.file(schema=schema)
++        added = scratch.add(product)
++        items = [i for r in added.Representations for i in r.Items]
++        if not items:
++            return False
++        volume = 0.0
++        for item in items:
++            geometry = ifcopenshell.geom.create_shape(ifcopenshell.geom.settings(), item)
++            v = geometry.verts
++            volume += _enclosed([v[i : i + 3] for i in range(0, len(v), 3)], geometry.faces)
++        # the shape's own triangles, not shape.Volume: a part read from IGES said 5 % less
++        # than it is, and IfcOpenShell had read it back right
++        # (tessellate() of a part in metres went on for minutes: the angle follows the size)
++        import MeshPart
++
++        want = abs(MeshPart.meshFromShape(Shape=shape, LinearDeflection=shape.BoundBox.DiagonalLength / 1000,
++                                          AngularDeflection=0.2, Relative=False).Volume)  # fmt: skip
++        return want == 0 or abs(abs(volume) - want) <= 0.05 * want
++    except Exception:  # noqa: BLE001  (not read back: triangles instead)
++        return False
++
++
+ def _solidsForSerializer(shape):
+     """The shape for the serializer, which makes an IfcAdvancedBrep of solids only: closed shells
+     made solids; None (triangulated instead) when it has open shells or loose faces. A shell
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 92de91df3..d4772812e 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -808,6 +808,39 @@ def layers_from_import(doc):
+     return made
+ 
+ 
++def _say_elements_without_shape(doc):
++    """Warn of the elements of an IFC file read that have a body but became no shape: IfcOpenShell
++    made nothing of them, and they were left out without a word (a sphere and a torus written
++    as B-spline surfaces; trial report 2026-12)"""
++    if doc is None or not from_ifc():
++        return
++    import ifcopenshell
++
++    read = {}
++    for o in doc.Objects:
++        step = getattr(o, "StepId", None)
++        if step:
++            shape = getattr(o, "Shape", None)
++            read[step] = shape is not None and not shape.isNull() and bool(shape.countElement("Face"))
++    for source in _sources():
++        if os.path.splitext(source)[1].lower().lstrip(".") not in IFC_SOURCES:
++            continue
++        missing = []
++        for element in ifcopenshell.open(source).by_type("IfcElement"):
++            if element.is_a("IfcFeatureElementSubtraction") or not element.Representation:
++                continue
++            bodies = [r for r in element.Representation.Representations
++                      if r.RepresentationIdentifier in ("Body", "Facetation") and r.Items]  # fmt: skip
++            if bodies and not read.get(element.id(), True) or bodies and element.id() not in read:
++                missing.append(element.Name or "#%d" % element.id())
++        if missing:
++            App.Console.PrintWarning(
++                "%s: %d element%s with a shape could not be read and %s left out: %s\n"
++                % (os.path.basename(source), len(missing), "" if len(missing) == 1 else "s",
++                   "is" if len(missing) == 1 else "are", ", ".join(missing[:10]) + (" …" if len(missing) > 10 else ""))  # fmt: skip
++            )
++
++
+ def opened(result):
+     """Keep the colours an importer returned for its shapes ([(object, colours)], Import.open);
+     the layers read become Draft layers"""
+@@ -815,6 +848,10 @@ def opened(result):
+         layers_from_import(App.ActiveDocument)
+     except Exception as e:  # noqa: BLE001
+         App.Console.PrintLog("CliExport: layers not made: %s\n" % e)
++    try:
++        _say_elements_without_shape(App.ActiveDocument)
++    except Exception as e:  # noqa: BLE001
++        App.Console.PrintLog("CliExport: IFC elements not counted: %s\n" % e)
+     if isinstance(result, list):
+         for item in result:
+             if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], App.DocumentObject):
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 6da47aff1..c9dff40d5 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -648,6 +648,42 @@ class KeptFileTest(unittest.TestCase):
+                 self.assertEqual(f.read(), before, option)
+ 
+ 
++class IfcRoundTripTest(unittest.TestCase):
++    """A sphere, a torus and a cone written to IFC come back as solids (trial report 2026-12: the
++    sphere and the torus were gone without a word, the cone came back as one face)"""
++
++    def test_curved_solids_come_back(self):
++        tmp = tempfile.mkdtemp()
++        self.addCleanup(shutil.rmtree, tmp)
++        doc = App.newDocument("IfcRoundTrip")
++        try:
++            shapes = {"球": Part.makeSphere(5), "トーラス": Part.makeTorus(8, 2), "円錐": Part.makeCone(5, 0, 10)}
++            for i, (name, shape) in enumerate(shapes.items()):
++                o = doc.addObject("Part::Feature", "P%d" % i)
++                o.Label, o.Shape = name, shape
++                o.Placement.Base = V(30 * i, 0, 0)
++            doc.recompute()
++            src = os.path.join(tmp, "形.FCStd")
++            doc.saveAs(src)
++        finally:
++            App.closeDocument(doc.Name)
++        ifc, back = os.path.join(tmp, "形.ifc"), os.path.join(tmp, "戻り.FCStd")
++        code, log = convert(src, ifc)
++        self.assertEqual(code, 0, log)
++        code, log = convert(ifc, back)
++        self.assertEqual(code, 0, log)
++        self.assertNotIn("left out", log)
++        doc = App.openDocument(back)
++        try:
++            got = {o.Label: o.Shape for o in doc.Objects if o.Label in shapes}
++            self.assertEqual(sorted(got), sorted(shapes))
++            for name, shape in got.items():
++                self.assertEqual(len(shape.Solids), 1, name)
++                self.assertAlmostEqual(shape.Volume / shapes[name].Volume, 1.0, delta=0.02, msg=name)
++        finally:
++            App.closeDocument(doc.Name)
++
++
+ class MeshToBrepTest(unittest.TestCase):
+     """A mesh to STEP/IGES/BREP: it was "nothing to export", exit code 1"""
+ 
+@@ -2348,18 +2384,25 @@ class ConversionDetailsTest(unittest.TestCase):
+             data = f.read()
+         self.assertIn(b"<D842DFB7>", data.upper())  # 𠮷 in a ToUnicode map
+ 
+-    def test_iges_part_to_ifc_not_triangulated(self):
++    def test_iges_part_to_ifc_comes_back_as_it_is(self):
+         src = os.path.join(self.tmp, "p.iges")
+         # a plate with a hole in the faces mode: the hole a surface of revolution, which the IFC
+-        # serializer has no entity for, and edges that close only at 1e-4
++        # serializer has no entity for, and edges that close only at 1e-4. Its faces as B-spline
++        # surfaces were read back with the hole smaller (5 % more volume, no solid); written as
++        # triangles then. It was triangulated by the old method before (survey 2026-12)
+         Part.makeBox(20, 20, 5).cut(Part.makeCylinder(3, 5, V(10, 10, 0))).exportIges(src)
+-        out = os.path.join(self.tmp, "p.ifc")
++        out, back = os.path.join(self.tmp, "p.ifc"), os.path.join(self.tmp, "p.FCStd")
+         code, log = convert(src, out)
+         self.assertEqual(code, 0, log)
+-        with open(out, encoding="utf-8") as f:
+-            text = f.read().upper()
+-        self.assertIn("IFCADVANCEDBREP", text, log)
+-        self.assertNotIn("IFCFACETEDBREP", text)
++        code, log = convert(out, back)
++        self.assertEqual(code, 0, log)
++        doc = App.openDocument(back)
++        try:
++            solids = [s for o in doc.Objects if hasattr(o, "Shape") for s in o.Shape.Solids]
++            self.assertEqual(len(solids), 1, log)
++            self.assertAlmostEqual(solids[0].Volume, 2000 - math.pi * 9 * 5, delta=10)
++        finally:
++            App.closeDocument(doc.Name)
+ 
+     def test_colour_of_a_face_with_a_hole_to_ifc(self):
+         import Import
+-- 
+2.43.0
+

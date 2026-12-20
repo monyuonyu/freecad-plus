@@ -1,0 +1,181 @@
+From ec96ae21bc6162da461401ea31b560acbbde3e5e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 20 Dec 2026 11:35:55 +0900
+Subject: [PATCH 1214/1216] Unified: the estimates refuse values that cannot be
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A negative insert and safety factor gave a load to use of 310 N, a negative
+size a stress of inf, an ambient of -300 °C an inside of -279.7 °C, a negative
+density a part of -4 g: each is an error that names the value now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Mod/Unified/MassReport.py      |  7 +++++-
+ src/Mod/Unified/QuickStrength.py   | 28 ++++++++++++++++++++++-
+ src/Mod/Unified/TestEstimates.py   | 36 ++++++++++++++++++++++++++++++
+ src/Mod/Unified/ThermalEstimate.py | 10 +++++++++
+ 4 files changed, 79 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Unified/MassReport.py b/src/Mod/Unified/MassReport.py
+index 7eb15be53..93050d993 100644
+--- a/src/Mod/Unified/MassReport.py
++++ b/src/Mod/Unified/MassReport.py
+@@ -173,7 +173,12 @@ def load_given(path):
+             out[p] = float(v)
+         for p, v in data.get("mass", {}).items():
+             out[p] = {"mass": float(v)}
+-        return out
++        data = out
++    for pattern, value in data.items():
++        # a negative density made a part of -4.0 g and a centre of gravity at 0 (trial report 2026-12)
++        for what, v in (value.items() if isinstance(value, dict) else [("density", value)]):
++            if what in ("density", "mass") and isinstance(v, (int, float)) and not v > 0:
++                raise ValueError("--mass-density: %s の %s は 0 より大きい数です（%r）" % (pattern, what, v))
+     return data
+ 
+ 
+diff --git a/src/Mod/Unified/QuickStrength.py b/src/Mod/Unified/QuickStrength.py
+index 348b52e8e..89357c2c6 100644
+--- a/src/Mod/Unified/QuickStrength.py
++++ b/src/Mod/Unified/QuickStrength.py
+@@ -84,8 +84,25 @@ class Section:
+                 "Z_mm3": ET.r(self.Z, 2), "how": self.how}  # fmt: skip
+ 
+ 
++def _positive(option, what, *values):
++    """Raises ValueError unless every value is a number more than 0: a negative size made a stress
++    of inf, and two negative inputs a positive load "to use" (trial report 2026-12)"""
++    for v in values:
++        if not (isinstance(v, (int, float)) and v > 0 and v != float("inf")):
++            raise ValueError("%s: %s は 0 より大きい数です（%r）" % (option, what, v))
++    return values[0] if len(values) == 1 else values
++
++
+ def analytic_section(sec):
+     """{"rect": [b, h]} (h along the load), {"round": d}, {"tube": [D, t]}, {"rect_tube": [b, h, t]}"""
++    for kind in ("rect", "round", "tube", "rect_tube"):
++        if kind in sec:
++            v = sec[kind]
++            try:
++                _positive("--beam", "section の %s の寸法" % kind,
++                          *(float(x) for x in (v if isinstance(v, (list, tuple)) else [v])))  # fmt: skip
++            except (TypeError, ValueError) as e:
++                raise ValueError(str(e) if "--beam" in str(e) else "--beam: section の %s は数で: %r" % (kind, v)) from None
+     if "rect" in sec:
+         b, h = (float(x) for x in sec["rect"])
+         return Section(b * h, b * h**3 / 12, h / 2, "長方形 b=%g h=%g: I = b·h³/12" % (b, h))
+@@ -314,11 +331,17 @@ def beam(spec, doc=None):
+         if "force" in ld or "kg" in ld:
+             P = float(ld["force"]) if "force" in ld else float(ld["kg"]) * G
+             a = float(ld.get("at", span if support == "cantilever" else span / 2))
++            if P < 0:
++                raise ValueError("--beam: 荷重は 0 以上で、向きは load_dir で指定します（%g N）" % P)
++            if not 0 <= a <= span:
++                raise ValueError("--beam: at（荷重の位置 %g mm）は 0〜span（%g mm）の間です" % (a, span))
+             dl, m = point_load(support, P, span, a, EI)
+             used.add((support, "point"))
+             rows.append({"load": "集中 %.1f N（%g mm）" % (P, a), "deflection_mm": ET.r(dl, 4), "moment_nmm": ET.r(m, 1)})
+         elif "uniform" in ld or "per_mm" in ld:
+             w = float(ld["per_mm"]) if "per_mm" in ld else float(ld["uniform"]) / span
++            if w < 0:
++                raise ValueError("--beam: 等分布の荷重は 0 以上で、向きは load_dir で指定します（%g N/mm）" % w)
+             dl, m = uniform_load(support, w, span, EI)
+             used.add((support, "uniform"))
+             rows.append({"load": "%s 等分布 %.4g N/mm（合計 %.1f N）" % (ld.get("_name", ""), w, w * span),
+@@ -389,13 +412,16 @@ def pullout(spec):
+     printed = spec.get("printed", True)
+     factor = float(spec.get("print_factor", 0.5 if printed else 1.0))
+     safety = float(spec.get("safety", 4.0))
++    _positive("--pullout", "safety（安全率）", safety)
++    _positive("--pullout", "print_factor（印刷の弱さの係数）", factor)
++    _positive("--pullout", "yield（降伏応力 MPa）", sy)
+     notes = []
+     if method in ("insert", "heat_set", "インサート"):
+         od = spec.get("insert_od")
+         if od is None:
+             od = 1.5 * d
+             notes.append("インサートの外径が無いので 1.5d = %.2f mm とした（製品の値を \"insert_od\" で）" % od)
+-        od = float(od)
++        od = _positive("--pullout", "insert_od（インサートの外径 mm）", float(od))
+         dia, k, how = od, 1.0, "熱圧入インサート（外径 %.2f mm）" % od
+     elif method in ("self_tap", "self-tap", "tapping", "タッピン"):
+         dia, k, how = d, 0.75, "タッピンねじ（外径 %g mm、山がかかる割合 0.75）" % d
+diff --git a/src/Mod/Unified/TestEstimates.py b/src/Mod/Unified/TestEstimates.py
+index 9f68afbb6..159774538 100644
+--- a/src/Mod/Unified/TestEstimates.py
++++ b/src/Mod/Unified/TestEstimates.py
+@@ -233,6 +233,42 @@ class TestPulloutAndLoosening(Base):
+         self.assertEqual([r["parts"] for r in rep["screws"]], [["Cover"]])
+ 
+ 
++class TestImpossibleInputs(Base):
++    """Values that cannot be are an error, not a result (trial report 2026-12: a negative insert
++    and a negative safety factor gave a load to use of 310 N, a negative size a stress of inf,
++    an ambient of -300 °C an inside of -279.7 °C)"""
++
++    def test_each_is_refused(self):
++        box = {"box": [100, 100, 50]}
++        cases = [
++            (QuickStrength.pullout, {"size": "M3", "engagement": 5, "insert_od": -4.6, "safety": -4}),
++            (QuickStrength.pullout, {"size": "M3", "engagement": 5, "safety": 0}),
++            (QuickStrength.pullout, {"size": "M3", "engagement": 5, "insert_od": -4.6}),
++            (ThermalEstimate.estimate, {"enclosure": box, "sources": [{"watts": -5}]}),
++            (ThermalEstimate.estimate, {"enclosure": box, "sources": [{"watts": 5}], "ambient": -300}),
++            (ThermalEstimate.estimate, {"enclosure": box, "sources": [{"watts": 5}], "ambient": -273.15}),
++            (ThermalEstimate.estimate, {"enclosure": box, "sources": [{"watts": 5}], "h": -1}),
++            (ThermalEstimate.estimate, {"enclosure": box, "sources": [{"watts": 5}], "cd": -0.6}),
++            (QuickStrength.beam, {"section": {"rect": [0, 10]}, "span": 100, "load": {"force": 10}, "material": "A5052"}),
++            (QuickStrength.beam, {"section": {"rect": [-5, 10]}, "span": 100, "load": {"force": 10}, "material": "A5052"}),
++            (QuickStrength.beam, {"section": {"rect": [5, 10]}, "span": 100, "load": {"force": -10}, "material": "A5052"}),
++            (QuickStrength.beam, {"section": {"rect": [5, 10]}, "span": 100, "load": {"force": 10, "at": 150},
++                                  "material": "A5052"}),
++        ]
++        for function, spec in cases:
++            with self.assertRaises(ValueError, msg=spec):
++                function(spec)
++        # the ordinary values are still answered
++        self.assertGreater(QuickStrength.pullout({"size": "M3", "engagement": 5})["result"]["allowable_N"], 0)
++
++    def test_negative_density(self):
++        path = os.path.join(tempfile.mkdtemp(), "密度.json")
++        with open(path, "w", encoding="utf-8") as f:
++            f.write('{"*": -1000}')
++        with self.assertRaises(ValueError):
++            MassReport.load_given(path)
++
++
+ class TestPrintFit(Base):
+     def _parts(self):
+         doc = self.doc
+diff --git a/src/Mod/Unified/ThermalEstimate.py b/src/Mod/Unified/ThermalEstimate.py
+index ef38466bb..083d650be 100644
+--- a/src/Mod/Unified/ThermalEstimate.py
++++ b/src/Mod/Unified/ThermalEstimate.py
+@@ -334,12 +334,22 @@ def estimate(spec, doc=None):
+     cd = _num(spec, "cd")
+     if not 0 <= eps <= 1:
+         raise ValueError("--thermal: emissivity は 0〜1")
++    # あり得ない値は黙って計算しない（負の熱伝達率で負の熱の流れ、-300 ℃ の外気で
++    # 中が -279.7 ℃ になっていた。試用レポート 2026-12）
++    if ta <= 0:
++        raise ValueError("--thermal: ambient（外気の温度 ℃）は -273.15 より上です（%g）" % ta_c)
++    if h < 0:
++        raise ValueError("--thermal: h（熱伝達率 W/m²K）は 0 以上です（%g）" % h)
++    if not 0 < cd <= 1:
++        raise ValueError("--thermal: cd（開口の流量係数）は 0 より大きく 1 以下です（%g）" % cd)
+     solids, area, how, _box = _enclosure(spec, doc)
+     sources = []
+     for s in spec.get("sources") or []:
+         if "watts" not in s:
+             raise ValueError("--thermal: sources の各項目に watts が要ります: %r" % s)
+         row = {"name": s.get("name") or s.get("part") or "発熱", "watts": float(s["watts"])}
++        if row["watts"] < 0:
++            raise ValueError("--thermal: 発熱 %s の watts が負です（%g）" % (row["name"], row["watts"]))
+         if s.get("part"):
+             if doc is None:
+                 raise ValueError("--thermal: 発熱の部品 %s を探すには文書を開いてください" % s["part"])
+-- 
+2.43.0
+
