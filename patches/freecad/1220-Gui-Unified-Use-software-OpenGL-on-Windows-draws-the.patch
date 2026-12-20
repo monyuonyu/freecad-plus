@@ -1,0 +1,319 @@
+From d9a46b5f7aec86fc25e2a205cb3fa9eb7bcf79f9 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Sun, 20 Dec 2026 22:01:22 +0900
+Subject: [PATCH 1220/1220] Gui, Unified: "Use software OpenGL" on Windows
+ draws the 3D view as well, and starts
+
+Coin draws with the opengl32.dll the program loaded, so Qt's opengl32sw.dll alone left the 3D view
+without a context it knows. ScreenCheck now puts the shipped Mesa next to freecad.exe as
+opengl32.dll when the preference is on (with the consent of Windows for a folder of all users) and
+renames it away when it is off; the start then keeps Qt on the desktop OpenGL, which is Mesa.
+
+checkOpenGL asked the system's glGetString, which answers nullptr when Qt uses opengl32sw.dll:
+std::format refused it ("String pointer is null") and freecad-plus ended at once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/StartupProcess.cpp                    |  28 +++-
+ .../Gui/Resources/translations/Unified_ja.ts  |  12 +-
+ src/Mod/Unified/ScreenCheck.py                | 139 +++++++++++++++++-
+ src/Mod/Unified/TestEditionGui.py             |  23 +++
+ 4 files changed, 195 insertions(+), 7 deletions(-)
+
+diff --git a/src/Gui/StartupProcess.cpp b/src/Gui/StartupProcess.cpp
+index eddf543ac..46c54ad72 100644
+--- a/src/Gui/StartupProcess.cpp
++++ b/src/Gui/StartupProcess.cpp
+@@ -97,6 +97,21 @@ void StartupProcess::setupApplication()
+     // the attribute also overrides QT_OPENGL: the preference and QT_OPENGL=software had no effect.
+     // Ask for the desktop OpenGL only when nothing else was asked for.
+     const QByteArray openGLEnv = qgetenv("QT_OPENGL").toLower();
++#ifdef FC_OS_WIN32
++    // Coin calls the opengl32.dll that the program loaded, not Qt's opengl32sw.dll: with Qt on
++    // opengl32sw the 3D view draws into a context its OpenGL does not know. When "Use software
++    // OpenGL" is on, Unified/ScreenCheck.py puts Mesa (opengl32sw.dll) next to freecad.exe as
++    // opengl32.dll; then the desktop OpenGL is already the processor's, for Qt and Coin alike.
++    if (useSoftwareOpenGL) {
++        wchar_t loaded[MAX_PATH] = {};
++        wchar_t system[MAX_PATH] = {};
++        HMODULE gl = GetModuleHandleW(L"opengl32.dll");
++        if (gl && GetModuleFileNameW(gl, loaded, MAX_PATH) && GetSystemDirectoryW(system, MAX_PATH)
++            && _wcsnicmp(loaded, system, wcslen(system)) != 0) {
++            useSoftwareOpenGL = false;
++        }
++    }
++#endif
+     if (useSoftwareOpenGL || openGLEnv == "software") {
+         QApplication::setAttribute(Qt::AA_UseSoftwareOpenGL);
+     }
+@@ -376,8 +391,17 @@ void StartupPostProcess::checkOpenGL()
+             );
+         }
+ #endif
+-        const char* glVersion = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+-        Base::Console().log("OpenGL version is: {}.{} ({})\n", major, minor, glVersion);
++        // Through the context: with software OpenGL on Windows Qt draws with opengl32sw.dll, and
++        // glGetString of the system's opengl32.dll answers nullptr, which std::format refuses
++        // ("String pointer is null"): freecad-plus ended at once with "Use software OpenGL"
++        const char* glVersion =
++            reinterpret_cast<const char*>(context.functions()->glGetString(GL_VERSION));
++        Base::Console().log(
++            "OpenGL version is: {}.{} ({})\n",
++            major,
++            minor,
++            glVersion ? glVersion : "<unavailable>"
++        );
+     }
+ }
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index d7a5889be..1f8cce64d 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1650,8 +1650,8 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+         <translation>freecad-plus の窓が、真っ白のまま何も映っていないかもしれません。</translation>
+     </message>
+     <message>
+-        <source>The pictures drawn with the graphics card (OpenGL) do not seem to reach the screen on this PC. Drawing them on the processor instead shows the window, though the 3D view is slower. freecad-plus opens again to change this. To change it back: ☰ → Settings → All preferences… → Display → 3D View → Use software OpenGL.</source>
+-        <translation>この PC では、グラフィックス（OpenGL）で描いた絵が画面に届いていないようです。CPU で描く方式にすると窓が映るようになります（3D 表示は遅くなります）。切り替えるために freecad-plus を開き直します。元に戻すには ☰ → 設定 → 詳しい設定（すべて）… → 表示 → 3D ビュー →「ソフトウェア OpenGL を使用」。</translation>
++        <source>The pictures drawn with the graphics card (OpenGL) do not seem to reach the screen on this PC. Drawing them on the processor instead shows the window, though the 3D view is slower. freecad-plus opens again to change this. To change it back: ☰ → Settings → All preferences… → Display → 3D View → Use software OpenGL. When freecad-plus is installed for all users, Windows asks for permission.</source>
++        <translation>この PC では、グラフィックス（OpenGL）で描いた絵が画面に届いていないようです。CPU で描く方式にすると窓が映るようになります（3D 表示は遅くなります）。切り替えるために freecad-plus を開き直します。元に戻すには ☰ → 設定 → 詳しい設定（すべて）… → 表示 → 3D ビュー →「ソフトウェア OpenGL を使用」。すべてのユーザー向けに入れた freecad-plus では、Windows が許可を求めます。</translation>
+     </message>
+     <message>
+         <source>It is white: draw on the processor</source>
+@@ -1661,6 +1661,14 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+         <source>I can see it</source>
+         <translation>普通に見えています</translation>
+     </message>
++    <message>
++        <source>Software OpenGL</source>
++        <translation>ソフトウェア OpenGL</translation>
++    </message>
++    <message>
++        <source>freecad-plus opens again to follow the setting “Use software OpenGL”.</source>
++        <translation>設定「ソフトウェア OpenGL を使用」に合わせるため、freecad-plus を開き直します。</translation>
++    </message>
+     <message>
+         <source>The shape of {0} part(s) could not be read from the file, so they are not shown: {1}</source>
+         <translation>{0} 個の部品の形をファイルから読めなかったため、表示されていません: {1}</translation>
+diff --git a/src/Mod/Unified/ScreenCheck.py b/src/Mod/Unified/ScreenCheck.py
+index 695bc9509..b82ea84eb 100644
+--- a/src/Mod/Unified/ScreenCheck.py
++++ b/src/Mod/Unified/ScreenCheck.py
+@@ -12,8 +12,15 @@ The check compares what Qt drew with what the screen shows. A screen that is one
+ Qt drew something is the sign. A wrong guess would make the 3D view slow for no reason, so it
+ asks first, in a small window of its own (which does not use OpenGL, so it is seen), and
+ remembers a "no" for the same graphics driver.
++
++Qt's software OpenGL alone is not enough: Coin, which draws the 3D view, calls the opengl32.dll the
++program loaded. So "Use software OpenGL" on Windows also puts Mesa (opengl32sw.dll, shipped next to
++freecad.exe) beside it as opengl32.dll, which Windows loads before the one of the system. The two
++are kept in step at every start: turning the preference off takes Mesa away again. A folder the
++user may not write to (an installation for all users) is changed with the consent of Windows.
+ """
+ 
++import os
+ import sys
+ 
+ import FreeCAD as App
+@@ -22,7 +29,9 @@ import Later
+ PARAM = "User parameter:BaseApp/Preferences/OpenGL"
+ FIRST_LOOK_MS = 4000  # the start page and the first paints are done by then
+ RETRY_MS = 2000
+-TRIES = 5
++TRIES = 30  # a minute: the window may open behind others and come to the front later
++MESA = "opengl32sw.dll"
++AS_SYSTEM = "opengl32.dll"
+ 
+ 
+ def one_colour(img, margin=8, step=17, share=0.995) -> bool:
+@@ -95,6 +104,121 @@ def _driver() -> str:
+     return ""
+ 
+ 
++def _bin() -> str:
++    from PySide import QtCore
++
++    return QtCore.QCoreApplication.applicationDirPath().replace("/", os.sep)
++
++
++def mesa_in_place(folder=None) -> bool:
++    """opengl32.dll next to freecad.exe is the shipped Mesa."""
++    folder = folder or _bin()
++    mesa = os.path.join(folder, MESA)
++    local = os.path.join(folder, AS_SYSTEM)
++    try:
++        return os.path.isfile(local) and os.path.getsize(local) == os.path.getsize(mesa)
++    except OSError:
++        return False
++
++
++def _elevated(command) -> bool:
++    """Runs cmd.exe /c command with the consent of Windows (UAC) and waits for it."""
++    import ctypes
++    from ctypes import wintypes
++
++    class SHELLEXECUTEINFOW(ctypes.Structure):
++        _fields_ = [("cbSize", wintypes.DWORD), ("fMask", wintypes.ULONG), ("hwnd", wintypes.HWND),
++                    ("lpVerb", wintypes.LPCWSTR), ("lpFile", wintypes.LPCWSTR),
++                    ("lpParameters", wintypes.LPCWSTR), ("lpDirectory", wintypes.LPCWSTR),
++                    ("nShow", ctypes.c_int), ("hInstApp", wintypes.HINSTANCE),
++                    ("lpIDList", ctypes.c_void_p), ("lpClass", wintypes.LPCWSTR),
++                    ("hkeyClass", wintypes.HKEY), ("dwHotKey", wintypes.DWORD),
++                    ("hIcon", wintypes.HANDLE), ("hProcess", wintypes.HANDLE)]
++
++    info = SHELLEXECUTEINFOW()
++    info.cbSize = ctypes.sizeof(info)
++    info.fMask = 0x40  # SEE_MASK_NOCLOSEPROCESS
++    info.lpVerb = "runas"
++    info.lpFile = "cmd.exe"
++    info.lpParameters = '/c "%s"' % command
++    info.nShow = 0
++    shell32 = ctypes.windll.shell32
++    shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
++    if not shell32.ShellExecuteExW(ctypes.byref(info)) or not info.hProcess:
++        return False  # refused, or no consent
++    kernel32 = ctypes.windll.kernel32
++    kernel32.WaitForSingleObject(wintypes.HANDLE(info.hProcess), 60000)
++    kernel32.CloseHandle(wintypes.HANDLE(info.hProcess))
++    return True
++
++
++def set_mesa(on, folder=None) -> bool:
++    """Puts Mesa next to freecad.exe as opengl32.dll, or takes it away. True when done.
++
++    A loaded DLL cannot be deleted but can be renamed, so taking it away renames it; the name
++    left behind is removed at a later start, when nothing holds it."""
++    import shutil
++
++    folder = folder or _bin()
++    mesa = os.path.join(folder, MESA)
++    local = os.path.join(folder, AS_SYSTEM)
++    old = local + ".off"
++    if on and not os.path.isfile(mesa):
++        App.Console.PrintWarning("ScreenCheck: %s is missing\n" % mesa)
++        return False
++    try:
++        if on:
++            shutil.copyfile(mesa, local)
++        else:
++            if os.path.exists(old):
++                os.remove(old)
++            os.replace(local, old)
++    except PermissionError:
++        if on:
++            _elevated('copy /y "%s" "%s"' % (mesa, local))
++        else:
++            _elevated('del /f /q "%s" 2>nul & move /y "%s" "%s"' % (old, local, old))
++    except OSError as e:
++        App.Console.PrintWarning("ScreenCheck: %s could not be changed (%s)\n" % (local, e))
++    done = mesa_in_place(folder) == on
++    App.Console.PrintLog("ScreenCheck: Mesa as %s %s: %s\n" % (local, "on" if on else "off", done))
++    return done
++
++
++def _tidy(folder=None):
++    """The renamed copy of an earlier start is not loaded any more."""
++    old = os.path.join(folder or _bin(), AS_SYSTEM + ".off")
++    try:
++        if os.path.exists(old):
++            os.remove(old)
++    except OSError:
++        pass  # for all users: left for the uninstaller
++
++
++def _in_step() -> bool:
++    """Makes the shipped Mesa follow "Use software OpenGL". False when freecad-plus restarts."""
++    from PySide import QtWidgets
++    import FreeCADGui as Gui
++
++    p = App.ParamGet(PARAM)
++    want = p.GetBool("UseSoftwareOpenGL", False)
++    if want == mesa_in_place():
++        return True
++    if want and p.GetBool("ScreenCheckMesaRefused", False):
++        return True  # asked once: Qt's own software OpenGL is all there is, without asking at every start
++    if not set_mesa(want):
++        p.SetBool("ScreenCheckMesaRefused", want)
++        return True
++    p.SetBool("ScreenCheckMesaRefused", False)
++    translate = App.Qt.translate
++    QtWidgets.QMessageBox.information(
++        Gui.getMainWindow(),
++        translate("Unified", "Software OpenGL"),
++        translate("Unified", "freecad-plus opens again to follow the setting “Use software OpenGL”."))
++    _restart()
++    return False
++
++
+ def _restart():
+     from PySide import QtCore
+     import FreeCADGui as Gui
+@@ -118,7 +242,8 @@ def _ask(driver):
+         "The pictures drawn with the graphics card (OpenGL) do not seem to reach the screen on "
+         "this PC. Drawing them on the processor instead shows the window, though the 3D view is "
+         "slower. freecad-plus opens again to change this. To change it back: ☰ → Settings → "
+-        "All preferences… → Display → 3D View → Use software OpenGL."))
++        "All preferences… → Display → 3D View → Use software OpenGL. When freecad-plus is "
++        "installed for all users, Windows asks for permission."))
+     yes = box.addButton(translate("Unified", "It is white: draw on the processor"), QtWidgets.QMessageBox.AcceptRole)
+     box.addButton(translate("Unified", "I can see it"), QtWidgets.QMessageBox.RejectRole)
+     box.setDefaultButton(yes)
+@@ -127,6 +252,8 @@ def _ask(driver):
+     if box.clickedButton() is yes:
+         p.SetBool("UseSoftwareOpenGL", True)
+         App.saveParameter()
++        # without it Qt shows the window and the 3D view stays empty
++        p.SetBool("ScreenCheckMesaRefused", not set_mesa(True))
+         _restart()
+     else:
+         p.SetString("ScreenCheckDeclined", driver)
+@@ -169,4 +296,10 @@ def check(tries_left=TRIES):
+ def install():
+     if sys.platform != "win32":
+         return
+-    Later.later(FIRST_LOOK_MS, check)
++
++    def start():
++        _tidy()
++        if _in_step():
++            check()
++
++    Later.later(FIRST_LOOK_MS, start)
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index 79af774cf..2003a967c 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -192,6 +192,29 @@ class KeysOfTheMenuTest(unittest.TestCase):
+         p.end()
+         self.assertTrue(ScreenCheck.one_colour(framed))
+ 
++    def testScreenCheckPutsMesaBesideTheProgram(self):
++        """Mesa goes next to freecad.exe as opengl32.dll and comes away again by a rename"""
++        import os
++        import tempfile
++        import ScreenCheck
++
++        with tempfile.TemporaryDirectory(prefix="ソフト描画_") as folder:
++            with open(os.path.join(folder, ScreenCheck.MESA), "wb") as f:
++                f.write(b"mesa" * 1000)
++            self.assertFalse(ScreenCheck.mesa_in_place(folder))
++            self.assertTrue(ScreenCheck.set_mesa(True, folder))
++            self.assertTrue(ScreenCheck.mesa_in_place(folder))
++            self.assertTrue(ScreenCheck.set_mesa(False, folder))
++            self.assertFalse(ScreenCheck.mesa_in_place(folder))
++            # renamed, because Windows cannot delete a loaded DLL; a later start removes it
++            self.assertTrue(os.path.exists(os.path.join(folder, ScreenCheck.AS_SYSTEM + ".off")))
++            ScreenCheck._tidy(folder)
++            self.assertEqual(sorted(os.listdir(folder)), [ScreenCheck.MESA])
++            # an opengl32.dll of something else is not taken for Mesa
++            with open(os.path.join(folder, ScreenCheck.AS_SYSTEM), "wb") as f:
++                f.write(b"other")
++            self.assertFalse(ScreenCheck.mesa_in_place(folder))
++
+     def testF1OpensTheHelpPages(self):
+         import HelpPages
+ 
+-- 
+2.43.0
+
