@@ -1,0 +1,400 @@
+From ab16f463c1d6573f160e954d4d85e628328163a0 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 21 Dec 2026 00:50:06 +0900
+Subject: [PATCH 1221/1221] Gui, Unified, installer: the version of FreeCAD is
+ not shown beside the release, and no check for a white window
+
+The title is "freecad-plus 0.10.64" and the About dialog names the release only; the installer's
+folder, start menu folder and desktop shortcut are "freecad-plus" (two version numbers side by
+side confused users). The version of FreeCAD stays in what "Copy to clipboard" gives.
+
+The check that compared the screen with what Qt drew is gone: a window drawn with OpenGL is white
+in captures of the screen while the display is off, and is drawn correctly when someone looks, so
+the white window it was made for did not exist. "Use software OpenGL" still puts Mesa next to
+freecad.exe so the 3D view is drawn too.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../WindowsInstaller/include/declarations.nsh |   2 +-
+ package/WindowsInstaller/setup/configure.nsh  |   3 +-
+ package/WindowsInstaller/setup/uninstall.nsh  |   1 +
+ src/Gui/Dialogs/DlgAbout.cpp                  |   7 +-
+ src/Gui/MainWindow.cpp                        |   5 +-
+ .../Gui/Resources/translations/Unified_ja.ts  |  20 ---
+ src/Mod/Unified/ScreenCheck.py                | 161 +-----------------
+ src/Mod/Unified/TestEditionGui.py             |  31 +---
+ 8 files changed, 25 insertions(+), 205 deletions(-)
+
+diff --git a/package/WindowsInstaller/include/declarations.nsh b/package/WindowsInstaller/include/declarations.nsh
+index 89fc99319..7745aebf9 100644
+--- a/package/WindowsInstaller/include/declarations.nsh
++++ b/package/WindowsInstaller/include/declarations.nsh
+@@ -20,7 +20,7 @@ Configuration and variables of FreeCAD installer
+ !define APP_SERIES_KEY "${APP_VERSION_MAJOR}${APP_VERSION_MINOR}${APP_VERSION_PATCH}${APP_VERSION_EMERGENCY}"
+ !define APP_SERIES_KEY2 "${APP_VERSION_MAJOR}.${APP_VERSION_MINOR}.${APP_VERSION_PATCH}${APP_EMERGENCY_DOT}${APP_VERSION_EMERGENCY}"
+ !define APP_DIR_REGKEY "Software\Microsoft\Windows\CurrentVersion\App Paths\${APP_NAME}.exe"
+-!define APP_DIR "${APP_NAME} ${APP_SERIES_NAME}"
++!define APP_DIR "${APP_NAME}"
+ # Fixme: FC should use different preferences folder for every release
+ !define APP_DIR_USERDATA ${APP_NAME}
+ #!define APP_DIR_USERDATA "${APP_NAME}${APP_VERSION_MAJOR}.${APP_VERSION_MINOR}"
+diff --git a/package/WindowsInstaller/setup/configure.nsh b/package/WindowsInstaller/setup/configure.nsh
+index f78c04076..dfc12f3bf 100644
+--- a/package/WindowsInstaller/setup/configure.nsh
++++ b/package/WindowsInstaller/setup/configure.nsh
+@@ -31,7 +31,8 @@ Section -InstallData
+   # create desktop icon
+   ${if} $CreateDesktopIcon == "true"
+    SetOutPath "$INSTDIR\bin"
+-   CreateShortCut "$DESKTOP\${APP_NAME} ${APP_SERIES_NAME}.lnk" "$INSTDIR\${APP_RUN}" "" "$INSTDIR\${APP_RUN}" "" "" "" "${APP_SHORTCUT_INFO}"
++   Delete "$DESKTOP\${APP_NAME} ${APP_SERIES_NAME}.lnk" # the name up to 0.10.63
++   CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_RUN}" "" "$INSTDIR\${APP_RUN}" "" "" "" "${APP_SHORTCUT_INFO}"
+   ${endif}
+ 
+   # Uninstaller information
+diff --git a/package/WindowsInstaller/setup/uninstall.nsh b/package/WindowsInstaller/setup/uninstall.nsh
+index 6ac959b65..fdad3af3b 100644
+--- a/package/WindowsInstaller/setup/uninstall.nsh
++++ b/package/WindowsInstaller/setup/uninstall.nsh
+@@ -18,6 +18,7 @@ Section "un.FreeCAD" un.SecUnProgramFiles
+   ReadRegStr $0 SHCTX "${APP_UNINST_KEY}" "StartMenu"
+   RMDir /r "$0"
+   # delete desktop icon
++  Delete "$DESKTOP\${APP_NAME}.lnk"
+   Delete "$DESKTOP\${APP_NAME} ${APP_SERIES_NAME}.lnk"
+ 
+   # remove file extension .FCStd
+diff --git a/src/Gui/Dialogs/DlgAbout.cpp b/src/Gui/Dialogs/DlgAbout.cpp
+index f5d949548..977feff08 100644
+--- a/src/Gui/Dialogs/DlgAbout.cpp
++++ b/src/Gui/Dialogs/DlgAbout.cpp
+@@ -49,6 +49,7 @@
+ 
+ #include <filesystem>
+ #include <LibraryVersions.h>
++#include <App/SingleWorkbench.h>
+ #include <zlib.h>
+ 
+ #include "BitmapFactory.h"
+@@ -233,9 +234,13 @@ void AboutDialog::setupLabels()
+     }
+ 
+     QString version = ui->labelBuildVersion->text();
++    // freecad-plus: its own release only; two version numbers confused users. The version of
++    // FreeCAD it is made from stays in what "Copy to clipboard" gives, for reports of bugs
++    const std::string product = App::productNameWithRelease();
+     version.replace(
+         QStringLiteral("Unknown"),
+-        QStringLiteral("%1.%2.%3%4").arg(major, minor, point, suffix)
++        product.empty() ? QStringLiteral("%1.%2.%3%4").arg(major, minor, point, suffix)
++                        : QString::fromStdString(product)
+     );
+     ui->labelBuildVersion->setText(version);
+ 
+diff --git a/src/Gui/MainWindow.cpp b/src/Gui/MainWindow.cpp
+index 79badc167..9e3b91ed7 100644
+--- a/src/Gui/MainWindow.cpp
++++ b/src/Gui/MainWindow.cpp
+@@ -3267,10 +3267,11 @@ void MainWindow::setWindowTitle(const QString& string)
+     else {
+         title = appname;
+     }
+-    // freecad-plus: "freecad-plus 0.9.17 (FreeCAD 26.3.0)", the edition first
++    // freecad-plus: "freecad-plus 0.10.64", without the version of FreeCAD it is made from (two
++    // version numbers side by side confused users; "この版について" tells both)
+     std::string product = App::productNameWithRelease();
+     if (!product.empty()) {
+-        title = showVersion ? QStringLiteral("%1 (%2)").arg(QString::fromStdString(product), title)
++        title = showVersion ? QString::fromStdString(product)
+                             : QString::fromStdString(App::Application::Config()["ProductName"]);
+     }
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 1f8cce64d..62b1afe98 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1641,26 +1641,6 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+ </context>
+ <context>
+     <name>Unified</name>
+-    <message>
+-        <source>Is the window white?</source>
+-        <translation>窓が真っ白ですか？</translation>
+-    </message>
+-    <message>
+-        <source>The window of freecad-plus may be showing nothing but white.</source>
+-        <translation>freecad-plus の窓が、真っ白のまま何も映っていないかもしれません。</translation>
+-    </message>
+-    <message>
+-        <source>The pictures drawn with the graphics card (OpenGL) do not seem to reach the screen on this PC. Drawing them on the processor instead shows the window, though the 3D view is slower. freecad-plus opens again to change this. To change it back: ☰ → Settings → All preferences… → Display → 3D View → Use software OpenGL. When freecad-plus is installed for all users, Windows asks for permission.</source>
+-        <translation>この PC では、グラフィックス（OpenGL）で描いた絵が画面に届いていないようです。CPU で描く方式にすると窓が映るようになります（3D 表示は遅くなります）。切り替えるために freecad-plus を開き直します。元に戻すには ☰ → 設定 → 詳しい設定（すべて）… → 表示 → 3D ビュー →「ソフトウェア OpenGL を使用」。すべてのユーザー向けに入れた freecad-plus では、Windows が許可を求めます。</translation>
+-    </message>
+-    <message>
+-        <source>It is white: draw on the processor</source>
+-        <translation>真っ白です: CPU で描く</translation>
+-    </message>
+-    <message>
+-        <source>I can see it</source>
+-        <translation>普通に見えています</translation>
+-    </message>
+     <message>
+         <source>Software OpenGL</source>
+         <translation>ソフトウェア OpenGL</translation>
+diff --git a/src/Mod/Unified/ScreenCheck.py b/src/Mod/Unified/ScreenCheck.py
+index b82ea84eb..f5599d951 100644
+--- a/src/Mod/Unified/ScreenCheck.py
++++ b/src/Mod/Unified/ScreenCheck.py
+@@ -1,23 +1,16 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+-"""Notices on Windows when the pictures drawn with OpenGL never reach the screen, and offers to
+-draw on the processor instead.
+-
+-Seen on 2026-12-20 with an AMD Radeon 680M (driver 32.0.21037.3009): every window that holds an
+-OpenGL surface stayed plain white on the screen, even a bare QOpenGLWindow that only clears to
+-blue, while Qt drew the main window correctly (QWidget.grab() had all of it). The whole window of
+-FreeCAD holds a hidden QOpenGLWidget from the start, so the user saw a white window and nothing
+-else. Drawing on the processor (opengl32sw) reaches the screen on the same machine.
+-
+-The check compares what Qt drew with what the screen shows. A screen that is one colour while
+-Qt drew something is the sign. A wrong guess would make the 3D view slow for no reason, so it
+-asks first, in a small window of its own (which does not use OpenGL, so it is seen), and
+-remembers a "no" for the same graphics driver.
++"""Makes "Use software OpenGL" draw the 3D view as well on Windows.
+ 
+ Qt's software OpenGL alone is not enough: Coin, which draws the 3D view, calls the opengl32.dll the
+-program loaded. So "Use software OpenGL" on Windows also puts Mesa (opengl32sw.dll, shipped next to
++program loaded. So the preference on Windows also puts Mesa (opengl32sw.dll, shipped next to
+ freecad.exe) beside it as opengl32.dll, which Windows loads before the one of the system. The two
+ are kept in step at every start: turning the preference off takes Mesa away again. A folder the
+ user may not write to (an installation for all users) is changed with the consent of Windows.
++
++0.10.62 and 0.10.63 also compared the screen with what Qt drew and offered the software OpenGL
++when the screen was white. That was built on a wrong finding: a window drawn with OpenGL is white
++in every capture of the screen while the display is off or nobody is at the PC (Windows does not
++present it then), and is drawn correctly when someone looks. The check is gone (2026-12-21).
+ """
+ 
+ import os
+@@ -28,82 +21,10 @@ import Later
+ 
+ PARAM = "User parameter:BaseApp/Preferences/OpenGL"
+ FIRST_LOOK_MS = 4000  # the start page and the first paints are done by then
+-RETRY_MS = 2000
+-TRIES = 30  # a minute: the window may open behind others and come to the front later
+ MESA = "opengl32sw.dll"
+ AS_SYSTEM = "opengl32.dll"
+ 
+ 
+-def one_colour(img, margin=8, step=17, share=0.995) -> bool:
+-    """True when nearly all of the sampled pixels inside the margins have the same colour."""
+-    from PySide import QtGui
+-
+-    img = img.convertToFormat(QtGui.QImage.Format_RGB32)
+-    seen = {}
+-    n = 0
+-    for y in range(margin, img.height() - margin, step):
+-        for x in range(margin, img.width() - margin, step):
+-            px = img.pixel(x, y) & 0xFFFFFF
+-            seen[px] = seen.get(px, 0) + 1
+-            n += 1
+-    return n > 0 and max(seen.values()) >= n * share
+-
+-
+-def pictures_lost(on_screen, drawn) -> bool:
+-    """The screen shows one colour although Qt drew more than one."""
+-    return one_colour(on_screen) and not one_colour(drawn)
+-
+-
+-def _uncovered(mw) -> bool:
+-    """The main window is in front and nothing lies over it (other windows would spoil the look)."""
+-    import ctypes
+-    from ctypes import wintypes
+-
+-    user32 = ctypes.windll.user32
+-    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+-    user32.WindowFromPoint.restype = wintypes.HWND
+-    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+-    user32.GetAncestor.restype = wintypes.HWND
+-    hwnd = int(mw.winId())
+-    g = mw.geometry()
+-    dpr = mw.devicePixelRatioF()
+-    for i in range(5):
+-        for j in range(5):
+-            x = round((g.x() + (2 * i + 1) * g.width() / 10) * dpr)
+-            y = round((g.y() + (2 * j + 1) * g.height() / 10) * dpr)
+-            hit = user32.WindowFromPoint(wintypes.POINT(x, y))
+-            if not hit or user32.GetAncestor(hit, 2) != hwnd:  # GA_ROOT
+-                return False
+-    return True
+-
+-
+-def _driver() -> str:
+-    """The renderer and version of OpenGL, to remember a "no" for this driver only."""
+-    try:
+-        import ctypes
+-        from PySide import QtGui
+-
+-        # the contexts are shared (AA_ShareOpenGLContexts), so the shared one tells the driver
+-        ctx = QtGui.QOpenGLContext.globalShareContext()
+-        if ctx is None:
+-            return ""
+-        surface = QtGui.QOffscreenSurface()
+-        surface.setFormat(ctx.format())
+-        surface.create()
+-        gl = ctypes.windll.opengl32
+-        gl.glGetString.restype = ctypes.c_char_p
+-        if not ctx.makeCurrent(surface):
+-            return ""
+-        try:  # PySide's QOpenGLFunctions has no glGetString; opengl32 answers for the current context
+-            return " ".join((gl.glGetString(n) or b"").decode("latin-1") for n in (0x1F01, 0x1F02))
+-        finally:
+-            ctx.doneCurrent()
+-            surface.destroy()
+-    except Exception as e:
+-        App.Console.PrintLog("ScreenCheck: no OpenGL renderer name (%r)\n" % (e,))
+-    return ""
+-
+-
+ def _bin() -> str:
+     from PySide import QtCore
+ 
+@@ -228,78 +149,12 @@ def _restart():
+     Gui.getMainWindow().close()
+ 
+ 
+-def _ask(driver):
+-    import FreeCADGui as Gui
+-    from PySide import QtWidgets
+-
+-    translate = App.Qt.translate
+-    box = QtWidgets.QMessageBox(Gui.getMainWindow())
+-    box.setIcon(QtWidgets.QMessageBox.Question)
+-    box.setWindowTitle(translate("Unified", "Is the window white?"))
+-    box.setText(translate("Unified", "The window of freecad-plus may be showing nothing but white."))
+-    box.setInformativeText(translate(
+-        "Unified",
+-        "The pictures drawn with the graphics card (OpenGL) do not seem to reach the screen on "
+-        "this PC. Drawing them on the processor instead shows the window, though the 3D view is "
+-        "slower. freecad-plus opens again to change this. To change it back: ☰ → Settings → "
+-        "All preferences… → Display → 3D View → Use software OpenGL. When freecad-plus is "
+-        "installed for all users, Windows asks for permission."))
+-    yes = box.addButton(translate("Unified", "It is white: draw on the processor"), QtWidgets.QMessageBox.AcceptRole)
+-    box.addButton(translate("Unified", "I can see it"), QtWidgets.QMessageBox.RejectRole)
+-    box.setDefaultButton(yes)
+-    box.exec()
+-    p = App.ParamGet(PARAM)
+-    if box.clickedButton() is yes:
+-        p.SetBool("UseSoftwareOpenGL", True)
+-        App.saveParameter()
+-        # without it Qt shows the window and the 3D view stays empty
+-        p.SetBool("ScreenCheckMesaRefused", not set_mesa(True))
+-        _restart()
+-    else:
+-        p.SetString("ScreenCheckDeclined", driver)
+-
+-
+-def check(tries_left=TRIES):
+-    from PySide import QtCore, QtGui
+-    import FreeCADGui as Gui
+-
+-    mw = Gui.getMainWindow()
+-    p = App.ParamGet(PARAM)
+-    if p.GetBool("UseSoftwareOpenGL", False) or not p.GetBool("ScreenCheck", True):
+-        return
+-    if not mw.isVisible() or mw.isMinimized() or not mw.isActiveWindow() or not _uncovered(mw):
+-        App.Console.PrintLog("ScreenCheck: the window is not in front and uncovered (visible %s, active %s)\n"
+-                             % (mw.isVisible(), mw.isActiveWindow()))
+-        if tries_left > 1:
+-            Later.later(RETRY_MS, lambda: check(tries_left - 1))
+-        return
+-    g = mw.geometry()
+-    on_screen = QtGui.QGuiApplication.screenAt(g.center()) or QtGui.QGuiApplication.primaryScreen()
+-    sg = on_screen.geometry()
+-    # only the part of the window that is on the screen and not under the taskbar
+-    seen = g.intersected(on_screen.availableGeometry())
+-    if seen.width() < 100 or seen.height() < 100:
+-        return
+-    shot = on_screen.grabWindow(0, seen.x() - sg.x(), seen.y() - sg.y(), seen.width(), seen.height()).toImage()
+-    drawn = mw.grab(QtCore.QRect(mw.mapFromGlobal(seen.topLeft()), seen.size())).toImage()
+-    if not pictures_lost(shot, drawn):
+-        App.Console.PrintLog("ScreenCheck: the screen shows the window (one colour: screen %s, drawn %s)\n"
+-                             % (one_colour(shot), one_colour(drawn)))
+-        return
+-    driver = _driver()
+-    if driver and p.GetString("ScreenCheckDeclined", "") == driver:
+-        return
+-    App.Console.PrintWarning("The window drawn with OpenGL does not reach the screen (%s)\n" % driver)
+-    _ask(driver)
+-
+-
+ def install():
+     if sys.platform != "win32":
+         return
+ 
+     def start():
+         _tidy()
+-        if _in_step():
+-            check()
++        _in_step()
+ 
+     Later.later(FIRST_LOOK_MS, start)
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index 2003a967c..10153edec 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -35,9 +35,10 @@ def close_modal_after(ms, seen):
+ 
+ class EditionTest(unittest.TestCase):
+     def test_window_title_says_freecad_plus(self):
+-        # G1: "freecad-plus 0.9.17 (FreeCAD 26.3.0dev)", the document's name before it
++        # G1: "freecad-plus 0.10.64", the document's name before it; not the version of FreeCAD
++        # it is made from, which confused users (2026-12-21)
+         mw = Gui.getMainWindow()
+-        want = "freecad-plus %s (FreeCAD %s.%s." % ((Update.shown_release(),) + tuple(App.Version()[:2]))
++        want = "freecad-plus %s" % Update.shown_release()
+         doc = App.newDocument("TitleCheck")
+         try:
+             # the title follows the active view, which comes a moment later
+@@ -48,6 +49,7 @@ class EditionTest(unittest.TestCase):
+             title = mw.windowTitle()
+             self.assertIn(want, title)
+             self.assertIn("TitleCheck", title)
++            self.assertNotIn("FreeCAD %s.%s" % tuple(App.Version()[:2]), title)
+             self.assertNotIn("ja-unified-", title)
+         finally:
+             App.closeDocument(doc.Name)
+@@ -167,31 +169,6 @@ class KeysOfTheMenuTest(unittest.TestCase):
+         QtTest.QTest.qWait(300)
+         self.assertEqual(done, ["preferences"])
+ 
+-    def testScreenCheckTellsAWhiteScreen(self):
+-        """A screen of one colour while Qt drew more is the sign that OpenGL never reached it"""
+-        from PySide import QtGui
+-        import ScreenCheck
+-
+-        white = QtGui.QImage(300, 200, QtGui.QImage.Format_RGB32)
+-        white.fill(QtGui.QColor("white"))
+-        drawn = QtGui.QImage(white)
+-        p = QtGui.QPainter(drawn)
+-        p.fillRect(20, 20, 200, 60, QtGui.QColor("#3060c0"))
+-        p.drawText(30, 150, "押し出す")
+-        p.end()
+-        self.assertTrue(ScreenCheck.one_colour(white))
+-        self.assertFalse(ScreenCheck.one_colour(drawn))
+-        self.assertTrue(ScreenCheck.pictures_lost(white, drawn))
+-        self.assertFalse(ScreenCheck.pictures_lost(drawn, drawn))  # what Qt drew is on the screen
+-        self.assertFalse(ScreenCheck.pictures_lost(white, white))  # an empty window that is empty
+-        # a thin frame of another colour at the edges (a window border) does not count
+-        framed = QtGui.QImage(white)
+-        p = QtGui.QPainter(framed)
+-        p.setPen(QtGui.QColor("black"))
+-        p.drawRect(0, 0, 299, 199)
+-        p.end()
+-        self.assertTrue(ScreenCheck.one_colour(framed))
+-
+     def testScreenCheckPutsMesaBesideTheProgram(self):
+         """Mesa goes next to freecad.exe as opengl32.dll and comes away again by a rename"""
+         import os
+-- 
+2.43.0
+
