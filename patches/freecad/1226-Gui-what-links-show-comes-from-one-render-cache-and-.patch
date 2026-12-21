@@ -1,0 +1,474 @@
+From 059c768541d99f1f7ba2661e394c192277095e5b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 06:32:42 +0900
+Subject: [PATCH 1226/1231] Gui: what links show comes from one render cache,
+ and is not put together again for nothing
+
+600 links to one part took as long to draw as without render caches (what they show was left out
+of them). The cache is one for all links to a part; a link with something selected or marked in
+it, or with a colour of its own, is drawn without it. The sensor on the root of what is linked had
+every link put together anew for whatever happened below it, the mouse over the part included.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Gui/Selection/SoFCUnifiedSelection.cpp | 99 ++++++++++++++++++----
+ src/Gui/Selection/SoFCUnifiedSelection.h   | 16 +++-
+ src/Gui/ViewProviderLink.cpp               | 76 ++++++++++++++---
+ src/Mod/Unified/TestEditionGui.py          | 47 ++++++++++
+ 4 files changed, 209 insertions(+), 29 deletions(-)
+
+diff --git a/src/Gui/Selection/SoFCUnifiedSelection.cpp b/src/Gui/Selection/SoFCUnifiedSelection.cpp
+index d2f24f425..bb7765584 100644
+--- a/src/Gui/Selection/SoFCUnifiedSelection.cpp
++++ b/src/Gui/Selection/SoFCUnifiedSelection.cpp
+@@ -1078,6 +1078,7 @@ bool SoFCUnifiedSelection::getShowSelectionBoundingBox()
+ 
+ void SoFCUnifiedSelection::GLRenderBelowPath(SoGLRenderAction* action)
+ {
++    SoFCSelectionRoot::pictureBegins();
+     bool bbox = _ShowBoundBox;
+     if (this->selectAll) {
+         _ShowBoundBox = true;
+@@ -1515,6 +1516,7 @@ BuildBudget Budget;
+ SoFCSelectionRoot* DecidingRoot = nullptr;  // its shapes are drawn without the cache, and say how
+ SoFCSelectionRoot* CachingRoot = nullptr;  // Coin draws it: from its cache, or into a new one
+ unsigned SizesOnScreenAsked = 1;
++unsigned PictureNumber = 1;
+ long long SparedFromCaches = 0;
+ SoFCSelectionRoot::DrawnCount Counted;
+ 
+@@ -1588,6 +1590,10 @@ struct SoFCSelectionRoot::Drawn
+     int notBuiltInARow = 0;  // pictures in which Coin was to build the cache and did not
+     bool boxKnown = false;  // Coin holds the box of what is below (a ray that misses it goes on)
+     unsigned sizesAsked = 0;
++    bool shared = false;  // shown in several places, each with its own selection
++    // The picture in which the mark was looked for first. A root shown in several places has
++    // been looked at in all of them when the next picture begins.
++    unsigned lookedIn = 0;
+ 
+     static int level(int size)
+     {
+@@ -1674,10 +1680,11 @@ struct SoFCSelectionRoot::Drawn
+     }
+ };
+ 
+-void SoFCSelectionRoot::setCacheDrawn(bool on)
++void SoFCSelectionRoot::setCacheDrawn(bool on, bool shared)
+ {
+     if (on && !drawn) {
+         drawn = std::make_unique<Drawn>();
++        drawn->shared = shared;
+     }
+     else if (!on) {
+         drawn.reset();
+@@ -1711,15 +1718,54 @@ bool SoFCSelectionRoot::highlightChanged(SoAction* action)
+         if (!root->drawn) {
+             continue;
+         }
++        if (root->drawn->shared) {
++            // (the place the mouse is over is told by its own root, see placeHasItsOwnLook())
++            static_cast<SoFCSelectionRoot*>(stack->second.front())->touchForPicture();
++            return true;
++        }
+         root->drawn->highlighted = true;
+-        root->pictureDueOnly = true;
+-        root->touch();
+-        root->pictureDueOnly = false;
++        root->drawn->highlightSeen = false;
++        root->drawn->lookedIn = 0;
++        root->touchForPicture();
+         return true;
+     }
+     return false;
+ }
+ 
++void SoFCSelectionRoot::touchForPicture()
++{
++    pictureDueOnly = true;
++    touch();
++    pictureDueOnly = false;
++}
++
++bool SoFCSelectionRoot::placeHasItsOwnLook()
++{
++    if (ShapeColorNode || !SelColorStack.empty() || !HlColorStack.empty()) {
++        return true;
++    }
++    for (SoNode* node : SelStack) {
++        if (!static_cast<SoFCSelectionRoot*>(node)->contextMap2.empty()) {
++            return true;
++        }
++    }
++    if (SelStack.empty()) {
++        return false;
++    }
++    // What is selected is kept at the outermost root, by the roots on the way to it (the first
++    // place in the key is the node itself): an array of links has one for all its elements.
++    const auto& selected = static_cast<SoFCSelectionRoot*>(SelStack.front())->contextMap;
++    constexpr std::size_t worthLooking = 16;
++    if (selected.size() > worthLooking) {
++        return true;
++    }
++    return std::any_of(selected.begin(), selected.end(), [](const auto& entry) {
++        const Stack& way = entry.first;
++        const std::size_t common = std::min(way.size(), SelStack.size());
++        return common == 0 || std::equal(way.begin() + 1, way.begin() + common, SelStack.begin() + 1);
++    });
++}
++
+ bool SoFCSelectionRoot::highlightLeftOut(SoState* state)
+ {
+     if (CachingRoot && state->isCacheOpen()) {
+@@ -1765,6 +1811,13 @@ long long SoFCSelectionRoot::sparedFromCaches()
+     return SparedFromCaches;
+ }
+ 
++void SoFCSelectionRoot::pictureBegins()
++{
++    if (++PictureNumber == 0) {
++        PictureNumber = 1;  // (0: not looked at yet)
++    }
++}
++
+ void SoFCSelectionRoot::forgetSizesOnScreen()
+ {
+     ++SizesOnScreenAsked;
+@@ -1860,9 +1913,7 @@ void SoFCSelectionRoot::askForAPicture()
+     ref();
+     QTimer::singleShot(0, qApp, [this]() {
+         Budget.askedFor();
+-        pictureDueOnly = true;
+-        touch();
+-        pictureDueOnly = false;
++        touchForPicture();
+         unref();
+     });
+ }
+@@ -1890,6 +1941,14 @@ void SoFCSelectionRoot::renderBelow(SoGLRenderAction* action)
+         return;
+     }
+     Drawn& d = *drawn;
++    if (d.shared && placeHasItsOwnLook()) {
++        renderBelowTraversed(action);
++        ++Counted.traversed;
++        return;
++    }
++    if (d.highlighted && !d.highlightSeen && d.lookedIn != 0 && d.lookedIn != PictureNumber) {
++        d.highlighted = false;
++    }
+     if (d.sizesAsked != SizesOnScreenAsked) {
+         // (the caches Coin holds go with what is known of them: one that was left was drawn
+         // from as "built for this size" with nothing known of what it spares)
+@@ -1934,13 +1993,14 @@ void SoFCSelectionRoot::renderBelow(SoGLRenderAction* action)
+             d.candidates = false;
+         }
+         d.simplerNow = false;
+-        d.highlightSeen = false;
+         d.entered = SoModelMatrixElement::get(state).inverse();
+         {
+             RootBeingDrawn deciding(DecidingRoot, this);
+             renderBelowTraversed(action);
+         }
+-        d.highlighted = d.highlightSeen;
++        if (d.highlighted && d.lookedIn == 0) {
++            d.lookedIn = PictureNumber;
++        }
+         if (asking) {
+             askForAPicture();
+         }
+@@ -2762,6 +2822,9 @@ bool SoFCSelectionRoot::doActionPrivate(Stack& stack, SoAction* action)
+             auto ctx = getActionContext(action, this, SelContextPtr(), false);
+             if (ctx && ctx->selAll) {
+                 ctx->selAll = false;
++                if (!ctx->hlAll && !ctx->hideAll) {
++                    removeActionContext(action, this);
++                }
+                 touch();
+                 return false;
+             }
+@@ -2784,6 +2847,9 @@ bool SoFCSelectionRoot::doActionPrivate(Stack& stack, SoAction* action)
+                 auto ctx = getActionContext(action, this, SelContextPtr(), false);
+                 if (ctx && ctx->hlAll) {
+                     ctx->hlAll = false;
++                    if (!ctx->selAll && !ctx->hideAll) {
++                        removeActionContext(action, this);
++                    }
+                     // (the mark of the mouse: the render cache stays, see highlightChanged())
+                     if (!highlightChanged(action)) {
+                         touch();
+@@ -2796,9 +2862,9 @@ bool SoFCSelectionRoot::doActionPrivate(Stack& stack, SoAction* action)
+                 ctx->hlAll = true;
+                 ctx->hlColor = highlightAction->getColor();
+                 // (the mark of the mouse: the render cache stays, see highlightChanged())
+-                    if (!highlightChanged(action)) {
+-                        touch();
+-                    }
++                if (!highlightChanged(action)) {
++                    touch();
++                }
+                 return false;
+             }
+         }
+@@ -2806,10 +2872,13 @@ bool SoFCSelectionRoot::doActionPrivate(Stack& stack, SoAction* action)
+             auto ctx = getActionContext(action, this, SelContextPtr(), false);
+             if (ctx && ctx->hlAll) {
+                 ctx->hlAll = false;
++                if (!ctx->selAll && !ctx->hideAll) {
++                    removeActionContext(action, this);
++                }
+                 // (the mark of the mouse: the render cache stays, see highlightChanged())
+-                    if (!highlightChanged(action)) {
+-                        touch();
+-                    }
++                if (!highlightChanged(action)) {
++                    touch();
++                }
+                 return false;
+             }
+         }
+diff --git a/src/Gui/Selection/SoFCUnifiedSelection.h b/src/Gui/Selection/SoFCUnifiedSelection.h
+index 6783c6530..389942c55 100644
+--- a/src/Gui/Selection/SoFCUnifiedSelection.h
++++ b/src/Gui/Selection/SoFCUnifiedSelection.h
+@@ -441,8 +441,14 @@ public:
+      * drawn simpler. The caches are built some at a time (600 of them took a second).
+      */
+     //@{
+-    /// Keep what is drawn below in a render cache (for the root of something that shows shapes)
+-    void setCacheDrawn(bool on);
++    /** Keep what is drawn below in a render cache (for the root of something that shows shapes).
++     * Shared: the root is shown in several places that are selected each for itself (what links
++     * show). One cache serves them all; a place with something selected is drawn without it. */
++    void setCacheDrawn(bool on, bool shared = false);
++    bool isCacheDrawn() const
++    {
++        return drawn != nullptr;
++    }
+     /** From a shape being drawn: whether it is drawn into a cache, where it must not be drawn
+      * for the size it has on the screen, nor ask for the view (the cache would be right for this
+      * view only, and be built again for every other). */
+@@ -460,6 +466,8 @@ public:
+     static bool highlightLeftOut(SoState* state);
+     /// How many triangles and lines were not drawn in the pictures that came from a cache
+     static long long sparedFromCaches();
++    /// From the scene, before it is drawn
++    static void pictureBegins();
+     /// What the roots know about sizes on the screen is asked again (a setting of it was changed)
+     static void forgetSizesOnScreen();
+     /// Half a pixel, in the coordinates of the state, where the box is nearest to the eye; 0: not known
+@@ -535,6 +543,10 @@ protected:
+     /// What is below, traversed (as a separator without a render cache does)
+     void renderBelowTraversed(SoGLRenderAction* action);
+     void askForAPicture();
++    /// Notifies that a picture is due, while the caches of this root stay
++    void touchForPicture();
++    /// Whether something is selected, marked or coloured in the place that is being drawn
++    static bool placeHasItsOwnLook();
+     struct Drawn;
+     std::unique_ptr<Drawn> drawn;
+     bool pictureDueOnly = false;  // the notification under way asks for a picture, nothing changed
+diff --git a/src/Gui/ViewProviderLink.cpp b/src/Gui/ViewProviderLink.cpp
+index bbf29b759..d5fae52a1 100644
+--- a/src/Gui/ViewProviderLink.cpp
++++ b/src/Gui/ViewProviderLink.cpp
+@@ -337,17 +337,54 @@ public:
+             }
+             int count = pcSwitches[i]->getNumChildren();
+             if ((index < 0 && i == LinkView::SnapshotChild) || !count) {
+-                pcSwitches[i]->whichChild = SO_SWITCH_NONE;
++                showChild(pcSwitches[i], SO_SWITCH_NONE);
+             }
+             else if (count > pcLinked->getDefaultMode()) {
+-                pcSwitches[i]->whichChild = pcLinked->getDefaultMode();
++                showChild(pcSwitches[i], pcLinked->getDefaultMode());
+             }
+             else {
+-                pcSwitches[i]->whichChild = 0;
++                showChild(pcSwitches[i], 0);
+             }
+         }
+     }
+ 
++    /// (a field that is set tells of a change also when it has the value already)
++    static void showChild(SoSwitch* node, int which)
++    {
++        if (node->whichChild.getValue() != which) {
++            node->whichChild = which;
++        }
++    }
++
++    static bool hasChildren(SoGroup* group, const std::vector<CoinPtr<SoNode>>& nodes)
++    {
++        if (group->getNumChildren() != static_cast<int>(nodes.size())) {
++            return false;
++        }
++        for (int i = 0; i < group->getNumChildren(); ++i) {
++            SoNode* has = group->getChild(i);
++            SoNode* wanted = nodes[i];
++            if (has == wanted) {
++                continue;
++            }
++            // (the scale alone of what is linked is a transform made anew each time)
++            if (has->getTypeId() != SoTransform::getClassTypeId()
++                || wanted->getTypeId() != SoTransform::getClassTypeId()
++                || !has->fieldsAreEqual(wanted)) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    static void setChildren(SoGroup* group, const std::vector<CoinPtr<SoNode>>& nodes)
++    {
++        coinRemoveAllChildren(group);
++        for (const auto& node : nodes) {
++            group->addChild(node);
++        }
++    }
++
+     inline void addref()
+     {
+         ++ref;
+@@ -457,6 +494,14 @@ public:
+             }
+             pcSnapshot->boundingBoxCaching = SoSeparator::OFF;
+             pcSnapshot->renderCaching = SoSeparator::OFF;
++            // What a link shows of a part is kept in one render cache for all links to it
++            auto drawnBelow = root->isOfType(SoFCSelectionRoot::getClassTypeId())
++                ? static_cast<SoFCSelectionRoot*>(root)
++                : nullptr;
++            if (drawnBelow && drawnBelow->isCacheDrawn()
++                && pcSnapshot->isOfType(SoFCSelectionRoot::getClassTypeId())) {
++                static_cast<SoFCSelectionRoot*>(pcSnapshot.get())->setCacheDrawn(true, true);
++            }
+             std::ostringstream ss;
+             ss << pcLinked->getObject()->getNameInDocument() << "(" << type << ')';
+             pcSnapshot->setName(ss.str().c_str());
+@@ -465,9 +510,10 @@ public:
+ 
+         pcLinkedSwitch.reset();
+ 
+-        coinRemoveAllChildren(pcSnapshot);
+-        pcModeSwitch->whichChild = SO_SWITCH_NONE;
+-        coinRemoveAllChildren(pcModeSwitch);
++        // The sensor on the root of what is linked fires for whatever happens below it: the mouse
++        // over a part had every link to it put together anew, its render cache lost.
++        std::vector<CoinPtr<SoNode>> shown;
++        std::vector<CoinPtr<SoNode>> modes;
+ 
+         SoSwitch* pcUpdateSwitch = pcModeSwitch;
+ 
+@@ -484,14 +530,14 @@ public:
+ 
+             if (node == pcLinked->getTransformNode()) {
+                 if (type != LinkView::SnapshotTransform) {
+-                    pcSnapshot->addChild(node);
++                    shown.emplace_back(node);
+                 }
+                 else {
+                     auto transform = pcLinked->getTransformNode();
+                     const auto& scale = transform->scaleFactor.getValue();
+                     if (scale[0] != 1.0 || scale[1] != 1.0 || scale[2] != 1.0) {
+                         auto trans = new SoTransform;
+-                        pcSnapshot->addChild(trans);
++                        shown.emplace_back(trans);
+                         trans->scaleFactor.setValue(scale);
+                         trans->scaleOrientation = transform->scaleOrientation;
+                         if (transformSensor.getAttachedNode() != transform) {
+@@ -503,7 +549,7 @@ public:
+                 continue;
+             }
+             else if (node != pcLinked->getModeSwitch()) {
+-                pcSnapshot->addChild(node);
++                shown.emplace_back(node);
+                 continue;
+             }
+ 
+@@ -514,17 +560,23 @@ public:
+                 pcUpdateSwitch = nullptr;
+             }
+ 
+-            pcSnapshot->addChild(pcModeSwitch);
++            shown.emplace_back(pcModeSwitch);
+             for (int i = 0, count = pcLinkedSwitch->getNumChildren(); i < count; ++i) {
+                 auto child = pcLinkedSwitch->getChild(i);
+                 if (pcChildGroup && child == childRoot) {
+-                    pcModeSwitch->addChild(pcChildGroup);
++                    modes.emplace_back(pcChildGroup);
+                 }
+                 else {
+-                    pcModeSwitch->addChild(child);
++                    modes.emplace_back(child);
+                 }
+             }
+         }
++        if (!hasChildren(pcSnapshot, shown) || !hasChildren(pcModeSwitch, modes)) {
++            coinRemoveAllChildren(pcSnapshot);
++            pcModeSwitch->whichChild = SO_SWITCH_NONE;
++            setChildren(pcModeSwitch, modes);
++            setChildren(pcSnapshot, shown);
++        }
+         updateSwitch(pcUpdateSwitch);
+         return pcSnapshot;
+     }
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index 8a5a231b0..cf93a2992 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -606,6 +606,53 @@ class SelectionDrawnFromCacheTest(unittest.TestCase):
+         self.assertEqual(PartGui.drawnFromCache()[1] - before[1], built_so_far)
+         self.assertTrue(near(self._colour_at(top), plain))
+ 
++    def test_all_links_to_a_part_share_one_cache(self):
++        """Links were drawn without a render cache: 600 links to one part took as long to draw as
++        without any cache (23 ms a picture on a GPU, where 600 parts take 10)"""
++        self.view.setAnimationEnabled(False)
++        links = [self.link]
++        for i in range(1, 9):
++            link = self.doc.addObject("App::Link", "More%d" % i)
++            link.LinkedObject = self.box
++            link.Placement.Base = App.Vector(30 * (i % 3), 30 * (i // 3) + 30, 0)
++            links.append(link)
++        self.doc.recompute()
++        self.view.fitAll()
++        import PartGui
++
++        before = PartGui.drawnFromCache()[1]
++        self._pictures(8)
++        self.assertLessEqual(PartGui.drawnFromCache()[1] - before, 2)  # the part's and the links'
++        self.assertEqual(self._pictures(3), [30, 0, 0])
++        # a face of one link is selected: that link alone looks selected and is drawn without it
++        top = [App.Vector(5, 5, 10) + link.Placement.Base for link in links]
++        plain = self._colour_at(top[4])
++        Gui.Selection.addSelection(links[4], "Face6")
++        self.assertFalse(self._near(self._colour_at(top[4]), plain, 20))
++        self.assertTrue(self._near(self._colour_at(top[5]), plain, 20))
++        self._pictures(6)
++        Gui.Selection.clearSelection()
++        self.assertTrue(self._near(self._colour_at(top[4]), plain, 20))
++        self._pictures(6)
++        self.assertEqual(self._pictures(3), [30, 0, 0])
++        # the mouse over one link, and over the part they show: no cache is lost
++        built = PartGui.drawnFromCache()[1]
++        for obj in (links[4], self.box):
++            Gui.Selection.setPreselection(obj, "Face6")
++            self.assertEqual(self._pictures(3), [27, 0, 3])
++            Gui.Selection.clearPreselection()
++            self._pictures(2)
++            self.assertEqual(self._pictures(3), [30, 0, 0])
++        self.assertEqual(PartGui.drawnFromCache()[1], built)
++        # what is changed of the part is seen in all of them
++        self.box.ViewObject.ShapeColor = (1.0, 0.0, 0.0)
++        red = self._colour_at(top[5])
++        self.assertFalse(self._near(red, plain), (red, plain))
++        self.box.Shape = self.box.Shape.makeFillet(1, self.box.Shape.Edges[:1])
++        self.doc.recompute()
++        self._pictures(6)
++        self.assertEqual(self._pictures(2), [20, 0, 0])
++
+     def test_the_caches_come_while_nothing_is_done(self):
+         """Roots left without a cache for a picture (building them took its share of the
+         picture) got theirs with the pictures that followed, and only then: here the view asks
+-- 
+2.43.0
+

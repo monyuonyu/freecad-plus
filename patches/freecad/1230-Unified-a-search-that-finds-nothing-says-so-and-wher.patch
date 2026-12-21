@@ -1,0 +1,232 @@
+From 55a97a7467095cbe57b7b37509f9bcd2730c7060 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 07:01:18 +0900
+Subject: [PATCH 1230/1231] Unified: a search that finds nothing says so and
+ where to look, the settings show the release
+
+Also: the key button of the AI says "Enter" when there is no key, and an AI that
+did not start for want of a key is not said to have stopped.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AIChatGui.py                  |  5 ++-
+ .../translations/UnifiedWording_ja.ts         | 12 ++++++
+ src/Mod/Unified/TestEditionGui.py             | 38 +++++++++++++++++++
+ src/Mod/Unified/UnifiedChrome.py              | 23 +++++++++++
+ src/Mod/Unified/UnifiedPreferences.py         |  3 ++
+ src/Mod/Unified/UnifiedSettings.py            | 14 +++++++
+ 6 files changed, 94 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Unified/AIChatGui.py b/src/Mod/Unified/AIChatGui.py
+index 23eaee51a..7f472a868 100644
+--- a/src/Mod/Unified/AIChatGui.py
++++ b/src/Mod/Unified/AIChatGui.py
+@@ -524,6 +524,7 @@ class ChatPanel(QtWidgets.QWidget):
+         self.proc.readyReadStandardError.connect(self.on_stderr)
+         self.proc.finished.connect(self.on_finished)
+         self.ready = False
++        self.key_asked = False
+         self.resetting = False
+         self.buffer = b""
+         args = [os.path.join(HERE, "AIAgentBridge.py"),
+@@ -559,7 +560,8 @@ class ChatPanel(QtWidgets.QWidget):
+     def on_finished(self, *args):
+         self.ready = False
+         self._set_busy(False)
+-        self._note(translate("AIChat", "The AI stopped."))
++        if not self.key_asked:  # (that a key is needed has been said, which is why it ended)
++            self._note(translate("AIChat", "The AI stopped."))
+ 
+     def handle(self, msg):
+         if self.in_call:
+@@ -620,6 +622,7 @@ class ChatPanel(QtWidgets.QWidget):
+         elif t == "need_key":
+             self._set_busy(False)
+             self.ready = False
++            self.key_asked = True
+             self._note(translate("AIChat", "An Anthropic API key is needed. Create one at "
+                                            "console.anthropic.com (usage is billed to your account) "
+                                            "and enter it with “Enter the API key…”. It is kept in the key store of "
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index d86bbb50a..915731ce0 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -10547,6 +10547,14 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+ </context>
+ <context>
+     <name>Unified</name>
++    <message>
++        <source>There are some in:</source>
++        <translation>こちらにはあります:</translation>
++    </message>
++    <message>
++        <source>No tool of this kind matches “{}”.</source>
++        <translation>この種類には「{}」に合う道具がありません。</translation>
++    </message>
+     <message>
+         <source>The picked lines do not make a closed outline, so they cannot be extruded. Close the gaps, or pick lines that go all the way round.</source>
+         <translation>選んだ線は閉じた輪郭になっていないので、押し出せません。すき間をなくすか、ぐるりと一周する線を選んでください。</translation>
+@@ -11243,6 +11251,10 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+ </context>
+ <context>
+     <name>UnifiedSettings</name>
++    <message>
++        <source>No setting matches “{}”; “All preferences…” has more</source>
++        <translation>「{}」に合う設定はここにはありません。「詳しい設定（すべて）…」にはほかの設定もあります</translation>
++    </message>
+     <message>
+         <source>Basic</source>
+         <translation>基本</translation>
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index 55820a0a8..a8c447625 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -487,6 +487,44 @@ class KeysInTheMenusTest(unittest.TestCase):
+                     shown.append((name, action.shortcut().toString()))
+         self.assertEqual(shown, [])
+ 
++class NothingFoundIsSaidTest(unittest.TestCase):
++    """A search that finds nothing says so, and where there is something (trial report 2026-12)"""
++
++    def test_the_other_tools(self):
++        import UnifiedChrome
++
++        window = UnifiedChrome.other_tools()
++        window.show_window()
++        try:
++            window.filter.setText("zzqqxx")
++            self.assertIn("zzqqxx", window.note.text())
++            self.assertNotIn("href", window.note.text())
++            window.filter.setText("歯車")
++            for row in range(window.kinds.count()):
++                window.kinds.setCurrentRow(row)
++                if "href" in window.note.text():
++                    break
++            else:
++                self.fail("no kind names the others")
++            kind = window.note.text().split('href="')[1].split('"')[0]
++            window.note.linkActivated.emit(kind)
++            self.assertGreater(window.tools.topLevelItemCount(), 0)
++        finally:
++            window.filter.clear()
++            window.hide()
++
++    def test_the_settings(self):
++        import UnifiedSettings
++
++        window = UnifiedSettings.SettingsWindow(Gui.getMainWindow())
++        try:
++            window.search.setText("zzqqxx")
++            self.assertFalse(window.nothing.isHidden())
++            window.search.setText("")
++            self.assertTrue(window.nothing.isHidden())
++        finally:
++            window.deleteLater()
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 6984e4ef3..0be119c50 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -562,6 +562,7 @@ class OtherTools(QtWidgets.QWidget):
+         self.note = QtWidgets.QLabel(self)
+         self.note.setWordWrap(True)
+         lay.addWidget(self.note)
++        self.note.linkActivated.connect(self.go_to_kind)
+         self.kinds.currentRowChanged.connect(self.show_kind)
+         self.tools.itemActivated.connect(self.run_item)
+         self.tools.itemClicked.connect(self.run_item)
+@@ -600,6 +601,25 @@ class OtherTools(QtWidgets.QWidget):
+         self.activateWindow()
+         self.filter.setFocus()
+ 
++    def say_where_else(self, text):
++        """The filter leaves nothing of this kind: said, with the kinds that have it (the list was
++        empty without a word; trial report 2026-12)"""
++        import html
++
++        found = {module_of(e) for e in core.search(text, self.entries, limit=500) if not core.hidden(e)}
++        rows = [self.kinds.item(i) for i in range(self.kinds.count())]
++        links = ['<a href="{}">{}</a>'.format(html.escape(str(r.data(QtCore.Qt.UserRole))), html.escape(r.text()))
++                 for r in rows if r.data(QtCore.Qt.UserRole) in found]  # fmt: skip
++        said = html.escape(translate("Unified", "No tool of this kind matches “{}”.").format(text))
++        if links:
++            said += " " + html.escape(translate("Unified", "There are some in:")) + " " + " ・ ".join(links)
++        self.note.setText(said)
++
++    def go_to_kind(self, wb):
++        for i in range(self.kinds.count()):
++            if self.kinds.item(i).data(QtCore.Qt.UserRole) == wb:
++                self.kinds.setCurrentRow(i)
++
+     def show_kind(self, row):
+         import CommandSearchGui
+ 
+@@ -638,6 +658,9 @@ class OtherTools(QtWidgets.QWidget):
+                     child.setIcon(0, Gui.getIcon(e["icon"]))
+                 parent.addChild(child)
+             parent.setExpanded(True)
++        if text and not shown:
++            self.say_where_else(text)
++            return
+         not_loaded = any(e["name"] not in loaded for e in shown)
+         self.note.setText(
+             translate("Unified", "The tools of this kind are loaded when one of them is first used (a second or two).")
+diff --git a/src/Mod/Unified/UnifiedPreferences.py b/src/Mod/Unified/UnifiedPreferences.py
+index 5911ac106..831827d1b 100644
+--- a/src/Mod/Unified/UnifiedPreferences.py
++++ b/src/Mod/Unified/UnifiedPreferences.py
+@@ -204,6 +204,9 @@ class AIChatPage:
+         self.state.setText(translate("AIChat", "A key is stored.") if has
+                            else translate("AIChat", "No key is stored.") if has is False
+                            else translate("AIChat", "Could not check the stored key."))
++        # ("Change the key…" was there with no key to change)
++        self.change.setText(translate("AIChat", "Enter the API key…") if has is False
++                            else translate("AIChat", "Change the key…"))
+         self.remove.setEnabled(has is not False)
+ 
+     def _change(self):
+diff --git a/src/Mod/Unified/UnifiedSettings.py b/src/Mod/Unified/UnifiedSettings.py
+index 34faee21a..25b75934d 100644
+--- a/src/Mod/Unified/UnifiedSettings.py
++++ b/src/Mod/Unified/UnifiedSettings.py
+@@ -205,6 +205,10 @@ class SettingsWindow(QtWidgets.QDialog):
+         self.search.setPlaceholderText(translate("UnifiedSettings", "Find a setting, e.g. proxy, JIS, touchpad"))
+         self.search.setClearButtonEnabled(True)
+         lay.addWidget(self.search)
++        self.nothing = QtWidgets.QLabel(self)
++        self.nothing.setObjectName("UnifiedSettingsNothing")
++        self.nothing.hide()
++        lay.addWidget(self.nothing)
+         row = QtWidgets.QHBoxLayout()
+         self.list = QtWidgets.QListWidget(self)
+         self.list.setObjectName("UnifiedSettingsKinds")
+@@ -218,6 +222,13 @@ class SettingsWindow(QtWidgets.QDialog):
+         more.setToolTip(translate("UnifiedSettings", "FreeCAD's full preferences, every page of every module"))
+         more.clicked.connect(self.all_preferences)
+         bottom.addWidget(more)
++        import Update
++
++        version = QtWidgets.QLabel("freecad-plus " + Update.shown_release(), self)
++        version.setObjectName("UnifiedSettingsVersion")
++        version.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
++        bottom.addSpacing(12)
++        bottom.addWidget(version)
+         bottom.addStretch(1)
+         close = QtWidgets.QPushButton(translate("UnifiedSettings", "Close"), self)
+         close.setDefault(True)
+@@ -250,6 +261,9 @@ class SettingsWindow(QtWidgets.QDialog):
+                 first = i
+         if first is not None:
+             self.list.setCurrentRow(first)
++        self.nothing.setText(translate("UnifiedSettings", "No setting matches “{}”; “All preferences…” has more")
++                             .format(text.strip()))  # fmt: skip
++        self.nothing.setVisible(first is None)
+ 
+     def all_preferences(self):
+         self.save()
+-- 
+2.43.0
+

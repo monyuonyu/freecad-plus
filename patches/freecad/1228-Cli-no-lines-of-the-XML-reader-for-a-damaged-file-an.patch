@@ -1,0 +1,118 @@
+From 076fc4e358b5b7e1079706a0814e5c76fb098cc2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 06:40:20 +0900
+Subject: [PATCH 1228/1231] Cli: no lines of the XML reader for a damaged file,
+ and a density pattern that no part goes by is said
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Base/Reader.cpp              | 17 +++++++++++------
+ src/Mod/Unified/MassReport.py    |  9 +++++++++
+ src/Mod/Unified/TestCliExport.py | 25 +++++++++++++++++++++++++
+ 3 files changed, 45 insertions(+), 6 deletions(-)
+
+diff --git a/src/Base/Reader.cpp b/src/Base/Reader.cpp
+index 1b24a1146..e8eea6f9a 100644
+--- a/src/Base/Reader.cpp
++++ b/src/Base/Reader.cpp
+@@ -89,12 +89,14 @@ Base::XMLReader::XMLReader(const char* FileName, std::istream& str)
+     }
+     catch (const XMLException& toCatch) {
+         char* message = XMLString::transcode(toCatch.getMessage());
+-        cerr << "Exception message is: \n" << message << "\n";
++        // for the log: whoever opens the file says in one line that it cannot be read (isValid())
++        Console().log("%s: %s\n", _File.filePath().c_str(), message);
+         XMLString::release(&message);
+     }
+     catch (const SAXParseException& toCatch) {
+         char* message = XMLString::transcode(toCatch.getMessage());
+-        cerr << "Exception message is: \n" << message << "\n";
++        // for the log: whoever opens the file says in one line that it cannot be read (isValid())
++        Console().log("%s: %s\n", _File.filePath().c_str(), message);
+         XMLString::release(&message);
+     }
+ #ifndef FC_DEBUG
+@@ -821,10 +823,13 @@ void Base::XMLReader::error(const XERCES_CPP_NAMESPACE::SAXParseException& e)
+ 
+ void Base::XMLReader::fatalError(const XERCES_CPP_NAMESPACE::SAXParseException& e)
+ {
+-    // print some details to error output and throw an
+-    // exception to abort the parsing
+-    cerr << "Fatal Error at file " << StrX(e.getSystemId()) << ", line " << e.getLineNumber()
+-         << ", char " << e.getColumnNumber() << endl;
++    // the details for the log, and an exception to abort the parsing
++    Console().log(
++        "Fatal error in %s, line %d, char %d\n",
++        _File.filePath().c_str(),
++        static_cast<int>(e.getLineNumber()),
++        static_cast<int>(e.getColumnNumber())
++    );
+     throw e;
+ }
+ 
+diff --git a/src/Mod/Unified/MassReport.py b/src/Mod/Unified/MassReport.py
+index 98335d890..020135182 100644
+--- a/src/Mod/Unified/MassReport.py
++++ b/src/Mod/Unified/MassReport.py
+@@ -182,6 +182,13 @@ def load_given(path):
+     return data
+ 
+ 
++def unmatched(doc, given):
++    """The patterns of given that no part of doc goes by: a word typed wrong was weighed as steel
++    without a word (trial report 2026-12)"""
++    names = [n for obj, _shape in _parts(doc).values() for n in (obj.Label, obj.Name)]
++    return [p for p in given or {} if not any(fnmatch.fnmatchcase(n, p) for n in names)]
++
++
+ def _from_given(obj, given):
+     names = [obj.Label, obj.Name]
+     for pattern, value in reversed(list((given or {}).items())):  # a later pattern wins
+@@ -384,6 +391,8 @@ def cli_main():
+ 
+     CliExport.finite([o for o in doc.Objects if o.isDerivedFrom("Part::Feature")], "weighed")
+     rep = report(doc, given)
++    for pattern in unmatched(doc, given):
++        App.Console.PrintWarning("--mass-density: 該当する部品が無い: %s\n" % pattern)
+     if not rep["parts"]:
+         raise RuntimeError("--mass: no solid parts in %s" % doc.Label)
+     if out and out not in ("-", "1"):
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index d8a6868d9..d02847610 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -2184,6 +2184,31 @@ class RefusedInOneLineTest(unittest.TestCase):
+         code, text = self.run_cli(self.save(), "--design-check", "--compare", self.path("違う.json"))
+         self.assertEqual(code, 1, text)
+ 
++    def test_a_file_cut_short_inside(self):
++        """Its zip is whole, its Document.xml is not: no lines of the XML reader"""
++        import zipfile
++
++        src, cut = self.save(), self.path("途中.FCStd")
++        with zipfile.ZipFile(src) as a, zipfile.ZipFile(cut, "w") as b:
++            for n in a.namelist():
++                data = a.read(n)
++                b.writestr(n, data[:len(data) // 2] if n == "Document.xml" else data)
++        with open(self.path("切れ.FCStd"), "wb") as f, open(src, "rb") as g:
++            f.write(g.read()[:900])
++        for name in (cut, self.path("切れ.FCStd")):
++            code, text = self.run_cli(name, "--mass")
++            self.assertEqual(code, 1, text)
++            self.assertNotIn("Fatal", text)
++            self.assertNotIn("Exception message", text)
++
++    def test_a_pattern_no_part_goes_by(self):
++        with open(self.path("材質.json"), "w", encoding="utf-8") as f:
++            json.dump({"板": "A5052", "無い*": 1000}, f, ensure_ascii=False)
++        code, text = self.run_cli(self.save(), "--mass", "--mass-density", self.path("材質.json"))
++        self.assertEqual(code, 0, text)
++        self.assertIn("該当する部品が無い: 無い*", text)
++        self.assertNotIn("無い: 板", text)
++
+     def test_the_hidden_parts_are_said(self):
+         self.doc.Objects[2].Visibility = False
+         base = self.doc.addObject("Part::Box", "Base")
+-- 
+2.43.0
+

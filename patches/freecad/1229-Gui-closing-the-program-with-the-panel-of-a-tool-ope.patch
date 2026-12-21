@@ -1,0 +1,130 @@
+From c9364b3c9321e316391a66886450f2b2092922d2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 07:00:04 +0900
+Subject: [PATCH 1229/1231] Gui: closing the program with the panel of a tool
+ open does not crash, and the menus show no key that does something else
+
+The task dialogs end while the main window is whole; the panel of a new sketch
+took its hints out of a status bar that was no more. "S, G" and the like were
+to go, as S starts a sketch, but were looked for before the commands were there.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Gui/MainWindow.cpp            |  8 +++++
+ src/Mod/Unified/TestEditionGui.py | 55 +++++++++++++++++++++++++++++++
+ src/Mod/Unified/UnifiedChrome.py  |  9 ++++-
+ 3 files changed, 71 insertions(+), 1 deletion(-)
+
+diff --git a/src/Gui/MainWindow.cpp b/src/Gui/MainWindow.cpp
+index 9e3b91ed7..58ddfd51b 100644
+--- a/src/Gui/MainWindow.cpp
++++ b/src/Gui/MainWindow.cpp
+@@ -681,6 +681,14 @@ MainWindow::~MainWindow()
+             disconnect(sub, &QMdiSubWindow::windowStateChanged, this, nullptr);
+         }
+     }
++    // A task dialog still open ends while the window is whole: its destructor takes its hints out of
++    // the status bar and gives the view back. Left to the docks, deleted after this destructor, it
++    // did so through a window that was no more, and closing the program with the panel of a new
++    // sketch open crashed.
++    const auto taskViews = findChildren<TaskView::TaskView*>();
++    for (TaskView::TaskView* view : taskViews) {
++        delete view;
++    }
+     delete d->status;
+     delete d;
+     instance = nullptr;
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index cf93a2992..55820a0a8 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -432,6 +432,61 @@ class FollowGuiTest(unittest.TestCase):
+         finally:
+             App.closeDocument(doc.Name)
+ 
++class EndWithAPanelOpenTest(unittest.TestCase):
++    """The program ended with the panel of a tool open: it crashed in the panel's destructor, which
++    asked a window that was no more (2026-12-22)"""
++
++    SCRIPT = """
++import FreeCAD as App, FreeCADGui as Gui
++from PySide import QtCore
++def panel():
++    App.newDocument("D")
++    Gui.runCommand("PartDesign_NewSketch")
++    QtCore.QTimer.singleShot(1500, end)
++def end():
++    print("PANEL", bool(Gui.Control.activeDialog()), flush=True)
++    App.closeDocument("D") if %r else None
++    from PySide import QtWidgets
++    QtWidgets.QApplication.exit(0)
++QtCore.QTimer.singleShot(3000, panel)
++"""
++
++    def test_the_end(self):
++        import os
++        import subprocess
++        import tempfile
++
++        program = os.path.join(App.getHomePath(), "bin", "FreeCAD" + (".exe" if os.name == "nt" else ""))
++        for closed in (False, True):
++            with tempfile.TemporaryDirectory(prefix="fc_終わり_") as home:
++                script = os.path.join(home, "end.py")
++                with open(script, "w", encoding="utf-8") as f:
++                    f.write(self.SCRIPT % closed)
++                log = os.path.join(home, "out.txt")
++                with open(log, "wb") as out:
++                    code = subprocess.run([program, "--log-file", os.path.join(home, "log.txt"), script], stdout=out,
++                                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=180,
++                                          env=dict(os.environ, FREECAD_USER_HOME=home)).returncode  # fmt: skip
++                self.assertEqual(code, 0)
++
++
++class KeysInTheMenusTest(unittest.TestCase):
++    """A key of the tools (S: a sketch) is not the beginning of a key shown in the menus: "S, G" was
++    shown there and started a sketch"""
++
++    def test_no_key_begins_with_one_of_a_tool(self):
++        import UnifiedChrome
++
++        shown = []
++        for name in Gui.listCommands():
++            if name.startswith("Sketcher_") or name in UnifiedChrome.KEYS.values():
++                continue
++            for action in Gui.Command.get(name).getAction():
++                key = action.shortcut().toString().replace(" ", "").split(",")[0].upper()
++                if key in UnifiedChrome.KEYS:
++                    shown.append((name, action.shortcut().toString()))
++        self.assertEqual(shown, [])
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index c4600fe8e..6984e4ef3 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -1671,6 +1671,11 @@ class StepBand(QtWidgets.QToolBar):
+         super().showEvent(event)
+ 
+     def hideEvent(self, event):
++        # hidden by the end of the window itself (the event loop is over then), the window is half
++        # taken down: asking it for the strip crashed when the program was ended with the band open
++        if QtCore.QThread.currentThread().loopLevel() == 0:
++            super().hideEvent(event)
++            return
+         strip = self.strip()
+         if strip is not None and strip.maximumHeight() == 0:
+             strip.setMaximumHeight(16777215)
+@@ -2070,5 +2075,7 @@ def install():
+     QtCore.QTimer.singleShot(0, install_band)
+     QtCore.QTimer.singleShot(0, install_start)
+     QtCore.QTimer.singleShot(0, install_left)
+-    install_keys()
++    app_filter()
++    # (the stock commands are not there yet: "S, G" stayed in the menus, and its S started a sketch)
++    QtCore.QTimer.singleShot(0, install_keys)
+     QtCore.QTimer.singleShot(0, one_key_for_the_settings)
+-- 
+2.43.0
+

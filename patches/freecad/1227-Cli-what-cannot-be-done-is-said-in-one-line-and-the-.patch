@@ -1,0 +1,598 @@
+From d78f2f880b9819ce31454e7720e24251a2f2a418 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 06:39:08 +0900
+Subject: [PATCH 1227/1231] Cli: what cannot be done is said in one line, and
+ the hidden parts left out are said
+
+Options that do nothing without another one, files that are no models, broken
+shapes and reports that are none end with exit code 1 and one line. --mass,
+--bom and -o name the hidden parts they leave out. --version says the release.
+The Z88 mesh reader gave the document name as the analysis.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                       | 143 ++++++++++++++++--
+ src/Mod/Fem/feminout/importZ88Mesh.py         |   2 +-
+ src/Mod/Part/PartViews.py                     |  24 +++
+ src/Mod/Unified/Bom.py                        |   3 +
+ src/Mod/Unified/CliExport.py                  |  25 ++-
+ src/Mod/Unified/DesignCheck.py                |  33 +++-
+ .../Gui/Resources/translations/Unified_ja.ts  |   4 +
+ src/Mod/Unified/MassReport.py                 |   9 ++
+ src/Mod/Unified/TestCliExport.py              | 102 +++++++++++++
+ 9 files changed, 323 insertions(+), 22 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 4eac1848c..12f6a3f30 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -1404,7 +1404,8 @@ std::string App::whyNotADocument(const std::string& path)
+     // "the file is empty" and no document under such a path opened at all (0.10.29 and before).
+     Base::ifstream in(Base::FileInfo(path), std::ios::in | std::ios::binary);
+     if (!in) {
+-        return {};  // not to be read here: the opening itself says why
++        // (told as "cut short or damaged" by the opening)
++        return Base::FileInfo(path).isReadable() ? "" : "no permission to read it";
+     }
+     char head[4] = {};
+     in.read(head, sizeof(head));
+@@ -2745,6 +2746,13 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+         }
+         else {
+             args.emplace_back(av[i]);
++            // --help=estimates is --help estimates
++            const std::string prefix = "--help=";
++            if (args.back().starts_with(prefix)) {
++                std::string topic = args.back().substr(prefix.size());
++                args.back() = "--help";
++                args.push_back(std::move(topic));
++            }
+         }
+         if (strcmp(av[i],"-style") == 0) {
+             merge = true;
+@@ -2791,8 +2799,8 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+         std::string name = e.get_option_name();
+         name.erase(0, name.find_first_not_of('-'));
+         std::stringstream str;
+-        str << "unknown option --" << name;
+-        const std::string closest = nearestOption(name, visible);
++        str << "unknown option " << (name.size() == 1 ? "-" : "--") << name;
++        const std::string closest = name.size() == 1 ? std::string() : nearestOption(name, visible);
+         if (!closest.empty()) {
+             str << " (did you mean --" << closest << "?)";
+         }
+@@ -2818,6 +2826,10 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+             if (!words.empty()) {
+                 topic = words.front();
+             }
++            // model.FCStd --help: the help, the file is not a topic
++            if (Base::FileInfo(topic).exists() && Base::FileInfo(topic).isFile()) {
++                topic.clear();
++            }
+         }
+         try {
+             throw Base::ProgramInformation(App::ProgramHelp::text(topic, prog, exe, visible));
+@@ -2851,12 +2863,97 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     }
+ }
+ 
++/// "0.10.68", from the release.txt the release build writes beside the Unified module; empty for a build of one's own
++std::string releaseOfThisBuild()
++{
++    Base::ifstream in(Base::FileInfo(Application::getHomePath() + "Mod/Unified/release.txt"));
++    std::string tag;
++    if (!in || !(in >> tag) || tag == "dev") {
++        return {};
++    }
++    const auto number = tag.find_first_of("0123456789");
++    return number == std::string::npos ? std::string() : tag.substr(number);
++}
++
++/** An option that only changes what another one does, given without any of those: the run ended
++ * with exit code 0 and nothing was made, and a forgotten --render was not noticed. */
++void checkOptionsWithoutTheirs(const boost::program_options::variables_map& vm)
++{
++    struct Rule
++    {
++        std::vector<const char*> options;
++        std::vector<const char*> need;  // one of them; the first ones are named in the message
++    };
++    static const std::vector<const char*> pictures {
++        "render", "render-list", "export-svg", "export-polygons", "export-pptx", "export-web", "output",
++        "export-drawings", "assembly-sequence", "stills", "video", "frames-dir", "service",
++        "sweep-video", "sweep", "sweep-linear"};
++    static const std::vector<const char*> checks {
++        "design-check", "output", "interference", "interference-report", "highlight-interference",
++        "strict", "design-check-out", "compare", "no-ignore", "ground", "contact-tolerance", "sweep",
++        "sweep-linear", "board", "place", "snap", "cables", "bom-fields"};
++    static const std::vector<Rule> rules {
++        {{"view", "size", "render-style", "up", "region", "focus", "section", "section-color", "colors",
++          "deflection", "max-seconds"},
++         pictures},
++        {{"highlight-interference"}, {"render", "render-list"}},
++        {{"export-edges"}, {"export-svg", "export-polygons", "export-pptx"}},
++        {{"web-exclude", "web-simplify", "web-small"}, {"export-web"}},
++        {{"check-layout", "line-width"}, {"export-drawings", "output"}},
++        {{"no-dimensions"}, {"output", "export-drawings"}},
++        {{"with-2d", "wrl-units", "jww-paper", "jww-scale"}, {"output"}},
++        {{"mjcf-density", "mjcf-mesh"}, {"export-mjcf"}},
++        {{"ignore-pairs"}, checks},
++        {{"mass-density"}, {"mass", "bom", "export-mjcf"}},
++        {{"cable-region", "report"}, {"cables"}},
++        {{"print-parts", "split"}, {"print-fit"}},
++        {{"sweep-video"}, {"sweep", "sweep-linear"}},
++        {{"sweep-video-only"}, {"sweep-video"}},
++        {{"no-launchers"}, {"update"}},
++    };
++    if (vm.contains("gui-script")) {
++        return;
++    }
++    if (vm.contains("input-file")) {
++        // a script reads the options for itself
++        for (const auto& name : vm["input-file"].as<std::vector<std::string>>()) {
++            const Base::FileInfo file(name);
++            if (!file.exists() || file.hasExtension({"py", "fcmacro", "fcscript"})) {
++                return;
++            }
++        }
++    }
++    for (const auto& rule : rules) {
++        const auto given = std::ranges::find_if(rule.options, [&vm](const char* o) { return vm.contains(o); });
++        if (given == rule.options.end()
++            || std::ranges::any_of(rule.need, [&vm](const char* o) { return vm.contains(o); })) {
++            continue;
++        }
++        constexpr std::size_t named = 3;
++        std::stringstream str;
++        str << "--" << *given << " does nothing without ";
++        for (std::size_t i = 0; i < std::min(named, rule.need.size()); ++i) {
++            const std::string need = rule.need[i];
++            str << (i ? " or " : "") << (need == "output" ? "-o" : "--" + need);
++        }
++        str << (rule.need.size() > named ? " (or another output)" : "")
++            << "\nSee '--help' for the options.\n";
++        throw Base::UnknownProgramOption(str.str());
++    }
++}
++
+ void processProgramOptions(const boost::program_options::variables_map& vm, std::map<std::string,std::string>& mConfig)
+ {
++    checkOptionsWithoutTheirs(vm);
++
+     if (vm.contains("version") && !vm.contains("verbose")) {
+         std::stringstream str;
+         str << mConfig["ExeName"] << " " << mConfig["ExeVersion"]
+             << " Revision: " << mConfig["BuildRevision"] << '\n';
++        const std::string release = releaseOfThisBuild();
++        if (!release.empty()) {
++            str << "freecad-plus " << release << '\n';
++        }
+         if (vm.count("verbose")) {
+             App::ProgramInformation::getVerboseCommonInfo(str, mConfig);
+         }
+@@ -4017,17 +4114,20 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+             else {
+                 std::vector<std::string> mods = GetApplication().getImportModules(file.extension());
+                 if (!mods.empty()) {
+-                    std::string escapedstr = Base::Tools::escapedUnicodeFromUtf8(file.filePath().c_str());
+-                    escapedstr = Base::Tools::escapeEncodeFilename(escapedstr);
+-
+                     Base::Interpreter().loadModule(mods.front().c_str());
+-                    Base::Interpreter().runStringArg("import %s",mods.front().c_str());
+-                    // what the importer returns (Import: the colours of the shapes) is kept for
+-                    // -o, which has no view providers to take them from
+-                    Base::Interpreter().runStringArg("__import__('CliExport').opened(%s.open(u\"%s\"))",
+-                            mods.front().c_str(), escapedstr.c_str());
++                    {
++                        // what the importer returns (Import: the colours of the shapes) is kept for
++                        // -o, which has no view providers to take them from. Called, not run as a
++                        // string: that printed the traceback of a file that cannot be read
++                        Base::PyGILStateLocker lock;
++                        Py::Tuple args(2);
++                        args.setItem(0, Py::String(mods.front()));
++                        args.setItem(1, Py::String(file.filePath(), "utf-8"));
++                        Py::Module(PyImport_ImportModule("CliExport"), true)
++                            .callMemberFunction("open_file", args);
++                    }
+                     processed.push_back(it);
+-                    Base::Console().log("Command line open: {}.open(u\"{}\")\n",mods.front(),escapedstr);
++                    Base::Console().log("Command line open: {}.open({})\n", mods.front(), file.filePath());
+                 }
+                 else if (file.exists()) {
+                     Base::Console().warning("File format not supported: {}\n", file.filePath());
+@@ -4050,7 +4150,9 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+                 Base::Console().error("Exception while processing file: {} [{}]\n", file.filePath(), e.what());
+             }
+             else if (std::string(e.what()).starts_with("Could not open ")) {
+-                Base::Console().error("{}\n", e.what());  // already says which file and why
++                if (!e.getReported()) {
++                    Base::Console().error("{}\n", e.what());  // already says which file and why
++                }
+             }
+             else {
+                 Base::Console().error("Could not open {}: {}\n", it, e.what());
+@@ -4059,7 +4161,13 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+         catch (const Py::Exception&) {
+             // a Python error raised through PyCXX: report it with its message and traceback
+             Base::PyGILStateLocker lock;
+-            reportScriptError(file.filePath(), Base::PyException());
++            const Base::PyException e;
++            if (isScriptFile(file)) {
++                reportScriptError(file.filePath(), e);
++            }
++            else {
++                Base::Console().error("Could not open {}: {}\n", it, e.what());
++            }
+         }
+         catch (const std::exception& e) {
+             if (isScriptFile(file)) {
+@@ -4085,6 +4193,13 @@ void Application::processCmdLineFiles()
+     const std::list<std::string> files = getCmdLineFiles();
+     std::list<std::string> failed;
+ 
++    if (mConfig.contains("Watch") && mConfig["RunMode"] != "Gui") {
++        Base::Console().error("--watch shows a model again in the window when its file changes: "
++                              "use freecad-plus, not the command line program\n");
++        mConfig["RunMode"] = "Exit";
++        exitFailed();
++    }
++
+     // --step-info part.step: the file is the option's, nothing is opened
+     if (mConfig.contains("StepInfo")) {
+         mConfig["RunMode"] = "Exit";
+diff --git a/src/Mod/Fem/feminout/importZ88Mesh.py b/src/Mod/Fem/feminout/importZ88Mesh.py
+index 03b2bd53f..99d65cb5a 100644
+--- a/src/Mod/Fem/feminout/importZ88Mesh.py
++++ b/src/Mod/Fem/feminout/importZ88Mesh.py
+@@ -63,7 +63,7 @@ def insert(filename, docname):
+         doc = FreeCAD.newDocument(docname)
+     FreeCAD.ActiveDocument = doc
+ 
+-    import_z88_mesh(filename, docname)
++    import_z88_mesh(filename, docname=docname)
+     return doc
+ 
+ 
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index dedfe2917..52795b200 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -1589,6 +1589,26 @@ def _outputs_cache(doc):
+         return _NoCache(), lambda *names: {}
+ 
+ 
++def _say_not_drawn(doc):
++    """Warns of the parts that cannot be drawn (a shape whose size or place is not a number): the
++    picture was written without them, or white, and nothing said so"""
++    try:
++        import CliExport
++    except ImportError:
++        return
++    seen = [o for o in doc.Objects if o.isDerivedFrom("Part::Feature") and _visible(o)]
++    broken = []
++    for o in seen:
++        try:
++            CliExport.finite([o], "drawn")
++        except RuntimeError as e:
++            broken.append(str(e))
++    if broken and len(broken) == len(seen):
++        raise RuntimeError("; ".join(broken))
++    for line in broken:
++        App.Console.PrintWarning("Warning: %s\n" % line)
++
++
+ def cli_main():
+     """Run the command line options of this module (see the module docstring)."""
+     doc = App.ActiveDocument
+@@ -1596,6 +1616,8 @@ def cli_main():
+         raise RuntimeError("No document is open (give a .FCStd, .step, .stl ... file)")
+     _check_extensions()
+     doc.recompute()
++    if any(_config(k) for k in ("RenderFile", "RenderList", "ExportSvg", "ExportPolygons", "ExportPptx", "ExportWeb")):
++        _say_not_drawn(doc)
+     cache, options = _outputs_cache(doc)
+     view = _config("RenderView") or "iso"
+     size = _config("RenderSize") or None
+@@ -1647,6 +1669,8 @@ def cli_main():
+         with _step("隠れ線の処理"):
+             data = project(doc, view=_view_arg(_split_views(view)[0]), edges=need_edges, deflection=deflection,
+                            colors=colors, **view_kw)  # fmt: skip
++        if not data["items"]:
++            raise RuntimeError("%s: nothing to draw: no visible object with a shape or a mesh" % " ".join(flat_keys))
+         if not data.get("complete", True):
+             App.Console.PrintWarning("Warning: %s\n" % data.get("warning", "incomplete"))
+ 
+diff --git a/src/Mod/Unified/Bom.py b/src/Mod/Unified/Bom.py
+index 3809a3c85..0a2fcb9de 100644
+--- a/src/Mod/Unified/Bom.py
++++ b/src/Mod/Unified/Bom.py
+@@ -391,5 +391,8 @@ def cli_main():
+ 
+     if DesignCheck.cut_tools(doc):
+         print(DesignCheck.cut_tools_line(doc))
++    left = DesignCheck.hidden_parts_line(DesignCheck.hidden_parts(doc))
++    if left:
++        App.Console.PrintWarning("--bom: %s\n" % left)
+     if cache is not None:
+         cache.record(out, key)
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index d4772812e..514ca5d22 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -576,6 +576,16 @@ def _elements_as_solids(doc, objs, path):
+     return out
+ 
+ 
++def _say_hidden_left_out(doc, path):
++    """The hidden parts at the top of the tree that top_level() leaves out, in one line (a file with
++    a part less was written without a word; trial report 2026-12)"""
++    import DesignCheck
++
++    hidden = [o for o in DesignCheck.hidden_parts(doc) if not _in_container(o)]
++    if hidden and any(o.Visibility for o in top_level(doc)):  # (all hidden: all are written)
++        App.Console.PrintWarning("%s: %s\n" % (os.path.basename(path), DesignCheck.hidden_parts_line(hidden)))
++
++
+ def _say_lines_left_out(objs, path):
+     """A 2D drawing to a mesh: its lines cannot be triangles; only the closed regions are written.
+     Said in one line (they were left out without a word; conversion survey 2026-12)"""
+@@ -728,6 +738,8 @@ def prepare(path):
+     elif doc is not None and from_iges():
+         sew_free_faces(doc, path, "the IGES shape")
+     selected = objects(doc, path) if doc is not None else []
++    if doc is not None and kind(path) is not None:
++        _say_hidden_left_out(doc, path)
+     if kind(path) == "mesh" and doc is not None and App.ConfigGet("DrawingMeshLinesOff") != "1":
+         selected = _drawing_as_mesh(doc, selected, path)
+     elif kind(path) == "mesh" and doc is not None:
+@@ -841,6 +853,13 @@ def _say_elements_without_shape(doc):
+             )
+ 
+ 
++def open_file(module, path):
++    """Opens a file given on the command line with the importer of module"""
++    import importlib
++
++    opened(importlib.import_module(module).open(path))
++
++
+ def opened(result):
+     """Keep the colours an importer returned for its shapes ([(object, colours)], Import.open);
+     the layers read become Draft layers"""
+@@ -974,7 +993,7 @@ def draft_layers(doc):
+     return out or None
+ 
+ 
+-def finite(objs):
++def finite(objs, what="written"):
+     """Raises RuntimeError for a part whose size or place is not a number (inf, NaN): a broken
+     shape, which --design-check names too. The exporters crashed on these, did not come back, or
+     wrote a file with NAN in it as if it were fine (trial report 2026-12)."""
+@@ -990,8 +1009,8 @@ def finite(objs):
+             continue  # nothing in it (the block of a table read from a DXF): not broken
+         if not box.isValid() or not all(math.isfinite(v) and abs(v) < 1e99 for v in sizes):
+             raise RuntimeError(
+-                "%s cannot be written: its size or its place is not a number (a broken shape; "
+-                "--design-check says what is wrong with it)" % o.Label
++                "%s cannot be %s: its size or its place is not a number (a broken shape; "
++                "--design-check says what is wrong with it)" % (o.Label, what)
+             )
+ 
+ 
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index b8ba79d5a..41d96f867 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -348,11 +348,12 @@ def cut_tools_line(doc):
+         len(labels), ", ".join(labels[:3]) + (" ..." if len(labels) > 3 else ""))  # fmt: skip
+ 
+ 
+-def _part_candidates(doc):
+-    """The objects parts() makes shapes of (without making them: cheap, for counting)"""
++def _part_candidates(doc, shown=True):
++    """The objects parts() makes shapes of (without making them: cheap, for counting); with
++    shown=False the hidden ones, that would be parts if they were shown"""
+     raw = _raw_material(doc) | cut_tools(doc)
+     for o in doc.Objects:
+-        if o.Name in raw or not _visible(o):
++        if o.Name in raw or _visible(o) != shown:
+             continue
+         if o.isDerivedFrom("PartDesign::Body"):
+             pass
+@@ -368,6 +369,30 @@ def _part_candidates(doc):
+         yield o
+ 
+ 
++def hidden_parts(doc):
++    """The hidden objects that are parts of their own: not what another shape was made of, not what
++    a link or a clone shows somewhere else (a hidden library part), with a face"""
++    import CliExport
++
++    out = []
++    for o in _part_candidates(doc, shown=False):
++        if CliExport._consumed(o) or any(CliExport._is_copy(p) for p in o.InList):
++            continue
++        shape = CliExport._shape(o)
++        if shape is not None and not shape.isNull() and shape.countElement("Face") and not is_reserved_space(o):
++            out.append(o)
++    return out
++
++
++def hidden_parts_line(objs):
++    """The hidden parts left out, in a line; "" when there is none"""
++    if not objs:
++        return ""
++    labels = [o.Label for o in objs]
++    return translate("DesignCheck", "{0} hidden parts are left out: {1} (show them to have them in it)").format(
++        len(labels), ", ".join(labels[:3]) + (" ..." if len(labels) > 3 else ""))  # fmt: skip
++
++
+ def count_parts(doc):
+     """About how many parts parts() gives (those without faces counted too), without their shapes:
+     the automatic check counted them by making all their shapes, 400 of them at each start"""
+@@ -5952,7 +5977,7 @@ def cli_main():
+             options["ignore_regions"] = regions
+     compare_file = App.ConfigGet("DesignCheckCompare")
+     previous = _read_json(compare_file, "--compare") if compare_file else None
+-    if previous is not None and not isinstance(previous, dict):
++    if previous is not None and not (isinstance(previous, dict) and isinstance(previous.get("issues"), list)):
+         raise RuntimeError("--compare: %s is not the JSON of --design-check" % compare_file)
+     if no_ignore:
+         options["no_ignore"] = True
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 62b1afe98..c16a08224 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -2046,6 +2046,10 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+         <source>Checking that the screws are in a thread</source>
+         <translation>ねじがかかっているかを調べています</translation>
+     </message>
++    <message>
++        <source>{0} hidden parts are left out: {1} (show them to have them in it)</source>
++        <translation>非表示の部品 {0} 個は入っていません: {1}（入れるときは表示にしてください）</translation>
++    </message>
+     <message>
+         <source>{0} shapes that only cut holes are not counted as parts: {1} (one that is a part too, a shaft: give it a material, MassReport.set_material)</source>
+         <translation>穴をあけるためだけの形 {0} 個は部品に数えていない: {1}（軸のように部品でもある物には材質を付ける: MassReport.set_material）</translation>
+diff --git a/src/Mod/Unified/MassReport.py b/src/Mod/Unified/MassReport.py
+index 93050d993..98335d890 100644
+--- a/src/Mod/Unified/MassReport.py
++++ b/src/Mod/Unified/MassReport.py
+@@ -380,6 +380,9 @@ def cli_main():
+         given = load_given(dmap) if dmap else None
+     except OSError as e:
+         raise RuntimeError("--mass-density: cannot read %s: %s" % (dmap, e.strerror or e)) from None
++    import CliExport
++
++    CliExport.finite([o for o in doc.Objects if o.isDerivedFrom("Part::Feature")], "weighed")
+     rep = report(doc, given)
+     if not rep["parts"]:
+         raise RuntimeError("--mass: no solid parts in %s" % doc.Label)
+@@ -398,5 +401,11 @@ def cli_main():
+             print(DesignCheck.cut_tools_line(doc))
+         if out and out not in ("-", "1"):
+             print("Wrote %s" % out)
++    import DesignCheck
++
++    # (on stderr: the JSON on stdout is read by programs)
++    left = DesignCheck.hidden_parts_line(DesignCheck.hidden_parts(doc))
++    if left:
++        App.Console.PrintWarning("--mass: %s\n" % left)
+     if cache is not None:
+         cache.record(out, key)
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index c9dff40d5..d8a6868d9 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -2108,6 +2108,108 @@ class NoShapeTest(unittest.TestCase):
+         Import.export([objs[0], box], out)  # one with a shape is enough
+         self.assertTrue(os.path.exists(out))
+ 
++class RefusedInOneLineTest(unittest.TestCase):
++    """What the command line cannot do is said in one line with exit code 1, without a traceback
++    and without a file left (trial report 2026-12)"""
++
++    def setUp(self):
++        self.dir = tempfile.mkdtemp(prefix="fc_断る_")
++        self.doc = App.newDocument("Refused", hidden=True)
++        for i, label in enumerate(("板", "軸 A", "隠れ")):
++            o = self.doc.addObject("Part::Feature", "Part")
++            o.Shape = Part.makeBox(10, 10, 10, V(20 * i, 0, 0))
++            o.Label = label
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def path(self, name):
++        return os.path.join(self.dir, name)
++
++    def save(self, name="部品.FCStd"):
++        self.doc.recompute()
++        self.doc.saveCopy(self.path(name))
++        return self.path(name)
++
++    def run_cli(self, *args):
++        proc = subprocess.run([DrawingPdf._freecadcmd()] + list(args), capture_output=True, timeout=300,
++                              stdin=subprocess.DEVNULL, cwd=self.dir)  # fmt: skip
++        text = (proc.stdout + proc.stderr).decode("utf-8", "replace")
++        self.assertNotIn("Traceback", text)
++        return proc.returncode, text
++
++    def test_an_option_that_does_nothing_alone(self):
++        src = self.save()
++        for option in (["--view", "top"], ["--size", "400x300"]):
++            code, text = self.run_cli(src, *option)
++            self.assertEqual(code, 1, text)
++            self.assertIn(option[0], text)
++        code, text = self.run_cli(src, "--render", self.path("図.png"), "--view", "top")
++        self.assertEqual(code, 0, text)
++        self.assertTrue(os.path.isfile(self.path("図.png")))
++
++    def test_files_that_are_not_models(self):
++        for name, data in (("空.step", b""), ("文.txt", b"abc"), ("切れ.FCStd", b"PK\x03\x04abc")):
++            with open(self.path(name), "wb") as f:
++                f.write(data)
++            code, text = self.run_cli(self.path(name), "-o", self.path("出.step"))
++            self.assertEqual(code, 1, text)
++            self.assertFalse(os.path.exists(self.path("出.step")))
++
++    def test_the_size_of_a_broken_shape(self):
++        nan = float("nan")
++        self.doc.addObject("Part::Feature", "Broken").Shape = Part.makePolygon([V(0, 0, 0), V(1, 0, 0)])
++        src = self.save()
++        code, text = self.run_cli(src, "--mass", self.path("重さ.json"))
++        self.assertEqual(code, 0, text)  # a line has no weight: not an error
++        with self.assertRaises(RuntimeError):
++            class Broken:
++                Label = "壊れ"
++            old = CliExport._shape, CliExport._is_datum
++
++            class Shape:
++                BoundBox = App.BoundBox(0, 0, 0, nan, 1, 1)
++                isNull = staticmethod(lambda: False)
++                countElement = staticmethod(lambda _kind: 1)
++            CliExport._shape, CliExport._is_datum = (lambda _o: Shape), (lambda _o: False)
++            try:
++                CliExport.finite([Broken], "weighed")
++            finally:
++                CliExport._shape, CliExport._is_datum = old
++
++    def test_a_list_that_is_no_report(self):
++        with open(self.path("違う.json"), "w", encoding="utf-8") as f:
++            f.write("{}")
++        code, text = self.run_cli(self.save(), "--design-check", "--compare", self.path("違う.json"))
++        self.assertEqual(code, 1, text)
++
++    def test_the_hidden_parts_are_said(self):
++        self.doc.Objects[2].Visibility = False
++        base = self.doc.addObject("Part::Box", "Base")
++        tool = self.doc.addObject("Part::Cylinder", "Tool")
++        cut = self.doc.addObject("Part::Cut", "Cut")
++        cut.Base, cut.Tool = base, tool
++        base.Visibility = tool.Visibility = False  # used up by the cut: not left out
++        import DesignCheck
++
++        self.doc.recompute()
++        self.assertEqual([o.Label for o in DesignCheck.hidden_parts(self.doc)], ["隠れ"])
++        src = self.save()
++        for args in (["--mass"], ["--bom", self.path("表.csv")], ["-o", self.path("出.step")]):
++            code, text = self.run_cli(src, *args)
++            self.assertEqual(code, 0, text)
++            self.assertIn("隠れ", text)
++
++    def test_nothing_is_said_when_all_is_there(self):
++        link = self.doc.addObject("App::Link", "Link")
++        link.LinkedObject = self.doc.Objects[2]
++        self.doc.Objects[2].Visibility = False  # shown by its link
++        import DesignCheck
++
++        self.doc.recompute()
++        self.assertEqual(DesignCheck.hidden_parts(self.doc), [])
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.43.0
+
