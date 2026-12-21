@@ -1,0 +1,1215 @@
+From dff6f0c65a5afc1beaeae5c68961191ff1a9e454 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 21 Dec 2026 09:22:57 +0900
+Subject: [PATCH 1223/1223] Gui, Part: what is drawn of a part comes from a
+ render cache
+
+Coin made no render cache below the root of a view provider: FreeCAD
+turns the automatic caching of Coin off (a workaround for transparent
+objects), and the roots were left on automatic, so every part was
+traversed for every picture. The setting 'render cache' never reached
+them. With 600 parts a picture took 28 ms of the CPU on the main thread;
+from the caches it takes 11 ms.
+
+The root of a Part view provider now keeps what is drawn below it in a
+cache. Three things had to be solved for it:
+
+- A part drawn with fewer triangles while it is small on the screen asked
+  the view how large it is, which made its cache right for one view only:
+  with the caches forced on, every one of them was built again for every
+  picture (1.1 s). The root asks instead, with the box of those shapes,
+  tells the shapes the size through an element of the state, and keeps one
+  cache for each size. When the size changes the shapes are drawn once
+  without the cache and say whether they are drawn simpler.
+- Coin builds all caches in one picture (a second for 600 parts, after a
+  file is opened and after everything is selected). Not more than 10 ms
+  in 40 go into building them; the rest are traversed as before.
+- A root whose cache is built picture after picture (something below it
+  is drawn for the view) stops keeping one until something below changes.
+
+Not below a sketch (its constraints are drawn for the view). The user
+parameter View/CacheDrawnParts turns it off. The two parameters of the
+simpler drawing are read when they change, not for every shape of every
+picture.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Gui/Selection/SoFCUnifiedSelection.cpp  | 464 +++++++++++++++++++-
+ src/Gui/Selection/SoFCUnifiedSelection.h    |  46 ++
+ src/Gui/SoFCDB.cpp                          |   1 +
+ src/Gui/SoFCInteractiveElement.cpp          |  33 ++
+ src/Gui/SoFCInteractiveElement.h            |  27 ++
+ src/Mod/Part/Gui/AppPartGui.cpp             |  21 +
+ src/Mod/Part/Gui/FarFaces.cpp               | 126 ++++--
+ src/Mod/Part/Gui/FarFaces.h                 |   3 +
+ src/Mod/Part/Gui/SoBrepEdgeSet.cpp          |   4 +-
+ src/Mod/Part/Gui/SoBrepFaceSet.cpp          |   4 +-
+ src/Mod/Part/Gui/SoBrepPointSet.cpp         |   2 +
+ src/Mod/Part/Gui/ViewProviderExt.cpp        |   6 +
+ src/Mod/Sketcher/Gui/ViewProviderSketch.cpp |   6 +
+ src/Mod/Unified/TestEditionGui.py           |  94 +++-
+ 14 files changed, 786 insertions(+), 51 deletions(-)
+
+diff --git a/src/Gui/Selection/SoFCUnifiedSelection.cpp b/src/Gui/Selection/SoFCUnifiedSelection.cpp
+index cf13b23aa..5a5fa6598 100644
+--- a/src/Gui/Selection/SoFCUnifiedSelection.cpp
++++ b/src/Gui/Selection/SoFCUnifiedSelection.cpp
+@@ -23,6 +23,13 @@
+ 
+ #include <FCConfig.h>
+ 
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <limits>
++#include <memory>
++
+ #include <Inventor/SoFullPath.h>
+ #include <Inventor/SoPickedPoint.h>
+ 
+@@ -49,6 +56,8 @@
+ #include <Inventor/elements/SoShapeStyleElement.h>
+ #include <Inventor/elements/SoSwitchElement.h>
+ #include <Inventor/elements/SoTextureEnabledElement.h>
++#include <Inventor/elements/SoViewVolumeElement.h>
++#include <Inventor/elements/SoViewportRegionElement.h>
+ #include <Inventor/events/SoLocation2Event.h>
+ #include <Inventor/events/SoMouseButtonEvent.h>
+ #include <Inventor/misc/SoChildList.h>
+@@ -76,9 +85,11 @@
+ 
+ #include <QOpenGLWidget>
+ 
++#include <App/Application.h>
+ #include <App/Document.h>
+ #include <App/GeoFeature.h>
+ #include <App/ElementNamingUtils.h>
++#include <Base/Parameter.h>
+ #include <Base/Tools.h>
+ #include <Base/UnitsApi.h>
+ 
+@@ -1398,6 +1409,453 @@ SoFCSelectionRoot* SoFCSelectionRoot::ShapeColorNode;
+ 
+ SO_NODE_SOURCE(SoFCSelectionRoot)
+ 
++// ---------------------------------------------------------------------------------
++// What is drawn below a root, kept in a render cache (see the header)
++namespace
++{
++/// Whether the roots told to keep a render cache do (a user parameter, read when it changes)
++class CacheDrawnSetting: public ParameterGrp::ObserverType
++{
++public:
++    static bool wanted()
++    {
++        static auto* setting = new CacheDrawnSetting;  // (kept: the parameters outlive the scene)
++        return setting->on;
++    }
++    void OnChange(Base::Subject<const char*>& /*caller*/, const char* /*reason*/) override
++    {
++        on = group->GetBool("CacheDrawnParts", true);
++    }
++
++private:
++    CacheDrawnSetting()
++        : group(
++              App::GetApplication().GetParameterGroupByPath(
++                  "User parameter:BaseApp/Preferences/View"
++              )
++          )
++        , on(group->GetBool("CacheDrawnParts", true))
++    {
++        group->Attach(this);
++    }
++    ParameterGrp::handle group;
++    bool on;
++};
++
++/** The time the caches built lately took. Coin builds the cache of every root in one picture:
++ * with 600 parts the picture after the file was opened, and the one after all of them were
++ * selected, took a second. Here a part of a picture at most goes into building them; the roots
++ * left are traversed as before, and get theirs in the pictures that follow. */
++class BuildBudget
++{
++public:
++    using Clock = std::chrono::steady_clock;
++    bool left()
++    {
++        roll();
++        return spent < allowed;
++    }
++    void spend(Clock::duration time)
++    {
++        roll();
++        spent += time;
++    }
++
++private:
++    void roll()
++    {
++        const auto now = Clock::now();
++        if (now - since > window) {
++            since = now;
++            spent = Clock::duration::zero();
++        }
++    }
++    static constexpr std::chrono::milliseconds window {40};
++    static constexpr std::chrono::milliseconds allowed {10};
++    Clock::time_point since;
++    Clock::duration spent {};
++};
++
++BuildBudget Budget;
++SoFCSelectionRoot* DecidingRoot = nullptr;  // its shapes are drawn without the cache, and say how
++SoFCSelectionRoot* CachingRoot = nullptr;  // Coin draws it: from its cache, or into a new one
++unsigned SizesOnScreenAsked = 1;
++long long SparedFromCaches = 0;
++SoFCSelectionRoot::DrawnCount Counted;
++
++/// Sets one of the two for the time something below is drawn
++class RootBeingDrawn
++{
++public:
++    RootBeingDrawn(SoFCSelectionRoot*& which, SoFCSelectionRoot* root)
++        : which(which)
++    {
++        which = root;
++    }
++    ~RootBeingDrawn()
++    {
++        which = nullptr;
++    }
++    RootBeingDrawn(const RootBeingDrawn&) = delete;
++    RootBeingDrawn& operator=(const RootBeingDrawn&) = delete;
++    RootBeingDrawn(RootBeingDrawn&&) = delete;
++    RootBeingDrawn& operator=(RootBeingDrawn&&) = delete;
++
++private:
++    SoFCSelectionRoot*& which;
++};
++
++/** What a root asks the shapes below it again for: the size on the screen, by powers of two (as
++ * the shapes build what they draw when small), and whether the view is being turned or moved */
++int sizeOnScreen(SoState* state, const SbBox3f& box)
++{
++    const double half = SoFCSelectionRoot::halfPixel(state, box);
++    constexpr int notKnown = -100000;
++    const int level = half > 0.0 ? static_cast<int>(std::floor(std::log2(half))) : notKnown;
++    return 2 * level + (SoFCInteractiveElement::get(state) ? 1 : 0);
++}
++}  // namespace
++
++struct SoFCSelectionRoot::Drawn
++{
++    struct Answer
++    {
++        int size = 0;
++        bool simpler = false;
++    };
++    // a root shown several times (at several sizes) has more than one
++    static constexpr int remembered = 4;
++    std::array<Answer, remembered> answers {};
++    int answerCount = 0;
++    int nextAnswer = 0;
++    // whether the shapes were drawn without the cache yet, with the view at rest and in motion
++    // (in motion smaller shapes are drawn simpler, where the CPU draws)
++    std::array<bool, 2> asked {};
++    bool candidates = false;  // a shape below may be drawn simpler when small
++    SbBox3f box;  // of those shapes, in the coordinates the root is entered in
++    SbMatrix entered;  // from the coordinates of the world to those
++    bool simplerNow = false;
++    bool shapeSeen = false;
++    bool intoCache = false;
++    // the sizes the caches Coin keeps (two) were built for
++    static constexpr int kept = 2;
++    std::array<int, kept> builtFor {};
++    std::array<long long, kept> sparedIn {};  // triangles and lines not drawn, in each
++    long long sparedNow = 0;
++    int builtCount = 0;
++    int nextBuilt = 0;
++    int buildsInARow = 0;  // pictures of this root that built a cache, none drawn from one between
++    unsigned sizesAsked = 0;
++
++    static int level(int size)
++    {
++        return (size - (size & 1)) / 2;
++    }
++    bool isBuiltFor(int size) const
++    {
++        for (int i = 0; i < builtCount; ++i) {
++            if (builtFor[i] == size) {
++                return true;
++            }
++        }
++        return false;
++    }
++    void builtNow(int size)
++    {
++        for (int i = 0; i < builtCount; ++i) {
++            if (builtFor[i] == size) {
++                sparedIn[i] = sparedNow;
++                return;
++            }
++        }
++        builtFor[nextBuilt] = size;
++        sparedIn[nextBuilt] = sparedNow;
++        nextBuilt = (nextBuilt + 1) % kept;
++        builtCount = std::min(builtCount + 1, kept);
++    }
++    long long sparedFor(int size) const
++    {
++        for (int i = 0; i < builtCount; ++i) {
++            if (builtFor[i] == size) {
++                return sparedIn[i];
++            }
++        }
++        return 0;
++    }
++    /** The size the shapes are drawn for when one of them is drawn simpler at this size: a cache
++     * built for a size a little smaller does as well (and is not built again when the size goes
++     * to and fro, as it does while a view in perspective is turned) */
++    int builtFiner(int size) const
++    {
++        for (int i = 0; i < builtCount; ++i) {
++            const int has = builtFor[i];
++            if (has != SoFCSizeOnScreenElement::asItIs && (has & 1) == (size & 1)
++                && level(has) <= level(size) && level(has) >= level(size) - 1) {
++                return has;
++            }
++        }
++        return size;
++    }
++
++    const Answer* find(int size) const
++    {
++        for (int i = 0; i < answerCount; ++i) {
++            if (answers[i].size == size) {
++                return &answers[i];
++            }
++        }
++        return nullptr;
++    }
++    void remember(int size, bool simpler)
++    {
++        for (int i = 0; i < answerCount; ++i) {
++            if (answers[i].size == size) {
++                answers[i].simpler = simpler;
++                return;
++            }
++        }
++        answers[nextAnswer] = {size, simpler};
++        nextAnswer = (nextAnswer + 1) % remembered;
++        answerCount = std::min(answerCount + 1, remembered);
++    }
++    void changedBelow()
++    {
++        asked = {};
++        candidates = false;
++        answerCount = 0;
++        nextAnswer = 0;
++        builtCount = 0;
++        nextBuilt = 0;
++        buildsInARow = 0;
++    }
++};
++
++void SoFCSelectionRoot::setCacheDrawn(bool on)
++{
++    if (on && !drawn) {
++        drawn = std::make_unique<Drawn>();
++    }
++    else if (!on) {
++        drawn.reset();
++    }
++    const auto mode = on && CacheDrawnSetting::wanted() ? SoSeparator::ON : SoSeparator::AUTO;
++    if (renderCaching.getValue() != mode) {
++        renderCaching = mode;
++    }
++}
++
++bool SoFCSelectionRoot::drawnIntoCache(SoState* state)
++{
++    const bool into = state->isCacheOpen();
++    if (CachingRoot) {
++        Drawn& d = *CachingRoot->drawn;
++        d.shapeSeen = true;
++        d.intoCache = d.intoCache || into;
++    }
++    return into;
++}
++
++void SoFCSelectionRoot::mayBeDrawnSimpler(SoState* state, const SbBox3f& box)
++{
++    if (!DecidingRoot || box.isEmpty()) {
++        return;
++    }
++    Drawn& d = *DecidingRoot->drawn;
++    SbMatrix toRoot = SoModelMatrixElement::get(state);
++    toRoot.multRight(d.entered);
++    const SbVec3f low = box.getMin();
++    const SbVec3f high = box.getMax();
++    constexpr int corners = 8;
++    for (int i = 0; i < corners; ++i) {
++        SbVec3f corner((i & 1) ? high[0] : low[0], (i & 2) ? high[1] : low[1], (i & 4) ? high[2] : low[2]);
++        toRoot.multVecMatrix(corner, corner);
++        d.box.extendBy(corner);
++    }
++    d.candidates = true;
++}
++
++void SoFCSelectionRoot::drawnSimpler(long long spared)
++{
++    if (DecidingRoot) {
++        DecidingRoot->drawn->simplerNow = true;
++    }
++    else if (CachingRoot && CachingRoot->drawn->intoCache) {
++        CachingRoot->drawn->sparedNow += spared;
++    }
++}
++
++long long SoFCSelectionRoot::sparedFromCaches()
++{
++    return SparedFromCaches;
++}
++
++void SoFCSelectionRoot::forgetSizesOnScreen()
++{
++    ++SizesOnScreenAsked;
++}
++
++SoFCSelectionRoot::DrawnCount SoFCSelectionRoot::drawnCount()
++{
++    return Counted;
++}
++
++double SoFCSelectionRoot::halfPixel(SoState* state, const SbBox3f& box)
++{
++    if (box.isEmpty()) {
++        return 0.0;
++    }
++    const SbMatrix& matrix = SoModelMatrixElement::get(state);
++    const SbViewVolume& volume = SoViewVolumeElement::get(state);
++    const SbVec2s pixels = SoViewportRegionElement::get(state).getViewportSizePixels();
++    if (pixels[0] < 1) {
++        return 0.0;
++    }
++    // how much the part is enlarged
++    double larger = 0.0;
++    for (int i = 0; i < 3; ++i) {
++        larger = std::max<double>(larger, SbVec3f(matrix[i][0], matrix[i][1], matrix[i][2]).length());
++    }
++    // a pixel where the part is nearest to the eye (a corner of its box)
++    const SbVec3f low = box.getMin();
++    const SbVec3f high = box.getMax();
++    double pixel = std::numeric_limits<double>::max();
++    const SbVec3f eye = volume.getProjectionPoint();
++    const SbVec3f ahead = volume.getProjectionDirection();
++    constexpr int corners = 8;
++    for (int i = 0; i < corners; ++i) {
++        SbVec3f corner((i & 1) ? high[0] : low[0], (i & 2) ? high[1] : low[1], (i & 4) ? high[2] : low[2]);
++        matrix.multVecMatrix(corner, corner);
++        if (volume.getProjectionType() == SbViewVolume::PERSPECTIVE
++            && (corner - eye).dot(ahead) <= volume.getNearDist()) {
++            return 0.0;
++        }
++        pixel = std::min<double>(pixel, volume.getWorldToScreenScale(corner, 1.0F / float(pixels[0])));
++    }
++    if (!(larger > 0.0) || !(pixel > 0.0) || !std::isfinite(pixel)) {
++        return 0.0;
++    }
++    constexpr double half = 0.5;
++    return half * pixel / larger;
++}
++
++void SoFCSelectionRoot::notify(SoNotList* list)
++{
++    if (drawn) {
++        drawn->changedBelow();
++    }
++    inherited::notify(list);
++}
++
++void SoFCSelectionRoot::renderBelowTraversed(SoGLRenderAction* action)
++{
++    // as SoSeparator::GLRenderBelowPath() does without a render cache
++    SoState* state = action->getState();
++    state->push();
++    if (!cullTest(state)) {
++        const int count = getChildren()->getLength();
++        action->pushCurPath();
++        for (int i = 0; i < count && !action->hasTerminated(); ++i) {
++            SoNode* child = (*getChildren())[i];
++            action->popPushCurPath(i, child);
++            if (action->abortNow()) {
++                SoCacheElement::invalidate(state);
++                break;
++            }
++            child->GLRenderBelowPath(action);
++        }
++        action->popCurPath();
++    }
++    state->pop();
++}
++
++void SoFCSelectionRoot::renderBelow(SoGLRenderAction* action)
++{
++    SoState* state = action->getState();
++    const bool cached = drawn && CacheDrawnSetting::wanted();
++    if (drawn) {
++        const auto mode = cached ? SoSeparator::ON : SoSeparator::AUTO;
++        if (renderCaching.getValue() != mode) {
++            renderCaching = mode;
++        }
++    }
++    // (below another root that is at it, or in a cache being built above: as Coin does it)
++    if (!cached || DecidingRoot || CachingRoot || state->isCacheOpen()) {
++        SoSeparator::GLRenderBelowPath(action);
++        return;
++    }
++    Drawn& d = *drawn;
++    if (d.sizesAsked != SizesOnScreenAsked) {
++        d.changedBelow();
++        d.sizesAsked = SizesOnScreenAsked;
++    }
++    const int moving = SoFCInteractiveElement::get(state) ? 1 : 0;
++    // The shapes are drawn without the cache, and say what they need: when they have not yet,
++    // and when they were not asked at the size they have on the screen now.  Where one of them
++    // is drawn simpler at this size, the cache is one for this size.
++    bool traverse = !d.asked[moving];
++    int size = SoFCSizeOnScreenElement::asItIs;
++    if (!traverse && d.candidates) {
++        const int now = sizeOnScreen(state, d.box);
++        const Drawn::Answer* answer = d.find(now);
++        if (!answer) {
++            traverse = true;
++        }
++        else if (answer->simpler) {
++            size = d.builtFiner(now);
++        }
++    }
++    // Without it too when its cache would be built again and again (something below is drawn
++    // for the view, or the root is shown in more ways than Coin keeps caches for), and when too
++    // many were built in this picture already.
++    constexpr int builtTooOften = 3;
++    if (!traverse && (d.buildsInARow >= builtTooOften || (!d.isBuiltFor(size) && !Budget.left()))) {
++        traverse = true;
++    }
++    if (traverse) {
++        if (!d.asked[0] && !d.asked[1]) {
++            d.box.makeEmpty();
++            d.candidates = false;
++        }
++        d.simplerNow = false;
++        d.entered = SoModelMatrixElement::get(state).inverse();
++        {
++            RootBeingDrawn deciding(DecidingRoot, this);
++            renderBelowTraversed(action);
++        }
++        d.asked[moving] = true;
++        if (d.candidates) {
++            d.remember(sizeOnScreen(state, d.box), d.simplerNow);
++        }
++        ++Counted.traversed;
++        return;
++    }
++    d.shapeSeen = false;
++    d.intoCache = false;
++    d.sparedNow = 0;
++    const auto start = BuildBudget::Clock::now();
++    state->push();
++    SoFCSizeOnScreenElement::set(state, this, size);
++    {
++        RootBeingDrawn caching(CachingRoot, this);
++        SoSeparator::GLRenderBelowPath(action);
++    }
++    state->pop();
++    if (d.intoCache) {
++        Budget.spend(BuildBudget::Clock::now() - start);
++        d.builtNow(size);
++        ++d.buildsInARow;
++        ++Counted.built;
++    }
++    else if (d.shapeSeen) {
++        ++Counted.traversed;
++    }
++    else {
++        d.buildsInARow = 0;
++        SparedFromCaches += d.sparedFor(size);
++        ++Counted.fromCache;
++    }
++}
++
+ SoFCSelectionRoot::SoFCSelectionRoot(bool trackCacheMode, ViewProvider* vp)
+     : SoFCSeparator(trackCacheMode)
+     , viewProvider(vp)
+@@ -1755,7 +2213,7 @@ void SoFCSelectionRoot::renderPrivate(SoGLRenderAction* action, bool inPath)
+             SoSeparator::GLRenderInPath(action);
+         }
+         else {
+-            SoSeparator::GLRenderBelowPath(action);
++            renderBelow(action);
+         }
+     }
+     SelStack.pop_back();
+@@ -1838,7 +2296,7 @@ bool SoFCSelectionRoot::_renderPrivate(SoGLRenderAction* action, bool inPath)
+             SoSeparator::GLRenderInPath(action);
+         }
+         else {
+-            SoSeparator::GLRenderBelowPath(action);
++            renderBelow(action);
+         }
+     }
+     else {
+@@ -1877,7 +2335,7 @@ bool SoFCSelectionRoot::_renderPrivate(SoGLRenderAction* action, bool inPath)
+             SoSeparator::GLRenderInPath(action);
+         }
+         else {
+-            SoSeparator::GLRenderBelowPath(action);
++            renderBelow(action);
+         }
+ 
+         if (selPushed) {
+diff --git a/src/Gui/Selection/SoFCUnifiedSelection.h b/src/Gui/Selection/SoFCUnifiedSelection.h
+index 06eec3be4..175b03a1e 100644
+--- a/src/Gui/Selection/SoFCUnifiedSelection.h
++++ b/src/Gui/Selection/SoFCUnifiedSelection.h
+@@ -25,6 +25,7 @@
+ 
+ #include <cstddef>
+ #include <list>
++#include <memory>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -429,6 +430,45 @@ public:
+ 
+     void resetContext();
+ 
++    /** @name What is drawn below, kept in a render cache
++     * Coin made no render cache under these roots: FreeCAD turns the automatic caching of Coin
++     * off, and the roots were left on automatic. A root told to here keeps what is drawn below
++     * it in a cache, and is not traversed again while nothing below changes and the picture does
++     * not need the shapes drawn another way: with 600 parts, a picture took 11 ms of the CPU for
++     * 28. A shape that is drawn simpler while it is small on the screen has to be asked again
++     * when its size on the screen changes, which a cache cannot know: the root asks itself, with
++     * the box of those shapes, and has the shapes drawn without the cache while one of them is
++     * drawn simpler. The caches are built some at a time (600 of them took a second).
++     */
++    //@{
++    /// Keep what is drawn below in a render cache (for the root of something that shows shapes)
++    void setCacheDrawn(bool on);
++    /** From a shape being drawn: whether it is drawn into a cache, where it must not be drawn
++     * for the size it has on the screen, nor ask for the view (the cache would be right for this
++     * view only, and be built again for every other). */
++    static bool drawnIntoCache(SoState* state);
++    /// From a shape being drawn: it may be drawn simpler when small on the screen (its box, in its own coordinates)
++    static void mayBeDrawnSimpler(SoState* state, const SbBox3f& box);
++    /// From a shape being drawn: in this picture it was drawn simpler, with so many triangles or lines fewer
++    static void drawnSimpler(long long spared);
++    /// How many triangles and lines were not drawn in the pictures that came from a cache
++    static long long sparedFromCaches();
++    /// What the roots know about sizes on the screen is asked again (a setting of it was changed)
++    static void forgetSizesOnScreen();
++    /// Half a pixel, in the coordinates of the state, where the box is nearest to the eye; 0: not known
++    static double halfPixel(SoState* state, const SbBox3f& box);
++    /// Since the program started: pictures of a root drawn from its cache, caches built, and roots traversed
++    struct DrawnCount
++    {
++        long long fromCache = 0;
++        long long built = 0;
++        long long traversed = 0;
++    };
++    static DrawnCount drawnCount();
++    //@}
++
++    void notify(SoNotList* list) override;
++
+     static bool checkColorOverride(SoState* state);
+ 
+     bool hasColorOverride() const
+@@ -483,6 +523,12 @@ protected:
+ 
+     void renderPrivate(SoGLRenderAction*, bool inPath);
+     bool _renderPrivate(SoGLRenderAction*, bool inPath);
++    /// What is below, from the render cache when there is one and it serves this picture
++    void renderBelow(SoGLRenderAction* action);
++    /// What is below, traversed (as a separator without a render cache does)
++    void renderBelowTraversed(SoGLRenderAction* action);
++    struct Drawn;
++    std::unique_ptr<Drawn> drawn;
+ 
+     class Stack: public std::vector<SoNode*>
+     {
+diff --git a/src/Gui/SoFCDB.cpp b/src/Gui/SoFCDB.cpp
+index 38e684075..63ab5f4da 100644
+--- a/src/Gui/SoFCDB.cpp
++++ b/src/Gui/SoFCDB.cpp
+@@ -108,6 +108,7 @@ void Gui::SoFCDB::init()
+     SoDevicePixelRatioElement::initClass();
+     SoGLRenderActionElement::initClass();
+     SoFCInteractiveElement::initClass();
++    SoFCSizeOnScreenElement::initClass();
+     SoGLWidgetElement::initClass();
+     SoFCColorBar::initClass();
+     SoFCScreenSpaceGroup::initClass();
+diff --git a/src/Gui/SoFCInteractiveElement.cpp b/src/Gui/SoFCInteractiveElement.cpp
+index 6c3b56f61..c632f1877 100644
+--- a/src/Gui/SoFCInteractiveElement.cpp
++++ b/src/Gui/SoFCInteractiveElement.cpp
+@@ -21,6 +21,9 @@
+  ***************************************************************************/
+ 
+ 
++#include <cstdint>
++#include <limits>
++
+ #include <Inventor/elements/SoOverrideElement.h>
+ 
+ 
+@@ -66,6 +69,36 @@ const SoFCInteractiveElement* SoFCInteractiveElement::getInstance(SoState* state
+ 
+ // ---------------------------------
+ 
++SO_ELEMENT_SOURCE(SoFCSizeOnScreenElement)
++
++const int32_t SoFCSizeOnScreenElement::asItIs = std::numeric_limits<int32_t>::min();
++
++void SoFCSizeOnScreenElement::initClass()
++{
++    SO_ELEMENT_INIT_CLASS(SoFCSizeOnScreenElement, inherited);
++    SO_ENABLE(SoGLRenderAction, SoFCSizeOnScreenElement);
++}
++
++void SoFCSizeOnScreenElement::init(SoState* state)
++{
++    inherited::init(state);
++    this->data = asItIs;
++}
++
++SoFCSizeOnScreenElement::~SoFCSizeOnScreenElement() = default;
++
++void SoFCSizeOnScreenElement::set(SoState* state, SoNode* node, int32_t size)
++{
++    SoInt32Element::set(classStackIndex, state, node, size);
++}
++
++int32_t SoFCSizeOnScreenElement::get(SoState* state)
++{
++    return SoInt32Element::get(classStackIndex, state);
++}
++
++// ---------------------------------
++
+ SO_ELEMENT_SOURCE(SoGLWidgetElement)
+ 
+ void SoGLWidgetElement::initClass()
+diff --git a/src/Gui/SoFCInteractiveElement.h b/src/Gui/SoFCInteractiveElement.h
+index 8550f72bd..6c06a37f7 100644
+--- a/src/Gui/SoFCInteractiveElement.h
++++ b/src/Gui/SoFCInteractiveElement.h
+@@ -24,6 +24,7 @@
+ 
+ #include <Inventor/actions/SoGLRenderAction.h>
+ #include <Inventor/actions/SoHandleEventAction.h>
++#include <Inventor/elements/SoInt32Element.h>
+ #include <Inventor/elements/SoReplacedElement.h>
+ #include <Inventor/nodes/SoNode.h>
+ #include <Inventor/nodes/SoSubNode.h>
+@@ -59,6 +60,32 @@ private:
+     SbBool interactiveMode;
+ };
+ 
++/** The size on the screen the shapes below a root are drawn for into its render cache: a shape
++ * that is drawn simpler when small must not ask the view for it there (the cache would be right
++ * for one view only), and is told by the root, which keeps one cache for each size. See
++ * SoFCSelectionRoot::setCacheDrawn().
++ */
++class GuiExport SoFCSizeOnScreenElement: public SoInt32Element
++{
++    using inherited = SoInt32Element;
++
++    SO_ELEMENT_HEADER(SoFCSizeOnScreenElement);
++
++public:
++    /// Drawn as it is, at whatever size
++    static const int32_t asItIs;
++
++    static void initClass();
++
++    void init(SoState* state) override;
++    /// size: twice the power of two of half a pixel, plus one while the view is turned or moved
++    static void set(SoState* state, SoNode* node, int32_t size);
++    static int32_t get(SoState* state);
++
++protected:
++    ~SoFCSizeOnScreenElement() override;
++};
++
+ class GuiExport SoGLWidgetElement: public SoElement
+ {
+     using inherited = SoElement;
+diff --git a/src/Mod/Part/Gui/AppPartGui.cpp b/src/Mod/Part/Gui/AppPartGui.cpp
+index 5a0029e87..1d5fd1398 100644
+--- a/src/Mod/Part/Gui/AppPartGui.cpp
++++ b/src/Mod/Part/Gui/AppPartGui.cpp
+@@ -33,6 +33,7 @@
+ #include <Gui/Dialogs/DlgPreferencesImp.h>
+ #include <Gui/WidgetFactory.h>
+ #include <Gui/Language/Translator.h>
++#include <Gui/Selection/SoFCUnifiedSelection.h>
+ 
+ #include <Mod/Part/App/PreviewExtension.h>
+ 
+@@ -131,6 +132,13 @@ public:
+             "How many triangles and segments of lines were not drawn, of parts small on the\n"
+             "screen, since the program started."
+         );
++        add_varargs_method(
++            "drawnFromCache",
++            &Module::drawnFromCache,
++            "drawnFromCache() -> (int, int, int)\n"
++            "Since the program started: how many times what is drawn of a shape came from its\n"
++            "render cache, how many caches were built, and how many times a shape was traversed."
++        );
+         add_varargs_method(
+             "holdVisuals",
+             &Module::holdVisuals,
+@@ -192,6 +200,19 @@ private:
+         }
+         return Py::asObject(PyLong_FromLongLong(FarShape::spared()));
+     }
++
++    Py::Object drawnFromCache(const Py::Tuple& args)
++    {
++        if (!PyArg_ParseTuple(args.ptr(), "")) {
++            throw Py::Exception();
++        }
++        const auto count = Gui::SoFCSelectionRoot::drawnCount();
++        Py::Tuple result(3);
++        result.setItem(0, Py::Long(static_cast<long>(count.fromCache)));
++        result.setItem(1, Py::Long(static_cast<long>(count.built)));
++        result.setItem(2, Py::Long(static_cast<long>(count.traversed)));
++        return result;
++    }
+ };
+ 
+ PyObject* initModule()
+diff --git a/src/Mod/Part/Gui/FarFaces.cpp b/src/Mod/Part/Gui/FarFaces.cpp
+index 0c9379a54..c6573f275 100644
+--- a/src/Mod/Part/Gui/FarFaces.cpp
++++ b/src/Mod/Part/Gui/FarFaces.cpp
+@@ -27,6 +27,7 @@
+ #include <App/Application.h>
+ #include <Base/Parameter.h>
+ #include <Gui/Multisample.h>
++#include <Gui/Selection/SoFCUnifiedSelection.h>
+ #include <Gui/SoFCInteractiveElement.h>
+ 
+ #include "FarFaces.h"
+@@ -134,30 +135,79 @@ private:
+ };
+ }  // namespace
+ 
++namespace
++{
++/** The two user parameters, read when they change (asked of the parameters for every shape of
++ * every picture, they were a tenth of the time a picture of 600 parts took) */
++class FarSettings: public ParameterGrp::ObserverType
++{
++public:
++    static const FarSettings& get()
++    {
++        static auto* settings = new FarSettings;  // (kept: the parameters outlive the scene)
++        return *settings;
++    }
++    void OnChange(Base::Subject<const char*>& /*caller*/, const char* /*reason*/) override
++    {
++        read();
++        // what the roots remember of the shapes below them was said with the old ones
++        Gui::SoFCSelectionRoot::forgetSizesOnScreen();
++    }
++    bool fewerWhenSmall = true;
++    long coarserInMotion = -1;
++
++private:
++    FarSettings()
++        : group(
++              App::GetApplication().GetParameterGroupByPath(
++                  "User parameter:BaseApp/Preferences/View"
++              )
++          )
++    {
++        read();
++        group->Attach(this);
++    }
++    void read()
++    {
++        fewerWhenSmall = group->GetBool("SmallPartsWithFewerTriangles", true);
++        coarserInMotion = group->GetInt("CoarserWhileViewTurned", -1);
++    }
++    ParameterGrp::handle group;
++};
++}  // namespace
++
+ bool FarShape::enabled()
+ {
+-    static ParameterGrp::handle group = App::GetApplication().GetParameterGroupByPath(
+-        "User parameter:BaseApp/Preferences/View"
+-    );
+-    return group->GetBool("SmallPartsWithFewerTriangles", true);
++    return FarSettings::get().fewerWhenSmall;
++}
++
++bool FarShape::asItIs(SoState* state)
++{
++    return state->isCacheOpen()
++        && Gui::SoFCSizeOnScreenElement::get(state) == Gui::SoFCSizeOnScreenElement::asItIs;
+ }
+ 
+ long long FarShape::spared()
+ {
+-    return sparedCount;
++    // (and in the pictures that came from the render cache of a root)
++    return sparedCount + Gui::SoFCSelectionRoot::sparedFromCaches();
+ }
+ 
+ bool FarShape::inMotion(SoState* state)
+ {
+     // (set before the first picture of the motion is drawn: who draws is known by then, and is
+     // not asked for with a context of its own in the middle of a picture)
+-    if (!Gui::SoFCInteractiveElement::get(state)) {
++    // (into a render cache: as the root above says, which keeps one cache for each)
++    if (state->isCacheOpen()) {
++        const int32_t size = Gui::SoFCSizeOnScreenElement::get(state);
++        if (size == Gui::SoFCSizeOnScreenElement::asItIs || (size & 1) == 0) {
++            return false;
++        }
++    }
++    else if (!Gui::SoFCInteractiveElement::get(state)) {
+         return false;
+     }
+-    static ParameterGrp::handle group = App::GetApplication().GetParameterGroupByPath(
+-        "User parameter:BaseApp/Preferences/View"
+-    );
+-    const long wanted = group->GetInt("CoarserWhileViewTurned", -1);
++    const long wanted = FarSettings::get().coarserInMotion;
+     return wanted < 0 ? Gui::Multisample::isSoftwareRenderer() : wanted > 0;
+ }
+ 
+@@ -176,39 +226,7 @@ void FarShape::count(long long n)
+ 
+ double FarShape::halfPixel(SoState* state) const
+ {
+-    if (box.isEmpty()) {
+-        return 0.0;
+-    }
+-    const SbMatrix& matrix = SoModelMatrixElement::get(state);
+-    const SbViewVolume& volume = SoViewVolumeElement::get(state);
+-    const SbVec2s pixels = SoViewportRegionElement::get(state).getViewportSizePixels();
+-    if (pixels[0] < 1) {
+-        return 0.0;
+-    }
+-    // how much the part is enlarged
+-    double larger = 0.0;
+-    for (int i = 0; i < 3; ++i) {
+-        larger = std::max<double>(larger, SbVec3f(matrix[i][0], matrix[i][1], matrix[i][2]).length());
+-    }
+-    // a pixel where the part is nearest to the eye (a corner of its box)
+-    const SbVec3f low = box.getMin();
+-    const SbVec3f high = box.getMax();
+-    double pixel = std::numeric_limits<double>::max();
+-    const SbVec3f eye = volume.getProjectionPoint();
+-    const SbVec3f ahead = volume.getProjectionDirection();
+-    for (int i = 0; i < 8; ++i) {
+-        SbVec3f corner((i & 1) ? high[0] : low[0], (i & 2) ? high[1] : low[1], (i & 4) ? high[2] : low[2]);
+-        matrix.multVecMatrix(corner, corner);
+-        if (volume.getProjectionType() == SbViewVolume::PERSPECTIVE
+-            && (corner - eye).dot(ahead) <= volume.getNearDist()) {
+-            return 0.0;
+-        }
+-        pixel = std::min<double>(pixel, volume.getWorldToScreenScale(corner, 1.0F / float(pixels[0])));
+-    }
+-    if (!(larger > 0.0) || !(pixel > 0.0) || !std::isfinite(pixel)) {
+-        return 0.0;
+-    }
+-    return 0.5 * pixel / larger;
++    return Gui::SoFCSelectionRoot::halfPixel(state, box);
+ }
+ 
+ bool FarShape::ready(SoState* state, const int32_t* coordIndex, int coordIndexCount, bool withNormals)
+@@ -261,9 +279,24 @@ bool FarShape::ready(SoState* state, const int32_t* coordIndex, int coordIndexCo
+     if (!plain) {
+         return false;
+     }
++    // the root above keeps what is drawn in a cache, and asks again when the size changes
++    Gui::SoFCSelectionRoot::mayBeDrawnSimpler(state, box);
++    // Into a render cache the view is not asked (the cache would be right for one view only):
++    // the root above says the size, the power of two below half a pixel of what it has below.
++    double half = 0.0;
++    if (state->isCacheOpen()) {
++        const int32_t size = Gui::SoFCSizeOnScreenElement::get(state);
++        if (size == Gui::SoFCSizeOnScreenElement::asItIs) {
++            return false;
++        }
++        half = std::ldexp(1.0, (size - (size & 1)) / 2);
++    }
++    else {
++        half = halfPixel(state);
++    }
+     // (in motion: two pixels)
+     constexpr double coarserInMotion = 4.0;
+-    const double cell = (what == For::ViewInMotion ? coarserInMotion : 1.0) * halfPixel(state);
++    const double cell = (what == For::ViewInMotion ? coarserInMotion : 1.0) * half;
+     if (!(cell > 0.0)) {
+         return false;
+     }
+@@ -378,6 +411,7 @@ bool FarFaces::render(
+     partTriangles = triangles;
+     partCount = parts;
+     if (few(coordIndexCount, fewIndices) || partCount < 1 || !enabled()
++        || asItIs(action->getState())
+         || !ready(action->getState(), coordIndex, coordIndexCount, true)) {
+         return false;
+     }
+@@ -385,6 +419,7 @@ bool FarFaces::render(
+         faces->GLRender(action);
+     }
+     count(less);
++    Gui::SoFCSelectionRoot::drawnSimpler(less);
+     return true;
+ }
+ 
+@@ -467,7 +502,7 @@ bool FarLines::build(double cell)
+ 
+ bool FarLines::render(SoGLRenderAction* action, const int32_t* coordIndex, int coordIndexCount)
+ {
+-    if (few(coordIndexCount, fewLineIndices) || !enabled()) {
++    if (few(coordIndexCount, fewLineIndices) || !enabled() || asItIs(action->getState())) {
+         return false;
+     }
+     // the lines are lit as the faces beside them are, when there are normals
+@@ -485,5 +520,6 @@ bool FarLines::render(SoGLRenderAction* action, const int32_t* coordIndex, int c
+         lines->GLRender(action);
+     }
+     count(less);
++    Gui::SoFCSelectionRoot::drawnSimpler(less);
+     return true;
+ }
+diff --git a/src/Mod/Part/Gui/FarFaces.h b/src/Mod/Part/Gui/FarFaces.h
+index 75ad06e11..0c6db8dfa 100644
+--- a/src/Mod/Part/Gui/FarFaces.h
++++ b/src/Mod/Part/Gui/FarFaces.h
+@@ -55,6 +55,9 @@ public:
+     /** Whether the picture being drawn is one of a view being turned or moved that is to be drawn
+      * coarser (a user parameter; left to itself: where the CPU draws) */
+     static bool inMotion(SoState* state);
++    /** Whether the shape is drawn into a render cache that is drawn at every size, where it is
++     * drawn as it is (the root above keeps other caches for the sizes it is drawn simpler at) */
++    static bool asItIs(SoState* state);
+ 
+ protected:
+     struct Source
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+index 1756b12af..06bd18c04 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+@@ -317,7 +317,7 @@ FarLines* SoBrepEdgeSet::farPicked()
+ bool SoBrepEdgeSet::drawFar(SoGLRenderAction* action)
+ {
+     SoState* state = action->getState();
+-    if (SoMaterialBindingElement::get(state) != SoMaterialBindingElement::OVERALL
++    if (FarShape::asItIs(state) || SoMaterialBindingElement::get(state) != SoMaterialBindingElement::OVERALL
+         || SoLazyElement::getTransparency(state, 0) > 0.0F) {
+         return false;
+     }
+@@ -333,6 +333,8 @@ bool SoBrepEdgeSet::drawFar(SoGLRenderAction* action)
+ void SoBrepEdgeSet::GLRender(SoGLRenderAction* action)
+ {
+     auto state = action->getState();
++    // (the root above keeps what is drawn in a render cache, and is told when one is built)
++    Gui::SoFCSelectionRoot::drawnIntoCache(state);
+     selCounter.checkRenderCache(state);
+ 
+     SelContextPtr ctx2;
+diff --git a/src/Mod/Part/Gui/SoBrepFaceSet.cpp b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+index 7e9382d8b..f6256ebc3 100644
+--- a/src/Mod/Part/Gui/SoBrepFaceSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+@@ -683,6 +683,8 @@ void SoBrepFaceSet::GLRender(SoGLRenderAction* action)
+ {
+     ZoneScoped;
+ 
++    // (the root above keeps what is drawn in a render cache, and is told when one is built)
++    Gui::SoFCSelectionRoot::drawnIntoCache(action->getState());
+     if (this->coordIndex.getNum() < 3) {
+         return;
+     }
+@@ -805,7 +807,7 @@ bool SoBrepFaceSet::drawFar(SoGLRenderAction* action)
+ {
+     SoState* state = action->getState();
+     const bool ownNormals = normalIndex.getNum() > 0 && normalIndex[0] >= 0;
+-    if (ownNormals || findMaterialBinding(state) != OVERALL
++    if (FarShape::asItIs(state) || ownNormals || findMaterialBinding(state) != OVERALL
+         || findNormalBinding(state) != PER_VERTEX_INDEXED || SoTextureEnabledElement::get(state)
+         || SoLazyElement::getTransparency(state, 0) > 0.0F) {
+         return false;
+diff --git a/src/Mod/Part/Gui/SoBrepPointSet.cpp b/src/Mod/Part/Gui/SoBrepPointSet.cpp
+index a0fab1c5d..71c5d89d5 100644
+--- a/src/Mod/Part/Gui/SoBrepPointSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepPointSet.cpp
+@@ -183,6 +183,8 @@ SoBrepPointSet::~SoBrepPointSet()
+ void SoBrepPointSet::GLRender(SoGLRenderAction* action)
+ {
+     auto state = action->getState();
++    // (the root above keeps what is drawn in a render cache, and is told when one is built)
++    Gui::SoFCSelectionRoot::drawnIntoCache(state);
+     selCounter.checkRenderCache(state);
+ 
+     const SoCoordinateElement* coords = SoCoordinateElement::getInstance(state);
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 5b3707d72..05e9e16a5 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -138,6 +138,12 @@ ViewProviderPartExt::ViewProviderPartExt()
+     forceUpdateCount = 0;
+     NormalsFromUV = true;
+ 
++    // what is drawn of a shape is kept in a render cache, and the shape is not traversed again
++    // for every picture
++    if (pcRoot->isOfType(Gui::SoFCSelectionRoot::getClassTypeId())) {
++        static_cast<Gui::SoFCSelectionRoot*>(pcRoot)->setCacheDrawn(true);
++    }
++
+     // get default line color
+     unsigned long lcol = Gui::ViewParams::instance()->getDefaultShapeLineColor();  // dark grey
+                                                                                    // (25,25,25)
+diff --git a/src/Mod/Sketcher/Gui/ViewProviderSketch.cpp b/src/Mod/Sketcher/Gui/ViewProviderSketch.cpp
+index 1168aa13e..e2d74b266 100644
+--- a/src/Mod/Sketcher/Gui/ViewProviderSketch.cpp
++++ b/src/Mod/Sketcher/Gui/ViewProviderSketch.cpp
+@@ -600,6 +600,12 @@ ViewProviderSketch::ViewProviderSketch()
+     PartGui::ViewProviderAttachExtension::initExtension(this);
+     PartGui::ViewProviderGridExtension::initExtension(this);
+ 
++    // (no render cache below a sketch: its dimensions and constraints are drawn for the view,
++    // and the cache would be built again for every picture)
++    if (pcRoot->isOfType(Gui::SoFCSelectionRoot::getClassTypeId())) {
++        static_cast<Gui::SoFCSelectionRoot*>(pcRoot)->setCacheDrawn(false);
++    }
++
+     ADD_PROPERTY_TYPE(Autoconstraints,
+                       (true),
+                       "Auto Constraints",
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index 6ba74d67a..e2155308f 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -475,7 +475,7 @@ class SelectionDrawnFromCacheTest(unittest.TestCase):
+             gl.repaint()
+             QtWidgets.QApplication.processEvents()
+         img = gl.grabFramebuffer()
+-        centre = obj.Shape.BoundBox.Center if hasattr(obj, "Shape") else None
++        centre = obj.Shape.BoundBox.Center if hasattr(obj, "Shape") else obj
+         if obj is self.link:
+             centre = self.box.Shape.BoundBox.Center + self.link.Placement.Base
+         x, y = self.view.getPointOnViewport(centre)
+@@ -504,3 +504,95 @@ class SelectionDrawnFromCacheTest(unittest.TestCase):
+         Gui.Selection.addSelection(self.link)
+         self.assertFalse(self._near(self._colour_at(self.link), plain_link))
+         self.assertTrue(self._near(self._colour_at(self.box), plain_box))  # the part shown by the link is not
++
++    def _pictures(self, n):
++        """How what is drawn of the shapes came in n more pictures: from a cache, caches built, traversed"""
++        import PartGui
++
++        gl = self._gl()
++        before = PartGui.drawnFromCache()
++        for _ in range(n):
++            gl.repaint()
++            QtWidgets.QApplication.processEvents()
++        return [b - a for a, b in zip(before, PartGui.drawnFromCache())]
++
++    def test_a_part_is_drawn_from_its_cache(self):
++        """Coin made no render cache for a part (FreeCAD turns its automatic caching off and the
++        roots were left on automatic): every part was traversed for every picture, 28 ms of the
++        CPU for 600 parts, 11 ms from the caches"""
++        self.view.setAnimationEnabled(False)
++        self._pictures(6)  # the caches are built
++        from_cache, built, traversed = self._pictures(5)
++        self.assertGreaterEqual(from_cache, 5)
++        self.assertEqual((built, traversed), (0, 0))
++
++    def test_a_changed_part_is_drawn_again(self):
++        self.view.setAnimationEnabled(False)
++        self._pictures(6)
++        plain = self._colour_at(self.box)
++        self.box.ViewObject.ShapeColor = (1.0, 0.0, 0.0)
++        red = self._colour_at(self.box)
++        self.assertFalse(self._near(red, plain), (red, plain))
++        self.assertTrue(self._near(self._colour_at(self.link), red))  # the link shows the part
++        self.box.ViewObject.Visibility = False
++        hidden = self._colour_at(self.box)
++        self.assertFalse(self._near(hidden, red), (hidden, red))
++        self.box.ViewObject.Visibility = True
++        self.assertTrue(self._near(self._colour_at(self.box), red))
++        self.box.Placement.Base = App.Vector(0, 0, 100)
++        self.doc.recompute()
++        self.assertTrue(self._near(self._colour_at(App.Vector(5, 5, 5)), hidden))  # where it was
++
++    def test_the_setting_turns_the_caches_off(self):
++        self.view.setAnimationEnabled(False)
++        params = App.ParamGet("User parameter:BaseApp/Preferences/View")
++        params.SetBool("CacheDrawnParts", False)
++        self.addCleanup(params.RemBool, "CacheDrawnParts")
++        plain = self._colour_at(self.box)
++        self.assertEqual(self._pictures(5), [0, 0, 0])
++        Gui.Selection.addSelection(self.box)
++        self.assertFalse(self._near(self._colour_at(self.box), plain))
++        params.SetBool("CacheDrawnParts", True)
++        self._pictures(6)
++        self.assertGreaterEqual(self._pictures(3)[0], 3)
++
++    def test_a_part_small_on_the_screen_comes_from_a_cache_too(self):
++        """A part with many triangles is drawn with fewer of them while it is small on the
++        screen: asked of the view inside a cache, that made the cache right for one view only,
++        and it was built again for every picture (1.1 s a picture with 600 parts). The root asks,
++        and keeps one cache for the size."""
++        import Part
++        import PartGui
++        from pivy import coin
++
++        self.view.setAnimationEnabled(False)
++        rings = [Part.makeTorus(3, 1, App.Vector(10 * i + 5, 10 * j + 5, 3)) for i in range(8) for j in range(8)]
++        fine = self.doc.addObject("Part::Feature", "Fine")
++        fine.Shape = Part.makeCompound([Part.makeBox(80, 80, 2)] + rings)
++        fine.Placement.Base = App.Vector(0, 60, 0)
++        self.doc.recompute()
++        self.view.setCameraType("Orthographic")
++        self.view.viewIsometric()
++        self.view.fitAll()
++        camera = self.view.getCameraNode()
++        near = camera.height.getValue()
++        self._pictures(8)
++        spared = PartGui.sparedWhenSmall()
++        self.assertEqual(self._pictures(3)[1:], [0, 0])
++        self.assertEqual(PartGui.sparedWhenSmall(), spared)  # near: as it is
++        camera.height.setValue(12 * near)
++        self._pictures(8)
++        spared = PartGui.sparedWhenSmall()
++        from_cache, built, traversed = self._pictures(4)
++        self.assertEqual((built, traversed), (0, 0))
++        self.assertGreaterEqual(from_cache, 4)
++        self.assertGreater(PartGui.sparedWhenSmall() - spared, 10000)  # fewer triangles, from the cache
++        for turn in range(6):  # turned: not built again for every view
++            camera.orientation.setValue(coin.SbRotation(coin.SbVec3f(0, 0, 1), 0.2) * camera.orientation.getValue())
++            built = self._pictures(1)[1]
++        self.assertEqual(built, 0)
++        camera.height.setValue(near)
++        self._pictures(8)
++        spared = PartGui.sparedWhenSmall()
++        self.assertEqual(self._pictures(3)[1:], [0, 0])
++        self.assertEqual(PartGui.sparedWhenSmall(), spared)  # near again: as it is, from the other cache
+-- 
+2.43.0
+
