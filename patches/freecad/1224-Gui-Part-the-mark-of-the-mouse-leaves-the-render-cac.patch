@@ -1,0 +1,865 @@
+From b3ce50cebf5ee1b17d39b9798684df80f5738dc6 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Mon, 21 Dec 2026 15:19:54 +0900
+Subject: [PATCH 1224/1224] Gui, Part: the mark of the mouse leaves the render
+ caches, and they come while nothing is done
+
+Every part the mouse came over had its render cache thrown away, and again when the
+mouse left it: the mark was drawn into the cache. On a GPU where building one cache
+takes 5 ms a move of the mouse over 600 parts drew 24 ms a picture where a picture at
+rest takes 12. The mark (of a face, an edge, a corner or the whole part) is now drawn
+without the cache, which stays, and the part is drawn from it again when the mouse has
+gone on.
+
+With the cache the box Coin holds for the part went too, and a ray that misses a part
+without one has every triangle tried: after 60 parts of 600 had the mouse over them a
+move took 6 ms where it takes 1. The root has the box made again before a ray comes.
+
+Clearing the selection told every part of the document to draw again, not only those
+selected: a root that holds nothing of a selection now keeps its cache.
+
+The caches came with the pictures only, and one picture builds a few: 600 parts were in
+theirs after 300 pictures. The view now asks for those pictures itself, and stops when
+all have one. BaseApp/Preferences/View/CacheDrawnPartsBuildTime (10 ms) is the share of
+a picture that goes into building them.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/Gui/Selection/SoFCUnifiedSelection.cpp | 188 +++++++++++++++++++--
+ src/Gui/Selection/SoFCUnifiedSelection.h   |   9 +
+ src/Mod/Part/Gui/SoBrepEdgeSet.cpp         |  28 ++-
+ src/Mod/Part/Gui/SoBrepEdgeSet.h           |   1 +
+ src/Mod/Part/Gui/SoBrepFaceSet.cpp         |  29 +++-
+ src/Mod/Part/Gui/SoBrepFaceSet.h           |   1 +
+ src/Mod/Part/Gui/SoBrepPointSet.cpp        |  28 ++-
+ src/Mod/Part/Gui/SoBrepPointSet.h          |   1 +
+ src/Mod/Part/TestPartGui.py                |  20 +++
+ src/Mod/Unified/TestEditionGui.py          | 100 +++++++++++
+ 10 files changed, 379 insertions(+), 26 deletions(-)
+
+diff --git a/src/Gui/Selection/SoFCUnifiedSelection.cpp b/src/Gui/Selection/SoFCUnifiedSelection.cpp
+index 5a5fa6598..d2f24f425 100644
+--- a/src/Gui/Selection/SoFCUnifiedSelection.cpp
++++ b/src/Gui/Selection/SoFCUnifiedSelection.cpp
+@@ -83,7 +83,9 @@
+ # include <GL/gl.h>
+ #endif
+ 
++#include <QApplication>
+ #include <QOpenGLWidget>
++#include <QTimer>
+ 
+ #include <App/Application.h>
+ #include <App/Document.h>
+@@ -1417,14 +1419,23 @@ namespace
+ class CacheDrawnSetting: public ParameterGrp::ObserverType
+ {
+ public:
+-    static bool wanted()
++    static CacheDrawnSetting& get()
+     {
+         static auto* setting = new CacheDrawnSetting;  // (kept: the parameters outlive the scene)
+-        return setting->on;
++        return *setting;
++    }
++    static bool wanted()
++    {
++        return get().on;
++    }
++    /// milliseconds of a picture that may go into building caches
++    static long buildTime()
++    {
++        return get().build;
+     }
+     void OnChange(Base::Subject<const char*>& /*caller*/, const char* /*reason*/) override
+     {
+-        on = group->GetBool("CacheDrawnParts", true);
++        read();
+     }
+ 
+ private:
+@@ -1434,12 +1445,18 @@ private:
+                   "User parameter:BaseApp/Preferences/View"
+               )
+           )
+-        , on(group->GetBool("CacheDrawnParts", true))
+     {
++        read();
+         group->Attach(this);
+     }
++    void read()
++    {
++        on = group->GetBool("CacheDrawnParts", true);
++        build = group->GetInt("CacheDrawnPartsBuildTime", 10);
++    }
+     ParameterGrp::handle group;
+-    bool on;
++    bool on = true;
++    long build = 10;
+ };
+ 
+ /** The time the caches built lately took. Coin builds the cache of every root in one picture:
+@@ -1453,7 +1470,25 @@ public:
+     bool left()
+     {
+         roll();
+-        return spent < allowed;
++        // (one at least: with no time at all nothing would ever be built)
++        return spent == Clock::duration::zero()
++            || spent < std::chrono::milliseconds(CacheDrawnSetting::buildTime());
++    }
++    /** True when no picture is asked for yet: roots were left without a cache, and one more
++     * picture is to be asked for. Without it the caches came with the pictures only: on a GPU
++     * where one takes 5 ms to build, 600 parts were in theirs after 300 pictures, and what the
++     * user turned in the meantime was drawn as slowly as without them. */
++    bool askForMore()
++    {
++        if (asked) {
++            return false;
++        }
++        asked = true;
++        return true;
++    }
++    void askedFor()
++    {
++        asked = false;
+     }
+     void spend(Clock::duration time)
+     {
+@@ -1471,8 +1506,8 @@ private:
+         }
+     }
+     static constexpr std::chrono::milliseconds window {40};
+-    static constexpr std::chrono::milliseconds allowed {10};
+     Clock::time_point since;
++    bool asked = false;
+     Clock::duration spent {};
+ };
+ 
+@@ -1545,6 +1580,13 @@ struct SoFCSelectionRoot::Drawn
+     int builtCount = 0;
+     int nextBuilt = 0;
+     int buildsInARow = 0;  // pictures of this root that built a cache, none drawn from one between
++    // The mouse is over something below (or was, and that is to be looked at): drawn without the
++    // cache, which holds the picture without the mark and is there again when the mouse has left.
++    bool highlighted = false;
++    bool highlightSeen = false;
++    bool wholeMarked = false;  // the root itself carries the mark, as its colour
++    int notBuiltInARow = 0;  // pictures in which Coin was to build the cache and did not
++    bool boxKnown = false;  // Coin holds the box of what is below (a ray that misses it goes on)
+     unsigned sizesAsked = 0;
+ 
+     static int level(int size)
+@@ -1627,6 +1669,8 @@ struct SoFCSelectionRoot::Drawn
+         builtCount = 0;
+         nextBuilt = 0;
+         buildsInARow = 0;
++        notBuiltInARow = 0;
++        boxKnown = false;
+     }
+ };
+ 
+@@ -1655,6 +1699,38 @@ bool SoFCSelectionRoot::drawnIntoCache(SoState* state)
+     return into;
+ }
+ 
++bool SoFCSelectionRoot::highlightChanged(SoAction* action)
++{
++    const auto stack = ActionStacks.find(action);
++    if (stack == ActionStacks.end()) {
++        return false;
++    }
++    // The outermost root that keeps a cache: the ones inside it are drawn into its cache.
++    for (SoNode* node : stack->second) {
++        auto root = static_cast<SoFCSelectionRoot*>(node);
++        if (!root->drawn) {
++            continue;
++        }
++        root->drawn->highlighted = true;
++        root->pictureDueOnly = true;
++        root->touch();
++        root->pictureDueOnly = false;
++        return true;
++    }
++    return false;
++}
++
++bool SoFCSelectionRoot::highlightLeftOut(SoState* state)
++{
++    if (CachingRoot && state->isCacheOpen()) {
++        return true;
++    }
++    if (DecidingRoot) {
++        DecidingRoot->drawn->highlightSeen = true;
++    }
++    return false;
++}
++
+ void SoFCSelectionRoot::mayBeDrawnSimpler(SoState* state, const SbBox3f& box)
+ {
+     if (!DecidingRoot || box.isEmpty()) {
+@@ -1740,6 +1816,11 @@ double SoFCSelectionRoot::halfPixel(SoState* state, const SbBox3f& box)
+ 
+ void SoFCSelectionRoot::notify(SoNotList* list)
+ {
++    if (pictureDueOnly) {
++        // (not SoSeparator::notify(), which throws the caches away)
++        SoGroup::notify(list);
++        return;
++    }
+     if (drawn) {
+         drawn->changedBelow();
+     }
+@@ -1768,6 +1849,24 @@ void SoFCSelectionRoot::renderBelowTraversed(SoGLRenderAction* action)
+     state->pop();
+ }
+ 
++void SoFCSelectionRoot::askForAPicture()
++{
++    // The cache comes with the next picture, which is due though nothing changed (as for the
++    // mark of the mouse). Asked for when this picture is done: the view drops what is asked of
++    // it while it draws.
++    if (!Budget.askForMore()) {
++        return;
++    }
++    ref();
++    QTimer::singleShot(0, qApp, [this]() {
++        Budget.askedFor();
++        pictureDueOnly = true;
++        touch();
++        pictureDueOnly = false;
++        unref();
++    });
++}
++
+ void SoFCSelectionRoot::renderBelow(SoGLRenderAction* action)
+ {
+     SoState* state = action->getState();
+@@ -1777,6 +1876,13 @@ void SoFCSelectionRoot::renderBelow(SoGLRenderAction* action)
+         if (renderCaching.getValue() != mode) {
+             renderCaching = mode;
+         }
++        // (on automatic Coin gives the box up for good when it was thrown away ten times)
++        // (told to nobody: a change told while it is drawn asks for the same picture once more)
++        if (boundingBoxCaching.getValue() != SoSeparator::ON) {
++            const SbBool told = boundingBoxCaching.enableNotify(FALSE);
++            boundingBoxCaching = SoSeparator::ON;
++            boundingBoxCaching.enableNotify(told);
++        }
+     }
+     // (below another root that is at it, or in a cache being built above: as Coin does it)
+     if (!cached || DecidingRoot || CachingRoot || state->isCacheOpen()) {
+@@ -1785,6 +1891,11 @@ void SoFCSelectionRoot::renderBelow(SoGLRenderAction* action)
+     }
+     Drawn& d = *drawn;
+     if (d.sizesAsked != SizesOnScreenAsked) {
++        // (the caches Coin holds go with what is known of them: one that was left was drawn
++        // from as "built for this size" with nothing known of what it spares)
++        if (d.builtCount > 0) {
++            renderCaching.touch();
++        }
+         d.changedBelow();
+         d.sizesAsked = SizesOnScreenAsked;
+     }
+@@ -1792,13 +1903,15 @@ void SoFCSelectionRoot::renderBelow(SoGLRenderAction* action)
+     // The shapes are drawn without the cache, and say what they need: when they have not yet,
+     // and when they were not asked at the size they have on the screen now.  Where one of them
+     // is drawn simpler at this size, the cache is one for this size.
+-    bool traverse = !d.asked[moving];
++    bool asking = !d.asked[moving];  // traversed to learn what the cache is to be: built next
++    bool traverse = asking || d.highlighted || d.wholeMarked;
+     int size = SoFCSizeOnScreenElement::asItIs;
+     if (!traverse && d.candidates) {
+         const int now = sizeOnScreen(state, d.box);
+         const Drawn::Answer* answer = d.find(now);
+         if (!answer) {
+             traverse = true;
++            asking = true;
+         }
+         else if (answer->simpler) {
+             size = d.builtFiner(now);
+@@ -1808,7 +1921,11 @@ void SoFCSelectionRoot::renderBelow(SoGLRenderAction* action)
+     // for the view, or the root is shown in more ways than Coin keeps caches for), and when too
+     // many were built in this picture already.
+     constexpr int builtTooOften = 3;
+-    if (!traverse && (d.buildsInARow >= builtTooOften || (!d.isBuiltFor(size) && !Budget.left()))) {
++    if (!traverse && d.buildsInARow < builtTooOften && !d.isBuiltFor(size) && !Budget.left()) {
++        traverse = true;
++        asking = true;
++    }
++    if (!traverse && d.buildsInARow >= builtTooOften) {
+         traverse = true;
+     }
+     if (traverse) {
+@@ -1817,11 +1934,16 @@ void SoFCSelectionRoot::renderBelow(SoGLRenderAction* action)
+             d.candidates = false;
+         }
+         d.simplerNow = false;
++        d.highlightSeen = false;
+         d.entered = SoModelMatrixElement::get(state).inverse();
+         {
+             RootBeingDrawn deciding(DecidingRoot, this);
+             renderBelowTraversed(action);
+         }
++        d.highlighted = d.highlightSeen;
++        if (asking) {
++            askForAPicture();
++        }
+         d.asked[moving] = true;
+         if (d.candidates) {
+             d.remember(sizeOnScreen(state, d.box), d.simplerNow);
+@@ -1841,13 +1963,20 @@ void SoFCSelectionRoot::renderBelow(SoGLRenderAction* action)
+     }
+     state->pop();
+     if (d.intoCache) {
++        d.notBuiltInARow = 0;
+         Budget.spend(BuildBudget::Clock::now() - start);
+         d.builtNow(size);
+         ++d.buildsInARow;
+         ++Counted.built;
+     }
+     else if (d.shapeSeen) {
++        // (Coin builds a cache in the second picture that could have had one, and none where
++        // something below says for every picture that it cannot be kept)
+         ++Counted.traversed;
++        constexpr int twice = 2;
++        if (++d.notBuiltInARow <= twice) {
++            askForAPicture();
++        }
+     }
+     else {
+         d.buildsInARow = 0;
+@@ -2231,6 +2360,14 @@ bool SoFCSelectionRoot::_renderPrivate(SoGLRenderAction* action, bool inPath)
+ 
+     auto state = action->getState();
+     SelContextPtr ctx = getRenderContext<SelContext>(this);
++    // (the mark of the mouse on the whole of it is not in a render cache: see highlightChanged())
++    const bool marked = ctx && ctx->hlAll;
++    if (marked && DecidingRoot) {
++        DecidingRoot->drawn->highlightSeen = true;
++    }
++    if (drawn) {
++        drawn->wholeMarked = marked;
++    }
+     int style = selectionStyle.getValue();
+     if ((style == SoFCSelectionRoot::Box || SoFCUnifiedSelection::getShowSelectionBoundingBox())
+         && ctx && !ctx->hideAll && (ctx->selAll || ctx->hlAll)) {
+@@ -2462,6 +2599,16 @@ void SoFCSelectionRoot::rayPick(SoRayPickAction* action)
+ {
+     BEGIN_ACTION;
+     if (doActionPrivate(stack, action)) {
++        if (drawn && !drawn->boxKnown) {
++            // Coin lets a ray that misses the box of a separator go on, when it holds the box:
++            // it holds it from the last time one was asked for, and gives it up when something
++            // below changes. A part that was changed (or just had the mouse over it) had every
++            // triangle tried for every move of the mouse from then on: after 60 parts of 600 a
++            // move took 6 ms where it takes 1.
++            drawn->boxKnown = true;
++            SoGetBoundingBoxAction box(action->getViewportRegion());
++            box.apply(this);
++        }
+         inherited::rayPick(action);
+     }
+     END_ACTION;
+@@ -2603,8 +2750,12 @@ bool SoFCSelectionRoot::doActionPrivate(Stack& stack, SoAction* action)
+                 // action by clearing the selection context here, and save the
+                 // time for traversing a potentially large amount of children
+                 // nodes.
+-                resetContext();
+-                touch();
++                // (a root nothing was selected below has nothing to draw again: "select none"
++                // comes to every part, and each of them built its render cache anew)
++                if (!contextMap.empty()) {
++                    resetContext();
++                    touch();
++                }
+                 return false;
+             }
+ 
+@@ -2633,7 +2784,10 @@ bool SoFCSelectionRoot::doActionPrivate(Stack& stack, SoAction* action)
+                 auto ctx = getActionContext(action, this, SelContextPtr(), false);
+                 if (ctx && ctx->hlAll) {
+                     ctx->hlAll = false;
+-                    touch();
++                    // (the mark of the mouse: the render cache stays, see highlightChanged())
++                    if (!highlightChanged(action)) {
++                        touch();
++                    }
+                 }
+             }
+             else {
+@@ -2641,7 +2795,10 @@ bool SoFCSelectionRoot::doActionPrivate(Stack& stack, SoAction* action)
+                 assert(ctx);
+                 ctx->hlAll = true;
+                 ctx->hlColor = highlightAction->getColor();
+-                touch();
++                // (the mark of the mouse: the render cache stays, see highlightChanged())
++                    if (!highlightChanged(action)) {
++                        touch();
++                    }
+                 return false;
+             }
+         }
+@@ -2649,7 +2806,10 @@ bool SoFCSelectionRoot::doActionPrivate(Stack& stack, SoAction* action)
+             auto ctx = getActionContext(action, this, SelContextPtr(), false);
+             if (ctx && ctx->hlAll) {
+                 ctx->hlAll = false;
+-                touch();
++                // (the mark of the mouse: the render cache stays, see highlightChanged())
++                    if (!highlightChanged(action)) {
++                        touch();
++                    }
+                 return false;
+             }
+         }
+diff --git a/src/Gui/Selection/SoFCUnifiedSelection.h b/src/Gui/Selection/SoFCUnifiedSelection.h
+index 175b03a1e..6783c6530 100644
+--- a/src/Gui/Selection/SoFCUnifiedSelection.h
++++ b/src/Gui/Selection/SoFCUnifiedSelection.h
+@@ -451,6 +451,13 @@ public:
+     static void mayBeDrawnSimpler(SoState* state, const SbBox3f& box);
+     /// From a shape being drawn: in this picture it was drawn simpler, with so many triangles or lines fewer
+     static void drawnSimpler(long long spared);
++    /** What the mouse is over changed in a shape below. True when a root above keeps what is
++     * drawn in a render cache and has taken it: its cache stays (the mark of the mouse is not
++     * in it), and a picture is due. Otherwise the shape touches itself, as before. */
++    static bool highlightChanged(SoAction* action);
++    /** A shape that is about to draw the mark of the mouse asks. True: leave it out (a render
++     * cache is being built, which is kept when the mouse has gone on). */
++    static bool highlightLeftOut(SoState* state);
+     /// How many triangles and lines were not drawn in the pictures that came from a cache
+     static long long sparedFromCaches();
+     /// What the roots know about sizes on the screen is asked again (a setting of it was changed)
+@@ -527,8 +534,10 @@ protected:
+     void renderBelow(SoGLRenderAction* action);
+     /// What is below, traversed (as a separator without a render cache does)
+     void renderBelowTraversed(SoGLRenderAction* action);
++    void askForAPicture();
+     struct Drawn;
+     std::unique_ptr<Drawn> drawn;
++    bool pictureDueOnly = false;  // the notification under way asks for a picture, nothing changed
+ 
+     class Stack: public std::vector<SoNode*>
+     {
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+index 06bd18c04..18b9b8b4a 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+@@ -339,6 +339,11 @@ void SoBrepEdgeSet::GLRender(SoGLRenderAction* action)
+ 
+     SelContextPtr ctx2;
+     SelContextPtr ctx = Gui::SoFCSelectionRoot::getRenderContext<SelContext>(this, selContext, ctx2);
++    if (ctx && ctx->isHighlighted() && Gui::SoFCSelectionRoot::highlightLeftOut(state)) {
++        // (into the render cache of the root above without the mark of the mouse)
++        ctx = std::make_shared<SelContext>(*ctx);
++        ctx->highlightIndex = -1;
++    }
+     if (ctx2 && ctx2->selectionIndex.empty() && ctx2->colors.empty()) {
+         return;
+     }
+@@ -795,6 +800,21 @@ bool SoBrepEdgeSet::validIndexes(const SoCoordinateElement* coords, const std::v
+     return true;
+ }
+ 
++void SoBrepEdgeSet::highlightTouched(SoAction* action)
++{
++    // (a root above that keeps what is drawn in a render cache keeps it, and has a picture drawn)
++    if (!Gui::SoFCSelectionRoot::highlightChanged(action)) {
++        touch();
++    }
++    // What is left of a mark that has gone is given up: a root that holds something is told
++    // to draw all below again when the selection is cleared.
++    SelContextPtr ctx = Gui::SoFCSelectionRoot::getActionContext(action, this, selContext, false);
++    if (ctx && ctx != selContext && ctx->highlightIndex < 0 && !ctx->isSelected()
++        && !ctx->counter && ctx->colors.empty()) {
++        Gui::SoFCSelectionRoot::removeActionContext(action, this);
++    }
++}
++
+ void SoBrepEdgeSet::doAction(SoAction* action)
+ {
+     if (action->getTypeId() == Gui::SoHighlightElementAction::getClassTypeId()) {
+@@ -806,7 +826,7 @@ void SoBrepEdgeSet::doAction(SoAction* action)
+             if (ctx) {
+                 ctx->highlightIndex = -1;
+                 ctx->hl.clear();
+-                touch();
++                highlightTouched(action);
+             }
+             return;
+         }
+@@ -817,7 +837,7 @@ void SoBrepEdgeSet::doAction(SoAction* action)
+             ctx->highlightIndex = std::numeric_limits<int>::max();
+             ctx->hl.clear();
+             ctx->hl.push_back(-1);
+-            touch();
++            highlightTouched(action);
+             return;
+         }
+ 
+@@ -827,7 +847,7 @@ void SoBrepEdgeSet::doAction(SoAction* action)
+             if (ctx) {
+                 ctx->highlightIndex = -1;
+                 ctx->hl.clear();
+-                touch();
++                highlightTouched(action);
+             }
+             return;
+         }
+@@ -855,7 +875,7 @@ void SoBrepEdgeSet::doAction(SoAction* action)
+         else {
+             ctx->highlightIndex = -1;
+         }
+-        touch();
++        highlightTouched(action);
+         return;
+     }
+     else if (action->getTypeId() == Gui::SoSelectionElementAction::getClassTypeId()) {
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.h b/src/Mod/Part/Gui/SoBrepEdgeSet.h
+index 571448aa0..5ace2c58f 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.h
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.h
+@@ -89,6 +89,7 @@ protected:
+     void GLRender(SoGLRenderAction* action) override;
+     void GLRenderBelowPath(SoGLRenderAction* action) override;
+     void doAction(SoAction* action) override;
++    void highlightTouched(SoAction* action);
+     SoDetail* createLineSegmentDetail(
+         SoRayPickAction* action,
+         const SoPrimitiveVertex* v1,
+diff --git a/src/Mod/Part/Gui/SoBrepFaceSet.cpp b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+index f6256ebc3..ff06442e8 100644
+--- a/src/Mod/Part/Gui/SoBrepFaceSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+@@ -227,6 +227,21 @@ SoBrepFaceSet::~SoBrepFaceSet()
+     }
+ }
+ 
++void SoBrepFaceSet::highlightTouched(SoAction* action)
++{
++    // (a root above that keeps what is drawn in a render cache keeps it, and has a picture drawn)
++    if (!Gui::SoFCSelectionRoot::highlightChanged(action)) {
++        touch();
++    }
++    // What is left of a mark that has gone is given up: a root that holds something is told
++    // to draw all below again when the selection is cleared.
++    SelContextPtr ctx = Gui::SoFCSelectionRoot::getActionContext(action, this, selContext, false);
++    if (ctx && ctx != selContext && ctx->highlightIndex < 0 && !ctx->isSelected()
++        && !ctx->counter && ctx->colors.empty()) {
++        Gui::SoFCSelectionRoot::removeActionContext(action, this);
++    }
++}
++
+ void SoBrepFaceSet::doAction(SoAction* action)
+ {
+     if (action->getTypeId() == Gui::SoHighlightElementAction::getClassTypeId()) {
+@@ -237,7 +252,7 @@ void SoBrepFaceSet::doAction(SoAction* action)
+                 = Gui::SoFCSelectionRoot::getActionContext(action, this, selContext, false);
+             if (ctx) {
+                 ctx->highlightIndex = -1;
+-                touch();
++                highlightTouched(action);
+             }
+             if (viewProvider) {
+                 viewProvider->setFaceHighlightActive(false);
+@@ -250,7 +265,7 @@ void SoBrepFaceSet::doAction(SoAction* action)
+             SelContextPtr ctx = Gui::SoFCSelectionRoot::getActionContext(action, this, selContext);
+             ctx->highlightIndex = std::numeric_limits<int>::max();
+             ctx->highlightColor = hlaction->getColor();
+-            touch();
++            highlightTouched(action);
+         }
+         else {
+             if (!detail->isOfType(SoFaceDetail::getClassTypeId())) {
+@@ -258,7 +273,7 @@ void SoBrepFaceSet::doAction(SoAction* action)
+                     = Gui::SoFCSelectionRoot::getActionContext(action, this, selContext, false);
+                 if (ctx) {
+                     ctx->highlightIndex = -1;
+-                    touch();
++                    highlightTouched(action);
+                 }
+                 if (viewProvider) {
+                     viewProvider->setFaceHighlightActive(false);
+@@ -269,7 +284,7 @@ void SoBrepFaceSet::doAction(SoAction* action)
+                 SelContextPtr ctx = Gui::SoFCSelectionRoot::getActionContext(action, this, selContext);
+                 ctx->highlightIndex = index;
+                 ctx->highlightColor = hlaction->getColor();
+-                touch();
++                highlightTouched(action);
+             }
+         }
+         return;
+@@ -691,6 +706,12 @@ void SoBrepFaceSet::GLRender(SoGLRenderAction* action)
+ 
+     SelContextPtr ctx2;
+     SelContextPtr ctx = Gui::SoFCSelectionRoot::getRenderContext(this, selContext, ctx2);
++    if (ctx && ctx->isHighlighted()
++        && Gui::SoFCSelectionRoot::highlightLeftOut(action->getState())) {
++        // (into the render cache of the root above without the mark of the mouse)
++        ctx = std::make_shared<SelContext>(*ctx);
++        ctx->highlightIndex = -1;
++    }
+     const bool hasSecondaryColors = ctx2 && !ctx2->colors.empty();
+     const bool hasOverlayFields = (highlightPartIndex.getNum() > 0)
+         || (selectionPartIndex.getNum() > 0);
+diff --git a/src/Mod/Part/Gui/SoBrepFaceSet.h b/src/Mod/Part/Gui/SoBrepFaceSet.h
+index daca118cb..4bcea5b62 100644
+--- a/src/Mod/Part/Gui/SoBrepFaceSet.h
++++ b/src/Mod/Part/Gui/SoBrepFaceSet.h
+@@ -104,6 +104,7 @@ protected:
+     void GLRender(SoGLRenderAction* action) override;
+     void GLRenderBelowPath(SoGLRenderAction* action) override;
+     void doAction(SoAction* action) override;
++    void highlightTouched(SoAction* action);
+     SoDetail* createTriangleDetail(
+         SoRayPickAction* action,
+         const SoPrimitiveVertex* v1,
+diff --git a/src/Mod/Part/Gui/SoBrepPointSet.cpp b/src/Mod/Part/Gui/SoBrepPointSet.cpp
+index 71c5d89d5..20a98a2ae 100644
+--- a/src/Mod/Part/Gui/SoBrepPointSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepPointSet.cpp
+@@ -195,6 +195,11 @@ void SoBrepPointSet::GLRender(SoGLRenderAction* action)
+     }
+     SelContextPtr ctx2;
+     SelContextPtr ctx = Gui::SoFCSelectionRoot::getRenderContext<SelContext>(this, selContext, ctx2);
++    if (ctx && ctx->isHighlighted() && Gui::SoFCSelectionRoot::highlightLeftOut(state)) {
++        // (into the render cache of the root above without the mark of the mouse)
++        ctx = std::make_shared<SelContext>(*ctx);
++        ctx->highlightIndex = -1;
++    }
+     if (ctx2 && ctx2->selectionIndex.empty()) {
+         return;
+     }
+@@ -487,6 +492,21 @@ void SoBrepPointSet::renderSelection(SoGLRenderAction* action, SelContextPtr ctx
+     }
+ }
+ 
++void SoBrepPointSet::highlightTouched(SoAction* action)
++{
++    // (a root above that keeps what is drawn in a render cache keeps it, and has a picture drawn)
++    if (!Gui::SoFCSelectionRoot::highlightChanged(action)) {
++        touch();
++    }
++    // What is left of a mark that has gone is given up: a root that holds something is told
++    // to draw all below again when the selection is cleared.
++    SelContextPtr ctx = Gui::SoFCSelectionRoot::getActionContext(action, this, selContext, false);
++    if (ctx && ctx != selContext && ctx->highlightIndex < 0 && !ctx->isSelected()
++        && !ctx->counter) {
++        Gui::SoFCSelectionRoot::removeActionContext(action, this);
++    }
++}
++
+ void SoBrepPointSet::doAction(SoAction* action)
+ {
+     if (action->getTypeId() == Gui::SoHighlightElementAction::getClassTypeId()) {
+@@ -497,7 +517,7 @@ void SoBrepPointSet::doAction(SoAction* action)
+                 = Gui::SoFCSelectionRoot::getActionContext(action, this, selContext, false);
+             if (ctx) {
+                 ctx->highlightIndex = -1;
+-                touch();
++                highlightTouched(action);
+             }
+             return;
+         }
+@@ -506,12 +526,12 @@ void SoBrepPointSet::doAction(SoAction* action)
+         if (!detail) {
+             ctx->highlightIndex = std::numeric_limits<int>::max();
+             ctx->highlightColor = hlaction->getColor();
+-            touch();
++            highlightTouched(action);
+             return;
+         }
+         else if (!detail->isOfType(SoPointDetail::getClassTypeId())) {
+             ctx->highlightIndex = -1;
+-            touch();
++            highlightTouched(action);
+             return;
+         }
+ 
+@@ -519,7 +539,7 @@ void SoBrepPointSet::doAction(SoAction* action)
+         if (index != ctx->highlightIndex) {
+             ctx->highlightIndex = index;
+             ctx->highlightColor = hlaction->getColor();
+-            touch();
++            highlightTouched(action);
+         }
+         return;
+     }
+diff --git a/src/Mod/Part/Gui/SoBrepPointSet.h b/src/Mod/Part/Gui/SoBrepPointSet.h
+index f62f4cee5..22fd13a70 100644
+--- a/src/Mod/Part/Gui/SoBrepPointSet.h
++++ b/src/Mod/Part/Gui/SoBrepPointSet.h
+@@ -65,6 +65,7 @@ protected:
+     void GLRender(SoGLRenderAction* action) override;
+     void GLRenderBelowPath(SoGLRenderAction* action) override;
+     void doAction(SoAction* action) override;
++    void highlightTouched(SoAction* action);
+ 
+     void getBoundingBox(SoGetBoundingBoxAction* action) override;
+     void generatePrimitives(SoAction* action) override;
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index 20d26155d..caed8c4cb 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -876,6 +876,7 @@ class CoarserWhileViewTurnedTestCases(unittest.TestCase):
+     def spared(self):
+         """Triangles and lines not drawn in one picture: the least of some (one more picture may
+         be drawn for something else in between)"""
++        self.settled()
+         some = []
+         for _ in range(3):
+             self.wait(60)
+@@ -885,6 +886,17 @@ class CoarserWhileViewTurnedTestCases(unittest.TestCase):
+             some.append(PartGui.sparedWhenSmall() - before)
+         return min(some)
+ 
++    def settled(self):
++        """The pictures the view draws by itself are drawn (those in which the parts get their
++        render caches)"""
++        last = None
++        for _ in range(50):
++            self.wait(50)
++            now = PartGui.drawnFromCache()
++            if now == last:
++                return
++            last = now
++
+     def held(self):
+         """The middle button held down: the view is being moved"""
+         self.press(self.viewport, QtCore.Qt.MiddleButton, QtCore.Qt.NoModifier, self.middle)
+@@ -1220,6 +1232,10 @@ class DrawnOnceWhenTheSceneGrowsTestCases(unittest.TestCase):
+     same picture a second time."""
+ 
+     def setUp(self):
++        # the pictures in which the parts get their render caches are not what is counted here
++        params = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/View")
++        params.SetBool("CacheDrawnParts", False)
++        self.addCleanup(params.RemBool, "CacheDrawnParts")
+         self.doc = FreeCAD.newDocument("DrawnOnce")
+         box = self.doc.addObject("Part::Feature", "Box")
+         box.Shape = Part.makeBox(10, 10, 10)
+@@ -1275,6 +1291,10 @@ class DrawnOnlyForAChangeTestCases(unittest.TestCase):
+     def setUp(self):
+         from pivy import coin
+ 
++        # the pictures in which the parts get their render caches are not what is counted here
++        params = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/View")
++        params.SetBool("CacheDrawnParts", False)
++        self.addCleanup(params.RemBool, "CacheDrawnParts")
+         self.doc = FreeCAD.newDocument("DrawnForAChange")
+         self.box = self.doc.addObject("Part::Feature", "Box")
+         self.box.Shape = Part.makeBox(10, 10, 10)
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index e2155308f..8a5a231b0 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -543,6 +543,106 @@ class SelectionDrawnFromCacheTest(unittest.TestCase):
+         self.doc.recompute()
+         self.assertTrue(self._near(self._colour_at(App.Vector(5, 5, 5)), hidden))  # where it was
+ 
++    def test_the_mark_of_the_mouse_leaves_the_caches(self):
++        """Every part the mouse came over had its cache thrown away, and again when the mouse
++        left it (the mark was drawn into the cache): moving the mouse over 600 parts drew 24 ms
++        a picture where a picture at rest took 12, on a GPU where building one cache takes 5 ms.
++        The mark is drawn without the cache, which stays."""
++        import Part
++        import PartGui
++
++        self.view.setAnimationEnabled(False)
++        other = self.doc.addObject("Part::Feature", "Other")
++        other.Shape = Part.makeBox(10, 10, 10, App.Vector(0, -30, 0))
++        self.doc.recompute()
++        self.view.viewIsometric()
++        self.view.fitAll()
++        top = App.Vector(5, 5, 10)  # the middle of Face6
++        near = lambda a, b: self._near(a, b, 20)  # (the mark is a light blue over the grey)
++        self._pictures(8)
++        plain = self._colour_at(top)
++        before = PartGui.drawnFromCache()
++        Gui.Selection.setPreselection(self.box, "Face6")
++        marked = self._colour_at(top)
++        self.assertFalse(near(marked, plain), (marked, plain))
++        # the other part is not marked
++        self.assertTrue(near(self._colour_at(App.Vector(5, -25, 10)), plain))
++        from_cache, built, traversed = self._pictures(4)
++        self.assertEqual(built, 0)
++        self.assertEqual(traversed, 4)  # the part under the mouse, the other from its cache
++        self.assertGreaterEqual(from_cache, 4)
++        Gui.Selection.clearPreselection()
++        self.assertTrue(near(self._colour_at(top), plain), (self._colour_at(top), plain, marked))
++        self.assertEqual(self._pictures(4)[1:], [0, 0])  # from the cache it had
++        self.assertEqual(PartGui.drawnFromCache()[1], before[1])  # no cache was built for any of it
++        # over a part that is selected: the mark, then the colour of the selection again
++        Gui.Selection.addSelection(self.box)
++        chosen = self._colour_at(top)
++        self.assertFalse(near(chosen, plain), (chosen, plain))
++        Gui.Selection.setPreselection(self.box, "Face6")
++        both = self._colour_at(top)
++        self.assertFalse(near(both, chosen), (both, chosen))
++        Gui.Selection.clearPreselection()
++        self.assertTrue(near(self._colour_at(top), chosen), (self._colour_at(top), chosen))
++        Gui.Selection.clearSelection()
++        self.assertTrue(near(self._colour_at(top), plain))
++        # an edge and a corner
++        for sub in ("Edge1", "Vertex1"):
++            Gui.Selection.setPreselection(self.box, sub)
++            self._pictures(2)
++            Gui.Selection.clearPreselection()
++            self._pictures(2)
++        # selected and cleared: twice, and the part that was not selected not at all (clearing
++        # the selection had every part of the document build its cache again)
++        built_so_far = PartGui.drawnFromCache()[1] - before[1]
++        self.assertEqual(built_so_far, 2)
++        # the whole part (the mouse over its row in the tree)
++        Gui.Selection.setPreselection(self.box)
++        whole = self._colour_at(top)
++        self.assertFalse(near(whole, plain), (whole, plain))
++        self.assertTrue(near(self._colour_at(App.Vector(5, -25, 10)), plain))
++        Gui.Selection.clearPreselection()
++        self.assertTrue(near(self._colour_at(top), plain))
++        self.assertEqual(PartGui.drawnFromCache()[1] - before[1], built_so_far)
++        self.assertTrue(near(self._colour_at(top), plain))
++
++    def test_the_caches_come_while_nothing_is_done(self):
++        """Roots left without a cache for a picture (building them took its share of the
++        picture) got theirs with the pictures that followed, and only then: here the view asks
++        for those pictures itself"""
++        import time
++
++        import Part
++        import PartGui
++
++        self.view.setAnimationEnabled(False)
++        params = App.ParamGet("User parameter:BaseApp/Preferences/View")
++        params.SetInt("CacheDrawnPartsBuildTime", 0)  # one cache a picture
++        self.addCleanup(params.RemInt, "CacheDrawnPartsBuildTime")
++        before = PartGui.drawnFromCache()
++        for i in range(12):
++            part = self.doc.addObject("Part::Feature", "Many")
++            part.Shape = Part.makeBox(4, 4, 4, App.Vector(6 * i, -20, 0))
++        self.doc.recompute()
++        self.view.fitAll()  # (a part outside the picture gets no cache)
++        last = None
++        for _ in range(100):  # no picture asked for here: until no more are drawn
++            for _ in range(10):
++                QtWidgets.QApplication.processEvents()
++                time.sleep(0.02)
++            now = PartGui.drawnFromCache()
++            if now == last:
++                break
++            last = now
++        built = PartGui.drawnFromCache()[1] - before[1]
++        self.assertGreaterEqual(built, 12)
++        self.assertEqual(self._pictures(3)[1:], [0, 0])
++        still = PartGui.drawnFromCache()
++        for _ in range(20):  # and then no more pictures
++            QtWidgets.QApplication.processEvents()
++            time.sleep(0.02)
++        self.assertEqual(PartGui.drawnFromCache(), still)
++
+     def test_the_setting_turns_the_caches_off(self):
+         self.view.setAnimationEnabled(False)
+         params = App.ParamGet("User parameter:BaseApp/Preferences/View")
+-- 
+2.43.0
+
