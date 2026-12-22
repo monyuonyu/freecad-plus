@@ -1,0 +1,207 @@
+From a4edb794e3f688b5a2381bd19e17b4f5a26dd73e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 11:17:27 +0900
+Subject: [PATCH 1278/1282] Assembly: a joint that follows a size takes its
+ part along, and the solver keeps to itself
+
+A joint whose place follows an expression moved away from its part, and the
+solver closed the gap any way it could: a lid turned as well when its hinge
+went up. The second part, and what is joined to it, now goes with the joint.
+The solver told every step on stderr ("MbD: Convergence = ..."), at each frame
+of a drag as well: only with the log of Assembly turned on.
+Design files: a part held by a joint stays where it was moved to.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Assembly/App/AssemblyObject.cpp | 32 ++++++++++++++++++
+ src/Mod/Assembly/JointObject.py         | 45 +++++++++++++++++++++++++
+ src/Mod/Unified/DesignFile.py           |  3 ++
+ src/Mod/Unified/TestDesignFile.py       | 10 ++++++
+ 4 files changed, 90 insertions(+)
+
+diff --git a/src/Mod/Assembly/App/AssemblyObject.cpp b/src/Mod/Assembly/App/AssemblyObject.cpp
+index 0b913c3e7..49276624e 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.cpp
++++ b/src/Mod/Assembly/App/AssemblyObject.cpp
+@@ -21,6 +21,7 @@
+  *                                                                          *
+  ***************************************************************************/
+ 
++#include <iostream>
+ #include <boost/core/ignore_unused.hpp>
+ #include <algorithm>
+ #include <cmath>
+@@ -92,6 +93,32 @@
+ 
+ FC_LOG_LEVEL_INIT("Assembly", true, true, true)
+ 
++namespace
++{
++// The solver tells each of its steps on std::clog ("MbD: Convergence = ..."), at every frame of a
++// drag as well: kept for whoever turns the log of this file on.
++class SolverTalk
++{
++public:
++    SolverTalk()
++        : kept(FC_LOG_INSTANCE.isEnabled(FC_LOGLEVEL_LOG) ? nullptr : std::clog.rdbuf(nullptr))
++    {}
++    ~SolverTalk()
++    {
++        if (kept) {
++            std::clog.rdbuf(kept);
++        }
++    }
++    SolverTalk(const SolverTalk&) = delete;
++    SolverTalk(SolverTalk&&) = delete;
++    SolverTalk& operator=(const SolverTalk&) = delete;
++    SolverTalk& operator=(SolverTalk&&) = delete;
++
++private:
++    std::streambuf* kept;
++};
++}  // namespace
++
+ using namespace Assembly;
+ using namespace MbD;
+ 
+@@ -585,6 +612,7 @@ int AssemblyObject::solveOnce(bool enableRedo, std::vector<App::DocumentObject*>
+     }
+ 
+     try {
++        SolverTalk quiet;
+         mbdAssembly->runPreDrag();
+         lastSolverStatus = 0;
+     }
+@@ -859,6 +887,7 @@ int AssemblyObject::generateSimulation(App::DocumentObject* sim)
+     create_mbdSimulationParameters(sim);
+ 
+     try {
++        SolverTalk quiet;
+         mbdAssembly->runKINEMATIC();
+     }
+     catch (...) {
+@@ -1006,6 +1035,7 @@ void AssemblyObject::prepareMbdForIslandDrag(std::vector<App::DocumentObject*> d
+     jointParts(joints);
+ 
+     try {
++        SolverTalk quiet;
+         mbdAssembly->runPreDrag();
+     }
+     catch (const std::exception& e) {
+@@ -1069,6 +1099,7 @@ void AssemblyObject::doDragStep()
+ 
+         // Timing mbdAssembly->runDragStep()
+         auto dragPartsVec = std::make_shared<std::vector<std::shared_ptr<ASMTPart>>>(dragMbdParts);
++        SolverTalk quiet;
+         mbdAssembly->runDragStep(dragPartsVec);
+ 
+         // Timing the validation and placement setting
+@@ -1149,6 +1180,7 @@ void AssemblyObject::postDrag()
+     // Do this after last drag. A failure must not leave here: the caller is the viewer's
+     // mouse handling, which does not expect solver exceptions.
+     try {
++        SolverTalk quiet;
+         mbdAssembly->runPostDrag();
+     }
+     catch (const std::exception& e) {
+diff --git a/src/Mod/Assembly/JointObject.py b/src/Mod/Assembly/JointObject.py
+index eda9f2778..2a4a90dde 100644
+--- a/src/Mod/Assembly/JointObject.py
++++ b/src/Mod/Assembly/JointObject.py
+@@ -823,6 +823,48 @@ class Joint:
+         if newType != oldType:
+             joint.JointType = newType
+ 
++    def onBeforeChange(self, joint, prop):
++        if prop in ("Placement1", "Placement2"):
++            self.placementBefore = App.Placement(getattr(joint, prop, App.Placement()))
++
++    def carryPart(self, joint, prop):
++        """A joint whose place follows an expression (a size of the design was changed) takes its
++        second part along, and the parts joined to that. The solver alone leaves them where they
++        were and closes the gap any way it can: a lid turned as well when its hinge went up."""
++        before = getattr(self, "placementBefore", None)
++        now = getattr(joint, prop)
++        if (
++            before is None
++            or now.isSame(before, 1e-9)
++            or joint.JointType not in ("Fixed", "Revolute", "Cylindrical", "Slider", "Ball")
++            or not (joint.Detach1 and joint.Detach2)
++            or not any(
++                path.lstrip(".").startswith(prop + ".") for path, _ in joint.ExpressionEngine
++            )
++        ):
++            return
++        part1, part2 = joint.Reference1[0], joint.Reference2[0]
++        if prop == "Placement1":
++            held = part1.Placement if hasattr(part1, "Placement") else App.Placement()
++            move = held * now * before.inverse() * held.inverse()
++        else:
++            move = part2.Placement * before * now.inverse() * part2.Placement.inverse()
++        joints = [
++            o
++            for o in joint.Document.Objects
++            if hasattr(o, "JointType")
++            and getattr(o, "Reference1", None)
++            and getattr(o, "Reference2", None)
++        ]
++        done, following = {part1.Name}, [part2]
++        while following:
++            part = following.pop()
++            if part.Name in done or not hasattr(part, "Placement"):
++                continue
++            done.add(part.Name)
++            part.Placement = move * part.Placement
++            following += [j.Reference2[0] for j in joints if j.Reference1[0] == part]
++
+     def onChanged(self, joint, prop):
+         """Do something when a property has changed"""
+         # App.Console.PrintMessage("Change property: " + str(prop) + "\n")
+@@ -855,6 +897,9 @@ class Joint:
+         ):
+             return
+ 
++        if prop in ("Placement1", "Placement2"):
++            self.carryPart(joint, prop)
++
+         if prop == "Offset1" or prop == "Offset2":
+             self.updateJCSPlacements(joint)
+ 
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index 4a4163915..c54af6a06 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -1008,6 +1008,9 @@ class Builder:
+             part = joint.Reference2[0]
+             if failed or not part.Placement.isSame(before.get(part.Label, part.Placement), 1e-5):
+                 row.update(result="failed", why=T("the joints cannot hold the parts where they were placed"))
++            # from here on the joint holds it: the place it was given would pull it back when it is moved
++            for path in [x for x, _text in part.ExpressionEngine if "Placement" in x]:
++                part.setExpression(path, None)
+ 
+     def do_need(self, text, _name):
+         import Requirements
+diff --git a/src/Mod/Unified/TestDesignFile.py b/src/Mod/Unified/TestDesignFile.py
+index f21e8dd90..f2baa5501 100644
+--- a/src/Mod/Unified/TestDesignFile.py
++++ b/src/Mod/Unified/TestDesignFile.py
+@@ -119,6 +119,16 @@ class DesignFileTest(unittest.TestCase):
+         self.assertAlmostEqual(math.degrees(hinge["hi"]), 110, 6)
+         self.assertAlmostEqual(way["lo"], -5, 6)
+         self.assertEqual(tree["of"][self.part("Knob").Name], tree["of"][self.part("Lid").Name])
++        # opened by hand it stays open, also when a size changes then
++        turn = App.Placement(App.Vector(), App.Rotation(App.Vector(-1, 0, 0), 60), App.Vector(0, 30, 30))
++        for part in (self.part("Lid"), self.part("Knob")):
++            part.Placement = turn.multiply(part.Placement)
++        self.doc.recompute()
++        self.doc.getObject("Sizes").high = 45
++        self.doc.recompute()
++        self.assertAlmostEqual(math.degrees(self.part("Lid").Placement.Rotation.Angle), 60, 3)
++        where = self.part("Lid").Placement.multVec(App.Vector(0, 30, 0))
++        self.assertLess((where - App.Vector(0, 30, 45)).Length, 1e-5)
+         # the wrong way round it goes into the box, and that is found
+         other = App.newDocument("Other", hidden=True)
+         DesignFile.build(text % "x", other)
+-- 
+2.43.0
+

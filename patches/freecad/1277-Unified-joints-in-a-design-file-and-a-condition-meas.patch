@@ -1,0 +1,808 @@
+From 9f14b44837083703941d7d9a4a134eeee8c28fc9 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 11:12:38 +0900
+Subject: [PATCH 1277/1282] Unified: joints in a design file, and a condition
+ measured while a joint moves
+
+joint turn/slide/turnslide/ball/fix says how a part moves from where place put
+it; gear, rack and screw tie two joints. The axis is a point of the model and
+follows the sizes as the parts do; nothing moves when it is joined, and what no
+joint moves is fixed. need moving(Hinge) >= 0 takes the joint from end to end
+and gives the nearest place and the angle it is at; what overlaps on the way,
+has no ends or closes a loop is not met or not known, never passed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/ProgramHelp.cpp                       |   4 +-
+ src/Mod/Unified/DesignFile.py                 | 149 +++++++++++++++++-
+ src/Mod/Unified/DesignTextGui.py              |   2 +-
+ .../translations/UnifiedWording_ja.ts         |  88 +++++++++++
+ src/Mod/Unified/JointTree.py                  |  38 +++++
+ src/Mod/Unified/Requirements.py               |  96 ++++++++++-
+ src/Mod/Unified/RequirementsGui.py            |  21 ++-
+ src/Mod/Unified/TestDesignFile.py             |  66 ++++++++
+ src/Mod/Unified/TestRequirementsGui.py        |  23 +++
+ src/Mod/Unified/design-file.md                |  25 +++
+ src/Mod/Unified/requirements.md               |   4 +
+ 11 files changed, 505 insertions(+), 11 deletions(-)
+
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index b559eae46..1e7c16d97 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -934,10 +934,10 @@ const Topic topicList[] = {
+      "設計の条件（--require）と面の名前（--faces）",
+      "conditions kept in the design and measured: walls, gaps, sizes, mass",
+      "設計に書いておく条件: 壁の厚さ・すきま・大きさ・質量を測って確かめる",
+-     R"~(  Conditions are written in the design, one a line, and measured on the shapes: wall(Plate) >= 3, gap(Plate, Lid) >= 0.2, size_x(Plate) <= 60, mass(Plate) < 200 g, volume, distance and diameter and area of faces, parts() = 12. After " #": why, said when it is not met. They are kept in the .FCStd (a text object, "Requirements"), and the design check measures them too. What cannot be measured is "not known", with the reason, never met.
++     R"~(  Conditions are written in the design, one a line, and measured on the shapes: wall(Plate) >= 3, gap(Plate, Lid) >= 0.2, moving(Hinge) >= 0 (while a joint goes from end to end), size_x(Plate) <= 60, mass(Plate) < 200 g, volume, distance and diameter and area of faces, parts() = 12. After " #": why, said when it is not met. They are kept in the .FCStd (a text object, "Requirements"), and the design check measures them too. What cannot be measured is "not known", with the reason, never met.
+   A face is called by the step that made it and its role, which last when the numbers change: Pad/top, Pad/side@+x, Hole/inner(2) (from the 2nd line of the sketch), "Pad/top & Pad/side@+x" for the edge between. A name that means two faces is an error with the names there are.
+ )~",
+-     R"~(  条件を設計の中に 1 行に 1 つ書き、形から測ります: wall(箱) >= 3、gap(箱, ふた) >= 0.2、size_x(箱) <= 60、mass(箱) < 200 g、volume、面の distance・diameter・area、parts() = 12。空白のあとの「#」から先は理由で、満たさないときに出ます。条件は .FCStd の中（文字の物「条件」）に残り、設計の検査も測ります。測れない物は理由つきで「分からない」になり、満たしたことにはしません。
++     R"~(  条件を設計の中に 1 行に 1 つ書き、形から測ります: wall(箱) >= 3、gap(箱, ふた) >= 0.2、moving(丁番) >= 0（関節を端から端まで動かすあいだ）、size_x(箱) <= 60、mass(箱) < 200 g、volume、面の distance・diameter・area、parts() = 12。空白のあとの「#」から先は理由で、満たさないときに出ます。条件は .FCStd の中（文字の物「条件」）に残り、設計の検査も測ります。測れない物は理由つきで「分からない」になり、満たしたことにはしません。
+   面は「作った手順/役」で呼びます。番号が変わっても残ります: 押し出し/top（上面でも）、押し出し/side@+x、穴/inner(2)（スケッチの 2 番めの線から）、境目の辺は "押し出し/top & 押し出し/side@+x"。2 つの面に当てはまる名前は、候補を出してエラーにします。
+ )~",
+      R"~(  Examples:
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index f91b28cec..4a4163915 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -44,7 +44,8 @@ _PLANES = {"xy": ("XY_Plane", "z", "xy"), "xz": ("XZ_Plane", "y", "xz"), "yz": (
+ JAPANESE = {"部品": "part", "押し出す": "extrude", "切り抜く": "cut", "回す": "revolve", "回して削る": "groove", "穴": "hole",
+             "丸め": "fillet", "面取り": "chamfer", "厚み": "shell", "鏡に映す": "mirror", "並べる": "repeat",
+             "円に並べる": "ring", "置く": "place", "写す": "copy", "条件": "need", "一言": "say", "買う": "buy",
+-            "貫通": "through"}  # fmt: skip
++            "貫通": "through", "関節": "joint", "回る": "turn", "滑る": "slide", "回って滑る": "turnslide", "玉": "ball",
++            "固定": "fix", "歯車": "gear", "ラック": "rack", "送りねじ": "screw"}  # fmt: skip
+ 
+ 
+ _ROUGH = re.compile(r"^(?:仮(?=[:：\s（(]|$)|rough\b)[:：\s]*", re.I)  # 幅 = 60  # 仮: when the board is here
+@@ -453,6 +454,10 @@ class Builder:
+         self.body = None
+         self.first_lost = None  # the first step of this part that was not made: (name, line)
+         self.needs = []
++        self.stands = {}  # name of a part: (its place, its rotation), of those placed
++        self.assembly = None  # made with the first joint
++        self.joints = {}  # name: (the joint, its row)
++        self.row = None
+         self.report = Report()
+ 
+     # -- the lines
+@@ -462,6 +467,7 @@ class Builder:
+             if self.body is not None:
+                 row["part"] = self.body.Label
+             self.report.rows.append(row)
++            self.row = row
+             before = {o.Name for o in self.doc.Objects}
+             name = None
+             try:
+@@ -477,6 +483,8 @@ class Builder:
+                 row["name"] = name
+         import Requirements
+ 
++        if self.assembly is not None:
++            self._hold()
+         if self.needs:
+             Requirements.write(self.doc, self.needs)
+         self.doc.recompute()
+@@ -505,6 +513,8 @@ class Builder:
+         if self.body is not None and self.doc.getObject(self.body.Name) is not None:
+             solid = [o for o in self.body.Group if o.isDerivedFrom("PartDesign::Feature")]
+             self.body.Tip = solid[-1] if solid else None
++        if self.assembly is not None and self.assembly.Name not in {o.Name for o in self.doc.Objects}:
++            self.assembly = None
+         self.doc.recompute()
+ 
+     def statement(self, text, why):
+@@ -523,7 +533,7 @@ class Builder:
+             near = difflib.get_close_matches(verb, known, 1, 0.5)
+             raise DesignError(T("“{}” is no step", words[0]) + (T(" (did you mean {}?)", near[0]) if near else
+                                                                T(". There are: {}", ", ".join(known))))  # fmt: skip
+-        if name in self.steps or (name and name in self.parts):
++        if name in self.steps or (name and (name in self.parts or name in self.joints)):
+             raise DesignError(T("there is a “{}” already", name))
+         if verb in STEPS and self.body is None:
+             if "part" in self.lost:
+@@ -840,6 +850,8 @@ class Builder:
+         raise DesignError(T("there is no part “{}”", name) + (T(" (did you mean {}?)", near[0]) if near else ""))
+ 
+     def _put(self, obj, args):
++        if any(obj in (j.Reference1[0], j.Reference2[0]) for j, _row in self.joints.values()):
++            raise DesignError(T("“{}” is held by a joint already: write its place before the joint", obj.Label))
+         at = self.numbers(args.keys.get("at", "(0,0,0)"), 3)
+         turn = App.Rotation()
+         for text in split(re.sub(r"\)\s*\(", ") (", args.keys.get("turn", ""))):
+@@ -852,6 +864,7 @@ class Builder:
+             if v.text is not None:
+                 obj.setExpression("Placement.Base." + a, v.text + " * 1 mm")
+         args.done("at", "turn")
++        self.stands[obj.Name] = (at, turn)
+ 
+     def do_place(self, args, _name):
+         self._put(self._part(args), args)
+@@ -865,6 +878,137 @@ class Builder:
+         self.parts[link.Label] = link
+         return link.Label
+ 
++    # -- how the parts move: from where they were placed
++    def do_joint(self, args, name):
++        kind = args.next(T("how it moves (turn, slide, ball, fix...)"))
++        kind = JAPANESE.get(kind, kind)
++        if kind in ("gear", "rack", "screw"):
++            return self._coupled(kind, args, name)
++        if kind not in JOINTS:
++            raise DesignError(T("“{}” is no joint. There are: {}", kind, ", ".join([*JOINTS, "gear", "rack", "screw"])))
++        moves = self._part(args)
++        on = self._part(args) if args.words else next(iter(self.parts.values()))
++        if on is moves:
++            raise DesignError(T("“{}” cannot move on itself: name the part it moves on", moves.Label))
++        way = args.keys.get("about", args.keys.get("along", "z"))
++        if way.lstrip("-") in _AXES:
++            way = _AXES[way.lstrip("-")] * (-1 if way.startswith("-") else 1)
++        elif way.startswith("("):
++            way = App.Vector(*(v.value for v in self.numbers(way, 3)))
++        if not isinstance(way, App.Vector) or way.Length < 1e-9:
++            raise DesignError(T("the axis is x, y, z, -x, or a direction such as (1, 0, 1)"))
++        at = self.numbers(args.keys.get("at", "(0,0,0)"), 3)
++        ends = {}
++        if kind in ("turn", "slide", "turnslide") and ("from" in args.keys or "to" in args.keys):
++            low, high = (self.number(args.keys.get(k, "0")) for k in ("from", "to"))
++            if not low.value <= 0 <= high.value or low.value == high.value:
++                raise DesignError(T("it goes from {:g} to {:g}: 0 is where the part was placed, and has to be between them",
++                                    low.value, high.value))  # fmt: skip
++            ends = {("Length" if kind == "slide" else "Angle") + "Min": low, ("Length" if kind == "slide" else "Angle") + "Max": high}
++        args.done("at", *{"slide": ("along", "from", "to"), "ball": (), "fix": ()}.get(kind, ("about", "from", "to")))
++        axis = App.Rotation(_AXES["z"], way)
++        joint = self._joint(JOINTS[kind], name, [(on, at, axis), (moves, at, axis)])
++        for prop, value in ends.items():
++            setattr(joint, "Enable" + prop, True)
++            self.set(joint, prop, value, "mm" if kind == "slide" else "deg")
++        return joint.Label
++
++    def _coupled(self, kind, args, name):
++        """Gears between two that turn; a rack or a nut that slides as another turns"""
++        pair = []
++        for _ in range(2):
++            which = bare(args.next(T("the names of the two joints")))
++            if which in self.lost:
++                raise Skipped(T("“{}” was not made (line {})", which, self.lost[which]))
++            if which not in self.joints:
++                raise DesignError(T("there is no joint “{}”", which) + T(". There are: {}", ", ".join(self.joints)))
++            pair.append(self.joints[which][0])
++        kinds = [j.JointType for j in pair]
++        if kinds != (["Revolute"] * 2 if kind == "gear" else ["Slider", "Revolute"]):
++            raise DesignError(T("gear takes two joints that turn") if kind == "gear" else
++                              T("{} takes the joint that slides, then the one that turns", kind))  # fmt: skip
++        key = {"gear": "teeth", "rack": "radius", "screw": "pitch"}[kind]
++        if key not in args.keys:
++            raise DesignError(T("{} is missing", key + "="))
++        values = self.numbers(args.keys[key], 2) if kind == "gear" else (self.number(args.keys[key]),)
++        if min(v.value for v in values) <= 0:
++            raise DesignError(T("{} is {}: it must be more than 0", key + "=", "%g" % min(v.value for v in values)))
++        args.done(key)
++        if kind == "rack":  # on which side of the wheel it is says which way it goes
++            rack, turn = pair[0].Reference2[0], pair[0].Placement2.Rotation
++            middle = rack.Placement.inverse().multVec(rack.Shape.BoundBox.Center)
++            stands = self.stands.get(rack.Name, ((Num(0),) * 3,))[0]
++            at = [s + Num(v) for s, v in zip(stands, rack.Placement.Rotation.multVec(middle))]
++            pair[0] = (rack, at, rack.Placement.Rotation * turn)
++        joint = self._joint({"gear": "Gears", "rack": "RackPinion", "screw": "Screw"}[kind], name, pair)
++        for prop, value in zip(("Distance", "Distance2"), values):
++            self.set(joint, prop, value)
++        return joint.Label
++
++    def _joint(self, kind, name, sides):
++        """sides: (part, point and rotation in the model), or a joint whose moving side it is"""
++        import JointObject
++        import UtilsAssembly
++
++        if self.assembly is None:
++            self.assembly = self.doc.addObject("Assembly::AssemblyObject", "Assembly")
++            self.assembly.Label = T("Assembly")
++        for part in self.parts.values():
++            if part.getParentGeoFeatureGroup() is None:
++                self.assembly.addObject(part)
++        joint = UtilsAssembly.getJointGroup(self.assembly).newObject("App::FeaturePython", kind)
++        JointObject.Joint(joint, JointObject.JointTypes.index(kind))
++        if App.GuiUp:
++            JointObject.ViewProviderJoint(joint.ViewObject)
++        joint.Detach1 = joint.Detach2 = True
++        for k, side in enumerate(sides, 1):
++            if isinstance(side, tuple):
++                part, at, axis = side
++                stands, turn = self.stands.get(part.Name, ((Num(0),) * 3, App.Rotation()))
++                back = turn.inverted()
++                local = [Num(0)] * 3  # (the point in the axes of the part, following the sizes too)
++                for a, away in zip(_AXES.values(), (p - s for p, s in zip(at, stands))):
++                    v = back.multVec(a)
++                    local = [sum_ + away * Num(round(c, 12)) for sum_, c in zip(local, v)]
++                setattr(joint, "Reference%d" % k, (part, ["", ""]))
++                setattr(joint, "Placement%d" % k, App.Placement(App.Vector(*(v.value for v in local)), back * axis))
++                for a, v in zip("xyz", local):
++                    if v.text is not None:
++                        joint.setExpression("Placement%d.Base.%s" % (k, a), v.text + " * 1 mm")
++            else:
++                setattr(joint, "Reference%d" % k, side.Reference2)
++                setattr(joint, "Placement%d" % k, side.Placement2)
++                for path, text in side.ExpressionEngine:
++                    if path.lstrip(".").startswith("Placement2."):
++                        joint.setExpression("Placement%d.%s" % (k, path.lstrip(".")[11:]), text)
++        joint.Label = name or joint.Label
++        self.joints[joint.Label] = (joint, self.row)
++        return joint
++
++    def _hold(self):
++        """The parts that no joint moves are fixed; then the joints have to leave all where it was placed"""
++        import JointObject
++        import UtilsAssembly
++
++        for part in self.parts.values():
++            if part.getParentGeoFeatureGroup() is None:
++                self.assembly.addObject(part)
++        moved = {j.Reference2[0].Name for j, _row in self.joints.values()}
++        group = UtilsAssembly.getJointGroup(self.assembly)
++        for part in self.parts.values():
++            if part.Name not in moved:
++                ground = group.newObject("App::FeaturePython", "GroundedJoint")
++                JointObject.GroundedJoint(ground, part)
++                if App.GuiUp:
++                    JointObject.ViewProviderGroundedJoint(ground.ViewObject)
++        before = {n: App.Placement(o.Placement) for n, o in self.parts.items()}
++        self.doc.recompute()
++        failed = self.assembly.solve()
++        for name, (joint, row) in self.joints.items():
++            part = joint.Reference2[0]
++            if failed or not part.Placement.isSame(before.get(part.Label, part.Placement), 1e-5):
++                row.update(result="failed", why=T("the joints cannot hold the parts where they were placed"))
++
+     def do_need(self, text, _name):
+         import Requirements
+ 
+@@ -1104,6 +1248,7 @@ class Builder:
+         return self._made(feature, name, before)
+ 
+ 
++JOINTS = {"turn": "Revolute", "slide": "Slider", "turnslide": "Cylindrical", "ball": "Ball", "fix": "Fixed"}
+ STEPS = ("extrude", "cut", "revolve", "groove", "hole", "fillet", "chamfer", "shell", "mirror", "repeat", "ring")
+ 
+ 
+diff --git a/src/Mod/Unified/DesignTextGui.py b/src/Mod/Unified/DesignTextGui.py
+index 8b5d5f321..54cd49a24 100644
+--- a/src/Mod/Unified/DesignTextGui.py
++++ b/src/Mod/Unified/DesignTextGui.py
+@@ -49,7 +49,7 @@ need wall(Box) >= 2      # what has to hold is checked each time
+ class Colours(QtGui.QSyntaxHighlighter):
+     """Notes grey, the words that make something blue, the names given to steps bold"""
+ 
+-    VERBS = sorted({*DesignFile.STEPS, "part", "place", "copy", "need", "say", "buy", *DesignFile.JAPANESE}, key=len, reverse=True)
++    VERBS = sorted({*DesignFile.STEPS, "part", "place", "copy", "need", "say", "buy", "joint", *DesignFile.JAPANESE}, key=len, reverse=True)
+ 
+     def __init__(self, document):
+         super().__init__(document)
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 7e7689844..845cba543 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13122,6 +13122,18 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>Write down what the design has to meet (walls of 3 mm or more, 0.2 mm between two parts, under 200 g) and see whether it does; the design check looks at it too</source>
+         <translation>設計が満たすべきこと（肉厚 3 mm 以上、すき間 0.2 mm 以上、200 g 未満など）を書いて、満たしているかを見ます。設計の検査も同じ条件を確かめます</translation>
+     </message>
++    <message>
++        <source>Gap while a joint moves</source>
++        <translation>関節を動かすあいだのすきま</translation>
++    </message>
++    <message>
++        <source>Gap while {} moves from end to end</source>
++        <translation>{} を端から端まで動かすあいだのすきま</translation>
++    </message>
++    <message>
++        <source>Click a joint in the tree, or its name; * for each</source>
++        <translation>ツリーの関節をクリックするか、名前を書く（* でどれも）</translation>
++    </message>
+ </context>
+ <context>
+     <name>UnifiedFiles</name>
+@@ -13517,6 +13529,54 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>a slot {} long and {} wide</source>
+         <translation>長さ {}・幅 {} の長穴は描けません（長さは幅より大きく）</translation>
+     </message>
++    <message>
++        <source>how it moves (turn, slide, ball, fix...)</source>
++        <translation>動き方（回る・滑る・玉・固定…）</translation>
++    </message>
++    <message>
++        <source>“{}” is held by a joint already: write its place before the joint</source>
++        <translation>「{}」にはもう関節が付いています。置く所は、関節より前に書いてください</translation>
++    </message>
++    <message>
++        <source>“{}” is no joint. There are: {}</source>
++        <translation>「{}」という関節はありません。あるのは: {}</translation>
++    </message>
++    <message>
++        <source>“{}” cannot move on itself: name the part it moves on</source>
++        <translation>「{}」を自分自身の上で動かすことはできません。何の上で動くかを書いてください</translation>
++    </message>
++    <message>
++        <source>the axis is x, y, z, -x, or a direction such as (1, 0, 1)</source>
++        <translation>軸は x・y・z・-x か、(1, 0, 1) のような向きで書きます</translation>
++    </message>
++    <message>
++        <source>it goes from {:g} to {:g}: 0 is where the part was placed, and has to be between them</source>
++        <translation>{:g} から {:g} までになっています。0 は部品を置いた所なので、そのあいだに入るように書いてください</translation>
++    </message>
++    <message>
++        <source>the names of the two joints</source>
++        <translation>2 つの関節の名前</translation>
++    </message>
++    <message>
++        <source>gear takes two joints that turn</source>
++        <translation>歯車には、回る関節を 2 つ書きます</translation>
++    </message>
++    <message>
++        <source>{} takes the joint that slides, then the one that turns</source>
++        <translation>{} には、滑る関節、回る関節の順に書きます</translation>
++    </message>
++    <message>
++        <source>there is no joint “{}”</source>
++        <translation>「{}」という関節はありません</translation>
++    </message>
++    <message>
++        <source>the joints cannot hold the parts where they were placed</source>
++        <translation>この関節では、置いた所に部品がとどまれません</translation>
++    </message>
++    <message>
++        <source>Assembly</source>
++        <translation>組み立て</translation>
++    </message>
+ </context>
+ <context>
+     <name>Requirements</name>
+@@ -13636,6 +13696,34 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>several parts have a face “{}”</source>
+         <translation>「{}」という面を持つ部品が複数あります</translation>
+     </message>
++    <message>
++        <source>there are no joints that move</source>
++        <translation>動く関節がありません</translation>
++    </message>
++    <message>
++        <source>there is no joint “{}”. There are: {}</source>
++        <translation>「{}」という関節はありません。あるのは: {}</translation>
++    </message>
++    <message>
++        <source>nothing comes near what “{}” moves</source>
++        <translation>「{}」で動く物のほかに、部品がありません</translation>
++    </message>
++    <message>
++        <source>“{}” is in a closed loop of joints: check it with --sweep</source>
++        <translation>「{}」は閉じた輪になった関節の 1 つです。--sweep で調べてください</translation>
++    </message>
++    <message>
++        <source>“{}” has no ends: say how far it slides</source>
++        <translation>「{}」には端がありません。どこまで滑るかを決めてください</translation>
++    </message>
++    <message>
++        <source>they overlap at {}</source>
++        <translation>{} で重なっています</translation>
++    </message>
++    <message>
++        <source>at {}</source>
++        <translation>{} のとき</translation>
++    </message>
+ </context>
+ <context>
+     <name>ShapeNames</name>
+diff --git a/src/Mod/Unified/JointTree.py b/src/Mod/Unified/JointTree.py
+index 530442ca7..57a960a39 100644
+--- a/src/Mod/Unified/JointTree.py
++++ b/src/Mod/Unified/JointTree.py
+@@ -122,3 +122,41 @@ def read(doc):
+         return None
+     del of[WORLD]
+     return {"joints": joints, "of": of, "loops": loops, "ratios": ratios, "left": left}
++
++
++def moved_with(tree, k):
++    """{joint: how far it goes for one of joint k}: itself, and those that gears, belts, racks and screws tie to it"""
++    out, following = {k: 1.0}, [k]
++    while following:
++        here = following.pop()
++        for r in tree["ratios"]:
++            for one, other, by in ((r["b"], r["a"], r["k"]), (r["a"], r["b"], 1 / r["k"] if r["k"] else 0)):
++                if one == here and other not in out and by:
++                    out[other] = out[here] * by
++                    following.append(other)
++    return out
++
++
++def chain(tree, k):
++    """The joints from the ground to joint k"""
++    out = []
++    while k >= 0:
++        out.insert(0, k)
++        k = tree["joints"][k]["up"]
++    return out
++
++
++def pose(tree, went):
++    """{part name: how it has moved} (App.Placement in the model) when each joint of went goes that far"""
++    steps = {}
++    for k, q in went.items():
++        j = tree["joints"][k]
++        axis, point = App.Vector(*j["d"]), App.Vector(*j["o"])
++        steps[k] = (App.Placement(App.Vector(), App.Rotation(axis, math.degrees(q)), point) if j["k"] == "r"
++                    else App.Placement(axis * q, App.Rotation()))  # fmt: skip
++    out = {}
++    for part, k in tree["of"].items():
++        for x in chain(tree, k):
++            if x in steps:
++                out[part] = out.get(part, App.Placement()).multiply(steps[x])
++    return out
+diff --git a/src/Mod/Unified/Requirements.py b/src/Mod/Unified/Requirements.py
+index 512b313b4..1dbbde5e3 100644
+--- a/src/Mod/Unified/Requirements.py
++++ b/src/Mod/Unified/Requirements.py
+@@ -4,6 +4,7 @@
+ 
+     wall(板) >= 3                   the thinnest wall, mm              # the screw pulls here
+     gap(板, 蓋) >= 0.2              the smallest distance of two parts
++    moving(丁番) >= 0               the same while a joint goes from end to end: what it moves, to all the others
+     size_x(板) <= 60                the box (size_y, size_z); size_x() of everything
+     mass(板) < 200 g                kg, g; mass() of everything. Not known without a material
+     volume(板) = 5834.5 +- 0.1      mm³
+@@ -222,6 +223,12 @@ def _parts(model, args):
+     return len({n for a in args for n in (model.all_of([a]) if model.named(a) is None else model.named(a))}), {}
+ 
+ 
++def _apart(a, b):
++    """Two shapes in these boxes are no nearer than this"""
++    return math.hypot(*(max(0.0, getattr(a, x + "Min") - getattr(b, x + "Max"),
++                            getattr(b, x + "Min") - getattr(a, x + "Max")) for x in "XYZ"))  # fmt: skip
++
++
+ def _gap(model, args):
+     first, second = model.solids(args[:1]), model.solids(args[1:])
+     pairs = {}
+@@ -234,10 +241,7 @@ def _gap(model, args):
+     boxes = {n: model.shapes[n].BoundBox for n in first + second}
+ 
+     def apart(pair):
+-        """No less than this, from the boxes"""
+-        a, b = boxes[pair[0]], boxes[pair[1]]
+-        return math.hypot(*(max(0.0, getattr(a, x + "Min") - getattr(b, x + "Max"),
+-                                getattr(b, x + "Min") - getattr(a, x + "Max")) for x in "XYZ"))  # fmt: skip
++        return _apart(boxes[pair[0]], boxes[pair[1]])
+ 
+     best = None
+     for a, b in sorted(pairs.values(), key=apart):
+@@ -260,6 +264,89 @@ def _gap(model, args):
+     return distance, more
+ 
+ 
++def _moving(model, args):
++    """The smallest distance between what a joint moves and all else, from one end of it to the other"""
++    import JointTree
++
++    tree = JointTree.read(model.doc)
++    if tree is None:
++        raise Unknown(translate("Requirements", "there are no joints that move"))
++    names = list(dict.fromkeys(j["n"] for j in tree["joints"]))
++    wanted = re.compile("".join({"*": ".*", "?": "."}.get(c, re.escape(c)) for c in args[0]), re.DOTALL)
++    which = [k for k, j in enumerate(tree["joints"]) if j["n"] == args[0]] or [
++        k for k, j in enumerate(tree["joints"]) if wanted.fullmatch(j["n"])]  # fmt: skip
++    if not which:
++        raise Unknown(translate("Requirements", "there is no joint “{}”. There are: {}").format(args[0], ", ".join(names[:8])))
++    best = None
++    for k in which:
++        found = _over_the_way(model, tree, k)
++        if found is not None and (best is None or (not found[4], found[0]) < (not best[4], best[0])):
++            best = found
++    if best is None:
++        raise Unknown(translate("Requirements", "nothing comes near what “{}” moves").format(args[0]))
++    distance, at, a, b, overlap, k, q = best
++    j = tree["joints"][k]
++    where = "%s %.4g%s" % (j["n"], (math.degrees(q) if j["k"] == "r" else q) + 0.0, "°" if j["k"] == "r" else " mm")
++    more = {"at": at, "parts": [model.label(a), model.label(b)], "overlap": overlap,
++            "note": (translate("Requirements", "they overlap at {}") if overlap
++                     else translate("Requirements", "at {}")).format(where)}  # fmt: skip
++    return distance, more
++
++
++def _over_the_way(model, tree, k, places=24):
++    """(distance, point, part, part, overlap, joint, how far it went) where the parts come nearest"""
++    import JointTree
++
++    j = tree["joints"][k]
++    tied = JointTree.moved_with(tree, k)
++    for loop in tree["loops"]:
++        a, b = (set(JointTree.chain(tree, loop[x])) for x in "ab")
++        if set(tied) & (a ^ b):
++            raise Unknown(translate("Requirements", "“{}” is in a closed loop of joints: check it with --sweep").format(j["n"]))
++    low, high = j.get("lo"), j.get("hi")
++    if low is None or high is None:
++        if j["k"] == "p":
++            raise Unknown(translate("Requirements", "“{}” has no ends: say how far it slides").format(j["n"]))
++        low, high = (low if low is not None else 0.0), (high if high is not None else 2 * math.pi)
++    solid = [n for n, s in model.shapes.items() if s.countElement("Solid")]
++    best = None
++
++    def look(q):
++        nonlocal best
++        went = JointTree.pose(tree, {x: q * by for x, by in tied.items()})
++        shapes = {}
++        for n in solid:
++            shapes[n] = model.shapes[n]
++            if n in went:
++                shapes[n] = shapes[n].copy(False)
++                shapes[n].Placement = went[n].multiply(shapes[n].Placement)
++        still = App.Placement()
++        for i, a in enumerate(solid):
++            for b in solid[i + 1:]:
++                if went.get(a, still).isSame(went.get(b, still), 1e-9):
++                    continue  # (they go together)
++                sa, sb = shapes[a], shapes[b]
++                if best is not None and _apart(sa.BoundBox, sb.BoundBox) > best[0]:
++                    continue
++                distance, points, _ = sa.distToShape(sb)
++                overlap = distance < 1e-7 and sa.common(sb).Volume > 1e-6
++                if best is None or (not overlap, distance) < (not best[4], best[0]):
++                    best = (distance, points[0][0] if points else None, a, b, overlap, k, q)
++
++    step = (high - low) / places
++    for x in range(places + 1):
++        look(low + x * step)
++        if best is not None and best[4]:
++            return best
++    for _ in range(3):  # nearer to where they are nearest
++        step /= 2
++        middle = best[6] if best is not None else low
++        for q in (middle - step, middle + step):
++            if low <= q <= high:
++                look(q)
++    return best
++
++
+ def _distance(model, args):
+     faces = [model.face(a)[1] for a in args]
+     distance, points, _ = faces[0].distToShape(faces[1])
+@@ -406,6 +493,7 @@ def _wall(model, args):
+ MEASURES = {
+     "wall": (_wall, "length", (1, 1)),
+     "gap": (_gap, "length", (2, 2)),
++    "moving": (_moving, "length", (1, 1)),
+     "size_x": (_size("X"), "length", (0, 99)),
+     "size_y": (_size("Y"), "length", (0, 99)),
+     "size_z": (_size("Z"), "length", (0, 99)),
+diff --git a/src/Mod/Unified/RequirementsGui.py b/src/Mod/Unified/RequirementsGui.py
+index 3daeb3729..30cd77ca4 100644
+--- a/src/Mod/Unified/RequirementsGui.py
++++ b/src/Mod/Unified/RequirementsGui.py
+@@ -31,6 +31,7 @@ def T(text):
+ WORDS = {
+     "wall": (T("Thinnest wall"), T("Thinnest wall of {}"), False, ">="),
+     "gap": (T("Gap between two parts"), T("Gap between {}"), False, ">="),
++    "moving": (T("Gap while a joint moves"), T("Gap while {} moves from end to end"), False, ">="),
+     "size_x": (T("Size along X"), T("Size of {} along X"), False, "<="),
+     "size_y": (T("Size along Y"), T("Size of {} along Y"), False, "<="),
+     "size_z": (T("Size along Z"), T("Size of {} along Z"), False, "<="),
+@@ -112,6 +113,18 @@ def picked(faces):
+     return list(dict.fromkeys(out)), why
+ 
+ 
++def joints(selected=False):
++    """The names of the joints that move, of the document or of the selection"""
++    if not selected:
++        found = App.ActiveDocument.Objects if App.ActiveDocument else []
++    else:
++        found = []
++        for sel in Gui.Selection.getSelectionEx("", 0):
++            for sub in sel.SubElementNames or [""]:
++                found.append(sel.Object.getSubObject(sub, retType=1) if sub else sel.Object)
++    return [o.Label for o in found if getattr(o, "JointType", "") in ("Revolute", "Slider", "Cylindrical", "Ball")]
++
++
+ class RequirementsPanel:
+     def __init__(self, doc):
+         self.doc = doc
+@@ -314,11 +327,15 @@ class RequirementsPanel:
+         self.show_unit()
+         self.where.clear()
+         self.where.setPlaceholderText(
+-            words(T("Click two faces")) if WORDS[name][2] and least == 2
++            words(T("Click a joint in the tree, or its name; * for each")) if name == "moving"
++            else words(T("Click two faces")) if WORDS[name][2] and least == 2
+             else words(T("Click a face")) if WORDS[name][2]
+             else words(T("Click two parts, or names (Shelf*)")) if least == 2
+             else words(T("Click a part, or a name (Shelf*)")) if least == 1
+             else words(T("Click parts; empty: everything")))  # fmt: skip
++        if name == "moving":
++            there = joints()
++            self.where.setText(there[0] if len(there) == 1 else "*" if there else "")
+         self.op.setCurrentIndex(self.op.findData(WORDS[name][3]))
+         self.op_changed()
+ 
+@@ -335,7 +352,7 @@ class RequirementsPanel:
+         if self.closed:
+             return
+         measure = self.measure.currentData()
+-        names, why = picked(WORDS[measure][2])
++        names, why = (joints(True), "") if measure == "moving" else picked(WORDS[measure][2])
+         if why:
+             self.status.setText(why)
+         if not names:
+diff --git a/src/Mod/Unified/TestDesignFile.py b/src/Mod/Unified/TestDesignFile.py
+index fd2019c04..f21e8dd90 100644
+--- a/src/Mod/Unified/TestDesignFile.py
++++ b/src/Mod/Unified/TestDesignFile.py
+@@ -92,6 +92,72 @@ class DesignFileTest(unittest.TestCase):
+         self.doc.recompute()
+         self.assertAlmostEqual(self.part("P").Shape.BoundBox.ZLength, 20)
+ 
++    def test_joints(self):
++        """Nothing moves when it is joined; the axis and the parts follow the sizes; no part is left loose"""
++        import JointTree
++
++        text = ("w = 40\nhigh = 20\npart Box\n  a: extrude rect(60, w) high\npart Lid\n  a: extrude rect(60, w) 3\n"
++                "part Drawer\n  a: extrude rect(20, 10) 5\npart Knob\n  a: extrude circle(5) 5\n"
++                "place Lid at=(0, 0, high)\nplace Drawer at=(w+10, 0, 0) turn=(z, 90)\nplace Knob at=(0, 0, high+3)\n"
++                "Hinge: joint turn Lid Box about=%s at=(0, w/2, high) to=110\n"
++                "Way: 関節 滑る Drawer along=y from=-5 to=30\njoint fix Knob Lid\n"
++                "need moving(Hinge) >= 0\nneed moving(Way) >= 5\n")  # fmt: skip
++        report = self.build(text % "-x")
++        self.assertEqual(report.lines(), [])
++        self.assertEqual([r["result"] for r in Requirements.check(self.doc)], ["pass", "pass"])
++        self.doc.getObject("Sizes").high = 30
++        self.doc.getObject("Sizes").w = 60
++        self.doc.recompute()
++        box = self.part("Lid").Shape.BoundBox
++        self.assertAlmostEqual(box.ZMin, 30, 6)
++        self.assertAlmostEqual(self.part("Drawer").Placement.Base.x, 70, 6)
++        tree = JointTree.read(self.doc)
++        hinge, way = tree["joints"]
++        self.assertEqual((hinge["n"], hinge["k"], way["n"], way["k"]), ("Hinge", "r", "Way", "p"))
++        for got, wanted in ((hinge["o"], (0, 30, 30)), (hinge["d"], (-1, 0, 0)), (way["d"], (0, 1, 0))):
++            self.assertLess((App.Vector(*got) - App.Vector(*wanted)).Length, 1e-6)
++        self.assertAlmostEqual(math.degrees(hinge["hi"]), 110, 6)
++        self.assertAlmostEqual(way["lo"], -5, 6)
++        self.assertEqual(tree["of"][self.part("Knob").Name], tree["of"][self.part("Lid").Name])
++        # the wrong way round it goes into the box, and that is found
++        other = App.newDocument("Other", hidden=True)
++        DesignFile.build(text % "x", other)
++        row = Requirements.check(other)[0]
++        self.assertEqual((row["result"], row["parts"]), ("fail", ["Box", "Lid"]))
++
++    def test_gears_and_racks_and_joints_that_cannot_be(self):
++        import JointTree
++
++        report = self.build("""part Base
++  a: extrude rect(100, 100) 5
++part Big
++  a: extrude circle(40) 5
++part Small
++  a: extrude circle(18) 5
++part Rack
++  a: extrude rect(60, 5) 5
++place Big at=(0,0,5.5)
++place Small at=(30,0,5.5)
++place Rack at=(0,-22.6,5.5)
++One: joint turn Big Base
++Two: joint turn Small at=(30,0,0)
++Feed: joint slide Rack Base along=x from=-9 to=9
++joint gear One Two teeth=(40, 20)
++joint rack Feed One radius=20
++need moving(Feed) = 0.1 +- 0.01
++joint rack One Feed radius=20
++joint turn Big Big
++joint turn Big from=10 to=20
++place Big at=(0,0,6)
++joint gear One Three teeth=(1, 2)
++joint swing Big Base
++""")
++        self.assertEqual([r["line"] for r in report.rows if r["result"] != "ok"], [18, 19, 20, 21, 22, 23])
++        self.assertEqual(Requirements.check(self.doc)[0]["result"], "pass")
++        tree = JointTree.read(self.doc)
++        self.assertEqual(sorted((r["a"], r["b"], round(r["k"], 6)) for r in tree["ratios"]), [(0, 1, -0.5), (2, 0, 20)])
++        self.assertAlmostEqual(self.part("Small").Placement.Base.x, 30, 6)
++
+     def test_every_step(self):
+         c = math.pi / 4
+         self.assertEqual(self.volume("extrude corner(10, 20) 5 at=(1, 2)", 1000), [1, 2, 0, 11, 22, 5])
+diff --git a/src/Mod/Unified/TestRequirementsGui.py b/src/Mod/Unified/TestRequirementsGui.py
+index 8bea6843f..9fcf604b3 100644
+--- a/src/Mod/Unified/TestRequirementsGui.py
++++ b/src/Mod/Unified/TestRequirementsGui.py
+@@ -105,6 +105,29 @@ class RequirementsGuiTest(unittest.TestCase):
+                                                      c["tol"] / f, c["why"]), line)  # fmt: skip
+             self.assertNotIn("{", RequirementsGui.sentence(c))
+ 
++    def test_a_joint(self):
++        """A design with a hinge: its name is there at once, or taken from the tree"""
++        import DesignFile
++
++        self.panel.reject()
++        App.closeDocument(self.doc.Name)
++        self.doc = App.newDocument("Hinge")
++        report = DesignFile.build("part 箱\n  a: extrude rect(20, 20) 10\npart ふた\n  a: extrude rect(20, 20) 2\n"
++                                  "place ふた at=(0, 0, 10)\n丁番: joint turn ふた about=-x at=(0, 10, 10) to=90\n", self.doc)
++        self.assertEqual(report.lines(), [])
++        wait()
++        p = self.panel = RequirementsGui.show(self.doc)
++        self.choose("moving")
++        self.assertEqual(p.where.text(), "丁番")
++        p.where.clear()
++        self.click(report.parts["箱"].getParentGeoFeatureGroup().Name, "Joints.Revolute.")
++        self.assertEqual(p.where.text(), "丁番")
++        p.take_now()
++        self.assertAlmostEqual(p.value.value(), 0, 4)
++        p.add()
++        self.assertEqual(Requirements.read(self.doc), ["moving(丁番) >= 0"])
++        self.assertIn("丁番", p.tree.topLevelItem(0).text(1))
++
+     def test_the_document_closed_under_it(self):
+         App.closeDocument(self.doc.Name)
+         self.doc = None
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index 3ba1fabd2..f059e6c83 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -100,10 +100,35 @@ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ | `part 名前 material=SS400` | 部品を始める。`part モーター from="motor.step"` で読み込む |
+ | `place 名前 at=(0, 0, 20) turn=(x, 180)` | 置く。`turn=(z,90)(x,30)` は順に回す |
+ | `足2: copy 足 at=(20, 0, 0)` | 同じ部品をもう 1 つ（リンク） |
++| `丁番: joint turn ふた 箱 about=-x at=(0, 20, 20) to=110` | 動き方（下の「関節」） |
+ | `need 条件  # 理由` | [満たすべき条件](requirements.md) |
+ | `say 名前 "2人で持つ"` | 組み立ての手順に出る一言（[3D のページ](conversion.md)） |
+ | `buy 名前 number=… maker=… shop=… url=… price=…` | 買う部品の情報（[部品表](bom.md)） |
+ 
++## 関節
++
++`place` で置いた所から、どの部品が、何の上で、どう動くかを書きます。部品は動かず、動き方だけが付きます。
++画面では部品をドラッグして動かせます。3D のページの「動かす」でも動きます。
++
++| 書き方 | 動き |
++|---|---|
++| `丁番: joint turn ふた 箱 about=-x at=(0, 20, 20) from=0 to=110` | 「ふた」が「箱」の上で、点 `at` を通る軸のまわりを回る |
++| `引出: joint slide 引出し 箱 along=y from=0 to=30` | まっすぐ滑る |
++| `joint turnslide 軸 台 about=z` | 回りながら滑る（丸棒と穴） |
++| `joint ball 首 台 at=(0, 0, 50)` | どの向きにも傾く |
++| `joint fix 取っ手 ふた` | くっついて一緒に動く |
++| `joint gear 大軸 小軸 teeth=(40, 20)` | 2 つの回る関節を、歯車でつなぐ（歯の数） |
++| `joint rack 送り 大軸 radius=20` | 滑る関節を、回る関節で送る（ラックとピニオンの半径） |
++| `joint screw 送り 軸 pitch=2` | 滑る関節を、回る関節で送る（ねじのピッチ） |
++
++- `at` は全体の座標（`place` と同じ）。省くと原点です。`about`・`along` は `x`・`-x` や、斜めなら `(1, 0, 1)`。省くと `z`。
++- 回る向きは右ねじと同じです。軸の先からこちらを見て、左回りがプラス。
++- `from`・`to` は、置いた所を 0 とした端です（度、mm）。片方だけ書くと、もう片方は 0。
++- 2 つめの部品を省くと、最初の部品の上で動きます。どの関節でも動かない部品は固定されます。
++- 部品の `place` は、関節より前に書きます。
++- 日本語でも書けます: 関節・回る・滑る・回って滑る・玉・固定・歯車・ラック・送りねじ。
++- `need moving(丁番) >= 0` と書いておくと、端から端まで動かしてぶつからないかを、作るたびに確かめます。
++
+ ## 作れない手順があったとき
+ 
+ 止まらずに続けます。作れなかった手順は、行の番号・理由・使える名前を出します。その上に作るはずだった手順は「飛ばした」と言い、残りは作ります。
+diff --git a/src/Mod/Unified/requirements.md b/src/Mod/Unified/requirements.md
+index 0af76075f..31bca3848 100644
+--- a/src/Mod/Unified/requirements.md
++++ b/src/Mod/Unified/requirements.md
+@@ -23,6 +23,7 @@ FreeCADCmd 箱.FCStd --require 条件.txt     # 1 行に 1 つ書いたファイ
+ |---|---|
+ | `wall(箱) >= 3` | いちばん薄い壁（mm）。表面の点々から内側へ測る |
+ | `gap(箱, ふた) >= 0.2` | 2 つの部品のいちばん狭いすきま。重なっていれば、`>= 0` でも満たしません |
++| `moving(丁番) >= 0` | 関節を端から端まで動かしたときの、動く部品とほかの部品のいちばん狭いすきま。重なる所があれば満たさず、その角度（位置）を出す。歯車などでつながった物も一緒に動かす。`moving(*)` はどの関節も 1 つずつ |
+ | `size_x(箱) <= 60` | 外形の大きさ（`size_y`・`size_z` も）。`size_x()` は全体 |
+ | `mass(箱) < 200 g` | 質量。g か kg を書く。`mass()` は全体。材質が要る |
+ | `volume(箱) = 5834.5 +- 0.1` | 体積（mm³） |
+@@ -31,6 +32,9 @@ FreeCADCmd 箱.FCStd --require 条件.txt     # 1 行に 1 つ書いたファイ
+ | `area(箱/top) >= 100` | 面の広さ（mm²） |
+ | `parts() = 12` | 部品の数。`parts(棚板*) = 3` なら、名前の合う部品の数 |
+ 
++`moving` は端から端までを 25 か所と、いちばん近い所のまわりで測ります（そのあいだの一瞬は見ていません）。端の決まっていない
++すべりと、閉じた輪になった関節（クランクなど）は「分からない」になります。後のほうは `--sweep` で調べます。
++
+ 比べ方は `>=`・`<=`・`>`・`<`・`=`（`+-` で許す差）。
+ 
+ ## 面の名前
+-- 
+2.43.0
+

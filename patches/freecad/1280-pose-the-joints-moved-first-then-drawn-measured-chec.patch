@@ -1,0 +1,231 @@
+From 43cb02beb750e6da6382fbf1933c6f82cc2ce12f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 11:26:44 +0900
+Subject: [PATCH 1280/1282] --pose: the joints moved first, then drawn,
+ measured, checked and written so
+
+--pose "Hinge=60; Drawer=20" (degrees, mm from where they stand). What gears,
+belts, racks and screws tie to a joint goes along. A joint that does not go so
+far, has no such name or closes a loop ends the run before anything is made.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                       | 14 +++++
+ src/App/ProgramHelp.cpp                       |  3 +
+ .../translations/UnifiedWording_ja.ts         | 24 ++++++++
+ src/Mod/Unified/JointTree.py                  | 56 +++++++++++++++++++
+ src/Mod/Unified/TestDesignFile.py             | 12 ++++
+ src/Mod/Unified/design-file.md                |  1 +
+ 6 files changed, 110 insertions(+)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 442d92972..f09c4a75b 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2681,6 +2681,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("progress", "Progress of --render/--export-*/--design-check on stderr, with the seconds of each step (on by default since 0.10.1; --quiet turns it off)")
+     ("quiet", "No progress and seconds of each step on stderr (--render, --export-web, --export-drawings, --design-check, --mass and others print them by default)")
+     ("json", "The result of --step-info, --mass, --place, --fit-check, --require and --faces as JSON on stdout; --design-check writes JSON anyway (given, it changes nothing)")
++    ("pose", boost::program_options::value<std::string>(), "Move the joints of an assembly first: \"Hinge=60; Drawer=20\" (degrees or mm from where they stand, + as the joint turns). What is drawn, measured, checked and written is the model so")
+     ("mark", boost::program_options::value<std::string>(), "With --render: paint these faces and edges, a colour each, the rest pale: their names (see --faces), separated by commas: Pad/top or Plate/Pad/top,Pad/top&Pad/side@+x")
+     ("highlight-interference", "With --render: paint only the volumes where parts overlap red (as the design check reports them: what is excluded or allowed is not), the other parts faded")
+     ("export-svg", boost::program_options::value<std::string>(), "Write an SVG of the view with hidden lines removed (filled visible faces and visible edges)")
+@@ -2972,6 +2973,9 @@ void checkOptionsWithoutTheirs(const boost::program_options::variables_map& vm)
+           "deflection", "max-seconds"},
+          pictures},
+         {{"highlight-interference", "mark"}, {"render", "render-list"}},
++        {{"pose"},
++         {"render", "render-list", "output", "export-web", "export-svg", "export-polygons", "export-pptx",
++          "export-drawings", "design-check", "interference", "interference-report", "require", "mass", "faces"}},
+         {{"export-edges"}, {"export-svg", "export-polygons", "export-pptx"}},
+         {{"web-exclude", "web-simplify", "web-small", "web-build"}, {"export-web"}},
+         {{"check-layout", "line-width"}, {"export-drawings", "output"}},
+@@ -3152,6 +3156,7 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+         {"bom", "BomFile"},
+         {"bom-fields", "BomFields"},
+         {"require", "Require"},
++        {"pose", "JointPose"},
+         {"faces", "ShapeFaces"},
+         {"mass-density", "MassDensity"},
+         {"thermal", "ThermalSpec"},
+@@ -4401,6 +4406,7 @@ void Application::processCmdLineFiles()
+                                              "ExportSvg", "ExportPolygons", "ExportPptx", "ExportWeb",
+                                              "ExportDrawings", "ExportPlates", "ExportMjcf", "SaveFile",
+                                              "PlaceSpec", "FitCheck", "MassReport", "AssemblySequence", "BomFile", "BomFields", "Require", "ShapeFaces",
++                                             "JointPose",
+                                              "SnapSpec"};
+         const bool asked = std::any_of(std::begin(oneModelKeys), std::end(oneModelKeys),
+                                        [](const char* key) { return mConfig.contains(key); })
+@@ -4464,6 +4470,14 @@ void Application::processCmdLineFiles()
+ 
+     const std::map<std::string, std::string>& cfg = Application::Config();
+ 
++    // --pose: before all that measures, draws and writes
++    if (cfg.contains("JointPose")) {
++        runCliStep("JointTree", "--pose", failed);
++        if (!failed.empty() && failed.back() == "--pose") {
++            exitFailed();  // (nothing is drawn or written as if it had been moved)
++        }
++    }
++
+     // --place / --fit-check: before -o, so that what is written is the part where it was put
+     if (cfg.contains("PlaceSpec") || cfg.contains("FitCheck") || cfg.contains("SnapSpec")) {
+         runCliStep(
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index 1e7c16d97..aee4c0e9d 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -331,6 +331,9 @@ const OptionText optionTexts[] = {
+      "--render・--export-svg・--export-polygons・--export-pptx・--export-web の部品の色: "
+      "'Frame*=#808080;Screw*=200,40,40' か JSON のファイル {\"パターン\": \"#rrggbb\"}（ラベルか"
+      "名前。* と ? が使える。後のパターンが勝つ）"},
++    {"pose", "drawings",
++     "先に組み立ての関節を動かす: \"丁番=60; 引出=20\"（いまの所からの度か mm。関節の回る向きがプラス）。"
++     "歯車などでつながった物も動く。描く・測る・検査する・書き出すのは、動かしたあとの形"},
+     {"mark", "drawings",
+      "--render で、名前（--faces）で指した面・縁に色を付け、ほかを薄く描く: 底/top、箱/底/top、"
+      "底/top&底/side@+x。カンマで区切ると 1 つずつ別の色"},
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 845cba543..f734aff36 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -1646,6 +1646,30 @@ so that self intersection is avoided.</source>
+         <source>VRML: Inline {0} not read</source>
+         <translation>VRML: Inline {0} は読んでいません</translation>
+     </message>
++    <message>
++        <source>there is no joint “{}” that moves</source>
++        <translation>「{}」という動く関節はありません</translation>
++    </message>
++    <message>
++        <source>. There are: {}</source>
++        <translation>。あるのは: {}</translation>
++    </message>
++    <message>
++        <source>“{}” is in a closed loop of joints: use --sweep</source>
++        <translation>「{}」は閉じた輪になった関節の 1 つです。--sweep を使ってください</translation>
++    </message>
++    <message>
++        <source>“{}” goes from {} to {}, not to {}</source>
++        <translation>「{}」が動くのは {} から {} までです（{} は外）</translation>
++    </message>
++    <message>
++        <source>--pose: no document is open</source>
++        <translation>--pose: 開いている文書がありません（.FCStd か .fcdesign を渡してください）</translation>
++    </message>
++    <message>
++        <source>“{}” is not written as Hinge=60</source>
++        <translation>「{}」は「丁番=60」の形になっていません</translation>
++    </message>
+ </context>
+ <context>
+     <name>CmdMeshAddFacet</name>
+diff --git a/src/Mod/Unified/JointTree.py b/src/Mod/Unified/JointTree.py
+index 57a960a39..4b4e34a49 100644
+--- a/src/Mod/Unified/JointTree.py
++++ b/src/Mod/Unified/JointTree.py
+@@ -20,6 +20,7 @@ import math
+ import FreeCAD as App
+ 
+ import MjcfExport
++from CliWords import translate
+ from MjcfExport import COUPLES, WORLD, joint_side
+ 
+ MOST = 150  # joints: more is slow to solve in the page
+@@ -160,3 +161,58 @@ def pose(tree, went):
+             if x in steps:
+                 out[part] = out.get(part, App.Placement()).multiply(steps[x])
+     return out
++
++
++def move(doc, given):
++    """Put the joints of these names as far from where they stand ({name: degrees or mm}); what gears and the like
++    tie to them goes along. ValueError with the reason when one cannot go there"""
++    tree = read(doc)
++    names = [] if tree is None else list(dict.fromkeys(j["n"] for j in tree["joints"]))
++    went = {}
++    for name, value in given.items():
++        k = next((k for k, j in enumerate(tree["joints"]) if j["n"] == name), None) if tree else None
++        if k is None:
++            raise ValueError(translate("CommandLine", "there is no joint “{}” that moves").format(name) + (
++                translate("CommandLine", ". There are: {}").format(", ".join(names)) if names else ""))  # fmt: skip
++        j, tied = tree["joints"][k], moved_with(tree, k)
++        for loop in tree["loops"]:
++            if set(tied) & (set(chain(tree, loop["a"])) ^ set(chain(tree, loop["b"]))):
++                raise ValueError(translate("CommandLine", "“{}” is in a closed loop of joints: use --sweep").format(name))
++        turns = j["k"] == "r"
++        ends = [None if j.get(x) is None else (math.degrees(j[x]) if turns else j[x]) for x in ("lo", "hi")]
++        if (ends[0] is not None and value < ends[0] - 1e-6) or (ends[1] is not None and value > ends[1] + 1e-6):
++            raise ValueError(translate("CommandLine", "“{}” goes from {} to {}, not to {}").format(
++                name, *("…" if e is None else "%.4g" % (e + 0.0) for e in ends), "%g" % value))  # fmt: skip
++        q = math.radians(value) if turns else value
++        for x, by in tied.items():
++            went[x] = went.get(x, 0.0) + q * by
++    for part, placement in pose(tree, went).items():
++        obj = doc.getObject(part)
++        for path in [x for x, _text in obj.ExpressionEngine if x.lstrip(".").startswith("Placement")]:
++            obj.setExpression(path, None)  # (it would put the part back)
++        above = obj.getGlobalPlacement().multiply(obj.Placement.inverse())
++        obj.Placement = above.inverse().multiply(placement).multiply(above).multiply(obj.Placement)
++
++
++def cli_main():
++    """--pose with the names of the joints and how far each goes, separated by ;"""
++    doc = App.ActiveDocument
++    if doc is None:
++        raise RuntimeError(translate("CommandLine", "--pose: no document is open"))
++    given = {}
++    for text in App.ConfigGet("JointPose").replace("；", ";").split(";"):
++        name, eq, value = text.rpartition("=")
++        if not text.strip():
++            continue
++        try:
++            given[name.strip()] = float(value.strip().rstrip("°").removesuffix("mm"))
++        except ValueError:
++            eq = ""
++        if not eq or not name.strip():
++            raise RuntimeError("--pose: " + translate("CommandLine", "“{}” is not written as Hinge=60").format(text.strip()))
++    doc.recompute()
++    try:
++        move(doc, given)
++    except ValueError as e:
++        raise RuntimeError("--pose: %s" % e) from None
++    doc.recompute()
+diff --git a/src/Mod/Unified/TestDesignFile.py b/src/Mod/Unified/TestDesignFile.py
+index ab0be579a..33de3274f 100644
+--- a/src/Mod/Unified/TestDesignFile.py
++++ b/src/Mod/Unified/TestDesignFile.py
+@@ -119,6 +119,18 @@ class DesignFileTest(unittest.TestCase):
+         self.assertAlmostEqual(math.degrees(hinge["hi"]), 110, 6)
+         self.assertAlmostEqual(way["lo"], -5, 6)
+         self.assertEqual(tree["of"][self.part("Knob").Name], tree["of"][self.part("Lid").Name])
++        # --pose: put as far along, and no further than it goes
++        for given in ({"Hinge": 111}, {"Way": -6}, {"Knob": 1}):
++            with self.assertRaises(ValueError):
++                JointTree.move(self.doc, given)
++        JointTree.move(self.doc, {"Hinge": 90, "Way": 12})
++        self.doc.recompute()
++        self.assertAlmostEqual(self.part("Lid").Shape.BoundBox.ZMax, 90, 5)
++        self.assertAlmostEqual(self.part("Knob").Shape.BoundBox.YMax, 38, 5)
++        self.assertAlmostEqual(self.part("Drawer").Placement.Base.y, 12, 5)
++        JointTree.move(self.doc, {"Hinge": -90, "Way": -12})
++        self.doc.recompute()
++        self.assertAlmostEqual(self.part("Lid").Shape.BoundBox.ZMax, 33, 5)
+         # opened by hand it stays open, also when a size changes then
+         turn = App.Placement(App.Vector(), App.Rotation(App.Vector(-1, 0, 0), 60), App.Vector(0, 30, 30))
+         for part in (self.part("Lid"), self.part("Knob")):
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index f059e6c83..ba3ad08eb 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -127,6 +127,7 @@ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ - 2 つめの部品を省くと、最初の部品の上で動きます。どの関節でも動かない部品は固定されます。
+ - 部品の `place` は、関節より前に書きます。
+ - 日本語でも書けます: 関節・回る・滑る・回って滑る・玉・固定・歯車・ラック・送りねじ。
++- 動かした姿の絵やファイルは `--pose` で作れます: `FreeCADCmd 箱.fcdesign --pose "丁番=60" --render 開いた箱.png`。
+ - `need moving(丁番) >= 0` と書いておくと、端から端まで動かしてぶつからないかを、作るたびに確かめます。
+ 
+ ## 作れない手順があったとき
+-- 
+2.43.0
+

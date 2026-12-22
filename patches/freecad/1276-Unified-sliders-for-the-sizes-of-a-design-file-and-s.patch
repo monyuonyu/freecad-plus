@@ -1,0 +1,254 @@
+From 0d1176cd3ebf6b80d442c8086071556c16d471eb Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 11:02:04 +0900
+Subject: [PATCH 1276/1282] Unified: sliders for the sizes of a design file,
+ and sizes called t, m, h or A
+
+The sizes written as a number (width = 60) are sliders above the text. Moving
+one changes the number in the text, and the model follows once it rests.
+A size with the name of a unit could not be used: expressions read t as
+tonnes. It is held in a property t_ now, and stays t in the text.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignFile.py        |  22 ++++--
+ src/Mod/Unified/DesignTextGui.py     | 101 +++++++++++++++++++++++++++
+ src/Mod/Unified/TestDesignFile.py    |   8 +++
+ src/Mod/Unified/TestDesignTextGui.py |  17 +++++
+ src/Mod/Unified/design-file.md       |   1 +
+ 5 files changed, 143 insertions(+), 6 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index d8f45cbfc..f91b28cec 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -613,19 +613,29 @@ class Builder:
+             self.table.Label = T("Sizes")
+         if name in self.sizes:
+             raise DesignError(T("there is a “{}” already", name))
+-        if name in self.table.PropertiesList:
+-            raise DesignError(T("“{}” cannot be the name of a size", name))
+-        self.table.addProperty("App::PropertyFloat", name, "Sizes", why)
+-        setattr(self.table, name, value.value)
++        held = self._held(name, why)
++        setattr(self.table, held, value.value)
+         if value.text is not None:
+-            self.table.setExpression(name, value.text.replace("<<%s>>." % self.table.Label, ""))
++            self.table.setExpression(held, value.text.replace("<<%s>>." % self.table.Label, ""))
+         rough = _ROUGH.match(why)
+         if rough:
+             self.report.rough.append((name, why[rough.end():].strip()))
+         self.doc.recompute()
+-        self.sizes[name] = Num(value.value, "<<%s>>.%s" % (self.table.Label, name))
++        self.sizes[name] = Num(value.value, "<<%s>>.%s" % (self.table.Label, held))
+         return name
+ 
++    def _held(self, name, why):
++        """The property that holds this size: t is t_, as an expression reads t, m, h, A… as units"""
++        for held in (name + "_" * k for k in range(9)):
++            if held not in self.table.PropertiesList:
++                self.table.addProperty("App::PropertyFloat", held, "Sizes", why)
++                try:
++                    self.table.evalExpression("<<%s>>.%s" % (self.table.Label, held))
++                    return held
++                except Exception:
++                    self.table.removeProperty(held)
++        raise DesignError(T("“{}” cannot be the name of a size", name))
++
+     def set(self, obj, prop, value, unit="mm"):
+         """A dimension of a feature, following its sizes"""
+         setattr(obj, prop, value.value)
+diff --git a/src/Mod/Unified/DesignTextGui.py b/src/Mod/Unified/DesignTextGui.py
+index 25a475d41..8b5d5f321 100644
+--- a/src/Mod/Unified/DesignTextGui.py
++++ b/src/Mod/Unified/DesignTextGui.py
+@@ -221,6 +221,92 @@ class _Numbers(QtWidgets.QWidget):
+             block = block.next()
+ 
+ 
++class Sizes(QtWidgets.QScrollArea):
++    """The named sizes of the text (width = 60) as sliders: moved, the number in the text changes"""
++
++    moved = QtCore.Signal(int, str)  # line, the number as written
++    LINE = re.compile(r"^([^\W\d]\w*)(\s*=\s*)(\d+(?:\.\d+)?)(?=\s*(?:\s#.*)?$)")
++
++    def __init__(self, parent=None):
++        super().__init__(parent)
++        self.setObjectName("UnifiedDesignSizes")
++        self.setWidgetResizable(True)
++        self.setFrameShape(QtWidgets.QFrame.NoFrame)
++        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
++        self.rows = {}  # name: [line, value as written, slider, box]
++        self.read("")
++
++    def read(self, text):
++        """The sizes of this text; the same names keep their rows (one of them may be being moved)"""
++        found = {}
++        for number, line in enumerate(text.splitlines()):
++            m = self.LINE.match(line)
++            if m:
++                found[m.group(1)] = (number, m.group(3))
++        if list(found) != list(self.rows):
++            self._build(found)
++        for name, (number, written) in found.items():
++            row = self.rows[name]
++            row[0] = number
++            if written != row[1]:
++                row[1] = written
++                self._show(row, written)
++
++    def _build(self, found):
++        inside = QtWidgets.QWidget()
++        grid = QtWidgets.QGridLayout(inside)
++        grid.setContentsMargins(0, 0, 4, 0)
++        grid.setVerticalSpacing(2)
++        grid.setColumnStretch(1, 1)
++        self.rows = {}
++        for i, name in enumerate(found):
++            slider, box = QtWidgets.QSlider(QtCore.Qt.Horizontal), QtWidgets.QDoubleSpinBox()
++            slider.setObjectName("UnifiedDesignSize")
++            box.setKeyboardTracking(False)
++            box.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
++            box.setAlignment(QtCore.Qt.AlignRight)
++            for w in (slider, box):  # (the wheel over the panel scrolls it, and changes no size)
++                w.setFocusPolicy(QtCore.Qt.StrongFocus)
++                w.wheelEvent = lambda event: event.ignore()
++            label = QtWidgets.QLabel(name)
++            label.setToolTip(name)
++            grid.addWidget(label, i, 0)
++            grid.addWidget(slider, i, 1)
++            grid.addWidget(box, i, 2)
++            row = [0, None, slider, box]
++            slider.valueChanged.connect(lambda v, r=row: self._moved(r, v / 10 ** r[3].decimals()))
++            box.valueChanged.connect(lambda v, r=row: self._moved(r, v))
++            slider.sliderReleased.connect(lambda r=row: self._show(r, r[1]))  # (its ends around the new value)
++            self.rows[name] = row
++        self.setWidget(inside)
++        self.setVisible(bool(found))
++        height = inside.sizeHint().height()
++        self.setFixedHeight(min(height, 5 * max(1, height // max(1, len(found)))) + 2)
++
++    def _show(self, row, written):
++        """The slider goes from half to twice the size"""
++        _line, _written, slider, box = row
++        places = len(written.partition(".")[2])
++        value, unit = float(written), 10**places
++        for w in (slider, box):
++            w.blockSignals(True)
++        box.setDecimals(places)
++        box.setRange(0, 1e6)
++        box.setValue(value)
++        if not slider.isSliderDown():
++            slider.setRange(int(value * unit / 2), max(int(value * unit * 2), int(value * unit) + 10))
++        slider.setValue(round(value * unit))
++        for w in (slider, box):
++            w.blockSignals(False)
++
++    def _moved(self, row, value):
++        written = "%.*f" % (row[3].decimals(), value)
++        if written != row[1]:
++            row[1] = written
++            self._show(row, written)
++            self.moved.emit(row[0], written)
++
++
+ class Panel(QtWidgets.QWidget):
+     def __init__(self, parent=None):
+         super().__init__(parent)
+@@ -255,6 +341,9 @@ class Panel(QtWidgets.QWidget):
+         self.picked.hide()
+         self.names = []
+         lay.addWidget(self.picked)
++        self.sizes = Sizes()
++        self.sizes.moved.connect(self.write_size)
++        lay.addWidget(self.sizes)
+         split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+         self.text = Editor()
+         self.text.make.connect(self.make)
+@@ -311,12 +400,24 @@ class Panel(QtWidgets.QWidget):
+         name = os.path.basename(self.path or "")
+         self.said.setText(tr("{0}: changed, not made yet").format(name) if self.changed() else name)
+         self.said.setToolTip(self.path or "")
++        self.sizes.read(self.text.toPlainText())
+ 
+     def help(self):
+         import HelpPages
+ 
+         HelpPages.open_page("design-file.md")
+ 
++    def write_size(self, line, written):
++        """A slider was moved: the number of its line, and the model once it rests"""
++        block = self.text.document().findBlockByNumber(line)
++        m = Sizes.LINE.match(block.text())
++        if m:
++            cursor = QtGui.QTextCursor(block)
++            cursor.setPosition(block.position() + m.start(3))
++            cursor.setPosition(block.position() + m.end(3), QtGui.QTextCursor.KeepAnchor)
++            cursor.insertText(written)
++            self.text.soon.start()
++
+     # -- what is picked in the view
+     def show_picked(self):
+         self.names = picked_names(self.path)
+diff --git a/src/Mod/Unified/TestDesignFile.py b/src/Mod/Unified/TestDesignFile.py
+index b2c09a860..fd2019c04 100644
+--- a/src/Mod/Unified/TestDesignFile.py
++++ b/src/Mod/Unified/TestDesignFile.py
+@@ -84,6 +84,14 @@ class DesignFileTest(unittest.TestCase):
+         self.assertAlmostEqual(self.part("ふた").Placement.Base.z, 30)
+         self.assertFalse([o.Label for o in self.doc.Objects if "Invalid" in o.State])
+ 
++    def test_sizes_called_as_units_are(self):
++        report = self.build("t = 2\nh = t*5\nA = 30\nt_ = 1\nLabel = 20\npart P\n  a: extrude rect(A, Label) h\n  b: hole t+t_ through on=a/top\n")
++        self.assertEqual(report.lines(), [])
++        self.assertAlmostEqual(self.part("P").Shape.BoundBox.ZLength, 10)
++        self.doc.getObject("Sizes").t_ = 4
++        self.doc.recompute()
++        self.assertAlmostEqual(self.part("P").Shape.BoundBox.ZLength, 20)
++
+     def test_every_step(self):
+         c = math.pi / 4
+         self.assertEqual(self.volume("extrude corner(10, 20) 5 at=(1, 2)", 1000), [1, 2, 0, 11, 22, 5])
+diff --git a/src/Mod/Unified/TestDesignTextGui.py b/src/Mod/Unified/TestDesignTextGui.py
+index 643eafe69..0a3e1789c 100644
+--- a/src/Mod/Unified/TestDesignTextGui.py
++++ b/src/Mod/Unified/TestDesignTextGui.py
+@@ -178,6 +178,23 @@ class DesignTextTest(unittest.TestCase):
+         self.assertEqual(p.text.toPlainText(), "w = 1.9 # 7")
+         p.text.soon.stop()
+ 
++    def test_a_slider_moves_a_size(self):
++        p = self._open("w = 40  # how wide\nt = 2.5\nhalf = w/2\npart Plate\n  base: extrude rect(w, 20) t\n")
++        self.assertEqual(list(p.sizes.rows), ["w", "t"])
++        slider = p.sizes.rows["w"][2]
++        self.assertEqual((slider.minimum(), slider.value(), slider.maximum()), (20, 40, 80))
++        slider.setValue(50)
++        self.assertTrue(p.text.toPlainText().startswith("w = 50  # how wide\nt = 2.5\n"))
++        self.assertTrue(wait_for(lambda: volumes() == [2500]), volumes())
++        p.sizes.rows["t"][3].setValue(3.5)
++        self.assertIn("\nt = 3.5\n", p.text.toPlainText())
++        self.assertTrue(wait_for(lambda: volumes() == [3500]), volumes())
++        p.text.setPlainText(p.text.toPlainText().replace("w = 50", "w = 60"))  # written in the text: the slider goes there
++        self.assertEqual(slider.value(), 60)
++        p.text.setPlainText("part A\n")
++        self.assertTrue(p.sizes.isHidden())
++        p.text.soon.stop()
++
+     def test_enter_keeps_the_indent(self):
+         p = self._open()
+         p.text.setPlainText("part A")
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index 917a89579..3ba1fabd2 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -31,6 +31,7 @@ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ 画面では「開く」で読めます。新しく書くときは、右上の ☰ の「新しい設計ファイル…」から。形の横に「設計の文」が出ます。
+ 
+ - 文を直して **Ctrl+Enter**（か「作る」）で、保存して作り直します。作れなかった行には色が付き、下にわけが出ます。押すとその行へ動きます。
++- `幅 = 60` のように数だけを書いた寸法は、上に**つまみ**が並びます。動かすと文の数が変わり、離すと形も付いてきます。
+ - 数の上で **Alt+↑・Alt+↓** を押すと、1 ずつ（2.5 なら 0.1 ずつ）変わり、形も付いてきます。
+ - 形の面や縁を押すと「文に入れる: 底/top」と出ます。押すと、カーソルの所にその名前が入ります。
+ 
+-- 
+2.43.0
+

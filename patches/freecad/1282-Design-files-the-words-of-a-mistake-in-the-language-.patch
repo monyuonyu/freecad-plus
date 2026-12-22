@@ -1,0 +1,93 @@
+From ddb5ebb365fce2bd474b760029dcd585156c50b4 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 11:32:48 +0900
+Subject: [PATCH 1282/1282] Design files: the words of a mistake in the
+ language it was made in; a name made at the second try is there
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignFile.py     | 19 ++++++++++++++-----
+ src/Mod/Unified/TestDesignFile.py |  1 +
+ 2 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index c54af6a06..ce082216b 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -136,6 +136,12 @@ def call(name, *args):
+     return Num(value, text.format(many) if any(a.text is not None for a in args) else None)
+ 
+ 
++def _called(words, like):
++    """These words of the language, in Japanese where the one that was written is"""
++    names = {v: k for k, v in JAPANESE.items()} if not like.isascii() else {}
++    return ", ".join(names.get(w, w) for w in words)
++
++
+ def split(text, at=" ", keep_empty=False):
+     """Where `at` stands outside of brackets and quotes"""
+     out, now, depth, quote = [], "", 0, ""
+@@ -481,6 +487,7 @@ class Builder:
+                 self._take_away(before)
+             elif name:
+                 row["name"] = name
++                self.lost.pop(name, None)  # (written again below the line that failed)
+         import Requirements
+ 
+         if self.assembly is not None:
+@@ -494,7 +501,8 @@ class Builder:
+     def _lose(self, statement, line):
+         m = _ASSIGN.match(statement) or _NAMED.match(statement)
+         words = split(statement)
+-        if m:
++        # (a second one of the same name: the first is still there)
++        if m and not any(m.group(1) in there for there in (self.steps, self.parts, self.joints, self.sizes, self.lists)):
+             self.lost[m.group(1)] = line
+         if self.first_lost is None:
+             self.first_lost = (m.group(1) if m else words[0], line)
+@@ -530,9 +538,9 @@ class Builder:
+         do = getattr(self, "do_" + verb, None)
+         if do is None:
+             known = sorted(k[3:] for k in dir(self) if k.startswith("do_"))
+-            near = difflib.get_close_matches(verb, known, 1, 0.5)
++            near = difflib.get_close_matches(verb, [*known, *JAPANESE], 1, 0.5)
+             raise DesignError(T("“{}” is no step", words[0]) + (T(" (did you mean {}?)", near[0]) if near else
+-                                                               T(". There are: {}", ", ".join(known))))  # fmt: skip
++                                                               T(". There are: {}", _called(known, words[0]))))  # fmt: skip
+         if name in self.steps or (name and (name in self.parts or name in self.joints)):
+             raise DesignError(T("there is a “{}” already", name))
+         if verb in STEPS and self.body is None:
+@@ -885,7 +893,7 @@ class Builder:
+         if kind in ("gear", "rack", "screw"):
+             return self._coupled(kind, args, name)
+         if kind not in JOINTS:
+-            raise DesignError(T("“{}” is no joint. There are: {}", kind, ", ".join([*JOINTS, "gear", "rack", "screw"])))
++            raise DesignError(T("“{}” is no joint. There are: {}", kind, _called([*JOINTS, "gear", "rack", "screw"], kind)))
+         moves = self._part(args)
+         on = self._part(args) if args.words else next(iter(self.parts.values()))
+         if on is moves:
+@@ -905,7 +913,8 @@ class Builder:
+                 raise DesignError(T("it goes from {:g} to {:g}: 0 is where the part was placed, and has to be between them",
+                                     low.value, high.value))  # fmt: skip
+             ends = {("Length" if kind == "slide" else "Angle") + "Min": low, ("Length" if kind == "slide" else "Angle") + "Max": high}
+-        args.done("at", *{"slide": ("along", "from", "to"), "ball": (), "fix": ()}.get(kind, ("about", "from", "to")))
++        args.done("at", *({"slide": ("along", "from", "to"), "ball": (), "fix": ()}.get(kind, ("about", "from", "to"))
++                          + (("about", "along") if kind in ("turn", "slide", "turnslide") else ())))  # fmt: skip
+         axis = App.Rotation(_AXES["z"], way)
+         joint = self._joint(JOINTS[kind], name, [(on, at, axis), (moves, at, axis)])
+         for prop, value in ends.items():
+diff --git a/src/Mod/Unified/TestDesignFile.py b/src/Mod/Unified/TestDesignFile.py
+index 33de3274f..a36da4410 100644
+--- a/src/Mod/Unified/TestDesignFile.py
++++ b/src/Mod/Unified/TestDesignFile.py
+@@ -175,6 +175,7 @@ joint gear One Three teeth=(1, 2)
+ joint swing Big Base
+ """)
+         self.assertEqual([r["line"] for r in report.rows if r["result"] != "ok"], [18, 19, 20, 21, 22, 23])
++        self.assertIn(": turn, slide,", report.rows[22]["why"])
+         self.assertEqual(Requirements.check(self.doc)[0]["result"], "pass")
+         tree = JointTree.read(self.doc)
+         self.assertEqual(sorted((r["a"], r["b"], round(r["k"], 6)) for r in tree["ratios"]), [(0, 1, -0.5), (2, 0, 20)])
+-- 
+2.43.0
+

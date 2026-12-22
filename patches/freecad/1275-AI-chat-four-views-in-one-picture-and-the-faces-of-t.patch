@@ -1,0 +1,99 @@
+From 43ff18ec64b2b4351bb715fd89a025c76dbf8f4e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 10:57:07 +0900
+Subject: [PATCH 1275/1282] AI chat: four views in one picture, and the faces
+ of these names in colour
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AIAgentBridge.py |  8 +++++---
+ src/Mod/Unified/AITools.py       | 23 +++++++++++++++++++++++
+ src/Mod/Unified/TestAITools.py   | 11 +++++++++++
+ 3 files changed, 39 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/Unified/AIAgentBridge.py b/src/Mod/Unified/AIAgentBridge.py
+index d053aef8d..c34b8b0dd 100644
+--- a/src/Mod/Unified/AIAgentBridge.py
++++ b/src/Mod/Unified/AIAgentBridge.py
+@@ -172,7 +172,8 @@ SYSTEM = """あなたは FreeCAD（日本語の統合環境）に組み込まれ
+ - make_design: 部品や組み合わせを、短い設計の文（寸法・部品・手順・条件）から作る。design を空にして呼ぶと書き方が返る
+ - run_python: FreeCAD の中で Python を実行する。App/FreeCAD, Gui/FreeCADGui, Part, Sketcher, doc（開いている文書）が使える。
+   1 回の実行が「元に戻す」の 1 段になり、エラーが起きたらその回の変更は取り消される。最後に doc.recompute() は自動で行う
+-- screenshot: 3D の画面を撮って見る（向きを指定できる。利用者の視点は元に戻す）
++- screenshot: 3D の画面を撮って見る（向きを指定できる。利用者の視点は元に戻す）。形を作ったあとは view=four が一度に見られてよい。
++  名前がどの面か確かめたいときは mark に名前を書く（その面に色が付く）
+ - design_check: 設計の検査（失敗した手順・干渉・スケッチの拘束の矛盾・浮いた部品など）の結果
+ 
+ 進め方:
+@@ -208,8 +209,9 @@ TOOLS = [
+       "description": {"type": "string", "description": "何をするか（元に戻すの一覧に出る。日本語で短く）"}},
+      ["code", "description"]),
+     ("screenshot", "3D の画面を撮って画像で返す",
+-     {"view": {"type": "string", "enum": ["current", "isometric", "front", "back", "top", "bottom", "left", "right"],
+-               "description": "向き（current は利用者が見ている向き）"},
++     {"view": {"type": "string", "enum": ["current", "isometric", "front", "back", "top", "bottom", "left", "right", "four"],
++               "description": "向き（current は利用者が見ている向き、four は上・斜め・正面・右を 1 枚に）"},
++      "mark": {"type": "string", "description": "色を付けて確かめる面・縁の名前。カンマ区切り（底/top,箱/底/side@+x,底/top&底/side@+x）。ほかは薄く描く"},
+       "fit": {"type": "boolean", "description": "全体が収まるように寄せる"}},
+      []),
+     ("design_check", "設計の検査を行い、問題の一覧を返す", {}, []),
+diff --git a/src/Mod/Unified/AITools.py b/src/Mod/Unified/AITools.py
+index 97751190c..48fef447f 100644
+--- a/src/Mod/Unified/AITools.py
++++ b/src/Mod/Unified/AITools.py
+@@ -413,7 +413,30 @@ _VIEWS = {"isometric": "viewIsometric", "front": "viewFront", "back": "viewRear"
+           "bottom": "viewBottom", "left": "viewLeft", "right": "viewRight"}
+ 
+ 
++def _drawn(view, mark):
++    """画面を使わずに描いた絵: 4 方向を 1 枚に、名前で指した面・縁に色を付けて"""
++    import PartViews
++    import ShapeNames
++
++    doc = App.ActiveDocument
++    if doc is None:
++        return _text("開いている文書は無い", True)
++    marked = ShapeNames.marked(doc, mark) if mark else []
++    with tempfile.TemporaryDirectory() as folder:
++        path = os.path.join(folder, "view.png")
++        extra = {"highlight": [(s, color) for _, color, _, shapes in marked for s in shapes]} if marked else {}
++        PartViews.render(doc, path, view={"isometric": "iso", "current": "iso"}.get(view, view), size="1000x750", **extra)
++        with open(path, "rb") as f:
++            data = base64.b64encode(f.read()).decode("ascii")
++    content = [{"type": "image", "data": data, "mimeType": "image/png"}]
++    if marked:
++        content.append({"type": "text", "text": "、".join("%s: %s" % (said, name) for name, _, said, _ in marked)})
++    return {"content": content, "is_error": False}
++
++
+ def screenshot(args):
++    if args.get("view") == "four" or args.get("mark"):
++        return _drawn(args.get("view") or "isometric", args.get("mark"))
+     Gui = _gui()
+     if Gui is None or Gui.ActiveDocument is None:
+         return _text("画面が無い（GUI が無いか、文書が開いていない）", True)
+diff --git a/src/Mod/Unified/TestAITools.py b/src/Mod/Unified/TestAITools.py
+index 2b1baf5c8..7ee318f53 100644
+--- a/src/Mod/Unified/TestAITools.py
++++ b/src/Mod/Unified/TestAITools.py
+@@ -45,6 +45,17 @@ class MakeDesignTest(unittest.TestCase):
+         doc.recompute()
+         self.assertAlmostEqual(doc.getObjectsByLabel("板")[0].Shape.Volume, 40 * 20 * 5)
+ 
++    def test_four_views_and_the_named_faces_in_colour(self):
++        self.make(PLATE % 40)
++        r = AITools.call("screenshot", {"view": "four", "mark": "板/底/top"})
++        self.assertFalse(r["is_error"], r)
++        self.assertEqual([c["type"] for c in r["content"]], ["image", "text"])
++        self.assertIn("板/底/top", r["content"][1]["text"])
++        self.assertEqual(len(AITools.call("screenshot", {"view": "four"})["content"]), 1)
++        r = AITools.call("screenshot", {"mark": "板/底/topp"})
++        self.assertTrue(r["is_error"])
++        self.assertIn("底/top", r["content"][0]["text"])
++
+     def test_what_a_person_changed_is_left(self):
+         self.make(PLATE % 40)
+         doc = App.ActiveDocument
+-- 
+2.43.0
+

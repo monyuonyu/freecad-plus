@@ -1,0 +1,268 @@
+From 8fe22fbbb079e9141f8401bd39bcaca8195f9167 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 10:56:29 +0900
+Subject: [PATCH 1274/1282] Render: --mark paints the faces and edges of these
+ names, a colour each
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                       |  6 ++-
+ src/App/ProgramHelp.cpp                       |  5 ++
+ src/Mod/Part/PartViews.py                     | 15 ++++--
+ .../translations/UnifiedWording_ja.ts         | 24 +++++++++
+ src/Mod/Unified/ShapeNames.py                 | 54 +++++++++++++++++++
+ src/Mod/Unified/TestShapeNames.py             | 17 ++++++
+ src/Mod/Unified/requirements.md               |  1 +
+ 7 files changed, 117 insertions(+), 5 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 4e901c9e6..442d92972 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2681,6 +2681,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("progress", "Progress of --render/--export-*/--design-check on stderr, with the seconds of each step (on by default since 0.10.1; --quiet turns it off)")
+     ("quiet", "No progress and seconds of each step on stderr (--render, --export-web, --export-drawings, --design-check, --mass and others print them by default)")
+     ("json", "The result of --step-info, --mass, --place, --fit-check, --require and --faces as JSON on stdout; --design-check writes JSON anyway (given, it changes nothing)")
++    ("mark", boost::program_options::value<std::string>(), "With --render: paint these faces and edges, a colour each, the rest pale: their names (see --faces), separated by commas: Pad/top or Plate/Pad/top,Pad/top&Pad/side@+x")
+     ("highlight-interference", "With --render: paint only the volumes where parts overlap red (as the design check reports them: what is excluded or allowed is not), the other parts faded")
+     ("export-svg", boost::program_options::value<std::string>(), "Write an SVG of the view with hidden lines removed (filled visible faces and visible edges)")
+     ("export-polygons", boost::program_options::value<std::string>(), "Write the visible face polygons and edges of the view as JSON (hidden parts removed, sorted far to near)")
+@@ -2970,7 +2971,7 @@ void checkOptionsWithoutTheirs(const boost::program_options::variables_map& vm)
+         {{"view", "size", "render-style", "up", "region", "focus", "section", "section-color", "colors",
+           "deflection", "max-seconds"},
+          pictures},
+-        {{"highlight-interference"}, {"render", "render-list"}},
++        {{"highlight-interference", "mark"}, {"render", "render-list"}},
+         {{"export-edges"}, {"export-svg", "export-polygons", "export-pptx"}},
+         {{"web-exclude", "web-simplify", "web-small", "web-build"}, {"export-web"}},
+         {{"check-layout", "line-width"}, {"export-drawings", "output"}},
+@@ -3211,6 +3212,9 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+     if (vm.contains("no-ignore")) {
+         mConfig["DesignCheckNoIgnore"] = "1";
+     }
++    if (vm.contains("mark")) {
++        mConfig["RenderMark"] = vm["mark"].as<std::string>();
++    }
+     if (vm.contains("highlight-interference")) {
+         mConfig["RenderHighlightInterference"] = "1";
+     }
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index 108e23057..b559eae46 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -331,6 +331,9 @@ const OptionText optionTexts[] = {
+      "--render・--export-svg・--export-polygons・--export-pptx・--export-web の部品の色: "
+      "'Frame*=#808080;Screw*=200,40,40' か JSON のファイル {\"パターン\": \"#rrggbb\"}（ラベルか"
+      "名前。* と ? が使える。後のパターンが勝つ）"},
++    {"mark", "drawings",
++     "--render で、名前（--faces）で指した面・縁に色を付け、ほかを薄く描く: 底/top、箱/底/top、"
++     "底/top&底/side@+x。カンマで区切ると 1 つずつ別の色"},
+     {"highlight-interference", "drawings",
+      "--render で、部品の重なった体積だけを赤く、ほかの部品を薄く描く（設計の検査が出すもの。"
+      "除外したもの・許したものは描かない）"},
+@@ -837,6 +840,7 @@ const Topic topicList[] = {
+     @P@ model.FCStd --render cut.png --section z=10          a section in each part's colour
+     @P@ model.FCStd --render out/iso.png --view iso --colors "Frame*=#909090"
+     @P@ model.FCStd --render o.png --highlight-interference  the overlaps in red
++    @P@ model.FCStd --render m.png --mark Pad/top,Plate/Pad/side@+x   the named faces in colour
+     @P@ model.FCStd --export-drawings out/sheet.pdf --check-layout   a PDF per page
+     @P@ part.step -o part.pdf                               a drawing made, with its sizes
+     @P@ part.step -o part.pdf --no-dimensions               ... without the sizes
+@@ -849,6 +853,7 @@ const Topic topicList[] = {
+     @P@ model.FCStd --render cut.png --section z=10          断面（部品ごとの色で）
+     @P@ model.FCStd --render out/iso.png --view iso --colors "Frame*=#909090"
+     @P@ model.FCStd --render o.png --highlight-interference  重なりを赤く
++    @P@ model.FCStd --render m.png --mark 底/top,箱/底/side@+x       名前で指した面に色を付けて
+     @P@ model.FCStd --export-drawings out/sheet.pdf --check-layout   ページごとに PDF
+     @P@ part.step -o part.pdf                               図面を作る（寸法つき）
+     @P@ part.step -o part.pdf --no-dimensions               寸法なしで
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index 55db6c9d9..7a837648b 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -714,8 +714,8 @@ def render(source=None, path="view.png", view="iso", size=None, style="shaded",
+     is one picture of top, iso, front and right.
+     view_kw: up, region, focus, section, ... (see Part.renderImage).
+     replaced: a list that gets the files that were there before and are written over.
+-    highlight: shapes (the overlaps of the design check: --highlight-interference) painted red
+-    and seen through the parts, the parts faded towards white.
++    highlight: shapes (the overlaps of the design check: --highlight-interference) painted red,
++    or (shape, colour) pairs (--mark), and seen through the parts, the parts faded towards white.
+     Returns the list of written files."""
+     view_kw = _view_kw(view_kw)
+     entries = scene_entries(source, group=False, colors=colors)
+@@ -727,7 +727,8 @@ def render(source=None, path="view.png", view="iso", size=None, style="shaded",
+             base = e.color or (e.view_colors[0] if e.view_colors else (0.7, 0.7, 0.72))
+             e.color = tuple(c + (1 - c) * FADE for c in base[:3])
+             e.face_colors = None
+-        red = [{"shape": s, "color": HIGHLIGHT_COLOR} for s in highlight if s is not None and not s.isNull()]
++        red = [h if isinstance(h, tuple) else (h, HIGHLIGHT_COLOR) for h in highlight]
++        red = [{"shape": s, "color": c} for s, c in red if s is not None and not s.isNull()]
+         if red and not view_kw.get("region") and not view_kw.get("focus"):
+             # both pictures with one camera: the box of the whole scene
+             bb = App.BoundBox()
+@@ -1631,7 +1632,7 @@ def _step(label):
+ # The options that shape each output, in the key of --outputs-cache (OutputsCache.py)
+ _RENDER_KEYS = ("RenderView", "RenderSize", "RenderStyle", "RenderUp", "RenderRegion", "RenderFocus",
+                 "RenderSection", "RenderSectionColor", "RenderColors", "RenderDeflection",
+-                "RenderHighlightInterference", "DesignCheckNoIgnore")  # fmt: skip
++                "RenderHighlightInterference", "RenderMark", "DesignCheckNoIgnore")  # fmt: skip
+ _PROJECT_KEYS = ("RenderView", "RenderUp", "RenderRegion", "RenderFocus", "RenderSection", "RenderSectionColor",
+                  "RenderColors", "RenderDeflection", "RenderMaxSeconds", "ExportEdges")  # fmt: skip
+ _WEB_KEYS = ("RenderDeflection", "RenderColors", "WebExclude", "WebSimplify", "WebSmall", "WebBuild")
+@@ -1709,6 +1710,12 @@ def cli_main():
+         view_kw["highlight"] = [s for _, shapes in found for s in shapes]
+         detail = (translate("CommandLine", "{0} overlaps in red").format(len(found)) if found else
+                   translate("CommandLine", "no overlaps to paint red"))
++    if _config("RenderMark") and (png or render_list):
++        import ShapeNames
++
++        marked = ShapeNames.marked(doc, _config("RenderMark"))
++        view_kw["highlight"] = view_kw.get("highlight", []) + [(s, color) for _, color, _, shapes in marked for s in shapes]
++        detail = ", ".join([detail] * bool(detail) + ["%s: %s" % (said, name) for name, _, said, _ in marked])
+     if render_list:
+         with _OptionErrors("--render-list", render_list), _step("絵 %s" % render_list):
+             for out in render_many(doc, render_list, view=view, size=size, style=style, deflection=deflection,
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 3d11dd375..7e7689844 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13639,6 +13639,30 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+ </context>
+ <context>
+     <name>ShapeNames</name>
++    <message>
++        <source>red</source>
++        <translation>赤</translation>
++    </message>
++    <message>
++        <source>blue</source>
++        <translation>青</translation>
++    </message>
++    <message>
++        <source>green</source>
++        <translation>緑</translation>
++    </message>
++    <message>
++        <source>orange</source>
++        <translation>だいだい</translation>
++    </message>
++    <message>
++        <source>purple</source>
++        <translation>紫</translation>
++    </message>
++    <message>
++        <source>cyan</source>
++        <translation>水色</translation>
++    </message>
+     <message>
+       <source>(A face that became one with that of an earlier step has the name of that step.)</source>
+       <translation>（前の手順の面と 1 枚になった面は、前の手順の名前で呼びます。）</translation>
+diff --git a/src/Mod/Unified/ShapeNames.py b/src/Mod/Unified/ShapeNames.py
+index 5479f4c35..c870510a5 100644
+--- a/src/Mod/Unified/ShapeNames.py
++++ b/src/Mod/Unified/ShapeNames.py
+@@ -312,6 +312,60 @@ def faces(obj):
+     return out
+ 
+ 
++def _colours():
++    T = lambda text: translate("ShapeNames", text)
++    return [((0.92, 0.06, 0.06), T("red")), ((0.05, 0.35, 0.95), T("blue")), ((0.05, 0.6, 0.2), T("green")),
++            ((0.95, 0.5, 0.0), T("orange")), ((0.6, 0.15, 0.8), T("purple")), ((0.0, 0.65, 0.7), T("cyan"))]  # fmt: skip
++
++
++def _within(obj, text):
++    """The name as it is in this part: two parts with a step 底 each have 底 and 底001"""
++    labels = {row["step"].Label for row in _rows(obj)}
++
++    def there(half):
++        step, slash, role = half.strip().partition("/")
++        fits = [x for x in labels if re.fullmatch(re.escape(step) + r"\d{3,}", x)]
++        return (fits[0] if step not in labels and len(fits) == 1 else step) + slash + role
++
++    return "&".join(map(there, text.split("&")))
++
++
++def _thick(edge, model):
++    """An edge as a thin rod: a line of the picture is black and one pixel wide"""
++    try:
++        return Part.makeTube(edge, model.box([]).DiagonalLength / 250)
++    except Exception:
++        return edge
++
++
++def marked(doc, names):
++    """--mark: the faces and edges to paint, by name, a colour each: [(name, colour, the colour in
++    words, [shapes in the axes of the document])]. 箱/底/top: of the part 箱 only"""
++    import Requirements
++
++    model = Requirements._Model(doc)
++    out, colours = [], _colours()
++    for name in [n.strip() for n in names.split(",") if n.strip()]:
++        first, _, rest = name.partition("/")
++        parts = [n for n in model.shapes if first in (n, model.label(n))] if "/" in rest or rest and "&" not in first else []
++        shapes, why = [], None
++        for among, wanted in ((parts, rest), (list(model.shapes), name)):
++            for n in among:
++                try:
++                    obj = doc.getObject(n)
++                    text = _within(obj, wanted) if among is parts else wanted
++                    shapes += [model.shapes[n].getElement(e) for e in find(obj, text)]
++                except ShapeNameError as e:
++                    why = why or e
++            if shapes:
++                break
++        if not shapes:
++            raise RuntimeError("--mark: %s" % why)
++        shapes = [_thick(s, model) if s.ShapeType == "Edge" else s for s in shapes]
++        out.append((name, *colours[len(out) % len(colours)], shapes))
++    return out
++
++
+ def cli_main():
+     """--faces [part]: the faces of the parts (of one: its name or label) with the names to call them by"""
+     import json
+diff --git a/src/Mod/Unified/TestShapeNames.py b/src/Mod/Unified/TestShapeNames.py
+index b01157cfc..6ab1a7c14 100644
+--- a/src/Mod/Unified/TestShapeNames.py
++++ b/src/Mod/Unified/TestShapeNames.py
+@@ -122,6 +122,23 @@ class ShapeNamesTest(unittest.TestCase):
+         self.assertEqual(N.one(body, "Holes/内側#1"), N.one(body, "Holes/inner(1)"))
+         self.assertEqual(N.one(body, "Holes/inner@near(31, 15, 2)"), N.one(body, "Holes/inner(2)"))
+ 
++    def test_the_faces_to_paint(self):
++        """--mark: by part too, where two parts have a step of one name; a name nobody has is an error"""
++        plate(self.doc)
++        second = plate(self.doc, 60.0)
++        second.Label = "Lid"
++        self.doc.recompute()
++        self.assertEqual(second.Tip.Label[:5], "Holes")
++        found = N.marked(self.doc, "Lid/板/side@+x, Body/板/top, Lid/板/top&板/side@+x")
++        self.assertEqual([x[0] for x in found], ["Lid/板/side@+x", "Body/板/top", "Lid/板/top&板/side@+x"])
++        self.assertEqual(len({x[1] for x in found}), 3)
++        self.assertAlmostEqual(found[0][3][0].CenterOfMass.x, 60)
++        self.assertEqual(found[1][3][0].ShapeType, "Face")
++        self.assertGreater(len(found[2][3][0].Faces), 0)  # (an edge is drawn as a thin rod)
++        with self.assertRaises(RuntimeError) as e:
++            N.marked(self.doc, "Lid/板/topp")
++        self.assertIn("/top", str(e.exception))
++
+     def test_a_shape_without_steps(self):
+         o = self.doc.addObject("Part::Feature", "Read")
+         o.Shape = Part.makeBox(10, 20, 30).cut(Part.makeCylinder(2, 30, V(5, 5, 0)))
+diff --git a/src/Mod/Unified/requirements.md b/src/Mod/Unified/requirements.md
+index cb4eb109d..0af76075f 100644
+--- a/src/Mod/Unified/requirements.md
++++ b/src/Mod/Unified/requirements.md
+@@ -39,6 +39,7 @@ FreeCADCmd 箱.FCStd --require 条件.txt     # 1 行に 1 つ書いたファイ
+ 
+ ```sh
+ FreeCADCmd 箱.FCStd --faces 箱            # 面の一覧: 番号・名前・広さ・中心
++FreeCADCmd 箱.FCStd --render 面.png --mark "底/top,箱/底/side@+x"   # その名前の面に色を付け、ほかは薄く描く
+ ```
+ 
+ | 名前 | 意味 |
+-- 
+2.43.0
+

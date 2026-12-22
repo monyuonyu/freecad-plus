@@ -1,0 +1,854 @@
+From 2193f539f148a0f3b59d8ba94bccaf144c26a0ef Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 10:32:13 +0900
+Subject: [PATCH 1272/1282] Unified: the text of a design file beside its
+ model, made with Ctrl+Enter
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt                |   3 +-
+ src/Mod/Unified/CommandAliases.py             |   1 +
+ src/Mod/Unified/DesignFile.py                 |   9 +-
+ src/Mod/Unified/DesignTextGui.py              | 440 ++++++++++++++++++
+ .../translations/UnifiedWording_ja.ts         |  76 +++
+ src/Mod/Unified/Gui/Workbench.cpp             |   1 +
+ src/Mod/Unified/InitGui.py                    |   2 +
+ src/Mod/Unified/LiveReloadGui.py              |  28 ++
+ src/Mod/Unified/TestDesignTextGui.py          | 151 ++++++
+ 9 files changed, 708 insertions(+), 3 deletions(-)
+ create mode 100644 src/Mod/Unified/DesignTextGui.py
+ create mode 100644 src/Mod/Unified/TestDesignTextGui.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index b80e3fe40..c2d0c5d7a 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -130,7 +130,8 @@ list(APPEND Unified_Scripts AssemblySequence.py TestAssemblySequence.py assembly
+ # cable as a tube for the design check, the room to plug and unplug ("FreeCADCmd -t TestCableRoute")
+ list(APPEND Unified_Scripts CableRoute.py TestCableRoute.py cable-route.md)
+ if(BUILD_GUI)
+-    list(APPEND Unified_Scripts CableRouteGui.py RequirementsGui.py TestRequirementsGui.py FootBarGui.py LookInsideGui.py TestLookInsideGui.py RulerGui.py TestRulerGui.py)
++    list(APPEND Unified_Scripts CableRouteGui.py RequirementsGui.py TestRequirementsGui.py FootBarGui.py LookInsideGui.py TestLookInsideGui.py RulerGui.py TestRulerGui.py
++         DesignTextGui.py TestDesignTextGui.py)
+ endif(BUILD_GUI)
+ # The frames of a motion made into a video (the design check's sweeps, the assembly sequence)
+ list(APPEND Unified_Scripts RenderFrames.py)
+diff --git a/src/Mod/Unified/CommandAliases.py b/src/Mod/Unified/CommandAliases.py
+index e285a80a8..92ed141b0 100644
+--- a/src/Mod/Unified/CommandAliases.py
++++ b/src/Mod/Unified/CommandAliases.py
+@@ -61,6 +61,7 @@ ALIASES = {
+     "Part_CrossSections": ["輪切り", "等間隔の断面", "スライス", "Slice", "Cross sections"],
+     "Part_RefineShape": ["形を整える", "継ぎ目を消す", "Refine"],
+     "Part_CheckGeometry": ["形を調べる", "形状チェック", "Check geometry"],
++    "Unified_NewDesign": ["設計ファイル", "文字で作る", "テキストで作る", "文で書く", "コードで作る", "fcdesign", "Text", "Script", "Code CAD"],
+     "Unified_Ruler": ["測る", "計測", "距離", "長さ", "寸法を測る", "定規", "ものさし", "点と点の距離", "Measure", "Ruler", "Distance"],
+     "Std_Measure": ["くわしく測る", "測る", "測定", "寸法を測る", "距離", "長さ", "Measure", "Distance"],
+     "Std_MassProperties": ["重さ", "質量", "重心", "体積", "Mass", "Weight", "Center of gravity"],
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index 00e624524..a903314ab 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -1102,6 +1102,9 @@ def build(text, doc, folder=""):
+ # ------------------------------------------------------------------ File > Open, the command line
+ 
+ 
++last = {}  # path of a design file: (report, what came out), of the last time it was made
++
++
+ def insert(path, docname):
+     try:
+         doc = App.getDocument(docname)
+@@ -1112,10 +1115,12 @@ def insert(path, docname):
+     report = build(text, doc, os.path.dirname(os.path.abspath(path)))
+     for line in report.lines():
+         App.Console.PrintError("%s: %s\n" % (os.path.basename(path), line))
+-    if not App.GuiUp and doc.Objects:
++    results = report.results(doc)
++    last[os.path.abspath(path)] = (report, results)
++    if not App.GuiUp:
+         import CliProgress
+ 
+-        for line in report.results(doc):
++        for line in results:
+             CliProgress.say(line)
+     if not report.ok:
+         App.ConfigSet("DesignFileFailed", os.path.basename(path))  # (the outputs are written; the run ends with 1)
+diff --git a/src/Mod/Unified/DesignTextGui.py b/src/Mod/Unified/DesignTextGui.py
+new file mode 100644
+index 000000000..f626135a8
+--- /dev/null
++++ b/src/Mod/Unified/DesignTextGui.py
+@@ -0,0 +1,440 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The text of a design file (*.fcdesign) beside the model it makes: written here, made with
++Ctrl+Enter. The lines that could not be made are marked, with the reason; under the text stand the
++sizes, the volumes and the conditions as they came out.
++
++    DesignTextGui.show(path)     the panel with this file (opening a design file does it)
++    Unified_NewDesign            File > New Design File…: a small one to begin with, and the panel
++
++The file is the truth: "Make" saves it and makes the model again from it (LiveReloadGui.Watcher).
++Written in another program at the same time, the text here follows, unless it was changed here too.
++"""
++
++import os
++import re
++
++import FreeCAD as App
++import FreeCADGui as Gui
++
++from PySide import QtCore, QtGui, QtWidgets
++
++import DesignFile
++from CliWords import translate
++
++CONTEXT = "DesignText"
++
++
++def QT_TRANSLATE_NOOP(context, text):
++    return text
++
++
++def tr(text):
++    return translate(CONTEXT, text)
++
++
++def first_text():
++    """What a new file begins with: something that can be made, and shows how it is written"""
++    return tr("""width = 60          # change a number and press Ctrl+Enter
++height = 20
++
++part Box
++  body: extrude rect(width, 40, r=5) height
++  inside: shell 2.5 open=body/top
++  hole 4.5 through on=body/bottom at=(20, 0)(-20, 0)
++
++need wall(Box) >= 2      # what has to hold is checked each time
++""")
++
++
++class Colours(QtGui.QSyntaxHighlighter):
++    """Notes grey, the words that make something blue, the names given to steps bold"""
++
++    VERBS = sorted({*DesignFile.STEPS, "part", "place", "copy", "need", "say", "buy", *DesignFile.JAPANESE}, key=len, reverse=True)
++
++    def __init__(self, document):
++        super().__init__(document)
++        dark = QtWidgets.QApplication.palette().color(QtGui.QPalette.Base).lightness() < 128
++
++        def form(color, bold=False):
++            f = QtGui.QTextCharFormat()
++            f.setForeground(QtGui.QColor(color))
++            if bold:
++                f.setFontWeight(QtGui.QFont.Bold)
++            return f
++
++        verbs = "|".join(map(re.escape, self.VERBS))
++        self.rules = [
++            (re.compile(r"^\s*(?:[^\s:#=()]+:\s*)?(%s)(?=\s|$)" % verbs), 1, form("#7fb0ff" if dark else "#1f5fbf")),
++            (re.compile(r"^\s*([^\s:#=()]+):(?=\s)"), 1, form("#e8e8e8" if dark else "#202020", True)),
++            (re.compile(r"^\s*([^\W\d]\w*)\s*=(?!=)"), 1, form("#9fd59f" if dark else "#1e7a3c", True)),
++            (re.compile(r"(?:^|\s)(#.*)$"), 1, form("#9aa0a6" if dark else "#7a7f87")),
++        ]
++
++    def highlightBlock(self, text):
++        for rule, group, form in self.rules:
++            for m in rule.finditer(text):
++                self.setFormat(m.start(group), len(m.group(group)), form)
++
++
++class Editor(QtWidgets.QPlainTextEdit):
++    """The text, with the numbers of its lines and the marks of those that could not be made"""
++
++    make = QtCore.Signal()
++
++    def __init__(self, parent=None):
++        super().__init__(parent)
++        self.setObjectName("UnifiedDesignTextEdit")
++        self.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
++        font = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont)
++        font.setPointSizeF(max(10.0, font.pointSizeF()))
++        self.setFont(font)
++        self.colours = Colours(self.document())
++        self.why = {}  # line: the reason
++        self.margin = _Numbers(self)
++        self.blockCountChanged.connect(lambda _n: self.fit())
++        self.updateRequest.connect(self._scrolled)
++        self.fit()
++
++    def fit(self):
++        self.setViewportMargins(self.margin.width_needed(), 0, 0, 0)
++
++    def resizeEvent(self, event):
++        super().resizeEvent(event)
++        r = self.contentsRect()
++        self.margin.setGeometry(r.left(), r.top(), self.margin.width_needed(), r.height())
++
++    def _scrolled(self, rect, dy):
++        if dy:
++            self.margin.scroll(0, dy)
++        else:
++            self.margin.update(0, rect.y(), self.margin.width(), rect.height())
++
++    def mark(self, why):
++        """why: {line: reason}"""
++        self.why = dict(why)
++        marks = []
++        for line in self.why:
++            block = self.document().findBlockByNumber(line - 1)
++            if block.isValid():
++                s = QtWidgets.QTextEdit.ExtraSelection()
++                colour = QtGui.QColor("#d93025")
++                colour.setAlpha(45)
++                s.format.setBackground(colour)
++                s.format.setProperty(QtGui.QTextFormat.FullWidthSelection, True)
++                s.cursor = QtGui.QTextCursor(block)
++                marks.append(s)
++        self.setExtraSelections(marks)
++        self.margin.update()
++
++    def go(self, line):
++        block = self.document().findBlockByNumber(line - 1)
++        if block.isValid():
++            cursor = QtGui.QTextCursor(block)
++            cursor.movePosition(QtGui.QTextCursor.EndOfBlock)
++            self.setTextCursor(cursor)
++            self.centerCursor()
++            self.setFocus()
++
++    def event(self, event):
++        if event.type() == QtCore.QEvent.ToolTip:
++            y = self.viewport().mapFromGlobal(event.globalPos())
++            line = self.cursorForPosition(y).blockNumber() + 1
++            if line in self.why:
++                QtWidgets.QToolTip.showText(event.globalPos(), self.why[line], self)
++            else:
++                QtWidgets.QToolTip.hideText()
++            return True
++        # (Ctrl+Enter and the letters are for the text, not the shortcuts of the window)
++        if event.type() == QtCore.QEvent.ShortcutOverride and not event.modifiers() & QtCore.Qt.AltModifier:
++            if event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter) or not event.modifiers() & QtCore.Qt.ControlModifier:
++                event.accept()
++                return True
++        return super().event(event)
++
++    def keyPressEvent(self, event):
++        if event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
++            if event.modifiers() & QtCore.Qt.ControlModifier:
++                self.make.emit()
++                return
++            # the next line begins where this one does; after "part" two further in
++            line = self.textCursor().block().text()[: self.textCursor().positionInBlock()]
++            super().keyPressEvent(event)
++            indent = re.match(r"\s*", line).group(0)
++            if re.match(r"\s*(part|部品)\s", line):
++                indent += "  "
++            self.insertPlainText(indent)
++            return
++        if event.key() == QtCore.Qt.Key_Tab and not self.textCursor().hasSelection():
++            self.insertPlainText("  ")
++            return
++        super().keyPressEvent(event)
++
++
++class _Numbers(QtWidgets.QWidget):
++    def __init__(self, editor):
++        super().__init__(editor)
++        self.editor = editor
++
++    def width_needed(self):
++        digits = len(str(max(10, self.editor.blockCount())))
++        return 12 + self.editor.fontMetrics().horizontalAdvance("9") * digits
++
++    def paintEvent(self, event):
++        e, p = self.editor, QtGui.QPainter(self)
++        p.setFont(e.font())
++        grey = e.palette().color(QtGui.QPalette.PlaceholderText)
++        block = e.firstVisibleBlock()
++        top = e.blockBoundingGeometry(block).translated(e.contentOffset()).top()
++        while block.isValid() and top <= event.rect().bottom():
++            height = e.blockBoundingRect(block).height()
++            line = block.blockNumber() + 1
++            p.setPen(QtGui.QColor("#d93025") if line in e.why else grey)
++            p.drawText(0, int(top), self.width() - 6, int(height), QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, str(line))
++            top += height
++            block = block.next()
++
++
++class Panel(QtWidgets.QWidget):
++    def __init__(self, parent=None):
++        super().__init__(parent)
++        self.path, self.saved = None, ""  # the file, and its text as last read or written here
++        self.kept = {}  # path: text written here and not saved, of the files that are not shown
++        lay = QtWidgets.QVBoxLayout(self)
++        lay.setContentsMargins(8, 8, 8, 8)
++        lay.setSpacing(6)
++        row = QtWidgets.QHBoxLayout()
++        self.make_button = QtWidgets.QPushButton(tr("Make"))
++        self.make_button.setObjectName("UnifiedDesignMake")
++        self.make_button.setDefault(True)
++        self.make_button.setToolTip(tr("Save the text and make the model again from it (Ctrl+Enter)"))
++        self.make_button.clicked.connect(self.make)
++        self.said = QtWidgets.QLabel()
++        self.said.setObjectName("UnifiedDesignSaid")
++        self.said.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
++        how = QtWidgets.QToolButton()
++        how.setText(tr("How it is written"))
++        how.setAutoRaise(True)
++        how.clicked.connect(self.help)
++        row.addWidget(self.make_button)
++        row.addWidget(self.said, 1)
++        row.addWidget(how)
++        lay.addLayout(row)
++        split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
++        self.text = Editor()
++        self.text.make.connect(self.make)
++        self.text.textChanged.connect(self._changed)
++        self.results = QtWidgets.QListWidget()
++        self.results.setObjectName("UnifiedDesignResults")
++        self.results.setWordWrap(True)
++        self.results.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
++        self.results.itemClicked.connect(self._clicked)
++        split.addWidget(self.text)
++        split.addWidget(self.results)
++        split.setStretchFactor(0, 3)
++        split.setStretchFactor(1, 1)
++        lay.addWidget(split, 1)
++
++    # -- the file
++    def load(self, path):
++        path = os.path.abspath(path)
++        if self.path and self.path != path and self.changed():
++            self.kept[self.path] = self.text.toPlainText()
++        other = self.path != path
++        try:
++            with open(path, encoding="utf-8-sig") as f:
++                on_disk = f.read()
++        except OSError:
++            return
++        here = self.text.toPlainText()
++        mine = self.changed() if not other else path in self.kept
++        self.path = path
++        if other:
++            here = self.kept.pop(path, on_disk)
++            self._put(here)
++        elif not mine and here != on_disk:
++            self._put(on_disk)  # written in another program
++        self.saved = on_disk
++        self.show_report()
++        self._changed()
++
++    def _put(self, text):
++        at = self.text.textCursor().position()
++        bar = self.text.verticalScrollBar().value()
++        self.text.blockSignals(True)
++        self.text.setPlainText(text)
++        self.text.blockSignals(False)
++        cursor = self.text.textCursor()
++        cursor.setPosition(min(at, len(text)))
++        self.text.setTextCursor(cursor)
++        self.text.verticalScrollBar().setValue(bar)
++
++    def changed(self):
++        return self.path is not None and self.text.toPlainText() != self.saved
++
++    def _changed(self):
++        name = os.path.basename(self.path or "")
++        self.said.setText(tr("{0}: changed, not made yet").format(name) if self.changed() else name)
++        self.said.setToolTip(self.path or "")
++
++    def help(self):
++        import HelpPages
++
++        HelpPages.open_page("design-file.md")
++
++    # -- made
++    def make(self):
++        import LiveReloadGui
++
++        if self.path is None or LiveReloadGui.watcher().busy:
++            return
++        text = self.text.toPlainText()
++        try:
++            with open(self.path, "w", encoding="utf-8") as f:
++                f.write(text)
++        except OSError as e:
++            from CliWords import reason
++
++            QtWidgets.QMessageBox.warning(self, tr("Design file"), tr("{0} cannot be written: {1}").format(self.path, reason(e)))
++            return
++        self.saved = text
++        if LiveReloadGui.watcher().make_now(self.path, self.over_changes):
++            self.show_report()
++        self._changed()
++
++    def over_changes(self, doc):
++        """The model was changed in the window since: those changes are not in the text"""
++        return QtWidgets.QMessageBox.question(
++            self, tr("Design file"), tr("The model was changed in the window. Those changes are not in the text and are "
++                                        "lost when it is made again. Make it again?")) == QtWidgets.QMessageBox.Yes  # fmt: skip
++
++    def show_report(self):
++        report, results = DesignFile.last.get(self.path, (None, []))
++        self.results.clear()
++        if report is None:
++            self.text.mark({})
++            return
++        rows = [r for r in report.rows if r["result"] != "ok"]
++        self.text.mark({r["line"]: r.get("why", "") for r in rows})
++        for row, line in zip(rows, report.lines()):
++            self._result(line, "#d93025" if row["result"] == "failed" else "#b26a00", row["line"])
++        for line in results:
++            self._result(line)
++
++    def _result(self, text, colour=None, line=None):
++        item = QtWidgets.QListWidgetItem(text)
++        item.setToolTip(text)
++        if colour:
++            item.setForeground(QtGui.QColor(colour))
++        item.setData(QtCore.Qt.UserRole, line)
++        self.results.addItem(item)
++
++    def _clicked(self, item):
++        line = item.data(QtCore.Qt.UserRole)
++        if line:
++            self.text.go(line)
++
++
++class _Follow:
++    """The panel is there with the model it makes, and goes with it"""
++
++    def slotActivateDocument(self, gui_doc):
++        QtCore.QTimer.singleShot(0, follow)
++
++    def slotDeletedDocument(self, gui_doc):
++        QtCore.QTimer.singleShot(0, follow)
++
++
++_dock = _follower = None
++_closed = set()  # files whose panel was closed by hand: not opened again by itself
++
++
++def panel():
++    return _dock.widget() if _dock is not None else None
++
++
++def _path_of(doc):
++    import LiveReloadGui
++
++    path = LiveReloadGui.watcher().scripts.get(doc.Name) if doc is not None else None
++    return path if path and path.lower().endswith(".fcdesign") else None
++
++
++def follow():
++    import LiveReloadGui
++
++    if _dock is None or LiveReloadGui.watcher().busy:  # (while it is made the old one goes and the new one comes)
++        return
++    path = _path_of(App.ActiveDocument)
++    if path and path not in _closed:
++        panel().load(path)
++        _dock.show()
++    else:
++        _dock.hide()
++
++
++def show(path):
++    """The panel, with this file"""
++    global _dock, _follower
++    mw = Gui.getMainWindow()
++    if _dock is None:
++        _dock = QtWidgets.QDockWidget(tr("Design as text"), mw)
++        _dock.setObjectName("UnifiedDesignText")
++        _dock.setWidget(Panel(_dock))
++        mw.addDockWidget(QtCore.Qt.RightDockWidgetArea, _dock)
++        mw.resizeDocks([_dock], [max(430, mw.width() // 4)], QtCore.Qt.Horizontal)
++        _dock.toggleViewAction().triggered.connect(lambda on: _by_hand(on))
++        _dock.installEventFilter(_Closing(_dock))
++        _follower = _Follow()
++        Gui.addDocumentObserver(_follower)
++    path = os.path.abspath(path)
++    _closed.discard(path)
++    panel().load(path)
++    _dock.show()
++    _dock.raise_()
++    return panel()
++
++
++def _by_hand(on):
++    path = panel().path
++    if path:
++        (_closed.discard if on else _closed.add)(path)
++
++
++class _Closing(QtCore.QObject):
++    def eventFilter(self, dock, event):
++        if event.type() == QtCore.QEvent.Close and event.spontaneous() is False and panel().path:
++            _closed.add(panel().path)
++        return False
++
++
++class NewDesignCommand:
++    def GetResources(self):
++        return {
++            "Pixmap": "document-new",
++            "MenuText": QT_TRANSLATE_NOOP("Unified_NewDesign", "New Design File…"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Unified_NewDesign",
++                "A model written as a short text: sizes, parts, steps and what has to hold. The text and the model "
++                "stand side by side",
++            ),
++        }
++
++    def IsActive(self):
++        return True
++
++    def Activated(self):
++        doc = App.ActiveDocument
++        folder = os.path.dirname(doc.FileName) if doc is not None and doc.FileName else os.path.expanduser("~")
++        path, _ = QtWidgets.QFileDialog.getSaveFileName(
++            Gui.getMainWindow(), tr("New design file"), os.path.join(folder, tr("design") + ".fcdesign"),
++            tr("Design file") + " (*.fcdesign)")  # fmt: skip
++        if path:
++            self.begin(path if path.lower().endswith(".fcdesign") else path + ".fcdesign")
++
++    def begin(self, path):
++        with open(path, "w", encoding="utf-8") as f:
++            f.write(first_text())
++        return DesignFile.open(path)
++
++
++Gui.addCommand("Unified_NewDesign", NewDesignCommand())
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index b640fb520..5167c053c 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -11913,6 +11913,82 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>部品を組み合わせる新しいファイル</translation>
+     </message>
+ </context>
++<context>
++    <name>DesignText</name>
++    <message>
++        <source>width = 60          # change a number and press Ctrl+Enter
++height = 20
++
++part Box
++  body: extrude rect(width, 40, r=5) height
++  inside: shell 2.5 open=body/top
++  hole 4.5 through on=body/bottom at=(20, 0)(-20, 0)
++
++need wall(Box) &gt;= 2      # what has to hold is checked each time
++</source>
++        <translation>幅 = 60          # 数字を変えて Ctrl+Enter を押す
++高さ = 20
++
++部品 箱
++  本体: 押し出す rect(幅, 40, r=5) 高さ
++  中: shell 2.5 open=本体/top
++  穴 4.5 through on=本体/bottom at=(20, 0)(-20, 0)
++
++need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
++</translation>
++    </message>
++    <message>
++        <source>Make</source>
++        <translation>作る</translation>
++    </message>
++    <message>
++        <source>Save the text and make the model again from it (Ctrl+Enter)</source>
++        <translation>文を保存して、その文から形を作り直します（Ctrl+Enter）</translation>
++    </message>
++    <message>
++        <source>How it is written</source>
++        <translation>書き方</translation>
++    </message>
++    <message>
++        <source>{0}: changed, not made yet</source>
++        <translation>{0}: 変更あり（まだ作っていません）</translation>
++    </message>
++    <message>
++        <source>Design file</source>
++        <translation>設計ファイル</translation>
++    </message>
++    <message>
++        <source>{0} cannot be written: {1}</source>
++        <translation>{0} に書き込めません: {1}</translation>
++    </message>
++    <message>
++        <source>The model was changed in the window. Those changes are not in the text and are lost when it is made again. Make it again?</source>
++        <translation>形が画面で変更されています。その変更は文には無いので、作り直すと消えます。作り直しますか？</translation>
++    </message>
++    <message>
++        <source>Design as text</source>
++        <translation>設計の文</translation>
++    </message>
++    <message>
++        <source>New design file</source>
++        <translation>新しい設計ファイル</translation>
++    </message>
++    <message>
++        <source>design</source>
++        <translation>設計</translation>
++    </message>
++</context>
++<context>
++    <name>Unified_NewDesign</name>
++    <message>
++        <source>New Design File…</source>
++        <translation>新しい設計ファイル…</translation>
++    </message>
++    <message>
++        <source>A model written as a short text: sizes, parts, steps and what has to hold. The text and the model stand side by side</source>
++        <translation>寸法・部品・作る手順・守りたいことを短い文で書いて形を作ります。文と形が横に並びます</translation>
++    </message>
++</context>
+ <context>
+     <name>Unified_NewDrawing</name>
+     <message>
+diff --git a/src/Mod/Unified/Gui/Workbench.cpp b/src/Mod/Unified/Gui/Workbench.cpp
+index d45feda2a..16366969e 100644
+--- a/src/Mod/Unified/Gui/Workbench.cpp
++++ b/src/Mod/Unified/Gui/Workbench.cpp
+@@ -474,6 +474,7 @@ Gui::MenuItem* Workbench::setupMenuBar() const
+     *main << "Unified_NewPart"
+           << "Unified_NewAssembly"
+           << "Unified_NewDrawing"
++          << "Unified_NewDesign"
+           << "Separator"
+           << "Std_Open"
+           << "Std_RecentFiles"
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index 15c1acacc..09f6f561b 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -77,6 +77,8 @@ class UnifiedWorkbench(Workbench):
+             import LiveReloadGui
+ 
+             LiveReloadGui.start_from_command_line()
++        # 設計ファイル（.fcdesign）の文を、形の横で書く
++        load_optional("DesignTextGui")
+         # AI チャット（右のドック）。AI が実行するコードは毎回、利用者の承認を取ってから
+         import AIChatGui  # noqa: F401  (Unified_AIChat, Unified_AIChatAsk)
+ 
+diff --git a/src/Mod/Unified/LiveReloadGui.py b/src/Mod/Unified/LiveReloadGui.py
+index 3f8383f8f..019e4421e 100644
+--- a/src/Mod/Unified/LiveReloadGui.py
++++ b/src/Mod/Unified/LiveReloadGui.py
+@@ -204,6 +204,23 @@ class Watcher(QtCore.QObject):
+             self.busy = False
+         self.refresh()
+ 
++    def make_now(self, path, over_changes):
++        """Run the script or the design file again because it was asked for; over_changes(doc): whether
++        what was changed in the window since may go. True when it ran"""
++        path = os.path.abspath(path)
++        name = next((n for n, p in self.scripts.items() if p == path and n in App.listDocuments()), None)
++        doc = App.listDocuments().get(name)
++        if self.busy or (doc is not None and _modified(doc) and not over_changes(doc)):
++            return False
++        self.known[path] = LiveReload.signature(path)
++        self.busy = True
++        try:
++            self._rerun(path, doc)
++        finally:
++            self.busy = False
++        self.refresh()
++        return True
++
+     def _reload(self, doc):
+         selection = LiveReload.selection_names(Gui.Selection.getSelectionEx(doc.Name))
+         Gui.Selection.clearSelection()
+@@ -247,6 +264,8 @@ class Watcher(QtCore.QObject):
+                 gd.Modified = False  # what the script made: a change by hand after it stops the next run
+         self.reloads += 1
+         _status(tr("{0} ran again").format(os.path.basename(path)))
++        if path.lower().endswith(".fcdesign"):
++            QtCore.QTimer.singleShot(0, _follow_text)
+ 
+     def saved(self, filename):
+         """FreeCAD wrote this file: not a change from outside"""
+@@ -268,6 +287,12 @@ class _SaveObserver:
+ _watcher = None
+ 
+ 
++def _follow_text():
++    import DesignTextGui
++
++    DesignTextGui.follow()
++
++
+ def follow_design(doc, path):
+     """A design file was opened: made again when it changes (it is written in another program, so
+     there is nothing to lose here; changes by hand in the window stop it)"""
+@@ -282,6 +307,9 @@ def follow_design(doc, path):
+         watcher().known[os.path.abspath(path)] = LiveReload.signature(path)
+         set_watching(True)
+         watcher().refresh()
++        import DesignTextGui
++
++        DesignTextGui.show(path)
+ 
+     if not watcher().busy:
+         QtCore.QTimer.singleShot(0, go)
+diff --git a/src/Mod/Unified/TestDesignTextGui.py b/src/Mod/Unified/TestDesignTextGui.py
+new file mode 100644
+index 000000000..f437cfb79
+--- /dev/null
++++ b/src/Mod/Unified/TestDesignTextGui.py
+@@ -0,0 +1,151 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The text of a design file beside its model (DesignTextGui.py): a new file, made with Ctrl+Enter,
++# the lines that cannot be made marked, changes made elsewhere followed and never lost.
++# Needs the GUI (a screen, or xvfb):
++#   FreeCAD -t TestDesignTextGui
++
++import os
++import shutil
++import tempfile
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtWidgets
++from PySide6 import QtTest
++
++import DesignFile
++import DesignTextGui
++import LiveReloadGui
++from TestLiveReloadGui import wait, wait_for
++
++PLATE = "w = 40\npart Plate\n  base: extrude rect(w, 20) 5\n"
++
++
++def volumes():
++    return [round(o.Shape.Volume) for d in App.listDocuments().values() for o in d.Objects if o.TypeId == "PartDesign::Body"]
++
++
++class DesignTextTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.path = os.path.join(self.tmp, "板.fcdesign")
++        Gui.getMainWindow().showMaximized()
++
++    def tearDown(self):
++        LiveReloadGui.set_watching(False)
++        for name in list(App.listDocuments()):
++            Gui.getDocument(name).Modified = False
++            App.closeDocument(name)
++        wait(50)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def _open(self, text=PLATE):
++        with open(self.path, "w", encoding="utf-8") as f:
++            f.write(text)
++        Gui.loadFile(self.path)
++        self.assertTrue(wait_for(lambda: DesignTextGui.panel() is not None and DesignTextGui.panel().path == self.path))
++        wait(100)
++        return DesignTextGui.panel()
++
++    def test_a_new_file_makes_something_that_holds(self):
++        DesignTextGui.NewDesignCommand().begin(self.path)
++        self.assertTrue(wait_for(lambda: DesignTextGui.panel() is not None and DesignTextGui.panel().path == self.path))
++        report, results = DesignFile.last[self.path]
++        self.assertTrue(report.ok, list(report.lines()))
++        self.assertTrue(results)
++        p = DesignTextGui.panel()
++        self.assertTrue(p.isVisible())
++        self.assertEqual(p.results.count(), len(results))
++        self.assertEqual(p.text.toPlainText(), DesignTextGui.first_text())
++
++    def test_ctrl_enter_makes_it_with_the_new_size(self):
++        p = self._open()
++        self.assertEqual(volumes(), [4000])
++        p.text.setPlainText(PLATE.replace("40", "60"))
++        self.assertTrue(p.changed())
++        QtTest.QTest.keyClick(p.text, QtCore.Qt.Key_Return, QtCore.Qt.ControlModifier)
++        self.assertEqual(volumes(), [6000])
++        self.assertFalse(p.changed())
++        with open(self.path, encoding="utf-8") as f:
++            self.assertIn("w = 60", f.read())
++        wait(1200)  # its own save is not taken for a change from outside
++        self.assertEqual(len(App.listDocuments()), 1)
++        self.assertTrue(p.isVisible())
++
++    def test_a_line_that_cannot_be_made_is_marked(self):
++        p = self._open()
++        p.text.setPlainText(PLATE + "  hole 3 through on=base/topp\n")
++        p.make_button.click()
++        self.assertEqual(list(p.text.why), [4])
++        self.assertTrue(p.text.why[4])
++        self.assertEqual(len(p.text.extraSelections()), 1)
++        p.text.go(1)
++        p.results.itemClicked.emit(p.results.item(0))
++        self.assertEqual(p.text.textCursor().blockNumber(), 3)
++        p.text.setPlainText(PLATE)
++        p.make_button.click()
++        self.assertEqual(p.text.why, {})
++        self.assertEqual(p.text.extraSelections(), [])
++
++    def test_written_elsewhere_it_follows_but_not_over_what_is_written_here(self):
++        p = self._open()
++        with open(self.path, "w", encoding="utf-8") as f:
++            f.write(PLATE.replace("40", "50"))
++        self.assertTrue(wait_for(lambda: volumes() == [5000]))
++        self.assertTrue(wait_for(lambda: "w = 50" in p.text.toPlainText()))
++        mine = PLATE.replace("40", "70")
++        p.text.setPlainText(mine)
++        with open(self.path, "w", encoding="utf-8") as f:
++            f.write(PLATE.replace("40", "80"))
++        self.assertTrue(wait_for(lambda: volumes() == [8000]))
++        wait(300)
++        self.assertEqual(p.text.toPlainText(), mine)
++        self.assertTrue(p.changed())
++
++    def test_changes_made_in_the_window_are_asked_about(self):
++        p = self._open()
++        asked = []
++        p.over_changes = lambda doc: bool(asked.append(doc.Name))
++        try:
++            Gui.getDocument(App.ActiveDocument.Name).Modified = True
++            p.text.setPlainText(PLATE.replace("40", "60"))
++            p.make()
++            self.assertEqual(len(asked), 1)
++            self.assertEqual(volumes(), [4000])
++            p.over_changes = lambda doc: True
++            p.make()
++            self.assertEqual(volumes(), [6000])
++        finally:
++            del p.over_changes
++
++    def test_it_goes_with_its_document(self):
++        p = self._open()
++        dock = p.parentWidget()
++        mine = App.ActiveDocument.Name
++        p.text.setPlainText(PLATE + "# mine\n")
++        other = App.newDocument("Other")
++        self.assertTrue(wait_for(lambda: not dock.isVisible()))
++        App.setActiveDocument(mine)
++        Gui.ActiveDocument = Gui.getDocument(mine)
++        self.assertTrue(wait_for(dock.isVisible))
++        self.assertIn("# mine", p.text.toPlainText())
++        dock.close()  # by hand: it stays away
++        App.setActiveDocument(other.Name)
++        Gui.ActiveDocument = Gui.getDocument(other.Name)
++        wait(100)
++        App.setActiveDocument(mine)
++        Gui.ActiveDocument = Gui.getDocument(mine)
++        wait(200)
++        self.assertFalse(dock.isVisible())
++
++    def test_enter_keeps_the_indent(self):
++        p = self._open()
++        p.text.setPlainText("part A")
++        p.text.moveCursor(p.text.textCursor().MoveOperation.End)
++        QtTest.QTest.keyClick(p.text, QtCore.Qt.Key_Return)
++        self.assertEqual(p.text.toPlainText(), "part A\n  ")
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

@@ -1,0 +1,290 @@
+From 6a19c9fcf47597bcb384c07d0888bf1a257b3fc2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 10:42:52 +0900
+Subject: [PATCH 1273/1282] Unified: the design text takes the name of a picked
+ face, and Alt+Up/Down moves a number
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignFile.py                 |  3 +
+ src/Mod/Unified/DesignTextGui.py              | 97 ++++++++++++++++++-
+ .../translations/UnifiedWording_ja.ts         |  8 ++
+ src/Mod/Unified/TestDesignTextGui.py          | 39 ++++++++
+ src/Mod/Unified/design-file.md                |  8 +-
+ 5 files changed, 152 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index a903314ab..d8f45cbfc 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -408,6 +408,7 @@ class Report:
+         self.rows = []
+         self.parts = {}
+         self.rough = []  # sizes that are not settled: (name, why)
++        self.written = {}  # label of a step: its name in the text, where they differ (the same name in two parts)
+ 
+     @property
+     def ok(self):
+@@ -784,6 +785,8 @@ class Builder:
+             self._everywhere(feature, *placed)
+         if name:
+             feature.Label = name
++            if feature.Label != name:
++                self.report.written[feature.Label] = name
+         self.steps[name or feature.Label] = feature
+         return name or feature.Label
+ 
+diff --git a/src/Mod/Unified/DesignTextGui.py b/src/Mod/Unified/DesignTextGui.py
+index f626135a8..25a475d41 100644
+--- a/src/Mod/Unified/DesignTextGui.py
++++ b/src/Mod/Unified/DesignTextGui.py
+@@ -90,6 +90,10 @@ class Editor(QtWidgets.QPlainTextEdit):
+         self.setFont(font)
+         self.colours = Colours(self.document())
+         self.why = {}  # line: the reason
++        self.soon = QtCore.QTimer(self)  # made once the keys rest
++        self.soon.setSingleShot(True)
++        self.soon.setInterval(300)
++        self.soon.timeout.connect(self.make)
+         self.margin = _Numbers(self)
+         self.blockCountChanged.connect(lambda _n: self.fit())
+         self.updateRequest.connect(self._scrolled)
+@@ -164,12 +168,35 @@ class Editor(QtWidgets.QPlainTextEdit):
+                 indent += "  "
+             self.insertPlainText(indent)
+             return
++        if event.modifiers() == QtCore.Qt.AltModifier and event.key() in (QtCore.Qt.Key_Up, QtCore.Qt.Key_Down):
++            self.step(1 if event.key() == QtCore.Qt.Key_Up else -1)
++            return
+         if event.key() == QtCore.Qt.Key_Tab and not self.textCursor().hasSelection():
+             self.insertPlainText("  ")
+             return
+         super().keyPressEvent(event)
+ 
+ 
++    def step(self, by):
++        """The number at the cursor one step up or down (20 by 1, 2.5 by 0.1), and the model after it"""
++        cursor = self.textCursor()
++        line, at = cursor.block().text(), cursor.positionInBlock()
++        code = re.split(r"(?:^|\s)#", line, maxsplit=1)[0]
++        here = [m for m in re.finditer(r"(?<![\w.])\d+(?:\.\d+)?", code) if m.start() <= at <= m.end()]
++        if not here:
++            return
++        m = here[0]
++        places = len(m.group(0).partition(".")[2])
++        value = float(m.group(0)) + by * 10**-places
++        if value < 0:
++            return
++        cursor.setPosition(cursor.block().position() + m.start())
++        cursor.setPosition(cursor.block().position() + m.end(), QtGui.QTextCursor.KeepAnchor)
++        cursor.insertText("%.*f" % (places, value))
++        self.setTextCursor(cursor)
++        self.soon.start()
++
++
+ class _Numbers(QtWidgets.QWidget):
+     def __init__(self, editor):
+         super().__init__(editor)
+@@ -219,6 +246,15 @@ class Panel(QtWidgets.QWidget):
+         row.addWidget(self.said, 1)
+         row.addWidget(how)
+         lay.addLayout(row)
++        self.picked = QtWidgets.QToolButton()  # the name of what is picked in the view: into the text
++        self.picked.setObjectName("UnifiedDesignPicked")
++        self.picked.setToolTip(tr("Write the name of the picked face or edge where the cursor is"))
++        self.picked.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
++        self.picked.setFocusPolicy(QtCore.Qt.NoFocus)
++        self.picked.clicked.connect(self.write_picked)
++        self.picked.hide()
++        self.names = []
++        lay.addWidget(self.picked)
+         split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+         self.text = Editor()
+         self.text.make.connect(self.make)
+@@ -281,6 +317,18 @@ class Panel(QtWidgets.QWidget):
+ 
+         HelpPages.open_page("design-file.md")
+ 
++    # -- what is picked in the view
++    def show_picked(self):
++        self.names = picked_names(self.path)
++        self.picked.setText(tr("Into the text: {0}").format("  ".join(self.names)))
++        self.picked.setVisible(bool(self.names))
++
++    def write_picked(self):
++        cursor = self.text.textCursor()
++        before = cursor.block().text()[: cursor.positionInBlock()]
++        cursor.insertText((" " if before[-1:] not in ("", " ", "=", ",", "&") else "") + " ".join(self.names))
++        self.text.setFocus()
++
+     # -- made
+     def make(self):
+         import LiveReloadGui
+@@ -334,6 +382,49 @@ class Panel(QtWidgets.QWidget):
+             self.text.go(line)
+ 
+ 
++def picked_names(path):
++    """The picked faces and edges of the model this file made, by the names a design file has for them"""
++    import ShapeNames
++
++    doc = App.ActiveDocument
++    if doc is None or _path_of(doc) != path:
++        return []
++    report = DesignFile.last.get(path, (None,))[0]
++    written = getattr(report, "written", {})
++    out = []
++    for s in Gui.Selection.getSelectionEx(doc.Name, 0):
++        for sub in s.SubElementNames[:6]:
++            leaf = s.Object.getSubObject(sub, 1) or s.Object
++            element = sub.split(".")[-1]
++            if not element.startswith(("Face", "Edge")):
++                continue
++            try:
++                name = ShapeNames.name(leaf, element)
++            except Exception:  # an edge that is not between two faces has none
++                continue
++            halves = [h.strip().partition("/") for h in name.split("&")]
++            out.append("&".join(written.get(step, step) + slash + rest for step, slash, rest in halves))
++    return list(dict.fromkeys(out))
++
++
++class _Picked:
++    """What is picked, told to the panel once the click is over"""
++
++    def __init__(self):
++        self.timer = QtCore.QTimer()
++        self.timer.setSingleShot(True)
++        self.timer.timeout.connect(self.tell)
++
++    def tell(self):
++        if _dock is not None and (_dock.isVisible() or panel().names):
++            panel().show_picked()
++
++    def later(self, *_args):
++        self.timer.start(0)
++
++    addSelection = removeSelection = setSelection = clearSelection = later
++
++
+ class _Follow:
+     """The panel is there with the model it makes, and goes with it"""
+ 
+@@ -344,7 +435,7 @@ class _Follow:
+         QtCore.QTimer.singleShot(0, follow)
+ 
+ 
+-_dock = _follower = None
++_dock = _follower = _picked = None
+ _closed = set()  # files whose panel was closed by hand: not opened again by itself
+ 
+ 
+@@ -374,7 +465,7 @@ def follow():
+ 
+ def show(path):
+     """The panel, with this file"""
+-    global _dock, _follower
++    global _dock, _follower, _picked
+     mw = Gui.getMainWindow()
+     if _dock is None:
+         _dock = QtWidgets.QDockWidget(tr("Design as text"), mw)
+@@ -386,6 +477,8 @@ def show(path):
+         _dock.installEventFilter(_Closing(_dock))
+         _follower = _Follow()
+         Gui.addDocumentObserver(_follower)
++        _picked = _Picked()
++        Gui.Selection.addObserver(_picked, 0)
+     path = os.path.abspath(path)
+     _closed.discard(path)
+     panel().load(path)
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 5167c053c..3d11dd375 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -11945,6 +11945,14 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>Save the text and make the model again from it (Ctrl+Enter)</source>
+         <translation>文を保存して、その文から形を作り直します（Ctrl+Enter）</translation>
+     </message>
++    <message>
++        <source>Into the text: {0}</source>
++        <translation>文に入れる: {0}</translation>
++    </message>
++    <message>
++        <source>Write the name of the picked face or edge where the cursor is</source>
++        <translation>選んだ面・縁の名前を、文のカーソルの所に書きます</translation>
++    </message>
+     <message>
+         <source>How it is written</source>
+         <translation>書き方</translation>
+diff --git a/src/Mod/Unified/TestDesignTextGui.py b/src/Mod/Unified/TestDesignTextGui.py
+index f437cfb79..643eafe69 100644
+--- a/src/Mod/Unified/TestDesignTextGui.py
++++ b/src/Mod/Unified/TestDesignTextGui.py
+@@ -139,6 +139,45 @@ class DesignTextTest(unittest.TestCase):
+         wait(200)
+         self.assertFalse(dock.isVisible())
+ 
++    def test_the_name_of_a_picked_face_goes_into_the_text(self):
++        two = PLATE + "part Lid\n  base: extrude rect(w, 20) 3\nplace Lid at=(0, 0, 30)\n"
++        p = self._open(two)
++        self.assertTrue(p.picked.isHidden())
++        doc = App.ActiveDocument
++        for number, body in enumerate(o for o in doc.Objects if o.TypeId == "PartDesign::Body"):
++            top = max(range(6), key=lambda i: body.Shape.Faces[i].CenterOfMass.z) + 1
++            Gui.Selection.clearSelection()
++            Gui.Selection.addSelection(doc.Name, body.Name, "%s.Face%d" % (body.Tip.Name, top))
++            self.assertTrue(wait_for(lambda: p.names == ["base/top"]), p.names)  # (as written, not base001)
++            self.assertFalse(p.picked.isHidden())
++        p.text.setPlainText("part A\n  fillet 1")
++        p.text.moveCursor(p.text.textCursor().MoveOperation.End)
++        p.picked.click()
++        self.assertEqual(p.text.toPlainText(), "part A\n  fillet 1 base/top")
++        Gui.Selection.clearSelection()
++        self.assertTrue(wait_for(p.picked.isHidden))
++
++    def test_alt_up_makes_the_number_bigger_and_the_model_after_it(self):
++        p = self._open()
++        cursor = p.text.textCursor()
++        cursor.setPosition(len("w = 4"))
++        p.text.setTextCursor(cursor)
++        for _ in range(3):
++            QtTest.QTest.keyClick(p.text, QtCore.Qt.Key_Up, QtCore.Qt.AltModifier)
++        self.assertTrue(p.text.toPlainText().startswith("w = 43\n"))
++        self.assertTrue(wait_for(lambda: volumes() == [4300]), volumes())
++        p.text.setPlainText("w = 2.0 # 7")
++        cursor = p.text.textCursor()
++        cursor.setPosition(5)
++        p.text.setTextCursor(cursor)
++        p.text.step(-1)
++        self.assertEqual(p.text.toPlainText(), "w = 1.9 # 7")
++        cursor.setPosition(11)  # in the note: nothing
++        p.text.setTextCursor(cursor)
++        p.text.step(1)
++        self.assertEqual(p.text.toPlainText(), "w = 1.9 # 7")
++        p.text.soon.stop()
++
+     def test_enter_keeps_the_indent(self):
+         p = self._open()
+         p.text.setPlainText("part A")
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index dc2990b5e..917a89579 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -28,7 +28,13 @@ FreeCADCmd 箱.fcdesign -o 箱.FCStd
+ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ ```
+ 
+-画面では「開く」で読めます。寸法は「寸法」という表に入り、画面で数字を変えると形が付いてきます（元の文字のファイルは変わりません）。
++画面では「開く」で読めます。新しく書くときは、右上の ☰ の「新しい設計ファイル…」から。形の横に「設計の文」が出ます。
++
++- 文を直して **Ctrl+Enter**（か「作る」）で、保存して作り直します。作れなかった行には色が付き、下にわけが出ます。押すとその行へ動きます。
++- 数の上で **Alt+↑・Alt+↓** を押すと、1 ずつ（2.5 なら 0.1 ずつ）変わり、形も付いてきます。
++- 形の面や縁を押すと「文に入れる: 底/top」と出ます。押すと、カーソルの所にその名前が入ります。
++
++寸法は「寸法」という表に入り、画面で数字を変えると形が付いてきます（元の文字のファイルは変わりません）。
+ 文字のファイルを直して保存すると、画面のモデルもすぐ作り直されます（画面で手を加えたあとは、上書きせずに知らせるだけです）。
+ 
+ ## 決まり
+-- 
+2.43.0
+
