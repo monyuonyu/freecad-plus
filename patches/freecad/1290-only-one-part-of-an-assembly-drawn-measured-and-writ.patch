@@ -1,0 +1,400 @@
+From ed6f89f5ebf7e5ad90212980395c39d850515904 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 12:22:43 +0900
+Subject: [PATCH 1290/1306] --only: one part of an assembly drawn, measured and
+ written; the material in the title block
+
+- The end of a shaft in its bore is no hole to drill
+- drawings.md, design-file.md
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                       |  7 +-
+ src/App/CliRun.cpp                            |  8 ++-
+ src/App/ProgramHelp.cpp                       |  2 +
+ src/Mod/Unified/CMakeLists.txt                |  1 +
+ src/Mod/Unified/CliWriters.py                 |  2 +
+ src/Mod/Unified/DrawingAuto.py                | 67 ++++++++++++++-----
+ .../translations/UnifiedWording_ja.ts         |  4 ++
+ src/Mod/Unified/OnlyParts.py                  | 46 +++++++++++++
+ src/Mod/Unified/TestDesignFile.py             |  6 ++
+ src/Mod/Unified/TestDrawingAuto.py            | 13 ++++
+ src/Mod/Unified/design-file.md                |  1 +
+ src/Mod/Unified/drawings.md                   |  4 +-
+ 12 files changed, 139 insertions(+), 22 deletions(-)
+ create mode 100644 src/Mod/Unified/OnlyParts.py
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 7168e7720..19c28c6bf 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2627,6 +2627,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("quiet", "No progress and seconds of each step on stderr (--render, --export-web, --export-drawings, --design-check, --mass and others print them by default)")
+     ("json", "The result of --step-info, --mass, --place, --fit-check, --require and --faces as JSON on stdout; --design-check writes JSON anyway (given, it changes nothing)")
+     ("pose", boost::program_options::value<std::string>(), "Move the joints of an assembly first: \"Hinge=60; Drawer=20\" (degrees or mm from where they stand, + as the joint turns). What is drawn, measured, checked and written is the model so")
++    ("only", boost::program_options::value<std::string>(), "Draw, measure, check and write these parts only (names or labels, * and ? match, separated by commas); the others are hidden")
+     ("mark", boost::program_options::value<std::string>(), "With --render: paint these faces and edges, a colour each, the rest pale: their names (see --faces), separated by commas: Pad/top or Plate/Pad/top,Pad/top&Pad/side@+x")
+     ("highlight-interference", "With --render: paint only the volumes where parts overlap red (as the design check reports them: what is excluded or allowed is not), the other parts faded")
+     ("export-svg", boost::program_options::value<std::string>(), "Write an SVG of the view with hidden lines removed (filled visible faces and visible edges)")
+@@ -2918,9 +2919,10 @@ void checkOptionsWithoutTheirs(const boost::program_options::variables_map& vm)
+           "deflection", "max-seconds"},
+          pictures},
+         {{"highlight-interference", "mark"}, {"render", "render-list"}},
+-        {{"pose"},
++        {{"pose", "only"},
+          {"render", "render-list", "output", "export-web", "export-svg", "export-polygons", "export-pptx",
+-          "export-drawings", "design-check", "interference", "interference-report", "require", "mass", "faces"}},
++          "export-drawings", "design-check", "interference", "interference-report", "require", "mass", "faces",
++          "export-plates", "bom", "export-mjcf"}},
+         {{"export-edges"}, {"export-svg", "export-polygons", "export-pptx"}},
+         {{"web-exclude", "web-simplify", "web-small", "web-build"}, {"export-web"}},
+         {{"check-layout", "line-width"}, {"export-drawings", "output"}},
+@@ -3102,6 +3104,7 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+         {"bom-fields", "BomFields"},
+         {"require", "Require"},
+         {"pose", "JointPose"},
++        {"only", "OnlyParts"},
+         {"faces", "ShapeFaces"},
+         {"mass-density", "MassDensity"},
+         {"thermal", "ThermalSpec"},
+diff --git a/src/App/CliRun.cpp b/src/App/CliRun.cpp
+index 7278b826a..0fcba5ee8 100644
+--- a/src/App/CliRun.cpp
++++ b/src/App/CliRun.cpp
+@@ -684,7 +684,7 @@ void Application::processCmdLineFiles()
+                                              "ExportSvg", "ExportPolygons", "ExportPptx", "ExportWeb",
+                                              "ExportDrawings", "ExportPlates", "ExportMjcf", "SaveFile",
+                                              "PlaceSpec", "FitCheck", "MassReport", "AssemblySequence", "BomFile", "BomFields", "Require", "ShapeFaces",
+-                                             "JointPose",
++                                             "JointPose", "OnlyParts",
+                                              "SnapSpec"};
+         const bool asked = std::any_of(std::begin(oneModelKeys), std::end(oneModelKeys),
+                                        [](const char* key) { return mConfig.contains(key); })
+@@ -755,6 +755,12 @@ void Application::processCmdLineFiles()
+             exitFailed();  // (nothing is drawn or written as if it had been moved)
+         }
+     }
++    if (cfg.contains("OnlyParts")) {
++        runCliStep("OnlyParts", "--only", failed);
++        if (!failed.empty() && failed.back() == "--only") {
++            exitFailed();  // (not the whole model instead)
++        }
++    }
+ 
+     // before -o, which then writes the parts where they were put, the cables, the fields and the conditions
+     runCliSteps(
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index a3feb2b65..b7fe47c95 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -334,6 +334,8 @@ const OptionText optionTexts[] = {
+     {"pose", "drawings",
+      "先に組み立ての関節を動かす: \"丁番=60; 引出=20\"（いまの所からの度か mm。関節の回る向きがプラス）。"
+      "歯車などでつながった物も動く。描く・測る・検査する・書き出すのは、動かしたあとの形"},
++    {"only", "drawings",
++     "この部品だけを描く・測る・検査する・書き出す（名前かラベル、* と ? が使える、カンマ区切り）。ほかの部品は隠す"},
+     {"mark", "drawings",
+      "--render で、名前（--faces）で指した面・縁に色を付け、ほかを薄く描く: 底/top、箱/底/top、"
+      "底/top&底/side@+x。カンマで区切ると 1 つずつ別の色"},
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 1f6c58cbd..a5835d45d 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -13,6 +13,7 @@ set(Unified_Scripts
+     JointTree.py
+     PartStrength.py
+     PlateCut.py
++    OnlyParts.py
+     Update.py
+     release.txt
+     design-check.md
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index 5992513e5..d06563903 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -562,6 +562,8 @@ def _model_pdf(doc, path, line_width=None, check_layout=False, dimensions=None):
+         tpl.Template = _template()
+         page.Template = tpl
+         name = os.path.splitext(os.path.basename(CliExport._sources()[0]))[0] if CliExport._sources() else doc.Label
++        if App.ConfigGet("OnlyParts") and len(chosen) == 1:
++            name = chosen[0].Label
+         if coarse:
+             # a model of very many faces, as Make Drawing of the GUI does it: the exact lines of one of
+             # 2300 solids took more than 6 GB and the program with them
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index 581a9f55c..87a4d1349 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -162,28 +162,50 @@ def hole_radii(view):
+         return None
+     if not sources:
+         return None
++    holes, pins = [], []
+     for src in sources:
+         try:
+             shape = Part.getShape(src)
+         except Exception:
+             continue
+-        radii += _hole_radii_of(shape)
++        for solid in shape.Solids or [shape]:
++            walls, rounds = _round_faces_of(solid)
++            holes.append(walls)
++            pins.append(rounds)
++    for k, walls in enumerate(holes):
++        # (a gear on its shaft: what is seen is the end of the shaft, not a hole to drill)
++        others = [pin for j, rounds in enumerate(pins) if j != k for pin in rounds]
++        radii += [wall[0] for wall in walls if not any(_fills(pin, wall) for pin in others)]
+     return radii
+ 
+ 
+-# [(shape, radii)]: the radii of a shape are found once. The shape is kept, and asked whether it
+-# is the one (isPartner): its address alone could be that of another shape made since.
+-_RADII = []
++def _fills(pin, hole):
++    """The round outside of another part goes through this hole, with little room around it"""
++    (r, at, axis, low, high), (around, point, way, start, end) = pin, hole
++    if not 0.8 * around < r < around + 0.05 or abs(axis.dot(way)) < 0.9999:
++        return False
++    away = at - point
++    if (away - way * away.dot(way)).Length > around - r + 0.05:
++        return False
++    turn = 1 if axis.dot(way) > 0 else -1
++    ends = sorted(away.dot(way) + turn * x for x in (low, high))
++    return min(ends[1], end) - max(ends[0], start) > 0.5 * (end - start)
++
++
++# [(shape, holes, round outsides)]: those of a shape are found once. The shape is kept, and asked
++# whether it is the one (isSame): its address alone could be that of another shape made since.
++_ROUND = []
+ 
+ 
+-def _hole_radii_of(shape):
+-    for known, found in _RADII:
++def _round_faces_of(shape):
++    """(walls of holes, round outsides), each (radius, point of the axis, axis, from, to along it)"""
++    for known, walls, rounds in _ROUND:
+         try:
+-            if known.isPartner(shape):
+-                return list(found)
++            if known.isSame(shape):
++                return walls, rounds
+         except Exception:
+             pass
+-    radii = []
++    walls, rounds = [], []
+     for f in shape.Faces:
+         _breathe()
+         if type(f.Surface).__name__ != "Cylinder":
+@@ -198,11 +220,12 @@ def _hole_radii_of(shape):
+         a = App.Vector(c.Axis)
+         r = p - c.Center
+         radial = r - a * r.dot(a)
+-        if radial.Length > 1e-9 and n.dot(radial) < 0:
+-            radii.append(c.Radius)
+-    del _RADII[:-20]
+-    _RADII.append((shape, radii))
+-    return list(radii)
++        if radial.Length > 1e-9:
++            along = sorted((v.Point - c.Center).dot(a) for v in f.Vertexes) or [0.0]
++            (walls if n.dot(radial) < 0 else rounds).append((c.Radius, App.Vector(c.Center), a, along[0], along[-1]))
++    del _ROUND[:-200]
++    _ROUND.append((shape, walls, rounds))
++    return walls, rounds
+ 
+ 
+ def hole_groups(view):
+@@ -1302,7 +1325,7 @@ def outline(page, sources, box, name=None):
+         at = _position(content(scale), frame, [])
+     if at is not None:
+         group.X, group.Y = at
+-    fill_title_block(page, name or doc.Label, scale)
++    fill_title_block(page, name or doc.Label, scale, material_of(sources))
+     tpl = page.Template
+     if tpl is not None and hasattr(tpl, "EditableTexts"):
+         texts = dict(tpl.EditableTexts)
+@@ -1339,7 +1362,15 @@ def scale_text(scale):
+     return "1 : {:g}".format(1 / scale)
+ 
+ 
+-def fill_title_block(page, name, scale):
++def material_of(sources):
++    """What the parts of a drawing are made of, when all of them say the same ("": they do not)"""
++    import Bom
++
++    said = {Bom._material_of(Bom._original(o)) for o in sources}
++    return said.pop() if len(said) == 1 else ""
++
++
++def fill_title_block(page, name, scale, material=""):
+     tpl = page.Template
+     if tpl is None or not hasattr(tpl, "EditableTexts"):
+         return
+@@ -1352,7 +1383,7 @@ def fill_title_block(page, name, scale):
+         "language_code": "JA",
+         "general_tolerances": "JIS B 0405-m",
+         "document_type": translate("DrawingAuto", "Part drawing"),
+-        "creator": "", "approval_person": "", "part_material": "", "drawing_number": "", "revision_index": "",
++        "creator": "", "approval_person": "", "part_material": material, "drawing_number": "", "revision_index": "",
+         "Designed_by_Name": "", "Subtitle": "", "Weight": "", "Drawing_number": "",
+     }
+     for key in texts:
+@@ -1506,6 +1537,6 @@ def _complete(page, group, name, dimensions, rescale):
+     added["scale"] = float(group.Scale)
+     # The name of the part is the name of its file
+     title = name or doc.Label
+-    fill_title_block(page, title, group.Scale)
++    fill_title_block(page, title, group.Scale, material_of(sources))
+     doc.recompute()
+     return added
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 5ca60c181..4f02587cf 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -1690,6 +1690,10 @@ so that self intersection is avoided.</source>
+         <source>{0}: left out, it is not one flat plate (it is bent or has a leg)</source>
+         <translation>{0}: 平らな 1 枚の板ではないので、書いていません（曲がっているか、立ち上がりがあります）</translation>
+     </message>
++    <message>
++        <source>--only: no document is open (give a .FCStd or .step file)</source>
++        <translation>--only: 開いている文書がありません（.FCStd か .step を渡してください）</translation>
++    </message>
+ </context>
+ <context>
+     <name>CmdMeshAddFacet</name>
+diff --git a/src/Mod/Unified/OnlyParts.py b/src/Mod/Unified/OnlyParts.py
+new file mode 100644
+index 000000000..cbd752444
+--- /dev/null
++++ b/src/Mod/Unified/OnlyParts.py
+@@ -0,0 +1,46 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""One part of an assembly, or some, for all that the command line does after it:
++
++    FreeCADCmd box.fcdesign --only Lid -o lid.pdf         the drawing of the lid
++    FreeCADCmd box.fcdesign --only "Leg*,Top" --render legs.png
++
++The other parts are hidden: what is drawn, measured, checked and written is what is visible.
++"""
++
++import difflib
++import fnmatch
++
++import FreeCAD as App
++
++from CliWords import translate
++
++
++def show_only(doc, names):
++    """Hide all parts but those of these names or labels (* and ? match). ValueError when one has none"""
++    import DesignCheck
++
++    parts = [doc.getObject(n) for n in DesignCheck.parts(doc)]
++    chosen = set()
++    for name in names:
++        found = [o for o in parts if name in (o.Name, o.Label)] or [
++            o for o in parts if fnmatch.fnmatchcase(o.Label, name) or fnmatch.fnmatchcase(o.Name, name)]  # fmt: skip
++        if not found:
++            labels = [o.Label for o in parts]
++            raise ValueError(translate("Requirements", "there is no part “{}”. There are: {}").format(
++                name, ", ".join(difflib.get_close_matches(name, labels, 5, 0.4) or labels[:8])))  # fmt: skip
++        chosen |= {o.Name for o in found}
++    for o in parts:
++        if o.Name not in chosen:
++            o.Visibility = False
++    return [o for o in parts if o.Name in chosen]
++
++
++def cli_main():
++    doc = App.ActiveDocument
++    if doc is None:
++        raise RuntimeError(translate("CommandLine", "--only: no document is open (give a .FCStd or .step file)"))
++    names = [n.strip() for n in App.ConfigGet("OnlyParts").replace("、", ",").split(",") if n.strip()]
++    try:
++        show_only(doc, names)
++    except ValueError as e:
++        raise RuntimeError("--only: %s" % e) from None
+diff --git a/src/Mod/Unified/TestDesignFile.py b/src/Mod/Unified/TestDesignFile.py
+index a1144aab0..a60036923 100644
+--- a/src/Mod/Unified/TestDesignFile.py
++++ b/src/Mod/Unified/TestDesignFile.py
+@@ -10,6 +10,7 @@ import tempfile
+ import unittest
+ 
+ import FreeCAD as App
++import Part
+ 
+ import DesignFile
+ import Requirements
+@@ -388,6 +389,11 @@ need wall(穴) >= 5
+             self.assertEqual(done.returncode, code, said)
+             self.assertTrue(os.path.getsize(out) > 1000)
+         self.assertIn("箱.fcdesign: ", said)
++        only = os.path.join(folder, "ふた.step")
++        done = subprocess.run([DrawingPdf._freecadcmd(), out, "--only", "ふた", "-o", only], capture_output=True, timeout=300,
++                              stdin=subprocess.DEVNULL)  # fmt: skip
++        self.assertEqual(done.returncode, 0, (done.stdout + done.stderr).decode("utf-8", "replace"))
++        self.assertAlmostEqual(Part.read(only).BoundBox.ZLength, 3, 4)
+         # (its conditions are a text without a place: it was taken for one of a drawing, and no STEP was written)
+         step = os.path.join(folder, "箱.step")
+         done = subprocess.run([DrawingPdf._freecadcmd(), out, "-o", step], capture_output=True, timeout=300, stdin=subprocess.DEVNULL)
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 9d3449974..9bec15495 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -616,6 +616,19 @@ class TestDrawingAuto(unittest.TestCase):
+         finally:
+             App.closeDocument(doc.Name)
+ 
++    def test_the_end_of_a_shaft_is_no_hole(self):
++        """A shaft in the bore of its gear was given the size of a hole to drill (trial report 2026-12)"""
++        import types
++
++        gear = self.doc.addObject("Part::Feature", "Gear")
++        gear.Shape = Part.makeCylinder(20, 6).cut([Part.makeCylinder(4, 6), Part.makeCylinder(3, 6, App.Vector(12, 0, 0))])
++        shaft = self.doc.addObject("Part::Feature", "Shaft")
++        shaft.Shape = Part.makeCylinder(4, 40, App.Vector(0, 0, -10))
++        view = types.SimpleNamespace(Source=[gear, shaft], XSource=[])
++        self.assertEqual(DrawingAuto.hole_radii(view), [3.0])
++        shaft.Placement.Base = App.Vector(100, 0, 0)  # (beside it, the bore is one again)
++        self.assertEqual(sorted(DrawingAuto.hole_radii(view)), [3.0, 4.0])
++
+     def test_rounded_corners_are_not_holes(self):
+         # Usability test 0.6.9: the R5 corners were called "4×⌀10 drill" over the real holes
+         doc = FirstSteps.sample_plate("DrawingAutoRounded")
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index c9f7cdfbc..ff4a6d0bc 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -130,6 +130,7 @@ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ - 日本語でも書けます: 関節・回る・滑る・回って滑る・玉・固定・歯車・ラック・送りねじ。
+ - 動かした姿の絵やファイルは `--pose` で作れます: `FreeCADCmd 箱.fcdesign --pose "丁番=60" --render 開いた箱.png`。
+   いくつも動かすときは `;` で区切ります: `--pose "丁番=60;引出=20"`。
++- 部品 1 つだけの絵や図面は `--only` で作れます: `FreeCADCmd 箱.fcdesign --only ふた -o ふた.pdf`。
+ - `need moving(丁番) >= 0` と書いておくと、端から端まで動かしてぶつからないかを、作るたびに確かめます。
+ 
+ ## 強さとたわみ
+diff --git a/src/Mod/Unified/drawings.md b/src/Mod/Unified/drawings.md
+index 1afbb1949..b20d519f8 100644
+--- a/src/Mod/Unified/drawings.md
++++ b/src/Mod/Unified/drawings.md
+@@ -17,7 +17,8 @@
+ - 長穴: 幅を「長穴 幅8」、両端の円の中心の位置を穴と同じく辺から。
+ - 段: 1 つの部品の、外に開いた段（段差の面）の高さ・位置を、広い方の端の面から。正面の縦・横と、
+   右側面の奥行きの向きで調べます。
+-- 表題欄: 名前（ファイルの名前）・尺度・日付・普通公差 JIS B 0405-m。
++- 組み立ての図では、軸やねじの通った穴に「キリ」の寸法を付けません（見えているのは軸の端です）。
++- 表題欄: 名前（ファイルの名前）・材料（部品に付けた材質。部品ごとに違えば空ける）・尺度・日付・普通公差 JIS B 0405-m。
+ 
+ 寸法の並べ方:
+ 
+@@ -39,6 +40,7 @@
+ FreeCADCmd part.step -o part.pdf                         図面を作って PDF に（寸法つき）
+ FreeCADCmd part.step -o part.pdf --no-dimensions         寸法なし（中心線・穴の記号と表・表題欄はある）
+ FreeCADCmd model.FCStd --export-drawings sheet.pdf       図面のページがあればそれを、無ければ作って
++FreeCADCmd 箱.fcdesign --only ふた -o ふた.pdf            部品 1 つだけの図面（--render などでも使える）
+ FreeCADCmd model.FCStd --export-drawings sheet.pdf --check-layout   図枠・表題欄からのはみ出しを警告
+ ```
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,538 @@
+From 86519489290f7792bab62b61caf8cfc9239bb69f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 12:47:58 +0900
+Subject: [PATCH 1294/1306] The settings of the first start in a file of their
+ own; errors of the start in Japanese
+
+The translations are not loaded while the program starts, so its error windows
+were always English, and the text of a mistyped option was read as Latin-1.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Main/CMakeLists.txt  |   4 +
+ src/Main/FirstStart.cpp  | 140 ++++++++++++++++++++++++++++++
+ src/Main/FirstStart.h    |   8 ++
+ src/Main/MainCmd.cpp     |  20 +----
+ src/Main/MainGui.cpp     | 181 +++++++--------------------------------
+ src/Main/PythonStreams.h |  24 ++++++
+ 6 files changed, 209 insertions(+), 168 deletions(-)
+ create mode 100644 src/Main/FirstStart.cpp
+ create mode 100644 src/Main/FirstStart.h
+ create mode 100644 src/Main/PythonStreams.h
+
+diff --git a/src/Main/CMakeLists.txt b/src/Main/CMakeLists.txt
+index b888f2dab..04b9d7711 100644
+--- a/src/Main/CMakeLists.txt
++++ b/src/Main/CMakeLists.txt
+@@ -15,7 +15,10 @@ if(BUILD_GUI)
+     SET(FreeCAD_SRCS
+         ${CMAKE_CURRENT_BINARY_DIR}/freecad.rc
+         icon.ico
++        FirstStart.cpp
++        FirstStart.h
+         MainGui.cpp
++        PythonStreams.h
+     )
+ 
+     SET(FreeCAD_LIBS
+@@ -62,6 +65,7 @@ SET(FreeCADMainCmd_SRCS
+     ${CMAKE_CURRENT_BINARY_DIR}/freecadCmd.rc
+     icon.ico
+     MainCmd.cpp
++    PythonStreams.h
+ )
+ 
+ add_executable(FreeCADMainCmd ${FreeCADMainCmd_SRCS})
+diff --git a/src/Main/FirstStart.cpp b/src/Main/FirstStart.cpp
+new file mode 100644
+index 000000000..1c3910978
+--- /dev/null
++++ b/src/Main/FirstStart.cpp
+@@ -0,0 +1,140 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <algorithm>
++#include <string>
++
++#include <App/Application.h>
++#include <Base/Parameter.h>
++
++#include "FirstStart.h"
++
++namespace
++{
++
++ParameterGrp::handle settings(const char* path)
++{
++    return App::GetApplication().GetParameterGroupByPath(
++        (std::string("User parameter:BaseApp/") + path).c_str()
++    );
++}
++
++void setIntIfNew(const ParameterGrp::handle& group, const char* name, long value)
++{
++    if (group->GetInt(name, -1) == -1) {
++        group->SetInt(name, value);
++    }
++}
++
++// Something done once for the settings of an earlier version, remembered under `name`
++template<typename Change>
++void once(const char* name, Change change)
++{
++    ParameterGrp::handle done = settings("Preferences/Mod/Unified");
++    if (!done->GetBool(name, false)) {
++        change();
++        done->SetBool(name, true);
++    }
++}
++
++void mouse(const ParameterGrp::handle& view)
++{
++    const auto& config = App::Application::Config();
++    if (const auto style = config.find("NavigationStyle"); style != config.end()) {
++        view->SetASCII("NavigationStyle",
++                       view->GetASCII("NavigationStyle", style->second.c_str()).c_str());
++    }
++    // Orbit as a turntable (as Tinkercad, Fusion and SketchUp do): dragging sideways turns about
++    // the vertical axis only, up and down tilts; the model stays upright. FreeCAD's default, the
++    // rounded arcball, also tipped the vertical axis when one only wanted to look from the side
++    // (feedback 2026-11-26)
++    setIntIfNew(view, "OrbitStyle", 0);
++}
++
++// The look of the 3D view (feedback 2026-12-09: jagged edges, flat shading, looks old): smoothed
++// edges, a key light from the upper left and a softer fill, so that the top and the two sides of a
++// part differ in shade, and small round features divided finer
++void smoothView(const ParameterGrp::handle& view)
++{
++    setIntIfNew(view, "AntiAliasing", 3);  // Gui::AntiAliasing::MSAA4x
++
++    // Edge lines stay 2 pixels wide (FreeCAD's default): 1 pixel was too faint (feedback
++    // 2026-12-09), but builds of that day wrote 1 on the first start
++    once("ViewLookEdges2026", [&view] {
++        if (view->GetInt("DefaultShapeLineWidth", 2) == 1) {
++            view->SetInt("DefaultShapeLineWidth", 2);
++        }
++    });
++
++    ParameterGrp::handle lights = view->GetGroup("LightSources");
++    if (lights->GetASCII("HeadlightDirection", "").empty()) {
++        lights->SetASCII("HeadlightDirection", "(0.4,-0.45,-0.8)");
++        setIntIfNew(lights, "HeadlightIntensity", 80);
++        setIntIfNew(lights, "BacklightIntensity", 30);
++        setIntIfNew(lights, "FillLightIntensity", 45);
++        setIntIfNew(lights, "AmbientLightIntensity", 25);
++    }
++
++    ParameterGrp::handle part = settings("Preferences/Mod/Part");
++    if (part->GetFloat("MeshAngularDeflection", -1.0) < 0.0) {
++        part->SetFloat("MeshAngularDeflection", 20.0);
++    }
++}
++
++// The light and dark themes now have a soft gradient behind the model and calmer selection colours
++// (FreeCAD Light/Dark.cfg). In settings written by an earlier version, what still has the old
++// theme's value is brought to the new one; a colour chosen by the user is kept
++void newThemeColours(const ParameterGrp::handle& view)
++{
++    const auto replace = [&view](const char* name, unsigned long before, unsigned long now) {
++        if (view->GetUnsigned(name, now) == before) {
++            view->SetUnsigned(name, now);
++        }
++    };
++    const unsigned long background = view->GetUnsigned("BackgroundColor", 0);
++    const bool flat = view->GetBool("Simple", false) && !view->GetBool("Gradient", true)
++        && !view->GetBool("RadialGradient", false);
++    const bool light = background == 0xF7F7F7FFUL;  // FreeCAD Light
++    const bool dark = background == 0x515151FFUL;   // FreeCAD Dark
++    if (flat && (light || dark)) {
++        view->SetBool("Simple", false);
++        view->SetBool("Gradient", true);
++        view->SetUnsigned("BackgroundColor2", light ? 4160289535UL : 1027821055UL);
++        view->SetUnsigned("BackgroundColor3", light ? 3554271743UL : 539175423UL);
++    }
++    if (light) {
++        replace("DefaultShapeColor", 2914369023UL, 3301626623UL);
++        replace("DefaultShapeLineColor", 255UL, 724580607UL);
++    }
++    replace("SelectionColor", 11272191UL, 999222271UL);
++    replace("HighlightColor", 180944895UL, 2630612479UL);
++}
++
++// Tool panels in a column at the right beside the view, not laid over it (they hid the model and
++// came up in a different place each time; feedback 2026-11-26): the task panel is taken out of the
++// right overlay, also in the settings of an earlier version that kept "Tasks," there
++void panelsBesideTheView()
++{
++    ParameterGrp::handle right = settings("MainWindow/DockWindows/OverlayRight");
++    const std::string widgets = right->GetASCII("Widgets", "Tasks,");
++    std::string kept;
++    for (std::size_t start = 0; start < widgets.size();) {
++        const std::size_t end = std::min(widgets.find(',', start), widgets.size());
++        const std::string name = widgets.substr(start, end - start);
++        if (!name.empty() && name != "Tasks") {
++            kept += name + ",";
++        }
++        start = end + 1;
++    }
++    right->SetASCII("Widgets", kept.c_str());
++}
++
++}  // namespace
++
++void firstStartSettings()
++{
++    ParameterGrp::handle view = settings("Preferences/View");
++    mouse(view);
++    smoothView(view);
++    once("ViewLook2026", [&view] { newThemeColours(view); });
++    once("PanelColumn", panelsBesideTheView);
++}
+diff --git a/src/Main/FirstStart.h b/src/Main/FirstStart.h
+new file mode 100644
+index 000000000..e1cf4b4ce
+--- /dev/null
++++ b/src/Main/FirstStart.h
+@@ -0,0 +1,8 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++// The settings freecad-plus starts with where FreeCAD's own default differs: the mouse, the look of
++// the 3D view, the places of the panels. Written into the settings before the window is made, each
++// only if the user has not chosen it; what an earlier version wrote is brought up to date once.
++void firstStartSettings();
+diff --git a/src/Main/MainCmd.cpp b/src/Main/MainCmd.cpp
+index 6533acb13..317ee82d8 100644
+--- a/src/Main/MainCmd.cpp
++++ b/src/Main/MainCmd.cpp
+@@ -55,6 +55,8 @@
+ #include <App/ProgramHelp.h>
+ #include <App/ProgramInformation.h>
+ 
++#include "PythonStreams.h"
++
+ using App::Application;
+ using Base::Console;
+ 
+@@ -64,24 +66,6 @@ const auto sBanner = std::format(
+     Base::FCVersionInfo::CopyrightYear()
+ );
+ 
+-// exit() skips Python's finalization, so text still buffered in sys.stdout/sys.stderr
+-// (e.g. print() output right before an exception or sys.exit()) would be lost.
+-static void flushPythonStreams()
+-{
+-    if (!Py_IsInitialized()) {
+-        return;
+-    }
+-    Base::PyGILStateLocker lock;
+-    for (const char* name : {"stdout", "stderr"}) {
+-        PyObject* stream = PySys_GetObject(name);  // borrowed
+-        if (stream && stream != Py_None) {
+-            PyObject* result = PyObject_CallMethod(stream, "flush", nullptr);
+-            Py_XDECREF(result);
+-        }
+-    }
+-    PyErr_Clear();
+-}
+-
+ #if defined(FC_OS_WIN32)
+ // On Windows the char* argv of main() is in the ANSI code page (CP932 on Japanese
+ // Windows), and characters that do not exist in it are replaced with '?'. FreeCAD
+diff --git a/src/Main/MainGui.cpp b/src/Main/MainGui.cpp
+index 949a52547..84ff25bff 100644
+--- a/src/Main/MainGui.cpp
++++ b/src/Main/MainGui.cpp
+@@ -54,6 +54,7 @@
+ // FreeCAD header
+ #include <App/Application.h>
+ #include <App/SingleWorkbench.h>
++#include <App/ProgramHelp.h>
+ #include <App/ProgramInformation.h>
+ #include <App/WorkAside.h>
+ #include <Base/ConsoleObserver.h>
+@@ -64,6 +65,9 @@
+ #include <Gui/Application.h>
+ #include <Gui/ProgramInformation.h>
+ 
++#include "FirstStart.h"
++#include "PythonStreams.h"
++
+ 
+ void PrintInitHelp();
+ 
+@@ -101,24 +105,6 @@ private:
+     FILE* file;
+ };
+ 
+-// exit() skips Python's finalization, so text still buffered in sys.stdout/sys.stderr
+-// (e.g. print() output right before an exception or sys.exit()) would be lost.
+-static void flushPythonStreams()
+-{
+-    if (!Py_IsInitialized()) {
+-        return;
+-    }
+-    Base::PyGILStateLocker lock;
+-    for (const char* name : {"stdout", "stderr"}) {
+-        PyObject* stream = PySys_GetObject(name);  // borrowed
+-        if (stream && stream != Py_None) {
+-            PyObject* result = PyObject_CallMethod(stream, "flush", nullptr);
+-            Py_XDECREF(result);
+-        }
+-    }
+-    PyErr_Clear();
+-}
+-
+ // Leave from the run phase without the normal tear-down (sys.exit() in a script, -t, an error).
+ // exit() ran the static destructors while Python and the Qt objects were still alive, and
+ // Shiboken's BindingManager crashed in them (SIGSEGV, exit code 139 instead of the one asked
+@@ -176,6 +162,12 @@ static bool hasTextOutput([[maybe_unused]] FILE* stream)
+ #endif
+ }
+ 
++// The translations are not loaded yet while the program starts: QObject::tr gave English only
++static QString say(const char* english, const char* japanese)
++{
++    return QString::fromUtf8(App::ProgramHelp::japanese() ? japanese : english);
++}
++
+ static void displayInfo(const std::string& msg, bool preformatted = true)
+ {
+     if (inGuiMode() && !hasTextOutput(stdout)) {
+@@ -197,7 +189,7 @@ static void displayCritical(const QString& msg, bool preformatted = true)
+ {
+     if (inGuiMode() && !hasTextOutput(stderr)) {
+         QString appName = QString::fromStdString(App::Application::getExecutableName());
+-        QString title = QObject::tr("Initialization of %1 failed").arg(appName);
++        QString title = say("Initialization of %1 failed", "%1 を起動できませんでした").arg(appName);
+         QString text = preformatted ? QStringLiteral("<pre>%1</pre>").arg(msg) : msg;
+         QMessageBox::critical(nullptr, title, text);
+     }
+@@ -317,123 +309,7 @@ int main(int argc, char** argv)
+             QGuiApplication::setDesktopFileName(desktopFileName);
+         }
+ 
+-        std::map<std::string, std::string>::iterator it = App::Application::Config().find(
+-            "NavigationStyle"
+-        );
+-        if (it != App::Application::Config().end()) {
+-            ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
+-                "User parameter:BaseApp/Preferences/View"
+-            );
+-            // if not already defined do it now (for the very first start)
+-            std::string style = hGrp->GetASCII("NavigationStyle", it->second.c_str());
+-            hGrp->SetASCII("NavigationStyle", style.c_str());
+-            // Orbit as a turntable (as Tinkercad, Fusion and SketchUp do): dragging sideways
+-            // turns about the vertical axis only, up and down tilts; the model stays upright.
+-            // FreeCAD's default, the rounded arcball, also tipped the vertical axis when one only
+-            // wanted to look from the side (feedback 2026-11-26). Only if not chosen yet.
+-            if (hGrp->GetInt("OrbitStyle", -1) == -1) {
+-                hGrp->SetInt("OrbitStyle", 0);
+-            }
+-            // The look of the 3D view (feedback 2026-12-09: jagged edges, flat shading, looks
+-            // old): smoothed edges (4x multisampling), a key light from the upper left and a
+-            // softer fill, so that the top and the two sides of a part differ in shade, and small
+-            // round features divided finer. Each only if not chosen yet.
+-            if (hGrp->GetInt("AntiAliasing", -1) == -1) {
+-                hGrp->SetInt("AntiAliasing", 3);  // Gui::AntiAliasing::MSAA4x
+-            }
+-            // Edge lines stay 2 pixels wide (FreeCAD's default): 1 pixel was too faint (feedback
+-            // 2026-12-09). Builds of that day wrote 1 on the first start; brought back once.
+-            ParameterGrp::handle look = App::GetApplication().GetParameterGroupByPath(
+-                "User parameter:BaseApp/Preferences/Mod/Unified"
+-            );
+-            if (!look->GetBool("ViewLookEdges2026", false)) {
+-                if (hGrp->GetInt("DefaultShapeLineWidth", 2) == 1) {
+-                    hGrp->SetInt("DefaultShapeLineWidth", 2);
+-                }
+-                look->SetBool("ViewLookEdges2026", true);
+-            }
+-            ParameterGrp::handle lights = hGrp->GetGroup("LightSources");
+-            if (lights->GetASCII("HeadlightDirection", "").empty()) {
+-                lights->SetASCII("HeadlightDirection", "(0.4,-0.45,-0.8)");
+-                const std::pair<const char*, long> intensities[] = {
+-                    {"HeadlightIntensity", 80},
+-                    {"BacklightIntensity", 30},
+-                    {"FillLightIntensity", 45},
+-                    {"AmbientLightIntensity", 25},
+-                };
+-                for (const auto& [name, value] : intensities) {
+-                    if (lights->GetInt(name, -1) == -1) {
+-                        lights->SetInt(name, value);
+-                    }
+-                }
+-            }
+-            ParameterGrp::handle part = App::GetApplication().GetParameterGroupByPath(
+-                "User parameter:BaseApp/Preferences/Mod/Part"
+-            );
+-            if (part->GetFloat("MeshAngularDeflection", -1.0) < 0.0) {
+-                part->SetFloat("MeshAngularDeflection", 20.0);
+-            }
+-            // The light and dark themes now have a soft gradient behind the model and calmer
+-            // selection colours (FreeCAD Light/Dark.cfg). Once, for settings written by an
+-            // earlier version: what still has the old theme's value is brought to the new one;
+-            // a colour chosen by the user is kept.
+-            ParameterGrp::handle unified = App::GetApplication().GetParameterGroupByPath(
+-                "User parameter:BaseApp/Preferences/Mod/Unified"
+-            );
+-            if (!unified->GetBool("ViewLook2026", false)) {
+-                auto replace = [&hGrp](const char* name, unsigned long before, unsigned long now) {
+-                    if (hGrp->GetUnsigned(name, now) == before) {
+-                        hGrp->SetUnsigned(name, now);
+-                    }
+-                };
+-                const unsigned long background = hGrp->GetUnsigned("BackgroundColor", 0);
+-                const bool flat = hGrp->GetBool("Simple", false) && !hGrp->GetBool("Gradient", true)
+-                    && !hGrp->GetBool("RadialGradient", false);
+-                const bool light = background == 4160223231UL;  // FreeCAD Light, #f7f7f7
+-                const bool dark = background == 1364283903UL;   // FreeCAD Dark, #515151
+-                if (flat && (light || dark)) {
+-                    hGrp->SetBool("Simple", false);
+-                    hGrp->SetBool("Gradient", true);
+-                    hGrp->SetUnsigned("BackgroundColor2", light ? 4160289535UL : 1027821055UL);
+-                    hGrp->SetUnsigned("BackgroundColor3", light ? 3554271743UL : 539175423UL);
+-                }
+-                if (light) {
+-                    replace("DefaultShapeColor", 2914369023UL, 3301626623UL);
+-                    replace("DefaultShapeLineColor", 255UL, 724580607UL);
+-                }
+-                replace("SelectionColor", 11272191UL, 999222271UL);
+-                replace("HighlightColor", 180944895UL, 2630612479UL);
+-                unified->SetBool("ViewLook2026", true);
+-            }
+-            // Tool panels in a column at the right beside the view, not laid over it (they hid the
+-            // model and came up in a different place each time; feedback 2026-11-26): the task
+-            // panel is no longer in the right overlay. Once, also for the settings of an earlier
+-            // version that kept "Tasks," there.
+-            ParameterGrp::handle uni = App::GetApplication().GetParameterGroupByPath(
+-                "User parameter:BaseApp/Preferences/Mod/Unified"
+-            );
+-            if (!uni->GetBool("PanelColumn", false)) {
+-                ParameterGrp::handle right = App::GetApplication().GetParameterGroupByPath(
+-                    "User parameter:BaseApp/MainWindow/DockWindows/OverlayRight"
+-                );
+-                std::string widgets = right->GetASCII("Widgets", "Tasks,");
+-                std::string kept;
+-                std::size_t start = 0;
+-                while (start <= widgets.size()) {
+-                    std::size_t end = widgets.find(',', start);
+-                    std::string name = widgets.substr(start, end == std::string::npos ? std::string::npos : end - start);
+-                    if (!name.empty() && name != "Tasks") {
+-                        kept += name + ",";
+-                    }
+-                    if (end == std::string::npos) {
+-                        break;
+-                    }
+-                    start = end + 1;
+-                }
+-                right->SetASCII("Widgets", kept.c_str());
+-                uni->SetBool("PanelColumn", true);
+-            }
+-        }
++        firstStartSettings();
+ 
+         Gui::Application::initApplication();
+ 
+@@ -446,7 +322,7 @@ int main(int argc, char** argv)
+     }
+     catch (const Base::UnknownProgramOption& e) {
+         QApplication app(argc, argv);
+-        QString msg = QString::fromLatin1(e.what());
++        QString msg = QString::fromUtf8(e.what());
+         displayCritical(msg);
+         exit(1);
+     }
+@@ -464,29 +340,34 @@ int main(int argc, char** argv)
+         // Popup an own dialog box instead of that one of Windows
+         QApplication app(argc, argv);
+         QString appName = QString::fromStdString(App::Application::getExecutableName());
+-        QString msg = QObject::tr("While initializing %1 the following exception occurred: '%2'\n\n")
++        QString msg = say("While initializing %1 the following exception occurred: '%2'\n\n",
++                          "%1 の起動中にエラーが出ました: %2\n\n")
+                           .arg(appName, QString::fromUtf8(e.what()));
+         if (Py_IsInitialized()) {
+-            msg += QObject::tr("Python is searching for its files in the following directories:\n%1\n\n")
++            msg += say("Python is searching for its files in the following directories:\n%1\n\n",
++                       "Python が自分のファイルを探している場所:\n%1\n\n")
+                        .arg(QString::fromStdString(Base::Interpreter().getPythonPath()));
+         }
+         else {
+-            msg += QObject::tr("Python has not initialized yet.\n\n");
++            msg += say("Python has not initialized yet.\n\n", "Python はまだ始まっていません。\n\n");
+         }
+-        msg += QObject::tr("Python version information:\n%1\n")
++        msg += say("Python version information:\n%1\n", "Python の版:\n%1\n")
+                    .arg(QString::fromLatin1(Py_GetVersion()));
+         const char* pythonhome = getenv("PYTHONHOME");
+         if (pythonhome) {
+-            msg += QObject::tr("\nThe environment variable PYTHONHOME is set to '%1'.")
++            msg += say("\nThe environment variable PYTHONHOME is set to '%1'.",
++                       "\n環境変数 PYTHONHOME が %1 になっています。")
+                        .arg(QString::fromUtf8(pythonhome));
+-            msg += QObject::tr(
++            msg += say(
+                 "\nSetting this environment variable might cause Python to fail. "
+-                "Please contact your administrator to unset it on your system.\n\n"
++                "Please contact your administrator to unset it on your system.\n\n",
++                "\nこの環境変数があると Python が動かないことがあります。消してから開き直してください。\n\n"
+             );
+         }
+         else {
+-            msg += QObject::tr(
+-                "\nPlease contact the application's support team for more information.\n\n"
++            msg += say(
++                "\nPlease contact the application's support team for more information.\n\n",
++                "\nこの文を添えて、freecad-plus の GitHub に知らせてください。\n\n"
+             );
+         }
+ 
+@@ -497,10 +378,10 @@ int main(int argc, char** argv)
+         // Popup an own dialog box instead of that one of Windows
+         QApplication app(argc, argv);
+         QString appName = QString::fromStdString(App::Application::getExecutableName());
+-        QString msg = QObject::tr(
+-                          "Unknown runtime error occurred while initializing %1.\n\n"
+-                          "Please contact the application's support team for more information.\n\n"
+-        )
++        QString msg = say("Unknown runtime error occurred while initializing %1.\n\n"
++                          "Please contact the application's support team for more information.\n\n",
++                          "%1 の起動中に、わからないエラーが出ました。\n\n"
++                          "freecad-plus の GitHub に知らせてください。\n\n")
+                           .arg(appName);
+         displayCritical(msg, false);
+         exit(101);
+diff --git a/src/Main/PythonStreams.h b/src/Main/PythonStreams.h
+new file mode 100644
+index 000000000..c6c93c6a2
+--- /dev/null
++++ b/src/Main/PythonStreams.h
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <Base/Interpreter.h>
++
++// exit() skips Python's finalization, so text still buffered in sys.stdout/sys.stderr
++// (e.g. print() output right before an exception or sys.exit()) would be lost.
++inline void flushPythonStreams()
++{
++    if (!Py_IsInitialized()) {
++        return;
++    }
++    Base::PyGILStateLocker lock;
++    for (const char* name : {"stdout", "stderr"}) {
++        PyObject* stream = PySys_GetObject(name);  // borrowed
++        if (stream && stream != Py_None) {
++            PyObject* result = PyObject_CallMethod(stream, "flush", nullptr);
++            Py_XDECREF(result);
++        }
++    }
++    PyErr_Clear();
++}
++
+-- 
+2.43.0
+

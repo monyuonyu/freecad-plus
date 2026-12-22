@@ -1,0 +1,265 @@
+From fa17097fbe04751819853b8ab9b99e3ec5887ca6 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 12:00:36 +0900
+Subject: [PATCH 1285/1306] Strength: flat elements of the mesh are made anew;
+ a face by the name of the part; in design files
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignFile.py                 |  4 +-
+ .../translations/UnifiedWording_ja.ts         |  4 ++
+ src/Mod/Unified/Requirements.py               |  7 ++-
+ src/Mod/Unified/ShapeNames.py                 |  3 ++
+ src/Mod/Unified/StrengthTest.py               | 45 ++++++++++++++-----
+ src/Mod/Unified/TestRequirements.py           |  5 +++
+ src/Mod/Unified/TestShapeNames.py             |  8 ++++
+ src/Mod/Unified/design-file.md                | 11 +++++
+ src/Mod/Unified/requirements.md               |  1 +
+ 9 files changed, 75 insertions(+), 13 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index a8267844c..b6b3d5a96 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -1024,8 +1024,8 @@ class Builder:
+     def do_need(self, text, _name):
+         import Requirements
+ 
+-        for name, size in self.sizes.items():  # (a condition may name a size: need size_x(箱) <= 幅)
+-            text = re.sub(r"(?<=[<>=])(\s*)%s(?!\w)" % re.escape(name), r"\g<1>%s" % (
++        for name, size in self.sizes.items():  # (a condition may name a size: need size_x(箱) <= 幅; not the part in hold=幅/top)
++            text = re.sub(r"(?<=[<>=])(\s*)%s(?![\w/])" % re.escape(name), r"\g<1>%s" % (
+                 ("%.6f" % size.value).rstrip("0").rstrip(".")), text)  # fmt: skip
+         try:
+             Requirements.parse(text)
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index c63230673..9a7f30f13 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13668,6 +13668,10 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+ </context>
+ <context>
+     <name>Requirements</name>
++    <message>
++        <source>(rough: a finer mesh would take too long)</source>
++        <translation>（粗い計算です。細かくすると時間がかかりすぎます）</translation>
++    </message>
+     <message>
+         <source>“{}” is not understood: hold=, load= and force= (N) or kg=</source>
+         <translation>「{}」が分かりません。書けるのは hold=（留める面）、load=（押す面）、force=（力、N）か kg= です</translation>
+diff --git a/src/Mod/Unified/Requirements.py b/src/Mod/Unified/Requirements.py
+index 2ffc6bd08..17d55a220 100644
+--- a/src/Mod/Unified/Requirements.py
++++ b/src/Mod/Unified/Requirements.py
+@@ -367,6 +367,8 @@ def _load(model, args):
+             raise Unknown(translate("Requirements", "{} is missing: the face that is held, the face that is pushed").format(name + "="))
+     part = model.solids(args[:1])[0]
+     obj, shape = model.doc.getObject(part), model.shapes[part]
++    if len(shape.Solids) != 1:
++        raise Unknown(translate("Requirements", "the part is not one solid"))
+     try:
+         text = (given.get("force") or given["kg"])[0]
+         if text.startswith("("):
+@@ -463,7 +465,10 @@ def _keep(doc, key, found):
+ 
+ 
+ def _guide(found):
+-    return "" if found["settled"] else " " + translate("Requirements", "(still growing with a finer mesh: a corner without a radius?)")
++    if found["settled"]:
++        return ""
++    return " " + (translate("Requirements", "(still growing with a finer mesh: a corner without a radius?)") if found["grows"]
++                  else translate("Requirements", "(rough: a finer mesh would take too long)"))  # fmt: skip
+ 
+ 
+ def _safety(model, args):
+diff --git a/src/Mod/Unified/ShapeNames.py b/src/Mod/Unified/ShapeNames.py
+index c870510a5..6ff8c34df 100644
+--- a/src/Mod/Unified/ShapeNames.py
++++ b/src/Mod/Unified/ShapeNames.py
+@@ -13,6 +13,7 @@ long as there is one:
+     Pad/top & Pad/side   the edges where the two meet
+ 
+     押し出し/上面          the step by its label, the role in Japanese
++    Lid/top              the part itself: made by any of its steps
+ 
+     ShapeNames.name(obj, "Face6")       -> "Pad/top": the shortest name that means this one alone
+     ShapeNames.find(obj, "Pad/side")    -> ["Face1", ...]: all that go by the name
+@@ -207,6 +208,8 @@ def _faces_named(obj, text):
+             raise ShapeNameError(translate("ShapeNames", "Several steps are called “{}”.").format(step),
+                                  sorted({r["step"].Name for r in of_step}))  # fmt: skip
+         of_step = named
++    if not of_step and step in (obj.Name, obj.Label):
++        of_step = rows  # (the part itself: whatever step made the face)
+     if not of_step:
+         steps = sorted({_step_name(r["step"], rows) for r in rows})
+         raise ShapeNameError(translate("ShapeNames", "No face of the part was made by a step “{}”.").format(step),
+diff --git a/src/Mod/Unified/StrengthTest.py b/src/Mod/Unified/StrengthTest.py
+index 7396812d0..83a19fed7 100644
+--- a/src/Mod/Unified/StrengthTest.py
++++ b/src/Mod/Unified/StrengthTest.py
+@@ -2,13 +2,13 @@
+ """How a part bears a load: finite elements (Gmsh, CalculiX) without setting up an analysis.
+ 
+     solve(shape, hold=["Face1"], load=["Face2"], force=App.Vector(0, 0, -100), young=205.0)
+-        -> {"stress": MPa, "stress_at": point, "sag": mm, "sag_at": point, "nodes": n, "settled": bool}
++        -> {"stress": MPa, "stress_at": point, "sag": mm, "sag_at": point, "nodes": n, "settled": bool, "grows": bool}
+ 
+ One part, linear and static, of one material the same in all directions. The faces of hold do not
+ move at all (as if welded); the force is spread over the faces of load. Right at a held face the
+ stress of such a model has no end, so the points on it are left out of the greatest stress. The
+ mesh is made finer until the two numbers stay ("settled"); where a corner without a radius is what
+-decides, the stress goes on growing and that is said.
++decides, the stress goes on growing ("grows") and that is said.
+ 
+ Used by the conditions safety(...) and sag(...) of Requirements.py. A guide, no proof: fatigue,
+ impact, buckling, joints and the grain of wood or of a printed part are not in it.
+@@ -40,8 +40,9 @@ class StrengthError(RuntimeError):
+ def key_of(shape, hold, load, force, young):
+     """The same for the same shape, faces and load, also after it was saved and read again"""
+     face = [(f.Area, *f.CenterOfMass) for f in map(shape.getElement, sorted(hold) + sorted(load))]
+-    m = shape.MatrixOfInertia
+-    numbers = [shape.Volume, shape.Area, *shape.CenterOfMass, m.A11, m.A22, m.A33, m.A12, m.A13, m.A23, *sum(face, ()), *force, young]
++    solid = shape.Solids[0]  # (a compound of one solid has no centre itself)
++    m = solid.MatrixOfInertia
++    numbers = [solid.Volume, solid.Area, *solid.CenterOfMass, m.A11, m.A22, m.A33, m.A12, m.A13, m.A23, *sum(face, ()), *force, young]
+     size = max(shape.BoundBox.DiagonalLength, 1.0)
+     text = " ".join("%.6g" % (0.0 if abs(x) < 1e-7 * size else x) for x in numbers)
+     return hashlib.sha256(("%s %d %d" % (text, len(shape.Faces), len(hold))).encode()).hexdigest()[:24]
+@@ -88,8 +89,6 @@ def skin(shape, hold, load, force, young, say=None):
+ 
+ def solve(shape, hold, load, force, young, say=None, again=False):
+     """young in GPa, force in N, the faces by number (Face3)"""
+-    if len(shape.Solids) != 1:
+-        raise StrengthError(translate("Requirements", "the part is not one solid"))
+     if force.Length < 1e-9:
+         raise StrengthError(translate("Requirements", "the force is 0"))
+     key = key_of(shape, hold, load, force, young)
+@@ -99,9 +98,18 @@ def solve(shape, hold, load, force, young, say=None, again=False):
+     for turn in range(4):
+         if say:
+             say(turn + 1)
+-        now = _once(shape, hold, load, force, young, size)
++        try:
++            now = _once(shape, hold, load, force, young, size)
++        except StrengthError:
++            if last is None and turn < 2:
++                size *= 0.8  # (another mesh may do)
++                continue
++            if last is None:
++                raise
++            break  # what the coarser one said, not settled
+         now["settled"] = last is not None and abs(now["sag"] - last["sag"]) <= 0.03 * now["sag"] and (
+             abs(now["stress"] - last["stress"]) <= 0.08 * now["stress"])  # fmt: skip
++        now["grows"] = last is not None and now["stress"] > 1.08 * last["stress"]
+         last = now
+         # (the next has about four times the nodes)
+         if now["settled"] or now["nodes"] * 3 > MOST_NODES:
+@@ -115,6 +123,18 @@ def solve(shape, hold, load, force, young, say=None, again=False):
+     return last
+ 
+ 
++def _flat(net):
++    """Whether an element of the mesh has next to no volume"""
++    import numpy
++
++    at = net.Nodes
++    corners = numpy.array([[tuple(at[n]) for n in net.getElementNodes(v)[:4]] for v in net.Volumes])
++    a, b, c = (corners[:, k] - corners[:, 0] for k in (1, 2, 3))
++    volume = numpy.abs(numpy.einsum("ij,ij->i", numpy.cross(a, b), c))
++    longest = numpy.max([numpy.linalg.norm(corners[:, i] - corners[:, j], axis=1) for i in range(4) for j in range(i)], axis=0)
++    return bool((volume < 1e-4 * longest**3).any())
++
++
+ def _skin(net, result, most):
+     """The outside of the mesh: {"points", "moved", "stress" (0 to 1 of the greatest), "triangles"} of its corners
+     and the middles of its edges"""
+@@ -198,9 +218,14 @@ def _once(shape, hold, load, force, young, size):
+             mesh = analysis.addObject(ObjectsFem.makeMeshGmsh(doc))[0]
+             mesh.Shape = part
+             mesh.ElementOrder = "2nd"
+-            mesh.CharacteristicLengthMax = "%.6g mm" % size
+-            gmshtools.GmshTools(mesh).create_mesh()
+-            if not mesh.FemMesh.VolumeCount:
++            # Gmsh leaves a flat element now and then (one in 4000 of a plain board), and CalculiX stops at it
++            mesh.OptimizeNetgen = True
++            for times in (1.0, 0.95, 0.88, 0.8):
++                mesh.CharacteristicLengthMax = "%.6g mm" % (size * times)
++                gmshtools.GmshTools(mesh).create_mesh()
++                if mesh.FemMesh.VolumeCount and not _flat(mesh.FemMesh):
++                    break
++            else:
+                 raise StrengthError(translate("Requirements", "no mesh could be made of the part (Gmsh)"))
+             tools = ccxtools.FemToolsCcx(analysis, solver, test_mode=False)
+             tools.update_objects()
+diff --git a/src/Mod/Unified/TestRequirements.py b/src/Mod/Unified/TestRequirements.py
+index c8eada992..1065dba24 100644
+--- a/src/Mod/Unified/TestRequirements.py
++++ b/src/Mod/Unified/TestRequirements.py
+@@ -142,6 +142,11 @@ class RequirementsTest(unittest.TestCase):
+         self.assertAlmostEqual(row["measured"], 0.0732, delta=0.003)  # F L³ / 8 E I
+         # known now, also in the quick check; not any more with another size
+         self.assertEqual(R.check(self.doc, ["safety(%s, force=100) >= 2" % held], quick=True)[0]["result"], "pass")
++        # a board by the name of the part, held at both ends (Gmsh left a flat element in it, and nothing came out)
++        MassReport.set_material(self.add("棚板", Part.makeBox(400, 200, 18, V(-200, -100, 0))), "PLA")
++        row = self.one("sag(棚板, hold=棚板/side@-x, hold=棚板/side@+x, load=棚板/top, kg=20) <= 2")
++        self.assertEqual(row["result"], "pass", row)
++        self.assertAlmostEqual(row["measured"], 196.1 * 400**3 / (384 * 3000 * 200 * 18**3 / 12), delta=0.02)
+         for line in ("safety(棒) >= 2", "safety(%s) >= 2" % held, "sag(%s, force=x) <= 2" % held, "sag(%s, wind=3) <= 2" % held,
+                      "sag(棒, hold=棒/nothing, load=棒/top, force=1) <= 2", "sag(%s, force=0) <= 2" % held):  # fmt: skip
+             row = self.one(line)
+diff --git a/src/Mod/Unified/TestShapeNames.py b/src/Mod/Unified/TestShapeNames.py
+index 6ab1a7c14..2170e73e4 100644
+--- a/src/Mod/Unified/TestShapeNames.py
++++ b/src/Mod/Unified/TestShapeNames.py
+@@ -42,6 +42,14 @@ class ShapeNamesTest(unittest.TestCase):
+     def normal(self, body, face):
+         return Part.getShape(body.Tip).getElement(face).normalAt(0, 0)
+ 
++    def test_by_the_name_of_the_part(self):
++        """Whatever step made the face; still nothing is guessed"""
++        body = plate(self.doc)
++        body.Label = "棚板"
++        self.assertEqual(N.one(body, "棚板/top"), N.one(body, "板/top"))
++        self.assertEqual(N.one(body, "棚板/inner(2)"), N.one(body, "Holes/inner(2)"))
++        self.assertRaises(N.ShapeNameError, N.one, body, "棚板/side")
++
+     def test_every_face_has_a_name_of_its_own(self):
+         body = plate(self.doc)
+         names = [r["name"] for r in N.faces(body)]
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index ba3ad08eb..07d81dbbd 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -130,6 +130,17 @@ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ - 動かした姿の絵やファイルは `--pose` で作れます: `FreeCADCmd 箱.fcdesign --pose "丁番=60" --render 開いた箱.png`。
+ - `need moving(丁番) >= 0` と書いておくと、端から端まで動かしてぶつからないかを、作るたびに確かめます。
+ 
++## 強さとたわみ
++
++棚板のような部品は、荷重に耐えるかも条件に書けます。留める面 `hold=`、押される面 `load=`、力を決めます（`part` に `material=` が要ります）。
++
++```
++need safety(棚板, hold=棚板/side@-x, hold=棚板/side@+x, load=棚板/top, kg=20) >= 3   # 荷重の何倍まで持つか
++need sag(棚板, hold=棚板/side@-x, hold=棚板/side@+x, load=棚板/top, kg=20) <= 2      # たわみ mm
++```
++
++1 回に数秒から 20 秒かかります。同じ形なら 2 回めからはすぐです。目安で、保証ではありません（[くわしく](requirements.md)）。
++
+ ## 作れない手順があったとき
+ 
+ 止まらずに続けます。作れなかった手順は、行の番号・理由・使える名前を出します。その上に作るはずだった手順は「飛ばした」と言い、残りは作ります。
+diff --git a/src/Mod/Unified/requirements.md b/src/Mod/Unified/requirements.md
+index 360413f91..476c09d4f 100644
+--- a/src/Mod/Unified/requirements.md
++++ b/src/Mod/Unified/requirements.md
+@@ -59,6 +59,7 @@ FreeCADCmd 箱.FCStd --render 面.png --mark "底/top,箱/底/side@+x"   # そ
+ |---|---|
+ | `押し出し/top`（`押し出し/上面` でも） | 手順「押し出し」が作った上の面 |
+ | `押し出し/side@+x` | 横の面のうち、+x を向く面 |
++| `棚板/top` | 部品「棚板」の上の面（どの手順が作ったかは問わない） |
+ | `穴/inner(2)` | スケッチの 2 番めの線や円から出来た内側の面 |
+ | `穴/inner#3` | x・y・z の順に数えて 3 番め |
+ | `押し出し/side@near(0,5,2)` | その点にいちばん近い面 |
+-- 
+2.43.0
+

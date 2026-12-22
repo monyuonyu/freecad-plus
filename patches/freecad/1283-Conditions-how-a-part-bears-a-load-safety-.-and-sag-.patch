@@ -1,0 +1,952 @@
+From 891cc79931eb520fdb9a9467600dbef4955a1834 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 11:41:37 +0900
+Subject: [PATCH 1283/1306] Conditions: how a part bears a load, safety(...)
+ and sag(...), by finite elements
+
+The faces that are held and pushed are clicked in the window; what was calculated is kept in the
+document and on the computer, and the check at saving does not calculate.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt                |   1 +
+ src/Mod/Unified/DesignCheck.py                |   2 +-
+ src/Mod/Unified/DesignFile.py                 |   2 +-
+ .../translations/UnifiedWording_ja.ts         | 116 +++++++++++
+ src/Mod/Unified/Requirements.py               | 147 ++++++++++++--
+ src/Mod/Unified/RequirementsGui.py            | 133 +++++++++++-
+ src/Mod/Unified/StrengthTest.py               | 192 ++++++++++++++++++
+ src/Mod/Unified/TestRequirements.py           |  22 ++
+ src/Mod/Unified/TestRequirementsGui.py        |  34 ++++
+ src/Mod/Unified/requirements.md               |   8 +
+ 10 files changed, 635 insertions(+), 22 deletions(-)
+ create mode 100644 src/Mod/Unified/StrengthTest.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index c2d0c5d7a..9078624b5 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -11,6 +11,7 @@ set(Unified_Scripts
+     DesignCheck.py
+     MjcfExport.py
+     JointTree.py
++    StrengthTest.py
+     PlateCut.py
+     Update.py
+     release.txt
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 0a5e56d99..ca8c88a82 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -788,7 +788,7 @@ def check_requirements(doc, issues, opt, shapes=None):
+ 
+     if not Requirements.read(doc):
+         return
+-    for row in Requirements.check(doc, shapes=shapes):
++    for row in Requirements.check(doc, shapes=shapes, quick=True):
+         if row["result"] == "pass":
+             continue
+         at = App.Vector(*row["at"]) if "at" in row else None
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index ce082216b..a8267844c 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -440,7 +440,7 @@ class Report:
+             out.append(T("{}: {} × {} × {} mm, x {}…{}, y {}…{}, z {}…{}, {} mm³", name, *(
+                 "%.6g" % (round(v, 3) + 0.0) for v in (b.XLength, b.YLength, b.ZLength, b.XMin, b.XMax, b.YMin, b.YMax,
+                                                        b.ZMin, b.ZMax)), "%.1f" % shape.Volume))  # fmt: skip
+-        out += [Requirements.text(r) for r in Requirements.check(doc)]
++        out += [Requirements.text(r) for r in Requirements.check(doc, quick=App.GuiUp)]
+         if self.rough:
+             out.append(T("not settled yet: {}", ", ".join("%s（%s）" % r if r[1] else r[0] for r in self.rough)))
+         return out
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index f734aff36..9807c2d37 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -12902,6 +12902,58 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+ </context>
+ <context>
+     <name>Unified_Requirements</name>
++    <message>
++        <source>Strength: times the load it bears</source>
++        <translation>強さ（荷重の何倍まで持つか）</translation>
++    </message>
++    <message>
++        <source>{}: how many times the load it bears</source>
++        <translation>{} が荷重の何倍まで持つか</translation>
++    </message>
++    <message>
++        <source>Sag under a load</source>
++        <translation>荷重でのたわみ</translation>
++    </message>
++    <message>
++        <source>{}: how far it gives way</source>
++        <translation>{} のたわみ</translation>
++    </message>
++    <message>
++        <source>{0} held, {1} on {2}</source>
++        <translation>{0} を留めて、{2} に {1}</translation>
++    </message>
++    <message>
++        <source>Held</source>
++        <translation>留める面</translation>
++    </message>
++    <message>
++        <source>Pushed</source>
++        <translation>押す面</translation>
++    </message>
++    <message>
++        <source>Faces</source>
++        <translation>クリックする面</translation>
++    </message>
++    <message>
++        <source>Straight down. 10 N is about the weight of 1 kg.</source>
++        <translation>真下へ押します。10 N がおよそ 1 kg の重さです。</translation>
++    </message>
++    <message>
++        <source>Force</source>
++        <translation>力</translation>
++    </message>
++    <message>
++        <source>Now click the face that is pushed.</source>
++        <translation>つづけて、押される面をクリックしてください。</translation>
++    </message>
++    <message>
++        <source>Click the face that is held, then the one that is pushed</source>
++        <translation>留める面、押される面の順にクリック</translation>
++    </message>
++    <message>
++        <source>Calculating how it bears the load: up to 20 seconds…</source>
++        <translation>強さを計算しています（長くて 20 秒ほど）…</translation>
++    </message>
+     <message>
+         <source>Thinnest wall</source>
+         <translation>いちばん薄い肉厚</translation>
+@@ -13604,6 +13656,70 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+ </context>
+ <context>
+     <name>Requirements</name>
++    <message>
++        <source>“{}” is not understood: hold=, load= and force= (N) or kg=</source>
++        <translation>「{}」が分かりません。書けるのは hold=（留める面）、load=（押す面）、force=（力、N）か kg= です</translation>
++    </message>
++    <message>
++        <source>{} is missing: the face that is held, the face that is pushed</source>
++        <translation>{} がありません。hold= に留める面、load= に押される面を書きます</translation>
++    </message>
++    <message>
++        <source>how much: force=500 (N, downwards), force=(0, 100, 0) or kg=50</source>
++        <translation>どれだけの力かが要ります: force=500（N、下向き）、force=(0, 100, 0)、kg=50 のどれか</translation>
++    </message>
++    <message>
++        <source>“{}” is no face</source>
++        <translation>「{}」は面ではありません</translation>
++    </message>
++    <message>
++        <source>how stiff “{}” is, is not known: give it a material (SS400, A6063, PLA...)</source>
++        <translation>「{}」の硬さが分かりません。材質（SS400・A6063・PLA など）を付けてください</translation>
++    </message>
++    <message>
++        <source>not calculated for this shape yet (it takes some seconds): measure the conditions in the window, or with --require</source>
++        <translation>いまの形ではまだ計算していません（数秒かかります）。条件の窓の「全部はかる」か、--require で測れます</translation>
++    </message>
++    <message>
++        <source>how “{}” bears it: calculation {} …</source>
++        <translation>「{}」の強さの計算 {} 回め …</translation>
++    </message>
++    <message>
++        <source>(still growing with a finer mesh: a corner without a radius?)</source>
++        <translation>（細かく計算するほど増えています。丸みの無い内角がありませんか）</translation>
++    </message>
++    <message>
++        <source>how much {} bears is not known</source>
++        <translation>{} がどこまで持つか（降伏点）の値がありません</translation>
++    </message>
++    <message>
++        <source>{}, E = {:g} GPa; a guide, no proof</source>
++        <translation>{}、E = {:g} GPa。目安で、保証ではありません</translation>
++    </message>
++    <message>
++        <source>the part is not one solid</source>
++        <translation>部品が 1 つの立体ではありません</translation>
++    </message>
++    <message>
++        <source>the force is 0</source>
++        <translation>力が 0 です</translation>
++    </message>
++    <message>
++        <source>the FEM workbench is not there: {}</source>
++        <translation>FEM ワークベンチがありません: {}</translation>
++    </message>
++    <message>
++        <source>no mesh could be made of the part (Gmsh)</source>
++        <translation>部品を計算用の網に分けられませんでした（Gmsh）</translation>
++    </message>
++    <message>
++        <source>CalculiX gave no result</source>
++        <translation>CalculiX の計算の結果が出ませんでした</translation>
++    </message>
++    <message>
++        <source>{0:.3g} MPa of the {1:g} MPa of {2}; a guide, no proof</source>
++        <translation>{0:.3g} MPa（{2} は {1:g} MPa まで）。目安で、保証ではありません</translation>
++    </message>
+     <message>
+         <source>there is no part “{0}”. “{0}*” means all of these: {1}</source>
+         <translation>「{0}」という部品はありません。「{0}*」と書くと、この全部を指します: {1}</translation>
+diff --git a/src/Mod/Unified/Requirements.py b/src/Mod/Unified/Requirements.py
+index 1dbbde5e3..2fd068c9e 100644
+--- a/src/Mod/Unified/Requirements.py
++++ b/src/Mod/Unified/Requirements.py
+@@ -10,6 +10,8 @@
+     volume(板) = 5834.5 +- 0.1      mm³
+     distance(板/side@-x, 板/side@+x) = 40 +- 0.05     two faces by name (ShapeNames.py)
+     diameter(Holes/inner(1)) = 4.5
++    safety(板, hold=板/side@-x, load=板/top, force=500) >= 2     how many times the load it bears (StrengthTest.py)
++    sag(板, hold=板/side@-x, load=板/top, kg=20) <= 1            how far it gives way, mm
+     parts() = 12                    how many parts; parts(板*) = 3
+ 
+ A name with * or ? means every part it fits: wall(板*) is the thinnest of them, gap(板*, 板*) the
+@@ -109,8 +111,9 @@ def parse(line):
+ class _Model:
+     """The parts of the document, in the axes of the document"""
+ 
+-    def __init__(self, doc, shapes=None):
++    def __init__(self, doc, shapes=None, quick=False):
+         self.doc = doc
++        self.quick = quick  # nothing that takes long is calculated now
+         self.shapes = {n: s for n, s in (shapes if shapes is not None else DesignCheck.parts(doc)).items()
+                        if not DesignCheck.is_reserved_space(doc.getObject(n))}  # fmt: skip
+ 
+@@ -309,24 +312,25 @@ def _over_the_way(model, tree, k, places=24):
+             raise Unknown(translate("Requirements", "“{}” has no ends: say how far it slides").format(j["n"]))
+         low, high = (low if low is not None else 0.0), (high if high is not None else 2 * math.pi)
+     solid = [n for n, s in model.shapes.items() if s.countElement("Solid")]
++    moves = [n for n in JointTree.pose(tree, {x: by for x, by in tied.items()}) if n in solid]
++    others = [n for n in solid if n not in moves]
++    boxes = {n: model.shapes[n].BoundBox for n in others}
+     best = None
+ 
+     def look(q):
+         nonlocal best
+         went = JointTree.pose(tree, {x: q * by for x, by in tied.items()})
+-        shapes = {}
+-        for n in solid:
+-            shapes[n] = model.shapes[n]
+-            if n in went:
+-                shapes[n] = shapes[n].copy(False)
+-                shapes[n].Placement = went[n].multiply(shapes[n].Placement)
+-        still = App.Placement()
+-        for i, a in enumerate(solid):
+-            for b in solid[i + 1:]:
+-                if went.get(a, still).isSame(went.get(b, still), 1e-9):
++        shapes = dict(model.shapes)
++        for n in moves:
++            shapes[n] = shapes[n].copy(False)
++            shapes[n].Placement = went[n].multiply(shapes[n].Placement)
++            boxes[n] = shapes[n].BoundBox
++        for i, a in enumerate(moves):
++            for b in others + moves[i + 1:]:
++                if b in went and went[a].isSame(went[b], 1e-9):
+                     continue  # (they go together)
+                 sa, sb = shapes[a], shapes[b]
+-                if best is not None and _apart(sa.BoundBox, sb.BoundBox) > best[0]:
++                if best is not None and _apart(boxes[a], boxes[b]) > best[0]:
+                     continue
+                 distance, points, _ = sa.distToShape(sb)
+                 overlap = distance < 1e-7 and sa.common(sb).Volume > 1e-6
+@@ -347,6 +351,116 @@ def _over_the_way(model, tree, k, places=24):
+     return best
+ 
+ 
++def _bears(model, args):
++    """What StrengthTest says of a part: safety(板, hold=板/side@-x, load=板/top, force=500)"""
++    import MassReport
++    import StrengthTest
++
++    given = {}
++    for a in args[1:]:
++        name, eq, value = a.partition("=")
++        if not eq or name.strip() not in ("hold", "load", "force", "kg"):
++            raise Unknown(translate("Requirements", "“{}” is not understood: hold=, load= and force= (N) or kg=").format(a))
++        given.setdefault(name.strip(), []).append(value.strip())
++    for name in ("hold", "load"):
++        if name not in given:
++            raise Unknown(translate("Requirements", "{} is missing: the face that is held, the face that is pushed").format(name + "="))
++    part = model.solids(args[:1])[0]
++    obj, shape = model.doc.getObject(part), model.shapes[part]
++    try:
++        text = (given.get("force") or given["kg"])[0]
++        if text.startswith("("):
++            force = App.Vector(*(float(x) for x in text.strip("()").split(",")))
++        else:
++            force = App.Vector(0, 0, -float(text) * (1.0 if "force" in given else 9.80665))
++    except (KeyError, ValueError, TypeError):
++        raise Unknown(translate("Requirements", "how much: force=500 (N, downwards), force=(0, 100, 0) or kg=50")) from None
++    faces = {}
++    for name in ("hold", "load"):
++        faces[name] = []
++        for text in given[name]:
++            import ShapeNames
++
++            try:
++                found = ShapeNames.one(obj, text)
++            except ShapeNames.ShapeNameError as e:
++                raise Unknown(str(e)) from None
++            if not found.startswith("Face"):
++                raise Unknown(translate("Requirements", "“{}” is no face").format(text))
++            faces[name].append(found)
++    known = MassReport.density_of(obj)
++    matter = None if known["from"].startswith("仮定") else MassReport.mechanical(known.get("material"))
++    if matter is None:
++        raise Unknown(translate("Requirements", "how stiff “{}” is, is not known: give it a material (SS400, A6063, PLA...)").format(obj.Label))
++    key = StrengthTest.key_of(shape, faces["hold"], faces["load"], force, matter["E"])
++    kept = _kept(model.doc)
++    if key not in kept:
++        if model.quick:
++            raise Unknown(translate("Requirements", "not calculated for this shape yet (it takes some seconds): measure the "
++                                                    "conditions in the window, or with --require"))  # fmt: skip
++        import CliProgress
++
++        try:
++            found = StrengthTest.solve(shape, faces["hold"], faces["load"], force, matter["E"],
++                                       lambda k: CliProgress.say(translate("Requirements", "how “{}” bears it: calculation {} …").format(
++                                           obj.Label, k)))  # fmt: skip
++        except StrengthTest.StrengthError as e:
++            raise Unknown(str(e)) from None
++        _keep(model.doc, key, found)
++        kept = {key: found}
++    return kept[key], matter
++
++
++def _kept(doc):
++    """What was calculated for the shapes as they are: it takes long, and is kept in the document"""
++    import json
++
++    import StrengthTest
++
++    holder = _holder(doc)
++    out = dict(StrengthTest.known())
++    try:
++        out.update(json.loads(getattr(holder, "Calculated", "") or "{}"))
++    except ValueError:
++        pass
++    return out
++
++
++def _keep(doc, key, found):
++    import json
++
++    holder = _holder(doc)
++    if holder is None:
++        return
++    if not hasattr(holder, "Calculated"):
++        holder.addProperty("App::PropertyString", "Calculated", "Requirements", "", 4)  # (hidden)
++    try:
++        old = json.loads(holder.Calculated or "{}")
++    except ValueError:
++        old = {}
++    old[key] = found
++    holder.Calculated = json.dumps(dict(list(old.items())[-30:]))
++
++
++def _guide(found):
++    return "" if found["settled"] else " " + translate("Requirements", "(still growing with a finer mesh: a corner without a radius?)")
++
++
++def _safety(model, args):
++    found, matter = _bears(model, args)
++    if not matter["yield"]:
++        raise Unknown(translate("Requirements", "how much {} bears is not known").format(matter["material"]))
++    return matter["yield"] / max(found["stress"], 1e-9), {"at": found["stress_at"], "note": translate(
++        "Requirements", "{0:.3g} MPa of the {1:g} MPa of {2}; a guide, no proof").format(
++            found["stress"], matter["yield"], matter["material"]) + _guide(found)}  # fmt: skip
++
++
++def _sag(model, args):
++    found, matter = _bears(model, args)
++    return found["sag"], {"at": found["sag_at"], "note": translate("Requirements", "{}, E = {:g} GPa; a guide, no proof").format(
++        matter["material"], matter["E"])}  # fmt: skip
++
++
+ def _distance(model, args):
+     faces = [model.face(a)[1] for a in args]
+     distance, points, _ = faces[0].distToShape(faces[1])
+@@ -503,6 +617,8 @@ MEASURES = {
+     "distance": (_distance, "length", (2, 2)),
+     "diameter": (_diameter, "length", (1, 1)),
+     "area": (_area, "area", (1, 1)),
++    "safety": (_safety, "count", (1, 20)),
++    "sag": (_sag, "length", (1, 20)),
+ }
+ 
+ 
+@@ -548,8 +664,9 @@ def write(doc, lines):
+     return holder
+ 
+ 
+-def check(doc, lines=None, shapes=None):
+-    """Measure the conditions (those of the document, or lines)"""
++def check(doc, lines=None, shapes=None, quick=False):
++    """Measure the conditions (those of the document, or lines). quick: what takes long (safety, sag) only as it was
++    calculated for the same shape before, else not known"""
+     lines = read(doc) if lines is None else lines
+     model, out = None, []
+     for line in lines:
+@@ -561,7 +678,7 @@ def check(doc, lines=None, shapes=None):
+             row["condition"] = c["condition"]
+             if c["why"]:
+                 row["why"] = c["why"]
+-            model = model or _Model(doc, shapes)
++            model = model or _Model(doc, shapes, quick)
+             value, more = MEASURES[c["measure"]][0](model, c["args"])
+             if not math.isfinite(value):
+                 raise Unknown(translate("Requirements", "the size is not a number (a broken shape)"))
+diff --git a/src/Mod/Unified/RequirementsGui.py b/src/Mod/Unified/RequirementsGui.py
+index 30cd77ca4..1dba0a73e 100644
+--- a/src/Mod/Unified/RequirementsGui.py
++++ b/src/Mod/Unified/RequirementsGui.py
+@@ -41,8 +41,11 @@ WORDS = {
+     "distance": (T("Distance of two faces"), T("Distance between {}"), True, "="),
+     "diameter": (T("Diameter"), T("Diameter of {}"), True, "="),
+     "area": (T("Area of a face"), T("Area of {}"), True, ">="),
++    "safety": (T("Strength: times the load it bears"), T("{}: how many times the load it bears"), True, ">="),
++    "sag": (T("Sag under a load"), T("{}: how far it gives way"), True, "<="),
+ }
+ OPS = {">=": T("{} or more"), "<=": T("{} or less"), "=": T("just {}"), ">": T("more than {}"), "<": T("less than {}")}
++BEARS = ("safety", "sag")  # with the faces that are held and pushed, and the force
+ MARKS = {"pass": ("✓", "#2e9e5b"), "fail": ("✕", "#d64545"), "unknown": ("?", "#c98a1b")}
+ UNIT = {"length": "mm", "volume": "mm³", "area": "mm²", "mass": "g", "count": ""}
+ 
+@@ -58,6 +61,10 @@ def number(value):
+ def sentence(c):
+     """A condition (Requirements.parse) as one reads it"""
+     names = c["args"]
++    if c["measure"] in BEARS:
++        part, held, pushed, force = bears_of(names)
++        names = ["%s (%s)" % (part, words(T("{0} held, {1} on {2}")).format(
++            words(T(" and ")).join(held) or "?", force or "?", words(T(" and ")).join(pushed) or "?"))]  # fmt: skip
+     what = words(T(" and ")).join(names) if names else words(T("everything"))
+     value = (number(c["value"] / c["factor"]) + " " + (c["unit"] or UNIT[Requirements.MEASURES[c["measure"]][1]])).strip()
+     if c["tol"]:
+@@ -65,6 +72,23 @@ def sentence(c):
+     return words(WORDS[c["measure"]][1]).format(what) + "\n" + words(OPS[c["op"]]).format(value)
+ 
+ 
++def bears_of(args):
++    """The names of safety(...) and sag(...): the part, the faces held, the faces pushed, the force as one reads it"""
++    held, pushed, force = [], [], ""
++    for a in args[1:]:
++        name, _eq, value = a.partition("=")
++        name, value = name.strip(), value.strip()
++        if name == "hold":
++            held.append(value)
++        elif name == "load":
++            pushed.append(value)
++        elif name == "force":
++            force = value + " N"
++        elif name == "kg":
++            force = value + " kg"
++    return args[0] if args else "", held, pushed, force
++
++
+ def line_of(measure, args, op, value, unit="", tol=0.0, why=""):
+     """The condition as it is kept"""
+     text = "%s(%s) %s %s" % (measure, ", ".join(args), op, number(value))
+@@ -113,6 +137,29 @@ def picked(faces):
+     return list(dict.fromkeys(out)), why
+ 
+ 
++def picked_faces():
++    """[(the part, the face)] of what is selected, for a load on one part; and why a face has none"""
++    import ShapeNames
++
++    out, why = [], ""
++    for sel in Gui.Selection.getSelectionEx("", 0):
++        parts = {o.Name for o in DesignCheck._part_candidates(sel.Object.Document)}
++        for sub in sel.SubElementNames:
++            steps = sub.split(".")
++            for k in range(len(steps)):
++                path = "".join(s + "." for s in steps[:k])
++                obj = sel.Object.getSubObject(path, retType=1) if path else sel.Object
++                if obj is None or obj.Name not in parts:
++                    continue
++                if steps[-1].startswith("Face"):
++                    try:
++                        out.append((name_of_part(obj), ShapeNames.name(obj, ".".join(steps[k:]))))
++                    except ShapeNames.ShapeNameError as e:
++                        why = str(e)
++                break
++    return list(dict.fromkeys(out)), why
++
++
+ def joints(selected=False):
+     """The names of the joints that move, of the document or of the selection"""
+     if not selected:
+@@ -161,7 +208,7 @@ class RequirementsPanel:
+         lay.addWidget(self.reason)
+         row = QtWidgets.QHBoxLayout()
+         self.measure_btn = QtWidgets.QPushButton(words(T("Measure all")))
+-        self.measure_btn.clicked.connect(self.measure_all)
++        self.measure_btn.clicked.connect(lambda: self.measure_all())
+         self.delete_btn = QtWidgets.QPushButton(words(T("Remove")))
+         self.delete_btn.clicked.connect(self.remove)
+         row.addWidget(self.measure_btn)
+@@ -179,6 +226,27 @@ class RequirementsPanel:
+         self.where = QtWidgets.QLineEdit()
+         self.where.setClearButtonEnabled(True)
+         grid.addRow(words(T("Of")), self.where)
++        # what a load is about: which faces a click gives, and how hard it is pushed
++        self.held_btn = QtWidgets.QRadioButton(words(T("Held")))
++        self.pushed_btn = QtWidgets.QRadioButton(words(T("Pushed")))
++        self.held_btn.setChecked(True)
++        side = QtWidgets.QHBoxLayout()
++        side.addWidget(self.held_btn)
++        side.addWidget(self.pushed_btn)
++        side.addStretch(1)
++        self.side_label = QtWidgets.QLabel(words(T("Faces")))
++        grid.addRow(self.side_label, side)
++        self.force = QtWidgets.QDoubleSpinBox()
++        self.force.setRange(0.0, 1e9)
++        self.force.setDecimals(2)
++        self.force.setLocale(QtCore.QLocale.c())
++        self.force.textFromValue = number
++        self.force.setSuffix(" N")
++        self.force.setValue(100)
++        self.force.setToolTip(words(T("Straight down. 10 N is about the weight of 1 kg.")))
++        self.force.valueChanged.connect(lambda v: self.bears(force="force=" + number(v)))
++        self.force_label = QtWidgets.QLabel(words(T("Force")))
++        grid.addRow(self.force_label, self.force)
+         value = QtWidgets.QHBoxLayout()
+         self.op = QtWidgets.QComboBox()
+         for op, label in OPS.items():
+@@ -225,7 +293,7 @@ class RequirementsPanel:
+         self.where.setText(", ".join(picks[:2]))
+         self.fill()
+         if self.lines and sum(1 for _ in DesignCheck._part_candidates(doc)) <= BY_ITSELF:
+-            self.measure_all()
++            self.measure_all(quick=True)
+         Gui.Selection.addObserver(self)
+         App.addDocumentObserver(self)
+ 
+@@ -308,6 +376,14 @@ class RequirementsPanel:
+         self.unit = c["unit"] or ""
+         self.show_unit()
+         self.where.setText(", ".join(c["args"]))
++        if c["measure"] in BEARS:
++            self.force.blockSignals(True)  # (kg= or a direction stay as they are written)
++            text = bears_of(c["args"])[3]
++            try:
++                self.force.setValue(float(text.split()[0]) * (9.80665 if text.endswith("kg") else 1.0))
++            except (ValueError, IndexError):
++                pass
++            self.force.blockSignals(False)
+         self.op.setCurrentIndex(self.op.findData(c["op"]))
+         self.value.setValue(c["value"] / c["factor"])
+         self.tol.setValue(c["tol"] / c["factor"])
+@@ -327,7 +403,8 @@ class RequirementsPanel:
+         self.show_unit()
+         self.where.clear()
+         self.where.setPlaceholderText(
+-            words(T("Click a joint in the tree, or its name; * for each")) if name == "moving"
++            words(T("Click the face that is held, then the one that is pushed")) if name in BEARS
++            else words(T("Click a joint in the tree, or its name; * for each")) if name == "moving"
+             else words(T("Click two faces")) if WORDS[name][2] and least == 2
+             else words(T("Click a face")) if WORDS[name][2]
+             else words(T("Click two parts, or names (Shelf*)")) if least == 2
+@@ -336,6 +413,9 @@ class RequirementsPanel:
+         if name == "moving":
+             there = joints()
+             self.where.setText(there[0] if len(there) == 1 else "*" if there else "")
++        for w in (self.held_btn, self.pushed_btn, self.side_label, self.force, self.force_label):
++            w.setVisible(name in BEARS)
++        self.held_btn.setChecked(True)
+         self.op.setCurrentIndex(self.op.findData(WORDS[name][3]))
+         self.op_changed()
+ 
+@@ -348,10 +428,48 @@ class RequirementsPanel:
+         if doc == self.doc.Name:
+             QtCore.QTimer.singleShot(0, self.take_picks)  # (once all of the pick is there)
+ 
++    def bears(self, part=None, hold=None, load=None, force=None):
++        """Change what is given in the line of a load; the rest stays as it was written"""
++        args = Requirements._split(self.where.text())
++        now = {"part": args[0] if args and "=" not in args[0] else ""}
++        for name in ("hold", "load"):
++            now[name] = [a for a in args if a.partition("=")[0].strip() == name]
++        now["force"] = next((a for a in args if a.partition("=")[0].strip() in ("force", "kg")), "force=" + number(self.force.value()))
++        for name, value in (("part", part), ("hold", hold), ("load", load), ("force", force)):
++            if value is not None:
++                now[name] = value
++        self.where.setText(", ".join(x for x in [now["part"], *now["hold"], *now["load"], now["force"]] if x))
++
++    def take_loaded(self):
++        """The faces that are held, then (a click without Ctrl) those that are pushed"""
++        found, why = picked_faces()
++        if why:
++            self.status.setText(why)
++        if not found:
++            return
++        part = found[-1][0]
++        names = [face for p, face in found if p == part]
++        was, held, pushed, _force = bears_of(Requirements._split(self.where.text()))
++        if was != part:
++            held, pushed = [], []
++            self.held_btn.setChecked(True)
++        elif self.held_btn.isChecked() and held and not pushed and len(names) == 1 and names != held:
++            self.pushed_btn.setChecked(True)
++        if self.held_btn.isChecked():
++            held = names
++        else:
++            pushed = names
++        self.bears(part, ["hold=" + n for n in held], ["load=" + n for n in pushed])
++        if not why:
++            self.status.setText("" if held and pushed else words(T("Now click the face that is pushed.")))
++
+     def take_picks(self):
+         if self.closed:
+             return
+         measure = self.measure.currentData()
++        if measure in BEARS:
++            self.take_loaded()
++            return
+         names, why = (joints(True), "") if measure == "moving" else picked(WORDS[measure][2])
+         if why:
+             self.status.setText(why)
+@@ -371,6 +489,9 @@ class RequirementsPanel:
+ 
+     def busy(self, work):
+         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
++        if self.measure.currentData() in BEARS:
++            self.status.setText(words(T("Calculating how it bears the load: up to 20 seconds…")))
++            self.status.repaint()
+         try:
+             return work()
+         finally:
+@@ -417,11 +538,13 @@ class RequirementsPanel:
+             self.fill()
+ 
+     # -- measuring, one condition at a time so that the window answers in between
+-    def measure_all(self):
++    def measure_all(self, quick=False):
++        """quick: what takes long only as it is known (when the window opens)"""
+         if self.timer.isActive():
+             self.timer.stop()
+             self.measure_btn.setText(words(T("Measure all")))
+             return
++        self.quick = quick
+         self.waiting = list(dict.fromkeys(self.lines))
+         self.rows = {}
+         self.fill(self.chosen())
+@@ -435,7 +558,7 @@ class RequirementsPanel:
+             return
+         line = self.waiting.pop(0)
+         self.timer.stop()  # (a condition may take longer than the interval)
+-        found = Requirements.check(self.doc, [line])
++        found = Requirements.check(self.doc, [line], quick=self.quick)
+         if found:
+             self.rows[line] = found[0]
+         self.fill(self.chosen())
+diff --git a/src/Mod/Unified/StrengthTest.py b/src/Mod/Unified/StrengthTest.py
+new file mode 100644
+index 000000000..49e99b556
+--- /dev/null
++++ b/src/Mod/Unified/StrengthTest.py
+@@ -0,0 +1,192 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""How a part bears a load: finite elements (Gmsh, CalculiX) without setting up an analysis.
++
++    solve(shape, hold=["Face1"], load=["Face2"], force=App.Vector(0, 0, -100), young=205.0)
++        -> {"stress": MPa, "stress_at": point, "sag": mm, "sag_at": point, "nodes": n, "settled": bool}
++
++One part, linear and static, of one material the same in all directions. The faces of hold do not
++move at all (as if welded); the force is spread over the faces of load. Right at a held face the
++stress of such a model has no end, so the points on it are left out of the greatest stress. The
++mesh is made finer until the two numbers stay ("settled"); where a corner without a radius is what
++decides, the stress goes on growing and that is said.
++
++Used by the conditions safety(...) and sag(...) of Requirements.py. A guide, no proof: fatigue,
++impact, buckling, joints and the grain of wood or of a printed part are not in it.
++"""
++
++import contextlib
++import hashlib
++import io
++import json
++import os
++import shutil
++import tempfile
++
++import FreeCAD as App
++import Part
++
++from CliWords import translate
++
++POISSON = 0.3
++MOST_NODES = 40000  # about 20 seconds on a small PC
++_known = None  # what was calculated for the same shape and load: {key: result}
++
++
++class StrengthError(RuntimeError):
++    """It cannot be calculated; the reason"""
++
++
++def key_of(shape, hold, load, force, young):
++    """The same for the same shape, faces and load, also after it was saved and read again"""
++    face = [(f.Area, *f.CenterOfMass) for f in map(shape.getElement, sorted(hold) + sorted(load))]
++    m = shape.MatrixOfInertia
++    numbers = [shape.Volume, shape.Area, *shape.CenterOfMass, m.A11, m.A22, m.A33, m.A12, m.A13, m.A23, *sum(face, ()), *force, young]
++    size = max(shape.BoundBox.DiagonalLength, 1.0)
++    text = " ".join("%.6g" % (0.0 if abs(x) < 1e-7 * size else x) for x in numbers)
++    return hashlib.sha256(("%s %d %d" % (text, len(shape.Faces), len(hold))).encode()).hexdigest()[:24]
++
++
++def _memory():
++    return os.path.join(App.getUserCachePath(), "strength.json")
++
++
++def known():
++    """What was calculated on this computer: a design file made anew has the same shapes again"""
++    global _known
++    if _known is None:
++        try:
++            with open(_memory(), encoding="utf-8") as f:
++                _known = json.load(f)
++        except (OSError, ValueError):
++            _known = {}
++    return _known
++
++
++def _remember(key, result):
++    rows = known()
++    rows[key] = result
++    for old in list(rows)[:-300]:
++        del rows[old]
++    try:
++        path = _memory()
++        os.makedirs(os.path.dirname(path), exist_ok=True)
++        with open(path + ".%d" % os.getpid(), "w", encoding="utf-8") as f:
++            json.dump(rows, f)
++        os.replace(f.name, path)
++    except OSError:
++        pass  # (calculated again another time)
++
++
++def solve(shape, hold, load, force, young, say=None):
++    """young in GPa, force in N, the faces by number (Face3)"""
++    if len(shape.Solids) != 1:
++        raise StrengthError(translate("Requirements", "the part is not one solid"))
++    if force.Length < 1e-9:
++        raise StrengthError(translate("Requirements", "the force is 0"))
++    key = key_of(shape, hold, load, force, young)
++    if key in known():
++        return known()[key]
++    size, last = (shape.Volume / 150) ** (1 / 3), None
++    for turn in range(4):
++        if say:
++            say(turn + 1)
++        now = _once(shape, hold, load, force, young, size)
++        now["settled"] = last is not None and abs(now["sag"] - last["sag"]) <= 0.03 * now["sag"] and (
++            abs(now["stress"] - last["stress"]) <= 0.08 * now["stress"])  # fmt: skip
++        last = now
++        # (the next has about four times the nodes)
++        if now["settled"] or now["nodes"] * 3 > MOST_NODES:
++            break
++        size *= 0.62
++    _remember(key, last)
++    return last
++
++
++class _Quiet:
++    """The meshing and the solver tell all they do on the console"""
++
++    def __enter__(self):
++        self.was = {}
++        for where in App.Console.GetObservers():
++            self.was[where] = {what: App.Console.GetStatus(where, what) for what in ("Log", "Msg", "Wrn", "Err")}
++            for what in ("Log", "Msg", "Wrn", "Err"):
++                App.Console.SetStatus(where, what, False)
++
++    def __exit__(self, *_error):
++        for where, kinds in self.was.items():
++            for what, on in kinds.items():
++                if on is not None:
++                    App.Console.SetStatus(where, what, on)
++
++
++def _once(shape, hold, load, force, young, size):
++    try:
++        import ObjectsFem
++        from femmesh import gmshtools
++        from femtools import ccxtools
++    except ImportError as e:
++        raise StrengthError(translate("Requirements", "the FEM workbench is not there: {}").format(e)) from None
++    before = App.ActiveDocument
++    folder = tempfile.mkdtemp(prefix="strength_")
++    doc = App.newDocument("Strength", hidden=True, temp=True)
++    try:
++        with _Quiet(), contextlib.redirect_stdout(io.StringIO()):  # (--json is on the standard output)
++            part = doc.addObject("Part::Feature", "Part")
++            part.Shape = shape
++            way = doc.addObject("Part::Feature", "Way")
++            way.Shape = Part.makeLine(App.Vector(), App.Vector(force).normalize() * 10)
++            analysis = ObjectsFem.makeAnalysis(doc)
++            solver = analysis.addObject(ObjectsFem.makeSolverCalculiXCcxTools(doc))[0]
++            solver.AnalysisType = "static"
++            matter = analysis.addObject(ObjectsFem.makeMaterialSolid(doc))[0]
++            card = matter.Material
++            card.update(Name="Material", YoungsModulus="%g MPa" % (young * 1000), PoissonRatio="%g" % POISSON)
++            matter.Material = card
++            fixed = analysis.addObject(ObjectsFem.makeConstraintFixed(doc))[0]
++            fixed.References = [(part, f) for f in hold]
++            push = analysis.addObject(ObjectsFem.makeConstraintForce(doc))[0]
++            push.References = [(part, f) for f in load]
++            push.Force = "%.9g N" % force.Length
++            push.Direction = (way, ["Edge1"])
++            doc.recompute()
++            if push.DirectionVector.dot(force) < 0:
++                push.Reversed = True
++                doc.recompute()
++            mesh = analysis.addObject(ObjectsFem.makeMeshGmsh(doc))[0]
++            mesh.Shape = part
++            mesh.ElementOrder = "2nd"
++            mesh.CharacteristicLengthMax = "%.6g mm" % size
++            gmshtools.GmshTools(mesh).create_mesh()
++            if not mesh.FemMesh.VolumeCount:
++                raise StrengthError(translate("Requirements", "no mesh could be made of the part (Gmsh)"))
++            tools = ccxtools.FemToolsCcx(analysis, solver, test_mode=False)
++            tools.update_objects()
++            tools.setup_working_dir(folder)
++            tools.setup_ccx()
++            wrong = tools.check_prerequisites()
++            if wrong:
++                raise StrengthError(" ".join(str(wrong).split()))
++            tools.purge_results()
++            tools.write_inp_file()
++            tools.ccx_run()
++            tools.load_results()
++            found = [o for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject")]
++            if not found or not found[0].vonMises:
++                raise StrengthError(translate("Requirements", "CalculiX gave no result"))
++            result, net = found[0], mesh.FemMesh
++            held = set()
++            for f in hold:
++                held.update(net.getNodesByFace(part.Shape.getElement(f)))
++            stress = [(s, n) for n, s in zip(result.NodeNumbers, result.vonMises) if n not in held]
++            if not stress:  # (all of it is held)
++                stress = list(zip(result.vonMises, result.NodeNumbers))
++            most, node = max(stress)
++            sag, low = max(zip(result.DisplacementLengths, result.NodeNumbers))
++            points = net.Nodes
++            return {"stress": most, "stress_at": tuple(points[node]), "sag": sag, "sag_at": tuple(points[low]),
++                    "nodes": len(points)}  # fmt: skip
++    finally:
++        App.closeDocument(doc.Name)
++        shutil.rmtree(folder, ignore_errors=True)
++        if before is not None and before.Name in App.listDocuments():
++            App.setActiveDocument(before.Name)
+diff --git a/src/Mod/Unified/TestRequirements.py b/src/Mod/Unified/TestRequirements.py
+index b70ec8144..c8eada992 100644
+--- a/src/Mod/Unified/TestRequirements.py
++++ b/src/Mod/Unified/TestRequirements.py
+@@ -126,6 +126,28 @@ class RequirementsTest(unittest.TestCase):
+         self.assertEqual(row["result"], "pass")
+         self.assertAlmostEqual(row["measured"], 2.68, 1)
+ 
++    def test_how_it_bears_a_load(self):
++        """A bar held at one end, the load spread on its top: against the formulas of the bent beam"""
++        import MassReport
++
++        MassReport.set_material(self.add("棒", Part.makeBox(200, 10, 20)), "SS400")
++        held = "棒, hold=棒/side@-x, load=棒/top"
++        late = R.check(self.doc, ["safety(%s, force=99) >= 2" % held], quick=True)[0]
++        self.assertEqual(late["result"], "unknown")  # (never calculated)
++        row = self.one("safety(%s, force=100) >= 2" % held)
++        self.assertEqual(row["result"], "pass", row)
++        self.assertAlmostEqual(row["measured"], 245 / 15.0, delta=1.5)  # M / W = 100 * 100 / 667
++        row = self.one("sag(%s, force=100) <= 0.05" % held)
++        self.assertEqual(row["result"], "fail", row)
++        self.assertAlmostEqual(row["measured"], 0.0732, delta=0.003)  # F L³ / 8 E I
++        # known now, also in the quick check; not any more with another size
++        self.assertEqual(R.check(self.doc, ["safety(%s, force=100) >= 2" % held], quick=True)[0]["result"], "pass")
++        for line in ("safety(棒) >= 2", "safety(%s) >= 2" % held, "sag(%s, force=x) <= 2" % held, "sag(%s, wind=3) <= 2" % held,
++                     "sag(棒, hold=棒/nothing, load=棒/top, force=1) <= 2", "sag(%s, force=0) <= 2" % held):  # fmt: skip
++            row = self.one(line)
++            self.assertEqual(row["result"], "unknown", row)
++            self.assertNotIn("Error", row["reason"])
++
+     def test_kept_in_the_file_and_checked_with_the_design(self):
+         self.add("A", Part.makeBox(10, 10, 10))
+         with self.assertRaises(R.ConditionError):
+diff --git a/src/Mod/Unified/TestRequirementsGui.py b/src/Mod/Unified/TestRequirementsGui.py
+index 9fcf604b3..6a7e7719a 100644
+--- a/src/Mod/Unified/TestRequirementsGui.py
++++ b/src/Mod/Unified/TestRequirementsGui.py
+@@ -128,6 +128,40 @@ class RequirementsGuiTest(unittest.TestCase):
+         self.assertEqual(Requirements.read(self.doc), ["moving(丁番) >= 0"])
+         self.assertIn("丁番", p.tree.topLevelItem(0).text(1))
+ 
++    def test_a_load(self):
++        """The held face, the pushed face, the force: how it bears the load"""
++        p = self.panel
++        box = self.doc.Box
++        box.Length = 100
++        box.addProperty("App::PropertyString", "MaterialName")
++        box.MaterialName = "SS400"
++        self.doc.recompute()
++        self.assertTrue(p.force.isHidden())
++        self.choose("safety")
++        self.assertFalse(p.force.isHidden())
++        self.click("Box", "Face1")
++        self.assertIn("hold=", p.where.text())
++        self.assertNotIn("load=", p.where.text())
++        self.click("Box", "Face6")
++        p.force.setValue(200)
++        part, held, pushed, force = RequirementsGui.bears_of(Requirements._split(p.where.text()))
++        self.assertEqual((part, len(held), len(pushed), force), ("箱", 1, 1, "200 N"))
++        # the pushed face once more, another: the held one stays
++        self.click("Box", "Face4")
++        self.assertEqual(RequirementsGui.bears_of(Requirements._split(p.where.text()))[1], held)
++        self.click("Box", "Face6")
++        p.take_now()
++        self.assertTrue(3.8 < p.value.value() < 4.4, (p.value.value(), p.status.text()))  # (by the formula: 4.08)
++        p.value.setValue(2)
++        p.add()
++        self.assertEqual(p.tree.topLevelItem(0).text(0), "✓")
++        # a changed shape is not calculated by itself
++        box.Height = 11
++        self.doc.recompute()
++        p.measure_all(quick=True)
++        wait(400)
++        self.assertEqual(p.tree.topLevelItem(0).text(0), "?")
++
+     def test_the_document_closed_under_it(self):
+         App.closeDocument(self.doc.Name)
+         self.doc = None
+diff --git a/src/Mod/Unified/requirements.md b/src/Mod/Unified/requirements.md
+index 31bca3848..3dc147794 100644
+--- a/src/Mod/Unified/requirements.md
++++ b/src/Mod/Unified/requirements.md
+@@ -30,11 +30,19 @@ FreeCADCmd 箱.FCStd --require 条件.txt     # 1 行に 1 つ書いたファイ
+ | `distance(箱/side@-x, 箱/side@+x) = 40 +- 0.05` | 2 つの面のあいだ |
+ | `diameter(穴/inner(1)) = 4.5` | 丸い面の直径 |
+ | `area(箱/top) >= 100` | 面の広さ（mm²） |
++| `safety(棚板, hold=棚板/side@-x, load=棚板/top, force=500) >= 2` | 強さ。留めた面と押す面を決めて、荷重の何倍まで持つか（降伏点 ÷ いちばん大きい応力）。材質が要る |
++| `sag(棚板, hold=棚板/side@-x, load=棚板/top, kg=20) <= 1` | 同じ荷重でのたわみ（mm） |
+ | `parts() = 12` | 部品の数。`parts(棚板*) = 3` なら、名前の合う部品の数 |
+ 
+ `moving` は端から端までを 25 か所と、いちばん近い所のまわりで測ります（そのあいだの一瞬は見ていません）。端の決まっていない
+ すべりと、閉じた輪になった関節（クランクなど）は「分からない」になります。後のほうは `--sweep` で調べます。
+ 
++`safety` と `sag` は、有限要素法（Gmsh と CalculiX）で計算します。`hold=` と `load=` は何度書いてもよく、力は `force=500`（N、下向き）、
++`force=(0, 100, 0)`（向きつき）、`kg=20`（その重さ）のどれかです。1 回に数秒から 20 秒かかるので、結果は文書と手元に覚えておきます。
++保存のときの検査では計算せず、形が変わっていれば「分からない」と知らせます。`--require` か、条件の窓の「全部はかる」で計算し直せます。
++**目安であって、保証ではありません。** 部品 1 つだけを、同じ材質が詰まった物として、ゆっくり一度だけ押したときの計算です。くり返しの疲れ・衝撃・
++座屈・ねじや溶接のつなぎ目・木目・3D 印刷の層は入っていません。人が乗る物や頭の上に吊る物は、この値だけで決めないでください。
++
+ 比べ方は `>=`・`<=`・`>`・`<`・`=`（`+-` で許す差）。
+ 
+ ## 面の名前
+-- 
+2.43.0
+

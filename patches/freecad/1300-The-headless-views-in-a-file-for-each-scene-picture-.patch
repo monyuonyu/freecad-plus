@@ -1,0 +1,3921 @@
+From 083f06174f6c62d3dfe0af05f0c4d63fb34cdc39 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 12:52:08 +0900
+Subject: [PATCH 1300/1306] The headless views in a file for each: scene,
+ picture, projection, overlaps
+
+ViewTools.cpp had all of them (2700 lines). What the picture and the
+projection share is in ViewScene.h; ViewTools.h no longer brings Python.h to
+the drawings.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/CMakeLists.txt     |    4 +
+ src/Mod/Part/App/ShapeOverlap.cpp   |  454 +++++++
+ src/Mod/Part/App/ViewProjection.cpp |  778 +++++++++++
+ src/Mod/Part/App/ViewRender.cpp     |  434 +++++++
+ src/Mod/Part/App/ViewScene.h        |  207 +++
+ src/Mod/Part/App/ViewTools.cpp      | 1847 +--------------------------
+ src/Mod/Part/App/ViewTools.h        |    4 +-
+ 7 files changed, 1917 insertions(+), 1811 deletions(-)
+ create mode 100644 src/Mod/Part/App/ShapeOverlap.cpp
+ create mode 100644 src/Mod/Part/App/ViewProjection.cpp
+ create mode 100644 src/Mod/Part/App/ViewRender.cpp
+ create mode 100644 src/Mod/Part/App/ViewScene.h
+
+diff --git a/src/Mod/Part/App/CMakeLists.txt b/src/Mod/Part/App/CMakeLists.txt
+index 1e3c72ef5..ed9d39224 100644
+--- a/src/Mod/Part/App/CMakeLists.txt
++++ b/src/Mod/Part/App/CMakeLists.txt
+@@ -631,6 +631,10 @@ SET(Part_SRCS
+     Tools.h
+     ShapeDigest.cpp
+     ShapeDigest.h
++    ShapeOverlap.cpp
++    ViewProjection.cpp
++    ViewRender.cpp
++    ViewScene.h
+     ViewTools.cpp
+     ViewTools.h
+     ViewToolsPy.cpp
+diff --git a/src/Mod/Part/App/ShapeOverlap.cpp b/src/Mod/Part/App/ShapeOverlap.cpp
+new file mode 100644
+index 000000000..824f640a5
+--- /dev/null
++++ b/src/Mod/Part/App/ShapeOverlap.cpp
+@@ -0,0 +1,454 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++// Pairs of shapes that overlap (findInterferences)
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <functional>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <thread>
++#include <tuple>
++#include <unordered_map>
++
++#include <BRepAlgoAPI_Common.hxx>
++#include <BRepBndLib.hxx>
++#include <BRepBuilderAPI_Copy.hxx>
++#include <BRepGProp.hxx>
++#include <gp_Trsf.hxx>
++#include <Bnd_Box.hxx>
++#include <GProp_GProps.hxx>
++#include <Message_ProgressIndicator.hxx>
++#include <TopExp.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopTools_ListOfShape.hxx>
++#include <TopoDS.hxx>
++
++#include <Base/Exception.h>
++#include <Base/MemoryGuard.h>
++#include <Base/UserActivity.h>
++
++#include "ShapeDigest.h"
++#include "Tools.h"
++#include "ViewTools.h"
++
++using namespace Part::ViewTools;
++// ------------------------------------------------------------------ interference
++
++namespace
++{
++// bumped by cancelInterferences: a run seeing it change stops (the application quit while a
++// design check computed in the background; its threads ran on into the torn-down OCC: SEGV,
++// exit code 1 after a normal close)
++std::atomic<unsigned> interferenceGeneration {0};
++// of the run that started last: its pairs and how many of them are measured
++std::atomic<std::size_t> interferencePairs {0};
++std::atomic<std::size_t> interferencePairsDone {0};
++// the run that stopped because the memory is low
++std::atomic<unsigned> interferenceLowMemory {0};
++
++// What a boolean asks, at each of its steps, whether to go on. It is told to stop when the run
++// was cancelled (a pair of heavy solids took seconds more before it was looked at), and a run
++// left in the background waits here while the user is at work: its threads took the processor
++// from the drawing (each picture of a model being turned on a laptop that draws with its CPU:
++// 36 to 62 ms while a check ran, 26 ms after)
++class InterferenceProgress: public Message_ProgressIndicator
++{
++public:
++    InterferenceProgress(unsigned generation, bool background)
++        : generation(generation)
++        , background(background)
++    {}
++    bool cancelled() const
++    {
++        return interferenceGeneration.load() != generation;
++    }
++    void wait() const
++    {
++        if (background) {
++            Base::UserActivity::waitUntilQuiet(
++                std::chrono::milliseconds(300),
++                std::chrono::milliseconds(20000),
++                [this] { return cancelled(); }
++            );
++        }
++    }
++    Standard_Boolean UserBreak() override
++    {
++        wait();
++        if (!cancelled() && Base::MemoryGuard::stopAsked()) {
++            // all its threads: the pairs measured so far are not the answer
++            unsigned mine = generation;
++            interferenceLowMemory = mine + 1;
++            interferenceGeneration.compare_exchange_strong(mine, mine + 1);
++        }
++        return cancelled();
++    }
++
++protected:
++    void Show(const Message_ProgressScope&, const Standard_Boolean) override
++    {}
++
++private:
++    const unsigned generation;
++    const bool background;
++};
++
++// The common of two shapes. Given the two shapes, the constructor of BRepAlgoAPI_Common
++// computes at once: a fuzzy value set after it and Build() called again computed everything a
++// second time (half of the time of every design check)
++TopoDS_Shape commonOf(
++    const TopoDS_Shape& a,
++    const TopoDS_Shape& b,
++    double fuzzy,
++    const Handle(InterferenceProgress) & progress,
++    bool& done
++)
++{
++    TopTools_ListOfShape arguments;
++    TopTools_ListOfShape tools;
++    arguments.Append(a);
++    tools.Append(b);
++    BRepAlgoAPI_Common op;
++    op.SetArguments(arguments);
++    op.SetTools(tools);
++    if (fuzzy > 0) {
++        op.SetFuzzyValue(fuzzy);
++    }
++    op.SetRunParallel(Standard_False);
++    // Without this it makes the tolerances of its arguments larger, and the next pair with one of
++    // them comes out otherwise: a pair of 44 mm³ was now and then 6 mm³ in the same model, as the
++    // threads happened to take the pairs
++    op.SetNonDestructive(Standard_True);
++    op.Build(progress->Start());
++    done = op.IsDone();
++    return done ? op.Shape() : TopoDS_Shape();
++}
++}  // namespace
++
++void Part::ViewTools::cancelInterferences()
++{
++    ++interferenceGeneration;
++}
++
++std::pair<std::size_t, std::size_t> Part::ViewTools::interferenceProgress()
++{
++    return {interferencePairsDone.load(), interferencePairs.load()};
++}
++
++std::vector<InterferencePair> Part::ViewTools::findInterferences(
++    const std::vector<TopoDS_Shape>& shapes,
++    double tolerance,
++    double minVolume,
++    int threads,
++    InterferenceStats* stats,
++    const std::vector<bool>* moving,
++    bool background
++)
++{
++    using clock = std::chrono::steady_clock;
++    auto t0 = clock::now();
++    const int n = (int)shapes.size();
++    struct Box
++    {
++        double x0, y0, z0, x1, y1, z1;
++        bool valid;
++    };
++    const unsigned generation = interferenceGeneration.load();
++    const int most = threads > 0 ? threads : (int)std::max(1U, std::thread::hardware_concurrency());
++    auto run = [](int count, const std::function<void()>& work) {
++        if (count <= 1) {
++            work();
++            return;
++        }
++        std::vector<std::thread> pool;
++        for (int i = 0; i < count; ++i) {
++            pool.emplace_back(work);
++        }
++        for (auto& th : pool) {
++            th.join();
++        }
++    };
++    std::atomic<size_t> next {0};
++    // for each of count things, on all the threads; waits while the user is at work
++    auto forEach = [&](size_t count, const std::function<void(size_t)>& one) {
++        next = 0;
++        run(std::min<int>(most, std::max<int>(1, (int)count)), [&]() {
++            InterferenceProgress progress(generation, background);
++            for (size_t k = next++; k < count; k = next++) {
++                progress.wait();
++                if (progress.cancelled()) {
++                    break;
++                }
++                one(k);
++            }
++        });
++        next = 0;
++    };
++
++    // What each shape is, but for where it is placed: the same parts are told by it. (The box of
++    // a part is the exact one of its curves and surfaces; those of 2311 solids took 33 s one
++    // after the other: each kind of part, at each angle it is turned to, has it worked out once.)
++    std::vector<std::optional<Part::ShapeDigest>> digests(n);
++    if (n > 1) {
++        forEach(n, [&](size_t i) {
++            if (!shapes[i].IsNull()) {
++                digests[i] = Part::digestOf(shapes[i], true);
++            }
++        });
++    }
++    std::vector<Box> boxes(n);
++    {
++        struct Turned
++        {
++            Part::ShapeDigest digest;
++            std::array<double, 9> turn;
++            bool operator<(const Turned& o) const
++            {
++                return std::tie(digest, turn) < std::tie(o.digest, o.turn);
++            }
++        };
++        auto shift = [&](int i) {
++            return shapes[i].Location().Transformation().TranslationPart();
++        };
++        std::map<Turned, int> known;
++        std::vector<int> boxOf(n);
++        std::vector<int> todo;
++        for (int i = 0; i < n; ++i) {
++            boxes[i].valid = false;
++            boxOf[i] = i;
++            if (digests[i]) {
++                const gp_Trsf t = shapes[i].Location().Transformation();
++                Turned key {*digests[i], {}};
++                for (int k = 0; k < 9; ++k) {
++                    key.turn[k] = t.Value(k / 3 + 1, k % 3 + 1);
++                }
++                boxOf[i] = known.emplace(key, i).first->second;
++            }
++            if (boxOf[i] == i) {
++                todo.push_back(i);
++            }
++        }
++        forEach(todo.size(), [&](size_t k) {
++            const int i = todo[k];
++            Bnd_Box b;
++            if (!shapes[i].IsNull()) {
++                BRepBndLib::AddOptimal(shapes[i], b, Standard_False, Standard_False);
++            }
++            if (!b.IsVoid()) {
++                b.Get(boxes[i].x0, boxes[i].y0, boxes[i].z0, boxes[i].x1, boxes[i].y1, boxes[i].z1);
++                boxes[i].valid = true;
++            }
++        });
++        for (int i = 0; i < n; ++i) {
++            if (boxOf[i] != i && boxes[boxOf[i]].valid) {
++                const gp_XYZ d = shift(i) - shift(boxOf[i]);
++                const Box& o = boxes[boxOf[i]];
++                boxes[i] = {o.x0 + d.X(), o.y0 + d.Y(), o.z0 + d.Z(),
++                            o.x1 + d.X(), o.y1 + d.Y(), o.z1 + d.Z(), true};
++            }
++        }
++    }
++    // sweep and prune along x
++    std::vector<int> order;
++    for (int i = 0; i < n; ++i) {
++        if (boxes[i].valid) {
++            order.push_back(i);
++        }
++    }
++    std::sort(order.begin(), order.end(), [&](int a, int b) { return boxes[a].x0 < boxes[b].x0; });
++    const double tol = std::max(tolerance, 0.0);
++    std::vector<std::pair<int, int>> candidates;
++    for (size_t i = 0; i < order.size(); ++i) {
++        const Box& A = boxes[order[i]];
++        for (size_t j = i + 1; j < order.size(); ++j) {
++            const Box& B = boxes[order[j]];
++            if (B.x0 > A.x1 + tol) {
++                break;
++            }
++            if (B.y0 > A.y1 + tol || A.y0 > B.y1 + tol || B.z0 > A.z1 + tol || A.z0 > B.z1 + tol) {
++                continue;
++            }
++            // the overlap is inside both boxes: boxes that share less than minVolume (parts that
++            // only touch, a cabinet on the floor) cannot overlap by more; no boolean for them (most
++            // of the time of a room's design check went to such pairs)
++            if (tol == 0) {
++                const double dx = std::min(A.x1, B.x1) - std::max(A.x0, B.x0);
++                const double dy = std::min(A.y1, B.y1) - std::max(A.y0, B.y0);
++                const double dz = std::min(A.z1, B.z1) - std::max(A.z0, B.z0);
++                if (dx <= 0 || dy <= 0 || dz <= 0 || dx * dy * dz <= minVolume) {
++                    continue;
++                }
++            }
++            int a = std::min(order[i], order[j]);
++            int b = std::max(order[i], order[j]);
++            if (moving && !(*moving)[a] && !(*moving)[b]) {
++                continue;
++            }
++            candidates.emplace_back(a, b);
++        }
++    }
++    std::sort(candidates.begin(), candidates.end());
++    auto t1 = clock::now();
++
++    std::vector<double> volume(candidates.size(), 0.0);
++    std::vector<gp_Pnt> centre(candidates.size());
++    const int nthreads = std::min<int>(most, std::max<int>(1, (int)candidates.size()));
++    interferencePairsDone = 0;
++    interferencePairs = candidates.size();
++    std::mutex errorMutex;
++    std::string firstError;
++    // Pairs of the same two parts lying the same way to each other (the same bracket with the
++    // same screw, twenty times in a cabinet) overlap by the same: one of them is measured, and
++    // the others take its volume, and its centre moved to where they are.
++    std::vector<size_t> twinOf(candidates.size());  // the pair measured for each
++    std::vector<int> base(candidates.size());       // the shape its centre moves with
++    std::vector<size_t> todo;
++    std::vector<size_t> howMany(candidates.size(), 1);
++    {
++        std::map<Part::PairKey, size_t> known;
++        for (size_t k = 0; k < candidates.size(); ++k) {
++            int a = candidates[k].first;
++            int b = candidates[k].second;
++            twinOf[k] = k;
++            base[k] = a;
++            if (digests[a] && digests[b]) {
++                const auto [key, turned] = Part::pairOf(*digests[a], shapes[a], *digests[b], shapes[b]);
++                if (turned) {
++                    base[k] = b;
++                }
++                twinOf[k] = known.emplace(key, k).first->second;
++            }
++            if (twinOf[k] == k) {
++                todo.push_back(k);
++            }
++            else {
++                ++howMany[twinOf[k]];
++            }
++        }
++    }
++    std::size_t measured = todo.size();
++
++    auto worker = [&]() {
++        // each thread has its own copies, the geometry too: with the surfaces shared the threads
++        // counted the users of the same ones up and down, and all of it took a tenth longer
++        std::unordered_map<int, TopoDS_Shape> copies;
++        auto get = [&](int i) -> const TopoDS_Shape& {
++            if (nthreads == 1) {
++                return shapes[i];
++            }
++            auto it = copies.find(i);
++            if (it == copies.end()) {
++                it = copies.emplace(i, BRepBuilderAPI_Copy(shapes[i], Standard_True, Standard_False).Shape())
++                         .first;
++            }
++            return it->second;
++        };
++        Handle(InterferenceProgress) progress = new InterferenceProgress(generation, background);
++        for (size_t at = next++; at < todo.size();
++             interferencePairsDone += howMany[todo[at]], at = next++) {
++            const size_t k = todo[at];
++            progress->wait();
++            if (progress->cancelled()) {
++                break;  // cancelled: the pairs not done stay at 0
++            }
++            try {
++                bool done = false;
++                const TopoDS_Shape& first = get(candidates[k].first);
++                const TopoDS_Shape& second = get(candidates[k].second);
++                TopoDS_Shape common
++                    = commonOf(first, second, tol, progress, done);
++                if (progress->cancelled()) {
++                    break;  // stopped inside the boolean: not a boolean that failed
++                }
++                if (!done) {
++                    volume[k] = -1;
++                    continue;
++                }
++                if (tol < 0.01 && !TopExp_Explorer(common, TopAbs_SOLID).More()) {
++                    // empty though the boxes meet: once more with a fuzzy value (two plates with
++                    // holes, the walls of their holes 0.0012 mm apart, came back empty with
++                    // thousands of mm³ overlapping)
++                    TopoDS_Shape again
++                        = commonOf(first, second, 0.01, progress, done);
++                    if (progress->cancelled()) {
++                        break;
++                    }
++                    if (done && TopExp_Explorer(again, TopAbs_SOLID).More()) {
++                        common = again;
++                    }
++                }
++                GProp_GProps props;
++                BRepGProp::VolumeProperties(common, props);
++                volume[k] = std::fabs(props.Mass());
++                if (volume[k] > 0) {
++                    centre[k] = props.CentreOfMass();
++                }
++            }
++            catch (const Standard_Failure& e) {
++                std::lock_guard<std::mutex> lock(errorMutex);
++                if (firstError.empty()) {
++                    firstError = e.GetMessageString() ? e.GetMessageString() : "OCC error";
++                }
++                volume[k] = -1;
++            }
++        }
++    };
++    run(nthreads, worker);
++
++    // the pairs not measured: as their twin, but a boolean that failed for it may not fail for
++    // them, at another place
++    todo.clear();
++    for (size_t k = 0; k < candidates.size(); ++k) {
++        const size_t twin = twinOf[k];
++        if (twin == k) {
++            continue;
++        }
++        if (volume[twin] < 0) {
++            todo.push_back(k);
++            continue;
++        }
++        volume[k] = volume[twin];
++        if (volume[k] > 0) {
++            centre[k] = centre[twin].Transformed(
++                shapes[base[k]].Location().Transformation()
++                * shapes[base[twin]].Location().Transformation().Inverted()
++            );
++        }
++    }
++    if (!todo.empty() && interferenceGeneration.load() == generation) {
++        measured += todo.size();
++        for (size_t k : todo) {
++            howMany[k] = 0;  // counted with their twin
++        }
++        next = 0;
++        run(nthreads, worker);
++    }
++    if (interferenceLowMemory.load() == generation + 1) {
++        throw Base::LowMemoryException(Base::MemoryGuard::lastWords());
++    }
++    auto t2 = clock::now();
++
++    std::vector<InterferencePair> result;
++    for (size_t k = 0; k < candidates.size(); ++k) {
++        if (volume[k] > minVolume) {
++            const gp_Pnt& c = centre[k];
++            result.push_back({candidates[k].first, candidates[k].second, volume[k], c.X(), c.Y(), c.Z()});
++        }
++        else if (volume[k] < 0) {
++            // the boolean failed: report it so it is not silently taken as clear
++            result.push_back({candidates[k].first, candidates[k].second, -1.0});
++        }
++    }
++    if (stats) {
++        stats->candidates = candidates.size();
++        stats->measured = measured;
++        stats->secondsBoxes = std::chrono::duration<double>(t1 - t0).count();
++        stats->secondsBooleans = std::chrono::duration<double>(t2 - t1).count();
++    }
++    return result;
++}
+diff --git a/src/Mod/Part/App/ViewProjection.cpp b/src/Mod/Part/App/ViewProjection.cpp
+new file mode 100644
+index 000000000..44f32cec3
+--- /dev/null
++++ b/src/Mod/Part/App/ViewProjection.cpp
+@@ -0,0 +1,778 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++// Shapes projected with their hidden parts removed: visible faces as polygons, visible edges
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <limits>
++
++#include <clipper2/clipper.h>
++
++#include "Tools.h"
++#include "ViewScene.h"
++#include "ViewTools.h"
++
++using namespace Part::ViewTools;
++using namespace Part::ViewTools::Internal;
++// ------------------------------------------------------------------ hidden line removal
++
++namespace
++{
++
++using Clipper2Lib::Path64;
++using Clipper2Lib::Paths64;
++using Clipper2Lib::Point64;
++
++struct Group
++{
++    int face = 0;  // index in scene.faces
++    Paths64 region;
++    Paths64 tris;  // counter-clockwise triangles of region
++    double a = 0, b = 0, c = 0;  // depth = a*X + b*Y + c in integer space
++    double dmin = 0, dmax = 0;
++    std::int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // bounding box
++};
++
++struct Space
++{
++    double ox = 0, oy = 0, S = 1;
++    std::int64_t X(double x) const
++    {
++        return std::llround((x - ox) * S);
++    }
++    std::int64_t Y(double y) const
++    {
++        return std::llround((y - oy) * S);
++    }
++    double x(double X) const
++    {
++        return X / S + ox;
++    }
++    double y(double Y) const
++    {
++        return Y / S + oy;
++    }
++};
++
++// convex polygon of the rectangle part where A*X + B*Y + C < 0
++Path64 halfPlaneClip(double A, double B, double C, double x0, double y0, double x1, double y1)
++{
++    std::vector<std::array<double, 2>> poly = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
++    std::vector<std::array<double, 2>> out;
++    auto f = [&](const std::array<double, 2>& p) {
++        return A * p[0] + B * p[1] + C;
++    };
++    for (size_t i = 0; i < poly.size(); ++i) {
++        const auto& p = poly[i];
++        const auto& q = poly[(i + 1) % poly.size()];
++        double fp = f(p), fq = f(q);
++        if (fp < 0) {
++            out.push_back(p);
++        }
++        if ((fp < 0) != (fq < 0)) {
++            double t = fp / (fp - fq);
++            out.push_back({p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t});
++        }
++    }
++    Path64 path;
++    for (const auto& p : out) {
++        path.emplace_back(std::llround(p[0]), std::llround(p[1]));
++    }
++    return path;
++}
++
++// Point in the closed region (boundary included, within tol): an edge that lies exactly
++// on the outline of a nearer face is hidden, the nearer face's own edge is drawn there.
++bool insideRegion(const Paths64& region, double X, double Y, double tol)
++{
++    // even-odd over the paths: Clipper results have holes as separate paths
++    int count = 0;
++    for (const auto& path : region) {
++        bool in = false;
++        size_t n = path.size();
++        for (size_t i = 0, j = n - 1; i < n; j = i++) {
++            double xi = (double)path[i].x, yi = (double)path[i].y;
++            double xj = (double)path[j].x, yj = (double)path[j].y;
++            double ex = xi - xj, ey = yi - yj;
++            double len2 = ex * ex + ey * ey;
++            double t = len2 > 0 ? std::clamp(((X - xj) * ex + (Y - yj) * ey) / len2, 0.0, 1.0) : 0.0;
++            if (std::hypot(xj + ex * t - X, yj + ey * t - Y) <= tol) {
++                return true;
++            }
++            if (((yi > Y) != (yj > Y)) && (X < (xj - xi) * (Y - yi) / (yj - yi) + xi)) {
++                in = !in;
++            }
++        }
++        if (in) {
++            ++count;
++        }
++    }
++    return (count % 2) == 1;
++}
++
++void collectPolygons(const Clipper2Lib::PolyPath64& node, const Space& sp, std::vector<Polygon2d>& out)
++{
++    for (const auto& child : node) {
++        // child is an outer polygon, its children are holes
++        Polygon2d poly;
++        for (const auto& pt : child->Polygon()) {
++            poly.outer.push_back({sp.x((double)pt.x), sp.y((double)pt.y)});
++        }
++        if (Clipper2Lib::Area(child->Polygon()) < 0) {
++            std::reverse(poly.outer.begin(), poly.outer.end());
++        }
++        for (const auto& hole : *child) {
++            std::vector<Point2d> h;
++            for (const auto& pt : hole->Polygon()) {
++                h.push_back({sp.x((double)pt.x), sp.y((double)pt.y)});
++            }
++            if (Clipper2Lib::Area(hole->Polygon()) > 0) {
++                std::reverse(h.begin(), h.end());
++            }
++            poly.holes.push_back(std::move(h));
++            // islands inside holes
++            collectPolygons(*hole, sp, out);
++        }
++        out.push_back(std::move(poly));
++    }
++}
++
++}  // namespace
++
++Projection Part::ViewTools::projectVisible(
++    const std::vector<SceneItem>& items,
++    const Camera& cam,
++    double deflection,
++    bool withEdges,
++    const ViewOptions& vo
++)
++{
++    Budget budget(vo);
++    std::vector<std::string> warnings;
++    std::vector<SceneItem> storage;
++    const std::vector<SceneItem>& shown = prepareItems(items, cam, vo, storage, &warnings);
++    Scene scene = buildScene(shown, regionDeflection(vo, deflection), budget);
++    Projection result;
++    auto finish = [&]() {
++        if (budget.stop) {
++            result.complete = false;
++            char buf[200];
++            std::snprintf(
++                buf,
++                sizeof(buf),
++                "time limit of %g s reached: the result is incomplete (nearest faces first)",
++                vo.maxSeconds
++            );
++            warnings.insert(warnings.begin(), buf);
++        }
++        for (const auto& w : warnings) {
++            result.warning += (result.warning.empty() ? "" : "\n") + w;
++        }
++        if (budget.progress) {
++            std::fprintf(stderr, "  done (%.1f s)\n", budget.elapsed());
++        }
++        return std::move(result);
++    };
++
++    // 2D extent
++    double xmin = 1e300, xmax = -1e300, ymin = 1e300, ymax = -1e300;
++    for (const auto& f : scene.faces) {
++        for (const auto& p : f.p) {
++            double x {}, y {}, d {};
++            cam.project(p, x, y, d);
++            xmin = std::min(xmin, x);
++            xmax = std::max(xmax, x);
++            ymin = std::min(ymin, y);
++            ymax = std::max(ymax, y);
++        }
++    }
++    for (const auto& e : scene.edges) {
++        for (const auto& p : e.p) {
++            double x {}, y {}, d {};
++            cam.project(p, x, y, d);
++            xmin = std::min(xmin, x);
++            xmax = std::max(xmax, x);
++            ymin = std::min(ymin, y);
++            ymax = std::max(ymax, y);
++        }
++    }
++    if (vo.hasRegion) {
++        Rect2 r = projectBox(regionBox(vo), cam);
++        xmin = r.x0;
++        ymin = r.y0;
++        xmax = r.x1;
++        ymax = r.y1;
++    }
++    if (xmin > xmax) {
++        return finish();
++    }
++    result.xmin = xmin;
++    result.xmax = xmax;
++    result.ymin = ymin;
++    result.ymax = ymax;
++
++    Space sp;
++    sp.ox = xmin;
++    sp.oy = ymin;
++    double extent = std::max({xmax - xmin, ymax - ymin, 1e-9});
++    sp.S = 1e8 / extent;
++    const double diag = std::sqrt(scene.box.IsVoid() ? 1.0 : scene.box.SquareExtent());
++    const double eps = std::max(diag * 1e-7, scene.deflection * 0.25);
++
++    // groups: planar faces as a whole, curved faces per triangle
++    std::vector<std::vector<Group>> faceGroups(scene.faces.size());
++    std::vector<double> faceShade(scene.faces.size(), 1.0);
++    parallelFor(scene.faces.size(), budget, "faces", [&](std::size_t fidx, int) {
++        const int fi = (int)fidx;
++        const SFace& f = scene.faces[fi];
++        std::vector<double> X(f.p.size()), Y(f.p.size()), D(f.p.size());
++        for (size_t k = 0; k < f.p.size(); ++k) {
++            double x {}, y {}, d {};
++            cam.project(f.p[k], x, y, d);
++            X[k] = (double)sp.X(x);
++            Y[k] = (double)sp.Y(y);
++            D[k] = d;
++        }
++        gp_Vec nsum(0, 0, 0);
++        auto addGroup = [&](const std::vector<std::array<int, 3>>& tris, const gp_Vec& normal) {
++            gp_Vec n = normal;
++            double nx = n.XYZ().Dot(cam.right.XYZ());
++            double ny = n.XYZ().Dot(cam.up.XYZ());
++            double nd = n.XYZ().Dot(cam.dir.XYZ());
++            if (std::fabs(nd) < 1e-9 * n.Magnitude()) {
++                return;  // seen edge-on
++            }
++            if (nd > 0 && f.solid) {
++                return;  // turned away inside a solid
++            }
++            Group g;
++            g.face = fi;
++            // d = d0 - (nx (x - x0) + ny (y - y0)) / nd, with x = X/S + ox
++            const int k0 = tris.front()[0];
++            const double d0 = D[k0];
++            g.a = -nx / nd / sp.S;
++            g.b = -ny / nd / sp.S;
++            g.c = d0 - g.a * X[k0] - g.b * Y[k0];
++            g.dmin = 1e300;
++            g.dmax = -1e300;
++            for (const auto& t : tris) {
++                Path64 path;
++                for (int e = 0; e < 3; ++e) {
++                    path.emplace_back((std::int64_t)X[t[e]], (std::int64_t)Y[t[e]]);
++                    g.dmin = std::min(g.dmin, D[t[e]]);
++                    g.dmax = std::max(g.dmax, D[t[e]]);
++                }
++                if (Clipper2Lib::Area(path) < 0) {
++                    std::reverse(path.begin(), path.end());
++                }
++                if (Clipper2Lib::Area(path) != 0) {
++                    g.tris.push_back(std::move(path));
++                }
++            }
++            if (g.tris.empty()) {
++                return;
++            }
++            g.region = g.tris.size() == 1 ? g.tris : Clipper2Lib::Union(g.tris, Clipper2Lib::FillRule::NonZero);
++            if (g.region.empty()) {
++                return;
++            }
++            Clipper2Lib::Rect64 r = Clipper2Lib::GetBounds(g.region);
++            g.x0 = r.left;
++            g.y0 = r.top;
++            g.x1 = r.right;
++            g.y1 = r.bottom;
++            faceGroups[fi].push_back(std::move(g));
++        };
++        if (f.planar) {
++            gp_Vec n(0, 0, 0);
++            for (const auto& t : f.t) {
++                n += triNormal(f.p[t[0]], f.p[t[1]], f.p[t[2]]);
++            }
++            if (n.SquareMagnitude() > 1e-30) {
++                addGroup(f.t, n);
++                nsum = n;
++            }
++        }
++        else {
++            for (const auto& t : f.t) {
++                gp_Vec n = triNormal(f.p[t[0]], f.p[t[1]], f.p[t[2]]);
++                if (n.SquareMagnitude() < 1e-30) {
++                    continue;
++                }
++                if (n.Dot(gp_Vec(cam.dir)) < 0) {
++                    nsum += n;
++                }
++                addGroup({t}, n);
++            }
++        }
++        if (nsum.SquareMagnitude() > 1e-30) {
++            faceShade[fi] = shadeOf(cam, nsum.Normalized());
++        }
++    });
++    std::vector<Group> groups;
++    std::vector<std::vector<int>> groupsOfFace(scene.faces.size());
++    for (std::size_t fi = 0; fi < faceGroups.size(); ++fi) {
++        for (auto& g : faceGroups[fi]) {
++            groupsOfFace[fi].push_back((int)groups.size());
++            groups.push_back(std::move(g));
++        }
++        faceGroups[fi] = std::vector<Group>();
++    }
++
++    // Depth buffer of the nearest group at each pixel.  What hides part of a group F is,
++    // at every point, also hidden by or equal to the nearest surface there; so the groups
++    // that are on top somewhere over F are the only ones to clip F with.  Before, every
++    // group whose box overlapped F's was clipped against F (minutes for 1000 parts).
++    const double W1 = (xmax - xmin) * sp.S, H1 = (ymax - ymin) * sp.S;
++    const int res = 2048;  // pixels along the longer side
++    const double ps = std::max({W1, H1, 1.0}) / res;
++    const int RW = std::max(1, (int)std::ceil(W1 / ps) + 1);
++    const int RH = std::max(1, (int)std::ceil(H1 / ps) + 1);
++    const double margin = 2 * eps;
++    std::vector<double> zbuf((size_t)RW * RH, std::numeric_limits<double>::infinity());
++    std::vector<int> ibuf((size_t)RW * RH, -1);
++    auto edgeFn = [](double ax, double ay, double bx, double by, double px, double py) {
++        return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
++    };
++    // pixels whose centre is inside triangle t (grown by r): f(index, cx, cy)
++    auto scanTriangle = [&](const Path64& t, double r, auto&& f) {
++        const double x0 = (double)t[0].x, y0 = (double)t[0].y;
++        const double x1 = (double)t[1].x, y1 = (double)t[1].y;
++        const double x2 = (double)t[2].x, y2 = (double)t[2].y;
++        const double l01 = std::hypot(x1 - x0, y1 - y0), l12 = std::hypot(x2 - x1, y2 - y1),
++                     l20 = std::hypot(x0 - x2, y0 - y2);
++        int i0 = std::max(0, (int)std::floor((std::min({x0, x1, x2}) - r) / ps - 0.5));
++        int i1 = std::min(RW - 1, (int)std::ceil((std::max({x0, x1, x2}) + r) / ps - 0.5));
++        int j0 = std::max(0, (int)std::floor((std::min({y0, y1, y2}) - r) / ps - 0.5));
++        int j1 = std::min(RH - 1, (int)std::ceil((std::max({y0, y1, y2}) + r) / ps - 0.5));
++        for (int j = j0; j <= j1; ++j) {
++            const double cy = (j + 0.5) * ps;
++            for (int i = i0; i <= i1; ++i) {
++                const double cx = (i + 0.5) * ps;
++                if (edgeFn(x0, y0, x1, y1, cx, cy) >= -r * l01 && edgeFn(x1, y1, x2, y2, cx, cy) >= -r * l12
++                    && edgeFn(x2, y2, x0, y0, cx, cy) >= -r * l20) {
++                    f((size_t)j * RW + i, cx, cy);
++                }
++            }
++        }
++    };
++    for (int gi = 0; gi < (int)groups.size(); ++gi) {
++        const Group& G = groups[gi];
++        for (const auto& t : G.tris) {
++            scanTriangle(t, 0.0, [&](size_t idx, double cx, double cy) {
++                const double d = G.a * cx + G.b * cy + G.c;
++                const double z = zbuf[idx];
++                // coincident faces: the later group wins, as in the exact test below
++                if (d < z - margin || (d <= z + margin && gi > ibuf[idx])) {
++                    zbuf[idx] = std::min(d, z);
++                    ibuf[idx] = gi;
++                }
++            });
++        }
++    }
++    if (budget.progress) {
++        std::fprintf(stderr, "  depth buffer %dx%d, %zu groups (%.1f s)\n", RW, RH, groups.size(), budget.elapsed());
++    }
++
++    // A curved face is clipped per triangle, and triangles smaller than a pixel (thin ones
++    // near a silhouette) may own no pixel of the buffer: when one triangle of a face is a
++    // candidate, so are the others of that face that overlap the box.
++    std::vector<int> faceOfGroup(groups.size());
++    for (int gi = 0; gi < (int)groups.size(); ++gi) {
++        faceOfGroup[gi] = groups[gi].face;
++    }
++    auto addSiblings = [&](std::vector<int>& candidates, std::vector<int>& stamp, int mark,
++                           std::int64_t x0, std::int64_t y0, std::int64_t x1, std::int64_t y1) {
++        const std::size_t n = candidates.size();
++        int lastFace = -1;
++        for (std::size_t k = 0; k < n; ++k) {
++            const int face = faceOfGroup[candidates[k]];
++            if (face == lastFace || groupsOfFace[face].size() < 2) {
++                continue;
++            }
++            lastFace = face;
++            for (int gi : groupsOfFace[face]) {
++                const Group& G = groups[gi];
++                if (stamp[gi] == mark || G.x1 < x0 || G.x0 > x1 || G.y1 < y0 || G.y0 > y1) {
++                    continue;
++                }
++                stamp[gi] = mark;
++                candidates.push_back(gi);
++            }
++        }
++    };
++    const int threadCount = budget.threadCount(std::numeric_limits<std::size_t>::max());
++    std::vector<std::vector<int>> stamps(threadCount, std::vector<int>(groups.size(), -1));
++    std::vector<int> marks(threadCount, 0);
++
++    // nearest groups first: when the time runs out the result has the front of the scene
++    std::vector<int> order(groups.size());
++    for (int i = 0; i < (int)order.size(); ++i) {
++        order[i] = i;
++    }
++    std::sort(order.begin(), order.end(), [&](int a, int b) {
++        return groups[a].dmin < groups[b].dmin;
++    });
++
++    // visible region of each group
++    std::vector<Paths64> visible(groups.size());
++    parallelFor(order.size(), budget, "hidden surfaces", [&](std::size_t k, int tid) {
++        const int gi = order[k];
++        const Group& F = groups[gi];
++        std::vector<int>& stamp = stamps[tid];
++        const int mark = ++marks[tid];
++        std::vector<int> candidates;
++        for (const auto& t : F.tris) {
++            scanTriangle(t, 1.5 * ps, [&](size_t idx, double cx, double cy) {
++                const int id = ibuf[idx];
++                if (id < 0 || id == gi || stamp[id] == mark) {
++                    return;
++                }
++                if (zbuf[idx] < F.a * cx + F.b * cy + F.c + margin) {
++                    stamp[id] = mark;
++                    candidates.push_back(id);
++                }
++            });
++        }
++        addSiblings(candidates, stamp, mark, F.x0, F.y0, F.x1, F.y1);
++        Paths64 occluders;
++        for (int hi : candidates) {
++            const Group& G = groups[hi];
++            if (G.x1 < F.x0 || G.x0 > F.x1 || G.y1 < F.y0 || G.y0 > F.y1) {
++                continue;
++            }
++            {
++                // coincident faces (a body twice, a STEP assembly with copies): the later
++                // group wins; before, each counted the other as behind and both stayed
++                // visible, so SVG/PPTX got every such face twice
++                double A0 = G.a - F.a, B0 = G.b - F.b, C0 = G.c - F.c;
++                double sx = (double)(std::min(F.x1, G.x1) - std::max(F.x0, G.x0)) + 4;
++                double sy = (double)(std::min(F.y1, G.y1) - std::max(F.y0, G.y0)) + 4;
++                double xm = (double)std::max(F.x0, G.x0), ym = (double)std::max(F.y0, G.y0);
++                if (std::fabs(A0) * sx + std::fabs(B0) * sy + std::fabs(A0 * xm + B0 * ym + C0) <= eps) {
++                    if (hi > gi) {
++                        occluders.insert(occluders.end(), G.region.begin(), G.region.end());
++                    }
++                    continue;
++                }
++            }
++            if (G.dmin >= F.dmax - eps) {
++                continue;  // behind
++            }
++            if (G.dmax < F.dmin - eps) {
++                occluders.insert(occluders.end(), G.region.begin(), G.region.end());
++                continue;
++            }
++            // where is G nearer than F:  dG - dF + eps < 0
++            double A = G.a - F.a, B = G.b - F.b, C = G.c - F.c + eps;
++            double bx0 = (double)std::max(F.x0, G.x0) - 2, by0 = (double)std::max(F.y0, G.y0) - 2;
++            double bx1 = (double)std::min(F.x1, G.x1) + 2, by1 = (double)std::min(F.y1, G.y1) + 2;
++            if (std::fabs(A) * (bx1 - bx0) + std::fabs(B) * (by1 - by0) < 1e-12) {
++                if (C < 0) {
++                    occluders.insert(occluders.end(), G.region.begin(), G.region.end());
++                }
++                continue;
++            }
++            Path64 hp = halfPlaneClip(A, B, C, bx0, by0, bx1, by1);
++            if (hp.size() < 3) {
++                continue;
++            }
++            Paths64 part = Clipper2Lib::Intersect(G.region, Paths64 {hp}, Clipper2Lib::FillRule::NonZero);
++            occluders.insert(occluders.end(), part.begin(), part.end());
++        }
++        if (occluders.empty()) {
++            visible[gi] = F.region;
++        }
++        else {
++            visible[gi] = Clipper2Lib::Difference(F.region, occluders, Clipper2Lib::FillRule::NonZero);
++        }
++    });
++    const bool facesComplete = !budget.stop;
++
++    // per face
++    Path64 window;
++    if (vo.hasRegion) {
++        const auto wx = (std::int64_t)std::llround(W1), wy = (std::int64_t)std::llround(H1);
++        const std::int64_t zero = 0;
++        window.push_back(Point64(zero, zero));
++        window.push_back(Point64(wx, zero));
++        window.push_back(Point64(wx, wy));
++        window.push_back(Point64(zero, wy));
++    }
++    const double minArea = std::pow(extent * 1e-4, 2);
++    std::vector<VisibleFace> perFace(scene.faces.size());
++    parallelFor(
++        scene.faces.size(),
++        budget,
++        "outlines",
++        [&](std::size_t fidx, int) {
++            const int fi = (int)fidx;
++            Paths64 all;
++            double depthSum = 0, areaSum = 0;
++            for (int gi : groupsOfFace[fi]) {
++                for (const auto& path : visible[gi]) {
++                    double area = std::fabs(Clipper2Lib::Area(path));
++                    double cxp = 0, cyp = 0;
++                    for (const auto& pt : path) {
++                        cxp += (double)pt.x;
++                        cyp += (double)pt.y;
++                    }
++                    cxp /= (double)path.size();
++                    cyp /= (double)path.size();
++                    const Group& G = groups[gi];
++                    depthSum += (G.a * cxp + G.b * cyp + G.c) * area;
++                    areaSum += area;
++                }
++                all.insert(all.end(), visible[gi].begin(), visible[gi].end());
++            }
++            if (all.empty() || areaSum <= 0) {
++                return;
++            }
++            Clipper2Lib::PolyTree64 tree;
++            Clipper2Lib::Clipper64 clipper;
++            clipper.AddSubject(all);
++            if (vo.hasRegion) {
++                clipper.AddClip(Paths64 {window});
++                clipper.Execute(Clipper2Lib::ClipType::Intersection, Clipper2Lib::FillRule::NonZero, tree);
++            }
++            else {
++                clipper.Execute(Clipper2Lib::ClipType::Union, Clipper2Lib::FillRule::NonZero, tree);
++            }
++            VisibleFace& vf = perFace[fi];
++            const SFace& f = scene.faces[fi];
++            vf.item = f.item;
++            vf.face = f.face;
++            vf.color = f.color;
++            vf.section = f.section;
++            vf.shade = f.section ? 1.0 : faceShade[fi];
++            vf.depth = depthSum / areaSum;
++            collectPolygons(tree, sp, vf.polygons);
++            // drop slivers below a square of 0.5 % of a pixel on a 1000 px picture
++            vf.polygons.erase(
++                std::remove_if(
++                    vf.polygons.begin(),
++                    vf.polygons.end(),
++                    [minArea](const Polygon2d& p) {
++                        double a = 0;
++                        for (size_t i = 0, j = p.outer.size() - 1; i < p.outer.size(); j = i++) {
++                            a += p.outer[j][0] * p.outer[i][1] - p.outer[i][0] * p.outer[j][1];
++                        }
++                        return std::fabs(a) / 2 < minArea;
++                    }
++                ),
++                vf.polygons.end()
++            );
++        },
++        true
++    );
++    for (auto& vf : perFace) {
++        if (!vf.polygons.empty()) {
++            result.faces.push_back(std::move(vf));
++        }
++    }
++    perFace.clear();
++    std::stable_sort(result.faces.begin(), result.faces.end(), [](const VisibleFace& a, const VisibleFace& b) {
++        return a.depth > b.depth;
++    });
++    if (!withEdges || !facesComplete) {
++        return finish();
++    }
++
++    // visible edges
++    struct Seg
++    {
++        int item;
++        int kind;
++        gp_Pnt a, b;
++        int chain;  // consecutive segments of one polyline
++    };
++    std::vector<Seg> segs;
++    int chain = 0;
++    for (const auto& e : scene.edges) {
++        for (size_t k = 1; k < e.p.size(); ++k) {
++            segs.push_back({e.item, e.kind, e.p[k - 1], e.p[k], chain});
++        }
++        ++chain;
++    }
++    for (const auto& s : scene.soft) {
++        double da = s.na.Dot(gp_Vec(cam.dir));
++        double db = s.nb.Dot(gp_Vec(cam.dir));
++        if ((da < 0) != (db < 0)) {
++            segs.push_back({s.item, 1, s.a, s.b, chain++});
++        }
++    }
++
++    std::vector<std::vector<std::pair<double, double>>> segVisible(segs.size());
++    std::vector<char> segDone(segs.size(), 0);
++    parallelFor(segs.size(), budget, "edges", [&](std::size_t si, int tid) {
++        const Seg& seg = segs[si];
++        double xa {}, ya {}, da {}, xb {}, yb {}, db {};
++        cam.project(seg.a, xa, ya, da);
++        cam.project(seg.b, xb, yb, db);
++        double XA = (double)sp.X(xa), YA = (double)sp.Y(ya), XB = (double)sp.X(xb), YB = (double)sp.Y(yb);
++        double dx = XB - XA, dy = YB - YA;
++        // the part of the segment inside the zoom window
++        double tlo = 0, thi = 1;
++        if (vo.hasRegion) {
++            auto clip = [&](double p, double q) {
++                if (std::fabs(p) < 1e-300) {
++                    return q >= 0;
++                }
++                double r = q / p;
++                if (p < 0) {
++                    tlo = std::max(tlo, r);
++                }
++                else {
++                    thi = std::min(thi, r);
++                }
++                return true;
++            };
++            if (!clip(-dx, XA) || !clip(dx, W1 - XA) || !clip(-dy, YA) || !clip(dy, H1 - YA) || tlo >= thi) {
++                segDone[si] = 1;
++                return;
++            }
++        }
++        // candidates: groups on top near the segment
++        std::vector<int>& stamp = stamps[tid];
++        const int mark = ++marks[tid];
++        std::vector<int> candidates;
++        const double len = std::hypot(dx, dy);
++        const int steps = std::max(1, (int)std::ceil(len / (0.5 * ps)));
++        const double dfar = std::max(da, db) + margin;
++        for (int k = 0; k <= steps; ++k) {
++            double t = (double)k / steps;
++            int ci = (int)std::floor((XA + dx * t) / ps);
++            int cj = (int)std::floor((YA + dy * t) / ps);
++            for (int j = std::max(0, cj - 1); j <= std::min(RH - 1, cj + 1); ++j) {
++                for (int i = std::max(0, ci - 1); i <= std::min(RW - 1, ci + 1); ++i) {
++                    size_t idx = (size_t)j * RW + i;
++                    int id = ibuf[idx];
++                    if (id >= 0 && stamp[id] != mark && zbuf[idx] < dfar) {
++                        stamp[id] = mark;
++                        candidates.push_back(id);
++                    }
++                }
++            }
++        }
++        std::vector<std::pair<double, double>> hidden;
++        {
++            auto bx0 = (std::int64_t)std::floor(std::min(XA, XB)), by0 = (std::int64_t)std::floor(std::min(YA, YB));
++            auto bx1 = (std::int64_t)std::ceil(std::max(XA, XB)), by1 = (std::int64_t)std::ceil(std::max(YA, YB));
++            addSiblings(candidates, stamp, mark, bx0, by0, bx1, by1);
++        }
++        auto sx0 = (std::int64_t)std::floor(std::min(XA, XB)), sy0 = (std::int64_t)std::floor(std::min(YA, YB));
++        auto sx1 = (std::int64_t)std::ceil(std::max(XA, XB)), sy1 = (std::int64_t)std::ceil(std::max(YA, YB));
++        for (int gi : candidates) {
++            const Group& G = groups[gi];
++            if (G.x1 < sx0 || G.x0 > sx1 || G.y1 < sy0 || G.y0 > sy1) {
++                continue;
++            }
++            if (G.dmin >= std::max(da, db) - eps) {
++                continue;
++            }
++            // f(t) = dG(t) - dseg(t) + eps, hidden where f < 0
++            double f0 = G.a * XA + G.b * YA + G.c - da + eps;
++            double f1 = G.a * XB + G.b * YB + G.c - db + eps;
++            double t0 = 0, t1 = 1;
++            if (f0 >= 0 && f1 >= 0) {
++                continue;
++            }
++            if (f0 < 0 && f1 >= 0) {
++                t1 = f0 / (f0 - f1);
++            }
++            else if (f0 >= 0 && f1 < 0) {
++                t0 = f0 / (f0 - f1);
++            }
++            // where is the segment inside G's region
++            std::vector<double> ts {t0, t1};
++            for (const auto& path : G.region) {
++                size_t n = path.size();
++                for (size_t i = 0, j = n - 1; i < n; j = i++) {
++                    double px = (double)path[j].x, py = (double)path[j].y;
++                    double qx = (double)path[i].x - px, qy = (double)path[i].y - py;
++                    double den = dx * qy - dy * qx;
++                    if (std::fabs(den) < 1e-12) {
++                        continue;
++                    }
++                    double t = ((px - XA) * qy - (py - YA) * qx) / den;
++                    double u = ((px - XA) * dy - (py - YA) * dx) / den;
++                    if (t > t0 && t < t1 && u >= 0 && u <= 1) {
++                        ts.push_back(t);
++                    }
++                }
++            }
++            std::sort(ts.begin(), ts.end());
++            for (size_t i = 1; i < ts.size(); ++i) {
++                if (ts[i] - ts[i - 1] < 1e-12) {
++                    continue;
++                }
++                double tm = (ts[i] + ts[i - 1]) / 2;
++                if (insideRegion(G.region, XA + dx * tm, YA + dy * tm, 4.0)) {
++                    hidden.emplace_back(ts[i - 1], ts[i]);
++                }
++            }
++        }
++        if (tlo > 0) {
++            hidden.emplace_back(0.0, tlo);
++        }
++        if (thi < 1) {
++            hidden.emplace_back(thi, 1.0);
++        }
++        // visible = [0,1] minus hidden
++        std::sort(hidden.begin(), hidden.end());
++        auto& vis = segVisible[si];
++        double cur = 0;
++        for (const auto& h : hidden) {
++            if (h.first > cur) {
++                vis.emplace_back(cur, h.first);
++            }
++            cur = std::max(cur, h.second);
++        }
++        if (cur < 1) {
++            vis.emplace_back(cur, 1.0);
++        }
++        segDone[si] = 1;
++    });
++
++    const double minLen = extent * 2e-4;
++    int lastChain = -1;
++    for (std::size_t si = 0; si < segs.size(); ++si) {
++        if (!segDone[si]) {
++            lastChain = -1;
++            continue;
++        }
++        const Seg& seg = segs[si];
++        const auto& vis = segVisible[si];
++        double xa {}, ya {}, da {}, xb {}, yb {}, db {};
++        cam.project(seg.a, xa, ya, da);
++        cam.project(seg.b, xb, yb, db);
++        double len = std::hypot(xb - xa, yb - ya);
++        for (const auto& v : vis) {
++            if ((v.second - v.first) * len < minLen) {
++                continue;
++            }
++            Point2d p0 {xa + (xb - xa) * v.first, ya + (yb - ya) * v.first};
++            Point2d p1 {xa + (xb - xa) * v.second, ya + (yb - ya) * v.second};
++            if (!result.edges.empty() && lastChain == seg.chain && v.first == 0.0) {
++                auto& last = result.edges.back().points.back();
++                if (std::hypot(last[0] - p0[0], last[1] - p0[1]) < minLen * 10) {
++                    result.edges.back().points.push_back(p1);
++                    lastChain = (v.second == 1.0) ? seg.chain : -1;
++                    continue;
++                }
++            }
++            VisibleEdge ve;
++            ve.item = seg.item;
++            ve.kind = seg.kind;
++            ve.points = {p0, p1};
++            result.edges.push_back(std::move(ve));
++            lastChain = (v.second == 1.0) ? seg.chain : -1;
++        }
++        if (vis.empty() || vis.back().second != 1.0) {
++            lastChain = -1;
++        }
++    }
++    return finish();
++}
+diff --git a/src/Mod/Part/App/ViewRender.cpp b/src/Mod/Part/App/ViewRender.cpp
+new file mode 100644
+index 000000000..39aba3020
+--- /dev/null
++++ b/src/Mod/Part/App/ViewRender.cpp
+@@ -0,0 +1,434 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++// A picture of shapes drawn by the processor, and its PNG file
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++
++#include <zlib.h>
++
++#include <Base/Exception.h>
++#include <Base/FileInfo.h>
++#include <Base/Stream.h>
++
++#include "Tools.h"
++#include "ViewScene.h"
++#include "ViewTools.h"
++
++using namespace Part::ViewTools;
++using namespace Part::ViewTools::Internal;
++namespace
++{
++
++// ------------------------------------------------------------------ raster
++
++struct Raster
++{
++    int w = 0, h = 0;
++    std::vector<float> depth;
++    std::vector<int> id;
++    std::vector<float> shade;
++    std::vector<std::int8_t> nrm;  // 3 per pixel, for creases
++
++    void init(int width, int height)
++    {
++        w = width;
++        h = height;
++        depth.assign((size_t)w * h, std::numeric_limits<float>::infinity());
++        id.assign((size_t)w * h, -1);
++        shade.assign((size_t)w * h, 1.0F);
++        nrm.assign((size_t)w * h * 3, 0);
++    }
++};
++
++struct Fit
++{
++    double cx = 0, cy = 0, scale = 1;
++    double W = 0, H = 0;
++    void toScreen(double x, double y, double& sx, double& sy) const
++    {
++        sx = (x - cx) * scale + W * 0.5;
++        sy = H * 0.5 - (y - cy) * scale;
++    }
++};
++
++Fit fitView(const Scene& scene, const Camera& cam, int W, int H, double margin)
++{
++    double xmin = 1e300, xmax = -1e300, ymin = 1e300, ymax = -1e300;
++    auto add = [&](const gp_Pnt& p) {
++        double x {}, y {}, d {};
++        cam.project(p, x, y, d);
++        xmin = std::min(xmin, x);
++        xmax = std::max(xmax, x);
++        ymin = std::min(ymin, y);
++        ymax = std::max(ymax, y);
++    };
++    for (const auto& f : scene.faces) {
++        for (const auto& p : f.p) {
++            add(p);
++        }
++    }
++    for (const auto& e : scene.edges) {
++        for (const auto& p : e.p) {
++            add(p);
++        }
++    }
++    Fit fit;
++    fit.W = W;
++    fit.H = H;
++    if (xmin > xmax) {
++        return fit;
++    }
++    double bw = std::max(xmax - xmin, 1e-9);
++    double bh = std::max(ymax - ymin, 1e-9);
++    double avW = W * (1 - 2 * margin);
++    double avH = H * (1 - 2 * margin);
++    fit.scale = std::min(avW / bw, avH / bh);
++    fit.cx = (xmin + xmax) / 2;
++    fit.cy = (ymin + ymax) / 2;
++    return fit;
++}
++
++void rasterize(Raster& R, const Scene& scene, const Camera& cam, const Fit& fit)
++{
++    // coincident faces (overlapping parts, both cut by a section): the first one drawn
++    // keeps the pixel, instead of noise deciding pixel by pixel (drawn as solid edges)
++    const double tie = 1e-7 * std::sqrt(scene.box.IsVoid() ? 1.0 : scene.box.SquareExtent());
++    for (int fi = 0; fi < (int)scene.faces.size(); ++fi) {
++        const SFace& f = scene.faces[fi];
++        std::vector<double> sx(f.p.size()), sy(f.p.size()), sd(f.p.size());
++        for (size_t k = 0; k < f.p.size(); ++k) {
++            double x {}, y {}, d {};
++            cam.project(f.p[k], x, y, d);
++            fit.toScreen(x, y, sx[k], sy[k]);
++            sd[k] = d;
++        }
++        for (const auto& t : f.t) {
++            const int a = t[0], b = t[1], c = t[2];
++            double area = (sx[b] - sx[a]) * (sy[c] - sy[a]) - (sx[c] - sx[a]) * (sy[b] - sy[a]);
++            if (std::fabs(area) < 1e-12) {
++                continue;
++            }
++            int x0 = std::max(0, (int)std::floor(std::min({sx[a], sx[b], sx[c]})));
++            int x1 = std::min(R.w - 1, (int)std::ceil(std::max({sx[a], sx[b], sx[c]})));
++            int y0 = std::max(0, (int)std::floor(std::min({sy[a], sy[b], sy[c]})));
++            int y1 = std::min(R.h - 1, (int)std::ceil(std::max({sy[a], sy[b], sy[c]})));
++            if (x0 > x1 || y0 > y1) {
++                continue;
++            }
++            // triangle normal (geometric) and smooth normals
++            gp_Vec tnorm = triNormal(f.p[a], f.p[b], f.p[c]);
++            const gp_Vec& na = f.n.empty() ? tnorm : f.n[a];
++            const gp_Vec& nb = f.n.empty() ? tnorm : f.n[b];
++            const gp_Vec& nc = f.n.empty() ? tnorm : f.n[c];
++            const double inv = 1.0 / area;
++            for (int py = y0; py <= y1; ++py) {
++                const double cyp = py + 0.5;
++                for (int px = x0; px <= x1; ++px) {
++                    const double cxp = px + 0.5;
++                    double w0 = ((sx[b] - cxp) * (sy[c] - cyp) - (sx[c] - cxp) * (sy[b] - cyp)) * inv;
++                    double w1 = ((sx[c] - cxp) * (sy[a] - cyp) - (sx[a] - cxp) * (sy[c] - cyp)) * inv;
++                    double w2 = 1.0 - w0 - w1;
++                    if (w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9) {
++                        continue;
++                    }
++                    double d = w0 * sd[a] + w1 * sd[b] + w2 * sd[c];
++                    size_t idx = (size_t)py * R.w + px;
++                    if (d >= R.depth[idx] - tie) {
++                        continue;
++                    }
++                    R.depth[idx] = (float)d;
++                    R.id[idx] = fi;
++                    gp_Vec n = na * w0 + nb * w1 + nc * w2;
++                    if (n.SquareMagnitude() < 1e-30) {
++                        n = tnorm;
++                    }
++                    n.Normalize();
++                    // face the viewer (two sided)
++                    if (n.Dot(gp_Vec(cam.dir)) > 0) {
++                        n.Reverse();
++                    }
++                    R.shade[idx] = (float)shadeOf(cam, n);
++                    R.nrm[idx * 3] = (std::int8_t)std::lround(n.X() * 127);
++                    R.nrm[idx * 3 + 1] = (std::int8_t)std::lround(n.Y() * 127);
++                    R.nrm[idx * 3 + 2] = (std::int8_t)std::lround(n.Z() * 127);
++                }
++            }
++        }
++    }
++}
++
++void dilate(std::vector<std::uint8_t>& mask, int w, int h, int radius)
++{
++    if (radius <= 0) {
++        return;
++    }
++    std::vector<std::uint8_t> out(mask.size(), 0);
++    for (int y = 0; y < h; ++y) {
++        for (int x = 0; x < w; ++x) {
++            if (!mask[(size_t)y * w + x]) {
++                continue;
++            }
++            for (int dy = -radius; dy <= radius; ++dy) {
++                for (int dx = -radius; dx <= radius; ++dx) {
++                    if (dx * dx + dy * dy > radius * radius + radius) {
++                        continue;
++                    }
++                    int xx = x + dx, yy = y + dy;
++                    if (xx >= 0 && yy >= 0 && xx < w && yy < h) {
++                        out[(size_t)yy * w + xx] = 1;
++                    }
++                }
++            }
++        }
++    }
++    mask.swap(out);
++}
++
++void drawSegment(std::vector<std::uint8_t>& mask, int w, int h, double x0, double y0, double x1, double y1)
++{
++    double len = std::hypot(x1 - x0, y1 - y0);
++    int steps = std::max(1, (int)std::ceil(len * 2));
++    for (int i = 0; i <= steps; ++i) {
++        double t = (double)i / steps;
++        int x = (int)std::floor(x0 + (x1 - x0) * t);
++        int y = (int)std::floor(y0 + (y1 - y0) * t);
++        if (x >= 0 && y >= 0 && x < w && y < h) {
++            mask[(size_t)y * w + x] = 1;
++        }
++    }
++}
++
++std::uint32_t crcOf(const std::string& type, const std::vector<std::uint8_t>& data)
++{
++    uLong crc = crc32(0L, Z_NULL, 0);
++    crc = crc32(crc, reinterpret_cast<const Bytef*>(type.data()), (uInt)type.size());
++    if (!data.empty()) {
++        crc = crc32(crc, data.data(), (uInt)data.size());
++    }
++    return (std::uint32_t)crc;
++}
++
++void putChunk(std::ostream& out, const std::string& type, const std::vector<std::uint8_t>& data)
++{
++    auto be32 = [&out](std::uint32_t v) {
++        char b[4] = {(char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v};
++        out.write(b, 4);
++    };
++    be32((std::uint32_t)data.size());
++    out.write(type.data(), 4);
++    if (!data.empty()) {
++        out.write(reinterpret_cast<const char*>(data.data()), (std::streamsize)data.size());
++    }
++    be32(crcOf(type, data));
++}
++
++}  // namespace
++
++// ------------------------------------------------------------------ render
++
++Image Part::ViewTools::render(
++    const std::vector<SceneItem>& items,
++    const Camera& cam,
++    const RenderOptions& opt,
++    const ViewOptions& vo
++)
++{
++    if (opt.width < 8 || opt.height < 8 || opt.width > 16384 || opt.height > 16384) {
++        throw Base::ValueError("Image size must be between 8 and 16384 pixels");
++    }
++    const std::string& style = opt.style;
++    const bool wire = style == "lines" || style == "wireframe";
++    const bool hiddenLines = style == "hidden-lines" || style == "hiddenlines";
++    const bool shadedOnly = style == "shaded-only" || style == "flat";
++    if (!wire && !hiddenLines && !shadedOnly && style != "shaded") {
++        throw Base::ValueError(
++            "Unknown style '" + style + "' (shaded, shaded-only, hidden-lines, lines)"
++        );
++    }
++    int s = std::clamp(opt.supersample, 1, 4);
++    while (s > 1 && (double)opt.width * opt.height * s * s > 40e6) {
++        --s;
++    }
++    const int W = opt.width * s;
++    const int H = opt.height * s;
++
++    Budget budget(vo);
++    std::vector<SceneItem> storage;
++    const std::vector<SceneItem>& shown = prepareItems(items, cam, vo, storage, nullptr);
++    Scene scene = buildScene(shown, regionDeflection(vo, opt.deflection), budget);
++    Fit fit = fitView(scene, cam, W, H, opt.margin);
++    if (vo.hasRegion) {
++        // frame the region instead of everything
++        Rect2 r = projectBox(regionBox(vo), cam);
++        double bw = std::max(r.x1 - r.x0, 1e-9), bh = std::max(r.y1 - r.y0, 1e-9);
++        fit.scale = std::min(W * (1 - 2 * opt.margin) / bw, H * (1 - 2 * opt.margin) / bh);
++        fit.cx = (r.x0 + r.x1) / 2;
++        fit.cy = (r.y0 + r.y1) / 2;
++    }
++    const int hatchPeriod = 9 * s;
++    const int hatchWidth = std::max(1, (int)std::lround(opt.lineWidth * s));
++
++    Raster R;
++    R.init(W, H);
++    std::vector<std::uint8_t> edge((size_t)W * H, 0);
++    if (!wire) {
++        rasterize(R, scene, cam, fit);
++        if (!shadedOnly) {
++            // edges from changes of face, depth jumps and creases
++            const double pix = 1.0 / fit.scale;
++            const double crease = std::cos(35.0 * M_PI / 180.0) * 127 * 127;
++            for (int y = 0; y < H; ++y) {
++                for (int x = 0; x < W; ++x) {
++                    size_t i = (size_t)y * W + x;
++                    for (int k = 0; k < 2; ++k) {
++                        int xx = x + (k == 0 ? 1 : 0);
++                        int yy = y + (k == 1 ? 1 : 0);
++                        if (xx >= W || yy >= H) {
++                            continue;
++                        }
++                        size_t j = (size_t)yy * W + xx;
++                        bool isEdge = false;
++                        if (R.id[i] != R.id[j]
++                            && (R.id[i] < 0 || R.id[j] < 0
++                                || scene.faces[R.id[i]].smooth != scene.faces[R.id[j]].smooth)) {
++                            isEdge = true;
++                        }
++                        else if (R.id[i] >= 0) {
++                            double dz = std::fabs((double)R.depth[i] - R.depth[j]);
++                            if (dz > 8 * pix) {
++                                isEdge = true;
++                            }
++                            else {
++                                double dot = (double)R.nrm[i * 3] * R.nrm[j * 3]
++                                    + (double)R.nrm[i * 3 + 1] * R.nrm[j * 3 + 1]
++                                    + (double)R.nrm[i * 3 + 2] * R.nrm[j * 3 + 2];
++                                isEdge = dot < crease;
++                            }
++                        }
++                        if (isEdge) {
++                            // mark the nearer pixel so the line sits on the front object
++                            if (R.depth[i] <= R.depth[j]) {
++                                edge[i] = 1;
++                            }
++                            else {
++                                edge[j] = 1;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++    else {
++        for (const auto& e : scene.edges) {
++            double px0 {}, py0 {};
++            for (size_t k = 0; k < e.p.size(); ++k) {
++                double x {}, y {}, d {}, sx {}, sy {};
++                cam.project(e.p[k], x, y, d);
++                fit.toScreen(x, y, sx, sy);
++                if (k > 0) {
++                    drawSegment(edge, W, H, px0, py0, sx, sy);
++                }
++                px0 = sx;
++                py0 = sy;
++            }
++        }
++    }
++    int radius = (int)std::lround((opt.lineWidth * s - 1.0) / 2.0);
++    dilate(edge, W, H, radius);
++
++    Image img;
++    img.width = opt.width;
++    img.height = opt.height;
++    img.rgb.assign((size_t)opt.width * opt.height * 3, 0);
++    for (int y = 0; y < opt.height; ++y) {
++        for (int x = 0; x < opt.width; ++x) {
++            double acc[3] = {0, 0, 0};
++            for (int sy = 0; sy < s; ++sy) {
++                for (int sx = 0; sx < s; ++sx) {
++                    size_t i = (size_t)(y * s + sy) * W + (x * s + sx);
++                    Color c = opt.background;
++                    if (edge[i]) {
++                        c = opt.edgeColor;
++                    }
++                    else if (R.id[i] >= 0) {
++                        if (hiddenLines) {
++                            c = {1.0F, 1.0F, 1.0F};
++                            if (scene.faces[R.id[i]].section && vo.sectionHatch
++                                && ((x * s + sx) + (y * s + sy)) % hatchPeriod < hatchWidth) {
++                                c = opt.edgeColor;
++                            }
++                        }
++                        else {
++                            const SFace& face = scene.faces[R.id[i]];
++                            const Color& fc = face.color;
++                            float sh = face.section ? 1.0F : R.shade[i];
++                            c = {fc[0] * sh, fc[1] * sh, fc[2] * sh};
++                            if (face.section && vo.sectionHatch
++                                && ((x * s + sx) + (y * s + sy)) % hatchPeriod < hatchWidth) {
++                                c = {fc[0] * 0.45F, fc[1] * 0.45F, fc[2] * 0.45F};
++                            }
++                        }
++                    }
++                    acc[0] += c[0];
++                    acc[1] += c[1];
++                    acc[2] += c[2];
++                }
++            }
++            for (int k = 0; k < 3; ++k) {
++                double v = acc[k] / (s * s);
++                img.rgb[((size_t)y * opt.width + x) * 3 + k] = (std::uint8_t)std::clamp(
++                    (int)std::lround(v * 255.0),
++                    0,
++                    255
++                );
++            }
++        }
++    }
++    return img;
++}
++
++void Part::ViewTools::writePng(const Image& img, const std::string& path)
++{
++    std::vector<std::uint8_t> raw;
++    raw.reserve((size_t)(img.width * 3 + 1) * img.height);
++    for (int y = 0; y < img.height; ++y) {
++        raw.push_back(0);
++        const auto* row = img.rgb.data() + (size_t)y * img.width * 3;
++        raw.insert(raw.end(), row, row + (size_t)img.width * 3);
++    }
++    uLongf len = compressBound((uLong)raw.size());
++    std::vector<std::uint8_t> zdata(len);
++    if (compress2(zdata.data(), &len, raw.data(), (uLong)raw.size(), 6) != Z_OK) {
++        throw Base::RuntimeError("PNG compression failed");
++    }
++    zdata.resize(len);
++
++    Base::FileInfo fi(path);
++    Base::ofstream out(fi, std::ios::out | std::ios::binary);
++    if (!out) {
++        throw Base::FileException("Cannot write file", fi);
++    }
++    const char sig[8] = {(char)0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
++    out.write(sig, 8);
++    std::vector<std::uint8_t> ihdr(13, 0);
++    auto put32 = [](std::uint8_t* p, std::uint32_t v) {
++        p[0] = (std::uint8_t)(v >> 24);
++        p[1] = (std::uint8_t)(v >> 16);
++        p[2] = (std::uint8_t)(v >> 8);
++        p[3] = (std::uint8_t)v;
++    };
++    put32(ihdr.data(), (std::uint32_t)img.width);
++    put32(ihdr.data() + 4, (std::uint32_t)img.height);
++    ihdr[8] = 8;  // bit depth
++    ihdr[9] = 2;  // RGB
++    putChunk(out, "IHDR", ihdr);
++    putChunk(out, "IDAT", zdata);
++    putChunk(out, "IEND", {});
++    out.close();
++    if (!out) {
++        throw Base::FileException("Cannot write file", fi);
++    }
++}
+diff --git a/src/Mod/Part/App/ViewScene.h b/src/Mod/Part/App/ViewScene.h
+new file mode 100644
+index 000000000..1d8abacc1
+--- /dev/null
++++ b/src/Mod/Part/App/ViewScene.h
+@@ -0,0 +1,207 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++// What the pictures (ViewRender.cpp) and the projections with hidden parts removed
++// (ViewProjection.cpp) are made from: the shapes as triangles and edges. Not for other files.
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <exception>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <Bnd_Box.hxx>
++#include <gp_Pnt.hxx>
++#include <gp_Vec.hxx>
++
++#include "ViewTools.h"
++
++namespace Part::ViewTools::Internal
++{
++
++struct SFace
++{
++    int item = 0;
++    int face = 0;
++    Color color {};
++    bool solid = false;  // belongs to a closed solid: faces turned away are never seen
++    bool planar = false;
++    int smooth = 0;  // faces with the same key meet without a visible edge (mesh patches)
++    bool section = false;  // cut face of a section plane
++    std::vector<gp_Pnt> p;
++    std::vector<gp_Vec> n;  // smooth vertex normals (outward)
++    std::vector<std::array<int, 3>> t;
++};
++
++struct SEdge
++{
++    int item = 0;
++    int kind = 0;  // 0 sharp, 2 smooth
++    std::vector<gp_Pnt> p;
++};
++
++// Inner edge of a curved face or a mesh: becomes a silhouette when one side faces the
++// viewer and the other does not
++struct SoftEdge
++{
++    int item = 0;
++    gp_Pnt a, b;
++    gp_Vec na, nb;
++};
++
++struct Scene
++{
++    std::vector<SFace> faces;
++    std::vector<SEdge> edges;
++    std::vector<SoftEdge> soft;
++    Bnd_Box box;
++    double deflection = 0;
++    int smoothKeys = 0;
++};
++
++// Time budget, cancel flag and progress messages of one projection or picture
++class Budget
++{
++public:
++    explicit Budget(const ViewOptions& vo)
++        : progress(vo.progress)
++        , maxSeconds(vo.maxSeconds)
++        , threads(vo.threads)
++        , t0(std::chrono::steady_clock::now())
++    {}
++    double elapsed() const
++    {
++        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++    }
++    bool expired()
++    {
++        if (!stop && maxSeconds > 0 && elapsed() > maxSeconds) {
++            stop = true;
++        }
++        return stop;
++    }
++    void say(const char* what, std::size_t done, std::size_t total) const
++    {
++        if (progress) {
++            std::fprintf(stderr, "  %s: %zu/%zu (%.1f s)\n", what, done, total, elapsed());
++            std::fflush(stderr);
++        }
++    }
++    int threadCount(std::size_t n) const
++    {
++        int t = threads > 0 ? threads : (int)std::max(1U, std::thread::hardware_concurrency());
++        return (int)std::max<std::size_t>(1, std::min<std::size_t>((std::size_t)t, n));
++    }
++
++    const bool progress;
++    const double maxSeconds;
++    const int threads;
++    std::atomic<bool> stop {false};
++
++private:
++    std::chrono::steady_clock::time_point t0;
++};
++
++// f(index, thread) for index 0..n-1 on several threads; stops early when the budget runs
++// out.  The calling thread watches the clock and prints progress every two seconds.
++template<typename F>
++void parallelFor(std::size_t n, Budget& budget, const char* what, F&& f, bool always = false)
++{
++    if (n == 0) {
++        return;
++    }
++    const int T = budget.threadCount(n);
++    std::atomic<std::size_t> next {0}, done {0};
++    std::atomic<int> running {T};
++    std::atomic<bool> failed {false};
++    std::exception_ptr error;
++    std::mutex errorMutex;
++    auto work = [&](int tid) {
++        for (;;) {
++            if (failed || (!always && budget.stop)) {
++                break;
++            }
++            std::size_t i = next++;
++            if (i >= n) {
++                break;
++            }
++            try {
++                f(i, tid);
++            }
++            catch (...) {
++                std::lock_guard<std::mutex> lock(errorMutex);
++                if (!error) {
++                    error = std::current_exception();
++                }
++                failed = true;
++            }
++            ++done;
++        }
++        --running;
++    };
++    std::vector<std::thread> pool;
++    for (int t = 0; t < T; ++t) {
++        pool.emplace_back(work, t);
++    }
++    double lastSay = budget.elapsed();
++    while (running > 0) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(50));
++        budget.expired();
++        if (budget.progress && budget.elapsed() - lastSay >= 2.0) {
++            lastSay = budget.elapsed();
++            budget.say(what, done, n);
++        }
++    }
++    for (auto& t : pool) {
++        t.join();
++    }
++    budget.say(what, done, n);
++    if (error) {
++        std::rethrow_exception(error);
++    }
++}
++
++inline gp_Vec triNormal(const gp_Pnt& a, const gp_Pnt& b, const gp_Pnt& c)
++{
++    return gp_Vec(a, b).Crossed(gp_Vec(a, c));
++}
++
++/// The items cut into triangles, each on a thread of its own
++Scene buildScene(const std::vector<SceneItem>& items, double deflection, Budget& budget);
++
++/// The light on a face, 0 to 1: two lights in camera space, \a n is a unit normal facing the viewer
++double shadeOf(const Camera& cam, const gp_Vec& n);
++
++struct Rect2
++{
++    double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
++    bool overlaps(const Rect2& o) const
++    {
++        return !(o.x1 < x0 || o.x0 > x1 || o.y1 < y0 || o.y0 > y1);
++    }
++};
++
++/// The rectangle a box covers on the screen
++Rect2 projectBox(const Bnd_Box& box, const Camera& cam);
++/// The box of the zoom
++Bnd_Box regionBox(const ViewOptions& vo);
++/// The deflection of a zoomed view: from the size of what is seen
++double regionDeflection(const ViewOptions& vo, double requested);
++
++/// The items as the view shows them: cut by the section plane, and those outside the zoom
++/// region left out (empty items keep the indices)
++const std::vector<SceneItem>& prepareItems(
++    const std::vector<SceneItem>& items,
++    const Camera& cam,
++    const ViewOptions& vo,
++    std::vector<SceneItem>& storage,
++    std::vector<std::string>* warnings
++);
++
++}  // namespace Part::ViewTools::Internal
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index e73f5b785..d42b47831 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -1,27 +1,16 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
+ 
++// The scene, the camera and the section of the headless views (ViewTools.h)
++
+ #include <algorithm>
+ #include <array>
+-#include <atomic>
+-#include <chrono>
+ #include <cmath>
+-#include <cstdio>
+-#include <cstdlib>
+-#include <exception>
+-#include <functional>
+ #include <iterator>
+-#include <limits>
+ #include <map>
+-#include <memory>
+ #include <mutex>
+-#include <optional>
+ #include <sstream>
+-#include <thread>
+-#include <tuple>
+ #include <unordered_map>
+ 
+-#include <zlib.h>
+-
+ #include <BRep_Builder.hxx>
+ #include <BRep_TEdge.hxx>
+ #include <BRep_CurveRepresentation.hxx>
+@@ -29,19 +18,13 @@
+ #include <BRep_Tool.hxx>
+ #include <BRepAdaptor_Curve.hxx>
+ #include <BRepAdaptor_Surface.hxx>
+-#include <BRepAlgoAPI_Common.hxx>
+ #include <BRepBndLib.hxx>
+-#include <BRepBuilderAPI_Copy.hxx>
+-#include <BRepGProp.hxx>
+ #include <BRepAlgoAPI_Cut.hxx>
+ #include <BRepPrimAPI_MakeBox.hxx>
+ #include <gp_Ax2.hxx>
+ #include <gp_Pln.hxx>
+-#include <gp_Trsf.hxx>
+ #include <Bnd_Box.hxx>
+ #include <GCPnts_TangentialDeflection.hxx>
+-#include <GProp_GProps.hxx>
+-#include <Message_ProgressIndicator.hxx>
+ #include <Poly_Triangle.hxx>
+ #include <TopExp.hxx>
+ #include <TopExp_Explorer.hxx>
+@@ -53,172 +36,19 @@
+ #include <TopoDS_TShape.hxx>
+ #include <TopLoc_Location.hxx>
+ 
+-#include <clipper2/clipper.h>
+-
+ #include <Base/Exception.h>
+-#include <Base/FileInfo.h>
+-#include <Base/MemoryGuard.h>
+-#include <Base/Stream.h>
+-#include <Base/UserActivity.h>
+ 
+-#include "ShapeDigest.h"
+ #include "Tools.h"
++#include "ViewScene.h"
+ #include "ViewTools.h"
+ 
+ using namespace Part::ViewTools;
+-
++using namespace Part::ViewTools::Internal;
+ namespace
+ {
+ 
+ // ------------------------------------------------------------------ scene
+ 
+-struct SFace
+-{
+-    int item = 0;
+-    int face = 0;
+-    Color color {};
+-    bool solid = false;  // belongs to a closed solid: faces turned away are never seen
+-    bool planar = false;
+-    int smooth = 0;  // faces with the same key meet without a visible edge (mesh patches)
+-    bool section = false;  // cut face of a section plane
+-    std::vector<gp_Pnt> p;
+-    std::vector<gp_Vec> n;  // smooth vertex normals (outward)
+-    std::vector<std::array<int, 3>> t;
+-};
+-
+-struct SEdge
+-{
+-    int item = 0;
+-    int kind = 0;  // 0 sharp, 2 smooth
+-    std::vector<gp_Pnt> p;
+-};
+-
+-// Inner edge of a curved face or a mesh: becomes a silhouette when one side faces the
+-// viewer and the other does not
+-struct SoftEdge
+-{
+-    int item = 0;
+-    gp_Pnt a, b;
+-    gp_Vec na, nb;
+-};
+-
+-struct Scene
+-{
+-    std::vector<SFace> faces;
+-    std::vector<SEdge> edges;
+-    std::vector<SoftEdge> soft;
+-    Bnd_Box box;
+-    double deflection = 0;
+-    int smoothKeys = 0;
+-};
+-
+-// Time budget, cancel flag and progress messages of one projection or picture
+-class Budget
+-{
+-public:
+-    explicit Budget(const ViewOptions& vo)
+-        : progress(vo.progress)
+-        , maxSeconds(vo.maxSeconds)
+-        , threads(vo.threads)
+-        , t0(std::chrono::steady_clock::now())
+-    {}
+-    double elapsed() const
+-    {
+-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+-    }
+-    bool expired()
+-    {
+-        if (!stop && maxSeconds > 0 && elapsed() > maxSeconds) {
+-            stop = true;
+-        }
+-        return stop;
+-    }
+-    void say(const char* what, std::size_t done, std::size_t total) const
+-    {
+-        if (progress) {
+-            std::fprintf(stderr, "  %s: %zu/%zu (%.1f s)\n", what, done, total, elapsed());
+-            std::fflush(stderr);
+-        }
+-    }
+-    int threadCount(std::size_t n) const
+-    {
+-        int t = threads > 0 ? threads : (int)std::max(1U, std::thread::hardware_concurrency());
+-        return (int)std::max<std::size_t>(1, std::min<std::size_t>((std::size_t)t, n));
+-    }
+-
+-    const bool progress;
+-    const double maxSeconds;
+-    const int threads;
+-    std::atomic<bool> stop {false};
+-
+-private:
+-    std::chrono::steady_clock::time_point t0;
+-};
+-
+-// f(index, thread) for index 0..n-1 on several threads; stops early when the budget runs
+-// out.  The calling thread watches the clock and prints progress every two seconds.
+-template<typename F>
+-void parallelFor(std::size_t n, Budget& budget, const char* what, F&& f, bool always = false)
+-{
+-    if (n == 0) {
+-        return;
+-    }
+-    const int T = budget.threadCount(n);
+-    std::atomic<std::size_t> next {0}, done {0};
+-    std::atomic<int> running {T};
+-    std::atomic<bool> failed {false};
+-    std::exception_ptr error;
+-    std::mutex errorMutex;
+-    auto work = [&](int tid) {
+-        for (;;) {
+-            if (failed || (!always && budget.stop)) {
+-                break;
+-            }
+-            std::size_t i = next++;
+-            if (i >= n) {
+-                break;
+-            }
+-            try {
+-                f(i, tid);
+-            }
+-            catch (...) {
+-                std::lock_guard<std::mutex> lock(errorMutex);
+-                if (!error) {
+-                    error = std::current_exception();
+-                }
+-                failed = true;
+-            }
+-            ++done;
+-        }
+-        --running;
+-    };
+-    std::vector<std::thread> pool;
+-    for (int t = 0; t < T; ++t) {
+-        pool.emplace_back(work, t);
+-    }
+-    double lastSay = budget.elapsed();
+-    while (running > 0) {
+-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+-        budget.expired();
+-        if (budget.progress && budget.elapsed() - lastSay >= 2.0) {
+-            lastSay = budget.elapsed();
+-            budget.say(what, done, n);
+-        }
+-    }
+-    for (auto& t : pool) {
+-        t.join();
+-    }
+-    budget.say(what, done, n);
+-    if (error) {
+-        std::rethrow_exception(error);
+-    }
+-}
+-
+-gp_Vec triNormal(const gp_Pnt& a, const gp_Pnt& b, const gp_Pnt& c)
+-{
+-    return gp_Vec(a, b).Crossed(gp_Vec(a, c));
+-}
+-
+ double sceneDeflection(const std::vector<SceneItem>& items, double requested, Bnd_Box& box)
+ {
+     for (const auto& item : items) {
+@@ -643,7 +473,9 @@ void addMesh(Scene& scene, int itemIndex, const SceneItem& item)
+     }
+ }
+ 
+-Scene buildScene(const std::vector<SceneItem>& items, double deflection, Budget& budget)
++}  // namespace
++
++Scene Internal::buildScene(const std::vector<SceneItem>& items, double deflection, Budget& budget)
+ {
+     Scene scene;
+     scene.deflection = sceneDeflection(items, deflection, scene.box);
+@@ -672,8 +504,7 @@ Scene buildScene(const std::vector<SceneItem>& items, double deflection, Budget&
+     return scene;
+ }
+ 
+-// Simple two light setup in camera space, n is a unit normal facing the viewer
+-double shadeOf(const Camera& cam, const gp_Vec& n)
++double Internal::shadeOf(const Camera& cam, const gp_Vec& n)
+ {
+     double nx = n.XYZ().Dot(cam.right.XYZ());
+     double ny = n.XYZ().Dot(cam.up.XYZ());
+@@ -690,211 +521,6 @@ double shadeOf(const Camera& cam, const gp_Vec& n)
+     return std::min(1.0, s);
+ }
+ 
+-// ------------------------------------------------------------------ raster
+-
+-struct Raster
+-{
+-    int w = 0, h = 0;
+-    std::vector<float> depth;
+-    std::vector<int> id;
+-    std::vector<float> shade;
+-    std::vector<std::int8_t> nrm;  // 3 per pixel, for creases
+-
+-    void init(int width, int height)
+-    {
+-        w = width;
+-        h = height;
+-        depth.assign((size_t)w * h, std::numeric_limits<float>::infinity());
+-        id.assign((size_t)w * h, -1);
+-        shade.assign((size_t)w * h, 1.0F);
+-        nrm.assign((size_t)w * h * 3, 0);
+-    }
+-};
+-
+-struct Fit
+-{
+-    double cx = 0, cy = 0, scale = 1;
+-    double W = 0, H = 0;
+-    void toScreen(double x, double y, double& sx, double& sy) const
+-    {
+-        sx = (x - cx) * scale + W * 0.5;
+-        sy = H * 0.5 - (y - cy) * scale;
+-    }
+-};
+-
+-Fit fitView(const Scene& scene, const Camera& cam, int W, int H, double margin)
+-{
+-    double xmin = 1e300, xmax = -1e300, ymin = 1e300, ymax = -1e300;
+-    auto add = [&](const gp_Pnt& p) {
+-        double x {}, y {}, d {};
+-        cam.project(p, x, y, d);
+-        xmin = std::min(xmin, x);
+-        xmax = std::max(xmax, x);
+-        ymin = std::min(ymin, y);
+-        ymax = std::max(ymax, y);
+-    };
+-    for (const auto& f : scene.faces) {
+-        for (const auto& p : f.p) {
+-            add(p);
+-        }
+-    }
+-    for (const auto& e : scene.edges) {
+-        for (const auto& p : e.p) {
+-            add(p);
+-        }
+-    }
+-    Fit fit;
+-    fit.W = W;
+-    fit.H = H;
+-    if (xmin > xmax) {
+-        return fit;
+-    }
+-    double bw = std::max(xmax - xmin, 1e-9);
+-    double bh = std::max(ymax - ymin, 1e-9);
+-    double avW = W * (1 - 2 * margin);
+-    double avH = H * (1 - 2 * margin);
+-    fit.scale = std::min(avW / bw, avH / bh);
+-    fit.cx = (xmin + xmax) / 2;
+-    fit.cy = (ymin + ymax) / 2;
+-    return fit;
+-}
+-
+-void rasterize(Raster& R, const Scene& scene, const Camera& cam, const Fit& fit)
+-{
+-    // coincident faces (overlapping parts, both cut by a section): the first one drawn
+-    // keeps the pixel, instead of noise deciding pixel by pixel (drawn as solid edges)
+-    const double tie = 1e-7 * std::sqrt(scene.box.IsVoid() ? 1.0 : scene.box.SquareExtent());
+-    for (int fi = 0; fi < (int)scene.faces.size(); ++fi) {
+-        const SFace& f = scene.faces[fi];
+-        std::vector<double> sx(f.p.size()), sy(f.p.size()), sd(f.p.size());
+-        for (size_t k = 0; k < f.p.size(); ++k) {
+-            double x {}, y {}, d {};
+-            cam.project(f.p[k], x, y, d);
+-            fit.toScreen(x, y, sx[k], sy[k]);
+-            sd[k] = d;
+-        }
+-        for (const auto& t : f.t) {
+-            const int a = t[0], b = t[1], c = t[2];
+-            double area = (sx[b] - sx[a]) * (sy[c] - sy[a]) - (sx[c] - sx[a]) * (sy[b] - sy[a]);
+-            if (std::fabs(area) < 1e-12) {
+-                continue;
+-            }
+-            int x0 = std::max(0, (int)std::floor(std::min({sx[a], sx[b], sx[c]})));
+-            int x1 = std::min(R.w - 1, (int)std::ceil(std::max({sx[a], sx[b], sx[c]})));
+-            int y0 = std::max(0, (int)std::floor(std::min({sy[a], sy[b], sy[c]})));
+-            int y1 = std::min(R.h - 1, (int)std::ceil(std::max({sy[a], sy[b], sy[c]})));
+-            if (x0 > x1 || y0 > y1) {
+-                continue;
+-            }
+-            // triangle normal (geometric) and smooth normals
+-            gp_Vec tnorm = triNormal(f.p[a], f.p[b], f.p[c]);
+-            const gp_Vec& na = f.n.empty() ? tnorm : f.n[a];
+-            const gp_Vec& nb = f.n.empty() ? tnorm : f.n[b];
+-            const gp_Vec& nc = f.n.empty() ? tnorm : f.n[c];
+-            const double inv = 1.0 / area;
+-            for (int py = y0; py <= y1; ++py) {
+-                const double cyp = py + 0.5;
+-                for (int px = x0; px <= x1; ++px) {
+-                    const double cxp = px + 0.5;
+-                    double w0 = ((sx[b] - cxp) * (sy[c] - cyp) - (sx[c] - cxp) * (sy[b] - cyp)) * inv;
+-                    double w1 = ((sx[c] - cxp) * (sy[a] - cyp) - (sx[a] - cxp) * (sy[c] - cyp)) * inv;
+-                    double w2 = 1.0 - w0 - w1;
+-                    if (w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9) {
+-                        continue;
+-                    }
+-                    double d = w0 * sd[a] + w1 * sd[b] + w2 * sd[c];
+-                    size_t idx = (size_t)py * R.w + px;
+-                    if (d >= R.depth[idx] - tie) {
+-                        continue;
+-                    }
+-                    R.depth[idx] = (float)d;
+-                    R.id[idx] = fi;
+-                    gp_Vec n = na * w0 + nb * w1 + nc * w2;
+-                    if (n.SquareMagnitude() < 1e-30) {
+-                        n = tnorm;
+-                    }
+-                    n.Normalize();
+-                    // face the viewer (two sided)
+-                    if (n.Dot(gp_Vec(cam.dir)) > 0) {
+-                        n.Reverse();
+-                    }
+-                    R.shade[idx] = (float)shadeOf(cam, n);
+-                    R.nrm[idx * 3] = (std::int8_t)std::lround(n.X() * 127);
+-                    R.nrm[idx * 3 + 1] = (std::int8_t)std::lround(n.Y() * 127);
+-                    R.nrm[idx * 3 + 2] = (std::int8_t)std::lround(n.Z() * 127);
+-                }
+-            }
+-        }
+-    }
+-}
+-
+-void dilate(std::vector<std::uint8_t>& mask, int w, int h, int radius)
+-{
+-    if (radius <= 0) {
+-        return;
+-    }
+-    std::vector<std::uint8_t> out(mask.size(), 0);
+-    for (int y = 0; y < h; ++y) {
+-        for (int x = 0; x < w; ++x) {
+-            if (!mask[(size_t)y * w + x]) {
+-                continue;
+-            }
+-            for (int dy = -radius; dy <= radius; ++dy) {
+-                for (int dx = -radius; dx <= radius; ++dx) {
+-                    if (dx * dx + dy * dy > radius * radius + radius) {
+-                        continue;
+-                    }
+-                    int xx = x + dx, yy = y + dy;
+-                    if (xx >= 0 && yy >= 0 && xx < w && yy < h) {
+-                        out[(size_t)yy * w + xx] = 1;
+-                    }
+-                }
+-            }
+-        }
+-    }
+-    mask.swap(out);
+-}
+-
+-void drawSegment(std::vector<std::uint8_t>& mask, int w, int h, double x0, double y0, double x1, double y1)
+-{
+-    double len = std::hypot(x1 - x0, y1 - y0);
+-    int steps = std::max(1, (int)std::ceil(len * 2));
+-    for (int i = 0; i <= steps; ++i) {
+-        double t = (double)i / steps;
+-        int x = (int)std::floor(x0 + (x1 - x0) * t);
+-        int y = (int)std::floor(y0 + (y1 - y0) * t);
+-        if (x >= 0 && y >= 0 && x < w && y < h) {
+-            mask[(size_t)y * w + x] = 1;
+-        }
+-    }
+-}
+-
+-std::uint32_t crcOf(const std::string& type, const std::vector<std::uint8_t>& data)
+-{
+-    uLong crc = crc32(0L, Z_NULL, 0);
+-    crc = crc32(crc, reinterpret_cast<const Bytef*>(type.data()), (uInt)type.size());
+-    if (!data.empty()) {
+-        crc = crc32(crc, data.data(), (uInt)data.size());
+-    }
+-    return (std::uint32_t)crc;
+-}
+-
+-void putChunk(std::ostream& out, const std::string& type, const std::vector<std::uint8_t>& data)
+-{
+-    auto be32 = [&out](std::uint32_t v) {
+-        char b[4] = {(char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v};
+-        out.write(b, 4);
+-    };
+-    be32((std::uint32_t)data.size());
+-    out.write(type.data(), 4);
+-    if (!data.empty()) {
+-        out.write(reinterpret_cast<const char*>(data.data()), (std::streamsize)data.size());
+-    }
+-    be32(crcOf(type, data));
+-}
+-
+-}  // namespace
+-
+ // ------------------------------------------------------------------ camera
+ 
+ Camera Camera::fromDirection(const gp_Vec& d, const gp_Vec& upHint)
+@@ -1010,47 +636,11 @@ Camera Camera::fromName(const std::string& name)
+     );
+ }
+ 
+-
+ // ------------------------------------------------------------------ section and zoom
+ 
+ namespace
+ {
+ 
+-struct Rect2
+-{
+-    double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+-    bool overlaps(const Rect2& o) const
+-    {
+-        return !(o.x1 < x0 || o.x0 > x1 || o.y1 < y0 || o.y0 > y1);
+-    }
+-};
+-
+-Rect2 projectBox(const Bnd_Box& box, const Camera& cam)
+-{
+-    double x0 {}, y0 {}, z0 {}, x1 {}, y1 {}, z1 {};
+-    box.Get(x0, y0, z0, x1, y1, z1);
+-    Rect2 r {1e300, 1e300, -1e300, -1e300};
+-    for (int k = 0; k < 8; ++k) {
+-        gp_Pnt p((k & 1) ? x1 : x0, (k & 2) ? y1 : y0, (k & 4) ? z1 : z0);
+-        double x {}, y {}, d {};
+-        cam.project(p, x, y, d);
+-        r.x0 = std::min(r.x0, x);
+-        r.y0 = std::min(r.y0, y);
+-        r.x1 = std::max(r.x1, x);
+-        r.y1 = std::max(r.y1, y);
+-    }
+-    return r;
+-}
+-
+-Bnd_Box regionBox(const ViewOptions& vo)
+-{
+-    Bnd_Box box;
+-    const auto& r = vo.region;
+-    box.Update(std::min(r[0], r[3]), std::min(r[1], r[4]), std::min(r[2], r[5]),
+-               std::max(r[0], r[3]), std::max(r[1], r[4]), std::max(r[2], r[5]));
+-    return box;
+-}
+-
+ Bnd_Box itemBox(const SceneItem& item)
+ {
+     Bnd_Box box;
+@@ -1098,9 +688,34 @@ void clipMesh(SceneItem& item, const gp_Pnt& point, const gp_Dir& normal)
+     item.meshFacets = std::move(facets);
+ }
+ 
+-// The items as the view shows them: cut by the section plane, and those outside the zoom
+-// region left out (empty items keep the indices)
+-const std::vector<SceneItem>& prepareItems(
++}  // namespace
++
++Rect2 Internal::projectBox(const Bnd_Box& box, const Camera& cam)
++{
++    double x0 {}, y0 {}, z0 {}, x1 {}, y1 {}, z1 {};
++    box.Get(x0, y0, z0, x1, y1, z1);
++    Rect2 r {1e300, 1e300, -1e300, -1e300};
++    for (int k = 0; k < 8; ++k) {
++        gp_Pnt p((k & 1) ? x1 : x0, (k & 2) ? y1 : y0, (k & 4) ? z1 : z0);
++        double x {}, y {}, d {};
++        cam.project(p, x, y, d);
++        r.x0 = std::min(r.x0, x);
++        r.y0 = std::min(r.y0, y);
++        r.x1 = std::max(r.x1, x);
++        r.y1 = std::max(r.y1, y);
++    }
++    return r;
++}
++
++Bnd_Box Internal::regionBox(const ViewOptions& vo)
++{
++    Bnd_Box box;
++    const auto& r = vo.region;
++    box.Update(std::min(r[0], r[3]), std::min(r[1], r[4]), std::min(r[2], r[5]),
++               std::max(r[0], r[3]), std::max(r[1], r[4]), std::max(r[2], r[5]));
++    return box;
++}
++const std::vector<SceneItem>& Internal::prepareItems(
+     const std::vector<SceneItem>& items,
+     const Camera& cam,
+     const ViewOptions& vo,
+@@ -1126,7 +741,7 @@ const std::vector<SceneItem>& prepareItems(
+     return storage;
+ }
+ 
+-double regionDeflection(const ViewOptions& vo, double requested)
++double Internal::regionDeflection(const ViewOptions& vo, double requested)
+ {
+     if (requested > 0 || !vo.hasRegion) {
+         return requested;
+@@ -1134,9 +749,6 @@ double regionDeflection(const ViewOptions& vo, double requested)
+     Bnd_Box box = regionBox(vo);
+     return std::max(std::sqrt(box.SquareExtent()) * 0.0008, 1e-4);
+ }
+-
+-}  // namespace
+-
+ std::vector<SceneItem> Part::ViewTools::sectionItems(
+     const std::vector<SceneItem>& items,
+     const ViewOptions& vo,
+@@ -1244,1390 +856,7 @@ std::vector<SceneItem> Part::ViewTools::sectionItems(
+     });
+     return out;
+ }
+-
+-// ------------------------------------------------------------------ render
+-
+-Image Part::ViewTools::render(
+-    const std::vector<SceneItem>& items,
+-    const Camera& cam,
+-    const RenderOptions& opt,
+-    const ViewOptions& vo
+-)
+-{
+-    if (opt.width < 8 || opt.height < 8 || opt.width > 16384 || opt.height > 16384) {
+-        throw Base::ValueError("Image size must be between 8 and 16384 pixels");
+-    }
+-    const std::string& style = opt.style;
+-    const bool wire = style == "lines" || style == "wireframe";
+-    const bool hiddenLines = style == "hidden-lines" || style == "hiddenlines";
+-    const bool shadedOnly = style == "shaded-only" || style == "flat";
+-    if (!wire && !hiddenLines && !shadedOnly && style != "shaded") {
+-        throw Base::ValueError(
+-            "Unknown style '" + style + "' (shaded, shaded-only, hidden-lines, lines)"
+-        );
+-    }
+-    int s = std::clamp(opt.supersample, 1, 4);
+-    while (s > 1 && (double)opt.width * opt.height * s * s > 40e6) {
+-        --s;
+-    }
+-    const int W = opt.width * s;
+-    const int H = opt.height * s;
+-
+-    Budget budget(vo);
+-    std::vector<SceneItem> storage;
+-    const std::vector<SceneItem>& shown = prepareItems(items, cam, vo, storage, nullptr);
+-    Scene scene = buildScene(shown, regionDeflection(vo, opt.deflection), budget);
+-    Fit fit = fitView(scene, cam, W, H, opt.margin);
+-    if (vo.hasRegion) {
+-        // frame the region instead of everything
+-        Rect2 r = projectBox(regionBox(vo), cam);
+-        double bw = std::max(r.x1 - r.x0, 1e-9), bh = std::max(r.y1 - r.y0, 1e-9);
+-        fit.scale = std::min(W * (1 - 2 * opt.margin) / bw, H * (1 - 2 * opt.margin) / bh);
+-        fit.cx = (r.x0 + r.x1) / 2;
+-        fit.cy = (r.y0 + r.y1) / 2;
+-    }
+-    const int hatchPeriod = 9 * s;
+-    const int hatchWidth = std::max(1, (int)std::lround(opt.lineWidth * s));
+-
+-    Raster R;
+-    R.init(W, H);
+-    std::vector<std::uint8_t> edge((size_t)W * H, 0);
+-    if (!wire) {
+-        rasterize(R, scene, cam, fit);
+-        if (!shadedOnly) {
+-            // edges from changes of face, depth jumps and creases
+-            const double pix = 1.0 / fit.scale;
+-            const double crease = std::cos(35.0 * M_PI / 180.0) * 127 * 127;
+-            for (int y = 0; y < H; ++y) {
+-                for (int x = 0; x < W; ++x) {
+-                    size_t i = (size_t)y * W + x;
+-                    for (int k = 0; k < 2; ++k) {
+-                        int xx = x + (k == 0 ? 1 : 0);
+-                        int yy = y + (k == 1 ? 1 : 0);
+-                        if (xx >= W || yy >= H) {
+-                            continue;
+-                        }
+-                        size_t j = (size_t)yy * W + xx;
+-                        bool isEdge = false;
+-                        if (R.id[i] != R.id[j]
+-                            && (R.id[i] < 0 || R.id[j] < 0
+-                                || scene.faces[R.id[i]].smooth != scene.faces[R.id[j]].smooth)) {
+-                            isEdge = true;
+-                        }
+-                        else if (R.id[i] >= 0) {
+-                            double dz = std::fabs((double)R.depth[i] - R.depth[j]);
+-                            if (dz > 8 * pix) {
+-                                isEdge = true;
+-                            }
+-                            else {
+-                                double dot = (double)R.nrm[i * 3] * R.nrm[j * 3]
+-                                    + (double)R.nrm[i * 3 + 1] * R.nrm[j * 3 + 1]
+-                                    + (double)R.nrm[i * 3 + 2] * R.nrm[j * 3 + 2];
+-                                isEdge = dot < crease;
+-                            }
+-                        }
+-                        if (isEdge) {
+-                            // mark the nearer pixel so the line sits on the front object
+-                            if (R.depth[i] <= R.depth[j]) {
+-                                edge[i] = 1;
+-                            }
+-                            else {
+-                                edge[j] = 1;
+-                            }
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-    }
+-    else {
+-        for (const auto& e : scene.edges) {
+-            double px0 {}, py0 {};
+-            for (size_t k = 0; k < e.p.size(); ++k) {
+-                double x {}, y {}, d {}, sx {}, sy {};
+-                cam.project(e.p[k], x, y, d);
+-                fit.toScreen(x, y, sx, sy);
+-                if (k > 0) {
+-                    drawSegment(edge, W, H, px0, py0, sx, sy);
+-                }
+-                px0 = sx;
+-                py0 = sy;
+-            }
+-        }
+-    }
+-    int radius = (int)std::lround((opt.lineWidth * s - 1.0) / 2.0);
+-    dilate(edge, W, H, radius);
+-
+-    Image img;
+-    img.width = opt.width;
+-    img.height = opt.height;
+-    img.rgb.assign((size_t)opt.width * opt.height * 3, 0);
+-    for (int y = 0; y < opt.height; ++y) {
+-        for (int x = 0; x < opt.width; ++x) {
+-            double acc[3] = {0, 0, 0};
+-            for (int sy = 0; sy < s; ++sy) {
+-                for (int sx = 0; sx < s; ++sx) {
+-                    size_t i = (size_t)(y * s + sy) * W + (x * s + sx);
+-                    Color c = opt.background;
+-                    if (edge[i]) {
+-                        c = opt.edgeColor;
+-                    }
+-                    else if (R.id[i] >= 0) {
+-                        if (hiddenLines) {
+-                            c = {1.0F, 1.0F, 1.0F};
+-                            if (scene.faces[R.id[i]].section && vo.sectionHatch
+-                                && ((x * s + sx) + (y * s + sy)) % hatchPeriod < hatchWidth) {
+-                                c = opt.edgeColor;
+-                            }
+-                        }
+-                        else {
+-                            const SFace& face = scene.faces[R.id[i]];
+-                            const Color& fc = face.color;
+-                            float sh = face.section ? 1.0F : R.shade[i];
+-                            c = {fc[0] * sh, fc[1] * sh, fc[2] * sh};
+-                            if (face.section && vo.sectionHatch
+-                                && ((x * s + sx) + (y * s + sy)) % hatchPeriod < hatchWidth) {
+-                                c = {fc[0] * 0.45F, fc[1] * 0.45F, fc[2] * 0.45F};
+-                            }
+-                        }
+-                    }
+-                    acc[0] += c[0];
+-                    acc[1] += c[1];
+-                    acc[2] += c[2];
+-                }
+-            }
+-            for (int k = 0; k < 3; ++k) {
+-                double v = acc[k] / (s * s);
+-                img.rgb[((size_t)y * opt.width + x) * 3 + k] = (std::uint8_t)std::clamp(
+-                    (int)std::lround(v * 255.0),
+-                    0,
+-                    255
+-                );
+-            }
+-        }
+-    }
+-    return img;
+-}
+-
+-void Part::ViewTools::writePng(const Image& img, const std::string& path)
+-{
+-    std::vector<std::uint8_t> raw;
+-    raw.reserve((size_t)(img.width * 3 + 1) * img.height);
+-    for (int y = 0; y < img.height; ++y) {
+-        raw.push_back(0);
+-        const auto* row = img.rgb.data() + (size_t)y * img.width * 3;
+-        raw.insert(raw.end(), row, row + (size_t)img.width * 3);
+-    }
+-    uLongf len = compressBound((uLong)raw.size());
+-    std::vector<std::uint8_t> zdata(len);
+-    if (compress2(zdata.data(), &len, raw.data(), (uLong)raw.size(), 6) != Z_OK) {
+-        throw Base::RuntimeError("PNG compression failed");
+-    }
+-    zdata.resize(len);
+-
+-    Base::FileInfo fi(path);
+-    Base::ofstream out(fi, std::ios::out | std::ios::binary);
+-    if (!out) {
+-        throw Base::FileException("Cannot write file", fi);
+-    }
+-    const char sig[8] = {(char)0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+-    out.write(sig, 8);
+-    std::vector<std::uint8_t> ihdr(13, 0);
+-    auto put32 = [](std::uint8_t* p, std::uint32_t v) {
+-        p[0] = (std::uint8_t)(v >> 24);
+-        p[1] = (std::uint8_t)(v >> 16);
+-        p[2] = (std::uint8_t)(v >> 8);
+-        p[3] = (std::uint8_t)v;
+-    };
+-    put32(ihdr.data(), (std::uint32_t)img.width);
+-    put32(ihdr.data() + 4, (std::uint32_t)img.height);
+-    ihdr[8] = 8;  // bit depth
+-    ihdr[9] = 2;  // RGB
+-    putChunk(out, "IHDR", ihdr);
+-    putChunk(out, "IDAT", zdata);
+-    putChunk(out, "IEND", {});
+-    out.close();
+-    if (!out) {
+-        throw Base::FileException("Cannot write file", fi);
+-    }
+-}
+-
+-// ------------------------------------------------------------------ hidden line removal
+-
+-namespace
+-{
+-
+-using Clipper2Lib::Path64;
+-using Clipper2Lib::Paths64;
+-using Clipper2Lib::Point64;
+-
+-struct Group
+-{
+-    int face = 0;  // index in scene.faces
+-    Paths64 region;
+-    Paths64 tris;  // counter-clockwise triangles of region
+-    double a = 0, b = 0, c = 0;  // depth = a*X + b*Y + c in integer space
+-    double dmin = 0, dmax = 0;
+-    std::int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // bounding box
+-};
+-
+-struct Space
+-{
+-    double ox = 0, oy = 0, S = 1;
+-    std::int64_t X(double x) const
+-    {
+-        return std::llround((x - ox) * S);
+-    }
+-    std::int64_t Y(double y) const
+-    {
+-        return std::llround((y - oy) * S);
+-    }
+-    double x(double X) const
+-    {
+-        return X / S + ox;
+-    }
+-    double y(double Y) const
+-    {
+-        return Y / S + oy;
+-    }
+-};
+-
+-// convex polygon of the rectangle part where A*X + B*Y + C < 0
+-Path64 halfPlaneClip(double A, double B, double C, double x0, double y0, double x1, double y1)
+-{
+-    std::vector<std::array<double, 2>> poly = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+-    std::vector<std::array<double, 2>> out;
+-    auto f = [&](const std::array<double, 2>& p) {
+-        return A * p[0] + B * p[1] + C;
+-    };
+-    for (size_t i = 0; i < poly.size(); ++i) {
+-        const auto& p = poly[i];
+-        const auto& q = poly[(i + 1) % poly.size()];
+-        double fp = f(p), fq = f(q);
+-        if (fp < 0) {
+-            out.push_back(p);
+-        }
+-        if ((fp < 0) != (fq < 0)) {
+-            double t = fp / (fp - fq);
+-            out.push_back({p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t});
+-        }
+-    }
+-    Path64 path;
+-    for (const auto& p : out) {
+-        path.emplace_back(std::llround(p[0]), std::llround(p[1]));
+-    }
+-    return path;
+-}
+-
+-// Point in the closed region (boundary included, within tol): an edge that lies exactly
+-// on the outline of a nearer face is hidden, the nearer face's own edge is drawn there.
+-bool insideRegion(const Paths64& region, double X, double Y, double tol)
+-{
+-    // even-odd over the paths: Clipper results have holes as separate paths
+-    int count = 0;
+-    for (const auto& path : region) {
+-        bool in = false;
+-        size_t n = path.size();
+-        for (size_t i = 0, j = n - 1; i < n; j = i++) {
+-            double xi = (double)path[i].x, yi = (double)path[i].y;
+-            double xj = (double)path[j].x, yj = (double)path[j].y;
+-            double ex = xi - xj, ey = yi - yj;
+-            double len2 = ex * ex + ey * ey;
+-            double t = len2 > 0 ? std::clamp(((X - xj) * ex + (Y - yj) * ey) / len2, 0.0, 1.0) : 0.0;
+-            if (std::hypot(xj + ex * t - X, yj + ey * t - Y) <= tol) {
+-                return true;
+-            }
+-            if (((yi > Y) != (yj > Y)) && (X < (xj - xi) * (Y - yi) / (yj - yi) + xi)) {
+-                in = !in;
+-            }
+-        }
+-        if (in) {
+-            ++count;
+-        }
+-    }
+-    return (count % 2) == 1;
+-}
+-
+-void collectPolygons(const Clipper2Lib::PolyPath64& node, const Space& sp, std::vector<Polygon2d>& out)
+-{
+-    for (const auto& child : node) {
+-        // child is an outer polygon, its children are holes
+-        Polygon2d poly;
+-        for (const auto& pt : child->Polygon()) {
+-            poly.outer.push_back({sp.x((double)pt.x), sp.y((double)pt.y)});
+-        }
+-        if (Clipper2Lib::Area(child->Polygon()) < 0) {
+-            std::reverse(poly.outer.begin(), poly.outer.end());
+-        }
+-        for (const auto& hole : *child) {
+-            std::vector<Point2d> h;
+-            for (const auto& pt : hole->Polygon()) {
+-                h.push_back({sp.x((double)pt.x), sp.y((double)pt.y)});
+-            }
+-            if (Clipper2Lib::Area(hole->Polygon()) > 0) {
+-                std::reverse(h.begin(), h.end());
+-            }
+-            poly.holes.push_back(std::move(h));
+-            // islands inside holes
+-            collectPolygons(*hole, sp, out);
+-        }
+-        out.push_back(std::move(poly));
+-    }
+-}
+-
+-}  // namespace
+-
+-Projection Part::ViewTools::projectVisible(
+-    const std::vector<SceneItem>& items,
+-    const Camera& cam,
+-    double deflection,
+-    bool withEdges,
+-    const ViewOptions& vo
+-)
+-{
+-    Budget budget(vo);
+-    std::vector<std::string> warnings;
+-    std::vector<SceneItem> storage;
+-    const std::vector<SceneItem>& shown = prepareItems(items, cam, vo, storage, &warnings);
+-    Scene scene = buildScene(shown, regionDeflection(vo, deflection), budget);
+-    Projection result;
+-    auto finish = [&]() {
+-        if (budget.stop) {
+-            result.complete = false;
+-            char buf[200];
+-            std::snprintf(
+-                buf,
+-                sizeof(buf),
+-                "time limit of %g s reached: the result is incomplete (nearest faces first)",
+-                vo.maxSeconds
+-            );
+-            warnings.insert(warnings.begin(), buf);
+-        }
+-        for (const auto& w : warnings) {
+-            result.warning += (result.warning.empty() ? "" : "\n") + w;
+-        }
+-        if (budget.progress) {
+-            std::fprintf(stderr, "  done (%.1f s)\n", budget.elapsed());
+-        }
+-        return std::move(result);
+-    };
+-
+-    // 2D extent
+-    double xmin = 1e300, xmax = -1e300, ymin = 1e300, ymax = -1e300;
+-    for (const auto& f : scene.faces) {
+-        for (const auto& p : f.p) {
+-            double x {}, y {}, d {};
+-            cam.project(p, x, y, d);
+-            xmin = std::min(xmin, x);
+-            xmax = std::max(xmax, x);
+-            ymin = std::min(ymin, y);
+-            ymax = std::max(ymax, y);
+-        }
+-    }
+-    for (const auto& e : scene.edges) {
+-        for (const auto& p : e.p) {
+-            double x {}, y {}, d {};
+-            cam.project(p, x, y, d);
+-            xmin = std::min(xmin, x);
+-            xmax = std::max(xmax, x);
+-            ymin = std::min(ymin, y);
+-            ymax = std::max(ymax, y);
+-        }
+-    }
+-    if (vo.hasRegion) {
+-        Rect2 r = projectBox(regionBox(vo), cam);
+-        xmin = r.x0;
+-        ymin = r.y0;
+-        xmax = r.x1;
+-        ymax = r.y1;
+-    }
+-    if (xmin > xmax) {
+-        return finish();
+-    }
+-    result.xmin = xmin;
+-    result.xmax = xmax;
+-    result.ymin = ymin;
+-    result.ymax = ymax;
+-
+-    Space sp;
+-    sp.ox = xmin;
+-    sp.oy = ymin;
+-    double extent = std::max({xmax - xmin, ymax - ymin, 1e-9});
+-    sp.S = 1e8 / extent;
+-    const double diag = std::sqrt(scene.box.IsVoid() ? 1.0 : scene.box.SquareExtent());
+-    const double eps = std::max(diag * 1e-7, scene.deflection * 0.25);
+-
+-    // groups: planar faces as a whole, curved faces per triangle
+-    std::vector<std::vector<Group>> faceGroups(scene.faces.size());
+-    std::vector<double> faceShade(scene.faces.size(), 1.0);
+-    parallelFor(scene.faces.size(), budget, "faces", [&](std::size_t fidx, int) {
+-        const int fi = (int)fidx;
+-        const SFace& f = scene.faces[fi];
+-        std::vector<double> X(f.p.size()), Y(f.p.size()), D(f.p.size());
+-        for (size_t k = 0; k < f.p.size(); ++k) {
+-            double x {}, y {}, d {};
+-            cam.project(f.p[k], x, y, d);
+-            X[k] = (double)sp.X(x);
+-            Y[k] = (double)sp.Y(y);
+-            D[k] = d;
+-        }
+-        gp_Vec nsum(0, 0, 0);
+-        auto addGroup = [&](const std::vector<std::array<int, 3>>& tris, const gp_Vec& normal) {
+-            gp_Vec n = normal;
+-            double nx = n.XYZ().Dot(cam.right.XYZ());
+-            double ny = n.XYZ().Dot(cam.up.XYZ());
+-            double nd = n.XYZ().Dot(cam.dir.XYZ());
+-            if (std::fabs(nd) < 1e-9 * n.Magnitude()) {
+-                return;  // seen edge-on
+-            }
+-            if (nd > 0 && f.solid) {
+-                return;  // turned away inside a solid
+-            }
+-            Group g;
+-            g.face = fi;
+-            // d = d0 - (nx (x - x0) + ny (y - y0)) / nd, with x = X/S + ox
+-            const int k0 = tris.front()[0];
+-            const double d0 = D[k0];
+-            g.a = -nx / nd / sp.S;
+-            g.b = -ny / nd / sp.S;
+-            g.c = d0 - g.a * X[k0] - g.b * Y[k0];
+-            g.dmin = 1e300;
+-            g.dmax = -1e300;
+-            for (const auto& t : tris) {
+-                Path64 path;
+-                for (int e = 0; e < 3; ++e) {
+-                    path.emplace_back((std::int64_t)X[t[e]], (std::int64_t)Y[t[e]]);
+-                    g.dmin = std::min(g.dmin, D[t[e]]);
+-                    g.dmax = std::max(g.dmax, D[t[e]]);
+-                }
+-                if (Clipper2Lib::Area(path) < 0) {
+-                    std::reverse(path.begin(), path.end());
+-                }
+-                if (Clipper2Lib::Area(path) != 0) {
+-                    g.tris.push_back(std::move(path));
+-                }
+-            }
+-            if (g.tris.empty()) {
+-                return;
+-            }
+-            g.region = g.tris.size() == 1 ? g.tris : Clipper2Lib::Union(g.tris, Clipper2Lib::FillRule::NonZero);
+-            if (g.region.empty()) {
+-                return;
+-            }
+-            Clipper2Lib::Rect64 r = Clipper2Lib::GetBounds(g.region);
+-            g.x0 = r.left;
+-            g.y0 = r.top;
+-            g.x1 = r.right;
+-            g.y1 = r.bottom;
+-            faceGroups[fi].push_back(std::move(g));
+-        };
+-        if (f.planar) {
+-            gp_Vec n(0, 0, 0);
+-            for (const auto& t : f.t) {
+-                n += triNormal(f.p[t[0]], f.p[t[1]], f.p[t[2]]);
+-            }
+-            if (n.SquareMagnitude() > 1e-30) {
+-                addGroup(f.t, n);
+-                nsum = n;
+-            }
+-        }
+-        else {
+-            for (const auto& t : f.t) {
+-                gp_Vec n = triNormal(f.p[t[0]], f.p[t[1]], f.p[t[2]]);
+-                if (n.SquareMagnitude() < 1e-30) {
+-                    continue;
+-                }
+-                if (n.Dot(gp_Vec(cam.dir)) < 0) {
+-                    nsum += n;
+-                }
+-                addGroup({t}, n);
+-            }
+-        }
+-        if (nsum.SquareMagnitude() > 1e-30) {
+-            faceShade[fi] = shadeOf(cam, nsum.Normalized());
+-        }
+-    });
+-    std::vector<Group> groups;
+-    std::vector<std::vector<int>> groupsOfFace(scene.faces.size());
+-    for (std::size_t fi = 0; fi < faceGroups.size(); ++fi) {
+-        for (auto& g : faceGroups[fi]) {
+-            groupsOfFace[fi].push_back((int)groups.size());
+-            groups.push_back(std::move(g));
+-        }
+-        faceGroups[fi] = std::vector<Group>();
+-    }
+-
+-    // Depth buffer of the nearest group at each pixel.  What hides part of a group F is,
+-    // at every point, also hidden by or equal to the nearest surface there; so the groups
+-    // that are on top somewhere over F are the only ones to clip F with.  Before, every
+-    // group whose box overlapped F's was clipped against F (minutes for 1000 parts).
+-    const double W1 = (xmax - xmin) * sp.S, H1 = (ymax - ymin) * sp.S;
+-    const int res = 2048;  // pixels along the longer side
+-    const double ps = std::max({W1, H1, 1.0}) / res;
+-    const int RW = std::max(1, (int)std::ceil(W1 / ps) + 1);
+-    const int RH = std::max(1, (int)std::ceil(H1 / ps) + 1);
+-    const double margin = 2 * eps;
+-    std::vector<double> zbuf((size_t)RW * RH, std::numeric_limits<double>::infinity());
+-    std::vector<int> ibuf((size_t)RW * RH, -1);
+-    auto edgeFn = [](double ax, double ay, double bx, double by, double px, double py) {
+-        return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+-    };
+-    // pixels whose centre is inside triangle t (grown by r): f(index, cx, cy)
+-    auto scanTriangle = [&](const Path64& t, double r, auto&& f) {
+-        const double x0 = (double)t[0].x, y0 = (double)t[0].y;
+-        const double x1 = (double)t[1].x, y1 = (double)t[1].y;
+-        const double x2 = (double)t[2].x, y2 = (double)t[2].y;
+-        const double l01 = std::hypot(x1 - x0, y1 - y0), l12 = std::hypot(x2 - x1, y2 - y1),
+-                     l20 = std::hypot(x0 - x2, y0 - y2);
+-        int i0 = std::max(0, (int)std::floor((std::min({x0, x1, x2}) - r) / ps - 0.5));
+-        int i1 = std::min(RW - 1, (int)std::ceil((std::max({x0, x1, x2}) + r) / ps - 0.5));
+-        int j0 = std::max(0, (int)std::floor((std::min({y0, y1, y2}) - r) / ps - 0.5));
+-        int j1 = std::min(RH - 1, (int)std::ceil((std::max({y0, y1, y2}) + r) / ps - 0.5));
+-        for (int j = j0; j <= j1; ++j) {
+-            const double cy = (j + 0.5) * ps;
+-            for (int i = i0; i <= i1; ++i) {
+-                const double cx = (i + 0.5) * ps;
+-                if (edgeFn(x0, y0, x1, y1, cx, cy) >= -r * l01 && edgeFn(x1, y1, x2, y2, cx, cy) >= -r * l12
+-                    && edgeFn(x2, y2, x0, y0, cx, cy) >= -r * l20) {
+-                    f((size_t)j * RW + i, cx, cy);
+-                }
+-            }
+-        }
+-    };
+-    for (int gi = 0; gi < (int)groups.size(); ++gi) {
+-        const Group& G = groups[gi];
+-        for (const auto& t : G.tris) {
+-            scanTriangle(t, 0.0, [&](size_t idx, double cx, double cy) {
+-                const double d = G.a * cx + G.b * cy + G.c;
+-                const double z = zbuf[idx];
+-                // coincident faces: the later group wins, as in the exact test below
+-                if (d < z - margin || (d <= z + margin && gi > ibuf[idx])) {
+-                    zbuf[idx] = std::min(d, z);
+-                    ibuf[idx] = gi;
+-                }
+-            });
+-        }
+-    }
+-    if (budget.progress) {
+-        std::fprintf(stderr, "  depth buffer %dx%d, %zu groups (%.1f s)\n", RW, RH, groups.size(), budget.elapsed());
+-    }
+-
+-    // A curved face is clipped per triangle, and triangles smaller than a pixel (thin ones
+-    // near a silhouette) may own no pixel of the buffer: when one triangle of a face is a
+-    // candidate, so are the others of that face that overlap the box.
+-    std::vector<int> faceOfGroup(groups.size());
+-    for (int gi = 0; gi < (int)groups.size(); ++gi) {
+-        faceOfGroup[gi] = groups[gi].face;
+-    }
+-    auto addSiblings = [&](std::vector<int>& candidates, std::vector<int>& stamp, int mark,
+-                           std::int64_t x0, std::int64_t y0, std::int64_t x1, std::int64_t y1) {
+-        const std::size_t n = candidates.size();
+-        int lastFace = -1;
+-        for (std::size_t k = 0; k < n; ++k) {
+-            const int face = faceOfGroup[candidates[k]];
+-            if (face == lastFace || groupsOfFace[face].size() < 2) {
+-                continue;
+-            }
+-            lastFace = face;
+-            for (int gi : groupsOfFace[face]) {
+-                const Group& G = groups[gi];
+-                if (stamp[gi] == mark || G.x1 < x0 || G.x0 > x1 || G.y1 < y0 || G.y0 > y1) {
+-                    continue;
+-                }
+-                stamp[gi] = mark;
+-                candidates.push_back(gi);
+-            }
+-        }
+-    };
+-    const int threadCount = budget.threadCount(std::numeric_limits<std::size_t>::max());
+-    std::vector<std::vector<int>> stamps(threadCount, std::vector<int>(groups.size(), -1));
+-    std::vector<int> marks(threadCount, 0);
+-
+-    // nearest groups first: when the time runs out the result has the front of the scene
+-    std::vector<int> order(groups.size());
+-    for (int i = 0; i < (int)order.size(); ++i) {
+-        order[i] = i;
+-    }
+-    std::sort(order.begin(), order.end(), [&](int a, int b) {
+-        return groups[a].dmin < groups[b].dmin;
+-    });
+-
+-    // visible region of each group
+-    std::vector<Paths64> visible(groups.size());
+-    parallelFor(order.size(), budget, "hidden surfaces", [&](std::size_t k, int tid) {
+-        const int gi = order[k];
+-        const Group& F = groups[gi];
+-        std::vector<int>& stamp = stamps[tid];
+-        const int mark = ++marks[tid];
+-        std::vector<int> candidates;
+-        for (const auto& t : F.tris) {
+-            scanTriangle(t, 1.5 * ps, [&](size_t idx, double cx, double cy) {
+-                const int id = ibuf[idx];
+-                if (id < 0 || id == gi || stamp[id] == mark) {
+-                    return;
+-                }
+-                if (zbuf[idx] < F.a * cx + F.b * cy + F.c + margin) {
+-                    stamp[id] = mark;
+-                    candidates.push_back(id);
+-                }
+-            });
+-        }
+-        addSiblings(candidates, stamp, mark, F.x0, F.y0, F.x1, F.y1);
+-        Paths64 occluders;
+-        for (int hi : candidates) {
+-            const Group& G = groups[hi];
+-            if (G.x1 < F.x0 || G.x0 > F.x1 || G.y1 < F.y0 || G.y0 > F.y1) {
+-                continue;
+-            }
+-            {
+-                // coincident faces (a body twice, a STEP assembly with copies): the later
+-                // group wins; before, each counted the other as behind and both stayed
+-                // visible, so SVG/PPTX got every such face twice
+-                double A0 = G.a - F.a, B0 = G.b - F.b, C0 = G.c - F.c;
+-                double sx = (double)(std::min(F.x1, G.x1) - std::max(F.x0, G.x0)) + 4;
+-                double sy = (double)(std::min(F.y1, G.y1) - std::max(F.y0, G.y0)) + 4;
+-                double xm = (double)std::max(F.x0, G.x0), ym = (double)std::max(F.y0, G.y0);
+-                if (std::fabs(A0) * sx + std::fabs(B0) * sy + std::fabs(A0 * xm + B0 * ym + C0) <= eps) {
+-                    if (hi > gi) {
+-                        occluders.insert(occluders.end(), G.region.begin(), G.region.end());
+-                    }
+-                    continue;
+-                }
+-            }
+-            if (G.dmin >= F.dmax - eps) {
+-                continue;  // behind
+-            }
+-            if (G.dmax < F.dmin - eps) {
+-                occluders.insert(occluders.end(), G.region.begin(), G.region.end());
+-                continue;
+-            }
+-            // where is G nearer than F:  dG - dF + eps < 0
+-            double A = G.a - F.a, B = G.b - F.b, C = G.c - F.c + eps;
+-            double bx0 = (double)std::max(F.x0, G.x0) - 2, by0 = (double)std::max(F.y0, G.y0) - 2;
+-            double bx1 = (double)std::min(F.x1, G.x1) + 2, by1 = (double)std::min(F.y1, G.y1) + 2;
+-            if (std::fabs(A) * (bx1 - bx0) + std::fabs(B) * (by1 - by0) < 1e-12) {
+-                if (C < 0) {
+-                    occluders.insert(occluders.end(), G.region.begin(), G.region.end());
+-                }
+-                continue;
+-            }
+-            Path64 hp = halfPlaneClip(A, B, C, bx0, by0, bx1, by1);
+-            if (hp.size() < 3) {
+-                continue;
+-            }
+-            Paths64 part = Clipper2Lib::Intersect(G.region, Paths64 {hp}, Clipper2Lib::FillRule::NonZero);
+-            occluders.insert(occluders.end(), part.begin(), part.end());
+-        }
+-        if (occluders.empty()) {
+-            visible[gi] = F.region;
+-        }
+-        else {
+-            visible[gi] = Clipper2Lib::Difference(F.region, occluders, Clipper2Lib::FillRule::NonZero);
+-        }
+-    });
+-    const bool facesComplete = !budget.stop;
+-
+-    // per face
+-    Path64 window;
+-    if (vo.hasRegion) {
+-        const auto wx = (std::int64_t)std::llround(W1), wy = (std::int64_t)std::llround(H1);
+-        const std::int64_t zero = 0;
+-        window.push_back(Point64(zero, zero));
+-        window.push_back(Point64(wx, zero));
+-        window.push_back(Point64(wx, wy));
+-        window.push_back(Point64(zero, wy));
+-    }
+-    const double minArea = std::pow(extent * 1e-4, 2);
+-    std::vector<VisibleFace> perFace(scene.faces.size());
+-    parallelFor(
+-        scene.faces.size(),
+-        budget,
+-        "outlines",
+-        [&](std::size_t fidx, int) {
+-            const int fi = (int)fidx;
+-            Paths64 all;
+-            double depthSum = 0, areaSum = 0;
+-            for (int gi : groupsOfFace[fi]) {
+-                for (const auto& path : visible[gi]) {
+-                    double area = std::fabs(Clipper2Lib::Area(path));
+-                    double cxp = 0, cyp = 0;
+-                    for (const auto& pt : path) {
+-                        cxp += (double)pt.x;
+-                        cyp += (double)pt.y;
+-                    }
+-                    cxp /= (double)path.size();
+-                    cyp /= (double)path.size();
+-                    const Group& G = groups[gi];
+-                    depthSum += (G.a * cxp + G.b * cyp + G.c) * area;
+-                    areaSum += area;
+-                }
+-                all.insert(all.end(), visible[gi].begin(), visible[gi].end());
+-            }
+-            if (all.empty() || areaSum <= 0) {
+-                return;
+-            }
+-            Clipper2Lib::PolyTree64 tree;
+-            Clipper2Lib::Clipper64 clipper;
+-            clipper.AddSubject(all);
+-            if (vo.hasRegion) {
+-                clipper.AddClip(Paths64 {window});
+-                clipper.Execute(Clipper2Lib::ClipType::Intersection, Clipper2Lib::FillRule::NonZero, tree);
+-            }
+-            else {
+-                clipper.Execute(Clipper2Lib::ClipType::Union, Clipper2Lib::FillRule::NonZero, tree);
+-            }
+-            VisibleFace& vf = perFace[fi];
+-            const SFace& f = scene.faces[fi];
+-            vf.item = f.item;
+-            vf.face = f.face;
+-            vf.color = f.color;
+-            vf.section = f.section;
+-            vf.shade = f.section ? 1.0 : faceShade[fi];
+-            vf.depth = depthSum / areaSum;
+-            collectPolygons(tree, sp, vf.polygons);
+-            // drop slivers below a square of 0.5 % of a pixel on a 1000 px picture
+-            vf.polygons.erase(
+-                std::remove_if(
+-                    vf.polygons.begin(),
+-                    vf.polygons.end(),
+-                    [minArea](const Polygon2d& p) {
+-                        double a = 0;
+-                        for (size_t i = 0, j = p.outer.size() - 1; i < p.outer.size(); j = i++) {
+-                            a += p.outer[j][0] * p.outer[i][1] - p.outer[i][0] * p.outer[j][1];
+-                        }
+-                        return std::fabs(a) / 2 < minArea;
+-                    }
+-                ),
+-                vf.polygons.end()
+-            );
+-        },
+-        true
+-    );
+-    for (auto& vf : perFace) {
+-        if (!vf.polygons.empty()) {
+-            result.faces.push_back(std::move(vf));
+-        }
+-    }
+-    perFace.clear();
+-    std::stable_sort(result.faces.begin(), result.faces.end(), [](const VisibleFace& a, const VisibleFace& b) {
+-        return a.depth > b.depth;
+-    });
+-    if (!withEdges || !facesComplete) {
+-        return finish();
+-    }
+-
+-    // visible edges
+-    struct Seg
+-    {
+-        int item;
+-        int kind;
+-        gp_Pnt a, b;
+-        int chain;  // consecutive segments of one polyline
+-    };
+-    std::vector<Seg> segs;
+-    int chain = 0;
+-    for (const auto& e : scene.edges) {
+-        for (size_t k = 1; k < e.p.size(); ++k) {
+-            segs.push_back({e.item, e.kind, e.p[k - 1], e.p[k], chain});
+-        }
+-        ++chain;
+-    }
+-    for (const auto& s : scene.soft) {
+-        double da = s.na.Dot(gp_Vec(cam.dir));
+-        double db = s.nb.Dot(gp_Vec(cam.dir));
+-        if ((da < 0) != (db < 0)) {
+-            segs.push_back({s.item, 1, s.a, s.b, chain++});
+-        }
+-    }
+-
+-    std::vector<std::vector<std::pair<double, double>>> segVisible(segs.size());
+-    std::vector<char> segDone(segs.size(), 0);
+-    parallelFor(segs.size(), budget, "edges", [&](std::size_t si, int tid) {
+-        const Seg& seg = segs[si];
+-        double xa {}, ya {}, da {}, xb {}, yb {}, db {};
+-        cam.project(seg.a, xa, ya, da);
+-        cam.project(seg.b, xb, yb, db);
+-        double XA = (double)sp.X(xa), YA = (double)sp.Y(ya), XB = (double)sp.X(xb), YB = (double)sp.Y(yb);
+-        double dx = XB - XA, dy = YB - YA;
+-        // the part of the segment inside the zoom window
+-        double tlo = 0, thi = 1;
+-        if (vo.hasRegion) {
+-            auto clip = [&](double p, double q) {
+-                if (std::fabs(p) < 1e-300) {
+-                    return q >= 0;
+-                }
+-                double r = q / p;
+-                if (p < 0) {
+-                    tlo = std::max(tlo, r);
+-                }
+-                else {
+-                    thi = std::min(thi, r);
+-                }
+-                return true;
+-            };
+-            if (!clip(-dx, XA) || !clip(dx, W1 - XA) || !clip(-dy, YA) || !clip(dy, H1 - YA) || tlo >= thi) {
+-                segDone[si] = 1;
+-                return;
+-            }
+-        }
+-        // candidates: groups on top near the segment
+-        std::vector<int>& stamp = stamps[tid];
+-        const int mark = ++marks[tid];
+-        std::vector<int> candidates;
+-        const double len = std::hypot(dx, dy);
+-        const int steps = std::max(1, (int)std::ceil(len / (0.5 * ps)));
+-        const double dfar = std::max(da, db) + margin;
+-        for (int k = 0; k <= steps; ++k) {
+-            double t = (double)k / steps;
+-            int ci = (int)std::floor((XA + dx * t) / ps);
+-            int cj = (int)std::floor((YA + dy * t) / ps);
+-            for (int j = std::max(0, cj - 1); j <= std::min(RH - 1, cj + 1); ++j) {
+-                for (int i = std::max(0, ci - 1); i <= std::min(RW - 1, ci + 1); ++i) {
+-                    size_t idx = (size_t)j * RW + i;
+-                    int id = ibuf[idx];
+-                    if (id >= 0 && stamp[id] != mark && zbuf[idx] < dfar) {
+-                        stamp[id] = mark;
+-                        candidates.push_back(id);
+-                    }
+-                }
+-            }
+-        }
+-        std::vector<std::pair<double, double>> hidden;
+-        {
+-            auto bx0 = (std::int64_t)std::floor(std::min(XA, XB)), by0 = (std::int64_t)std::floor(std::min(YA, YB));
+-            auto bx1 = (std::int64_t)std::ceil(std::max(XA, XB)), by1 = (std::int64_t)std::ceil(std::max(YA, YB));
+-            addSiblings(candidates, stamp, mark, bx0, by0, bx1, by1);
+-        }
+-        auto sx0 = (std::int64_t)std::floor(std::min(XA, XB)), sy0 = (std::int64_t)std::floor(std::min(YA, YB));
+-        auto sx1 = (std::int64_t)std::ceil(std::max(XA, XB)), sy1 = (std::int64_t)std::ceil(std::max(YA, YB));
+-        for (int gi : candidates) {
+-            const Group& G = groups[gi];
+-            if (G.x1 < sx0 || G.x0 > sx1 || G.y1 < sy0 || G.y0 > sy1) {
+-                continue;
+-            }
+-            if (G.dmin >= std::max(da, db) - eps) {
+-                continue;
+-            }
+-            // f(t) = dG(t) - dseg(t) + eps, hidden where f < 0
+-            double f0 = G.a * XA + G.b * YA + G.c - da + eps;
+-            double f1 = G.a * XB + G.b * YB + G.c - db + eps;
+-            double t0 = 0, t1 = 1;
+-            if (f0 >= 0 && f1 >= 0) {
+-                continue;
+-            }
+-            if (f0 < 0 && f1 >= 0) {
+-                t1 = f0 / (f0 - f1);
+-            }
+-            else if (f0 >= 0 && f1 < 0) {
+-                t0 = f0 / (f0 - f1);
+-            }
+-            // where is the segment inside G's region
+-            std::vector<double> ts {t0, t1};
+-            for (const auto& path : G.region) {
+-                size_t n = path.size();
+-                for (size_t i = 0, j = n - 1; i < n; j = i++) {
+-                    double px = (double)path[j].x, py = (double)path[j].y;
+-                    double qx = (double)path[i].x - px, qy = (double)path[i].y - py;
+-                    double den = dx * qy - dy * qx;
+-                    if (std::fabs(den) < 1e-12) {
+-                        continue;
+-                    }
+-                    double t = ((px - XA) * qy - (py - YA) * qx) / den;
+-                    double u = ((px - XA) * dy - (py - YA) * dx) / den;
+-                    if (t > t0 && t < t1 && u >= 0 && u <= 1) {
+-                        ts.push_back(t);
+-                    }
+-                }
+-            }
+-            std::sort(ts.begin(), ts.end());
+-            for (size_t i = 1; i < ts.size(); ++i) {
+-                if (ts[i] - ts[i - 1] < 1e-12) {
+-                    continue;
+-                }
+-                double tm = (ts[i] + ts[i - 1]) / 2;
+-                if (insideRegion(G.region, XA + dx * tm, YA + dy * tm, 4.0)) {
+-                    hidden.emplace_back(ts[i - 1], ts[i]);
+-                }
+-            }
+-        }
+-        if (tlo > 0) {
+-            hidden.emplace_back(0.0, tlo);
+-        }
+-        if (thi < 1) {
+-            hidden.emplace_back(thi, 1.0);
+-        }
+-        // visible = [0,1] minus hidden
+-        std::sort(hidden.begin(), hidden.end());
+-        auto& vis = segVisible[si];
+-        double cur = 0;
+-        for (const auto& h : hidden) {
+-            if (h.first > cur) {
+-                vis.emplace_back(cur, h.first);
+-            }
+-            cur = std::max(cur, h.second);
+-        }
+-        if (cur < 1) {
+-            vis.emplace_back(cur, 1.0);
+-        }
+-        segDone[si] = 1;
+-    });
+-
+-    const double minLen = extent * 2e-4;
+-    int lastChain = -1;
+-    for (std::size_t si = 0; si < segs.size(); ++si) {
+-        if (!segDone[si]) {
+-            lastChain = -1;
+-            continue;
+-        }
+-        const Seg& seg = segs[si];
+-        const auto& vis = segVisible[si];
+-        double xa {}, ya {}, da {}, xb {}, yb {}, db {};
+-        cam.project(seg.a, xa, ya, da);
+-        cam.project(seg.b, xb, yb, db);
+-        double len = std::hypot(xb - xa, yb - ya);
+-        for (const auto& v : vis) {
+-            if ((v.second - v.first) * len < minLen) {
+-                continue;
+-            }
+-            Point2d p0 {xa + (xb - xa) * v.first, ya + (yb - ya) * v.first};
+-            Point2d p1 {xa + (xb - xa) * v.second, ya + (yb - ya) * v.second};
+-            if (!result.edges.empty() && lastChain == seg.chain && v.first == 0.0) {
+-                auto& last = result.edges.back().points.back();
+-                if (std::hypot(last[0] - p0[0], last[1] - p0[1]) < minLen * 10) {
+-                    result.edges.back().points.push_back(p1);
+-                    lastChain = (v.second == 1.0) ? seg.chain : -1;
+-                    continue;
+-                }
+-            }
+-            VisibleEdge ve;
+-            ve.item = seg.item;
+-            ve.kind = seg.kind;
+-            ve.points = {p0, p1};
+-            result.edges.push_back(std::move(ve));
+-            lastChain = (v.second == 1.0) ? seg.chain : -1;
+-        }
+-        if (vis.empty() || vis.back().second != 1.0) {
+-            lastChain = -1;
+-        }
+-    }
+-    return finish();
+-}
+-
+-// ------------------------------------------------------------------ interference
+-
+-namespace
+-{
+-// bumped by cancelInterferences: a run seeing it change stops (the application quit while a
+-// design check computed in the background; its threads ran on into the torn-down OCC: SEGV,
+-// exit code 1 after a normal close)
+-std::atomic<unsigned> interferenceGeneration {0};
+-// of the run that started last: its pairs and how many of them are measured
+-std::atomic<std::size_t> interferencePairs {0};
+-std::atomic<std::size_t> interferencePairsDone {0};
+-// the run that stopped because the memory is low
+-std::atomic<unsigned> interferenceLowMemory {0};
+-
+-// What a boolean asks, at each of its steps, whether to go on. It is told to stop when the run
+-// was cancelled (a pair of heavy solids took seconds more before it was looked at), and a run
+-// left in the background waits here while the user is at work: its threads took the processor
+-// from the drawing (each picture of a model being turned on a laptop that draws with its CPU:
+-// 36 to 62 ms while a check ran, 26 ms after)
+-class InterferenceProgress: public Message_ProgressIndicator
+-{
+-public:
+-    InterferenceProgress(unsigned generation, bool background)
+-        : generation(generation)
+-        , background(background)
+-    {}
+-    bool cancelled() const
+-    {
+-        return interferenceGeneration.load() != generation;
+-    }
+-    void wait() const
+-    {
+-        if (background) {
+-            Base::UserActivity::waitUntilQuiet(
+-                std::chrono::milliseconds(300),
+-                std::chrono::milliseconds(20000),
+-                [this] { return cancelled(); }
+-            );
+-        }
+-    }
+-    Standard_Boolean UserBreak() override
+-    {
+-        wait();
+-        if (!cancelled() && Base::MemoryGuard::stopAsked()) {
+-            // all its threads: the pairs measured so far are not the answer
+-            unsigned mine = generation;
+-            interferenceLowMemory = mine + 1;
+-            interferenceGeneration.compare_exchange_strong(mine, mine + 1);
+-        }
+-        return cancelled();
+-    }
+-
+-protected:
+-    void Show(const Message_ProgressScope&, const Standard_Boolean) override
+-    {}
+-
+-private:
+-    const unsigned generation;
+-    const bool background;
+-};
+-
+-// The common of two shapes. Given the two shapes, the constructor of BRepAlgoAPI_Common
+-// computes at once: a fuzzy value set after it and Build() called again computed everything a
+-// second time (half of the time of every design check)
+-TopoDS_Shape commonOf(
+-    const TopoDS_Shape& a,
+-    const TopoDS_Shape& b,
+-    double fuzzy,
+-    const Handle(InterferenceProgress) & progress,
+-    bool& done
+-)
+-{
+-    TopTools_ListOfShape arguments;
+-    TopTools_ListOfShape tools;
+-    arguments.Append(a);
+-    tools.Append(b);
+-    BRepAlgoAPI_Common op;
+-    op.SetArguments(arguments);
+-    op.SetTools(tools);
+-    if (fuzzy > 0) {
+-        op.SetFuzzyValue(fuzzy);
+-    }
+-    op.SetRunParallel(Standard_False);
+-    // Without this it makes the tolerances of its arguments larger, and the next pair with one of
+-    // them comes out otherwise: a pair of 44 mm³ was now and then 6 mm³ in the same model, as the
+-    // threads happened to take the pairs
+-    op.SetNonDestructive(Standard_True);
+-    op.Build(progress->Start());
+-    done = op.IsDone();
+-    return done ? op.Shape() : TopoDS_Shape();
+-}
+-}  // namespace
+-
+-void Part::ViewTools::cancelInterferences()
+-{
+-    ++interferenceGeneration;
+-}
+-
+-std::pair<std::size_t, std::size_t> Part::ViewTools::interferenceProgress()
+-{
+-    return {interferencePairsDone.load(), interferencePairs.load()};
+-}
+-
+-std::vector<InterferencePair> Part::ViewTools::findInterferences(
+-    const std::vector<TopoDS_Shape>& shapes,
+-    double tolerance,
+-    double minVolume,
+-    int threads,
+-    InterferenceStats* stats,
+-    const std::vector<bool>* moving,
+-    bool background
+-)
+-{
+-    using clock = std::chrono::steady_clock;
+-    auto t0 = clock::now();
+-    const int n = (int)shapes.size();
+-    struct Box
+-    {
+-        double x0, y0, z0, x1, y1, z1;
+-        bool valid;
+-    };
+-    const unsigned generation = interferenceGeneration.load();
+-    const int most = threads > 0 ? threads : (int)std::max(1U, std::thread::hardware_concurrency());
+-    auto run = [](int count, const std::function<void()>& work) {
+-        if (count <= 1) {
+-            work();
+-            return;
+-        }
+-        std::vector<std::thread> pool;
+-        for (int i = 0; i < count; ++i) {
+-            pool.emplace_back(work);
+-        }
+-        for (auto& th : pool) {
+-            th.join();
+-        }
+-    };
+-    std::atomic<size_t> next {0};
+-    // for each of count things, on all the threads; waits while the user is at work
+-    auto forEach = [&](size_t count, const std::function<void(size_t)>& one) {
+-        next = 0;
+-        run(std::min<int>(most, std::max<int>(1, (int)count)), [&]() {
+-            InterferenceProgress progress(generation, background);
+-            for (size_t k = next++; k < count; k = next++) {
+-                progress.wait();
+-                if (progress.cancelled()) {
+-                    break;
+-                }
+-                one(k);
+-            }
+-        });
+-        next = 0;
+-    };
+-
+-    // What each shape is, but for where it is placed: the same parts are told by it. (The box of
+-    // a part is the exact one of its curves and surfaces; those of 2311 solids took 33 s one
+-    // after the other: each kind of part, at each angle it is turned to, has it worked out once.)
+-    std::vector<std::optional<Part::ShapeDigest>> digests(n);
+-    if (n > 1) {
+-        forEach(n, [&](size_t i) {
+-            if (!shapes[i].IsNull()) {
+-                digests[i] = Part::digestOf(shapes[i], true);
+-            }
+-        });
+-    }
+-    std::vector<Box> boxes(n);
+-    {
+-        struct Turned
+-        {
+-            Part::ShapeDigest digest;
+-            std::array<double, 9> turn;
+-            bool operator<(const Turned& o) const
+-            {
+-                return std::tie(digest, turn) < std::tie(o.digest, o.turn);
+-            }
+-        };
+-        auto shift = [&](int i) {
+-            return shapes[i].Location().Transformation().TranslationPart();
+-        };
+-        std::map<Turned, int> known;
+-        std::vector<int> boxOf(n);
+-        std::vector<int> todo;
+-        for (int i = 0; i < n; ++i) {
+-            boxes[i].valid = false;
+-            boxOf[i] = i;
+-            if (digests[i]) {
+-                const gp_Trsf t = shapes[i].Location().Transformation();
+-                Turned key {*digests[i], {}};
+-                for (int k = 0; k < 9; ++k) {
+-                    key.turn[k] = t.Value(k / 3 + 1, k % 3 + 1);
+-                }
+-                boxOf[i] = known.emplace(key, i).first->second;
+-            }
+-            if (boxOf[i] == i) {
+-                todo.push_back(i);
+-            }
+-        }
+-        forEach(todo.size(), [&](size_t k) {
+-            const int i = todo[k];
+-            Bnd_Box b;
+-            if (!shapes[i].IsNull()) {
+-                BRepBndLib::AddOptimal(shapes[i], b, Standard_False, Standard_False);
+-            }
+-            if (!b.IsVoid()) {
+-                b.Get(boxes[i].x0, boxes[i].y0, boxes[i].z0, boxes[i].x1, boxes[i].y1, boxes[i].z1);
+-                boxes[i].valid = true;
+-            }
+-        });
+-        for (int i = 0; i < n; ++i) {
+-            if (boxOf[i] != i && boxes[boxOf[i]].valid) {
+-                const gp_XYZ d = shift(i) - shift(boxOf[i]);
+-                const Box& o = boxes[boxOf[i]];
+-                boxes[i] = {o.x0 + d.X(), o.y0 + d.Y(), o.z0 + d.Z(),
+-                            o.x1 + d.X(), o.y1 + d.Y(), o.z1 + d.Z(), true};
+-            }
+-        }
+-    }
+-    // sweep and prune along x
+-    std::vector<int> order;
+-    for (int i = 0; i < n; ++i) {
+-        if (boxes[i].valid) {
+-            order.push_back(i);
+-        }
+-    }
+-    std::sort(order.begin(), order.end(), [&](int a, int b) { return boxes[a].x0 < boxes[b].x0; });
+-    const double tol = std::max(tolerance, 0.0);
+-    std::vector<std::pair<int, int>> candidates;
+-    for (size_t i = 0; i < order.size(); ++i) {
+-        const Box& A = boxes[order[i]];
+-        for (size_t j = i + 1; j < order.size(); ++j) {
+-            const Box& B = boxes[order[j]];
+-            if (B.x0 > A.x1 + tol) {
+-                break;
+-            }
+-            if (B.y0 > A.y1 + tol || A.y0 > B.y1 + tol || B.z0 > A.z1 + tol || A.z0 > B.z1 + tol) {
+-                continue;
+-            }
+-            // the overlap is inside both boxes: boxes that share less than minVolume (parts that
+-            // only touch, a cabinet on the floor) cannot overlap by more; no boolean for them (most
+-            // of the time of a room's design check went to such pairs)
+-            if (tol == 0) {
+-                const double dx = std::min(A.x1, B.x1) - std::max(A.x0, B.x0);
+-                const double dy = std::min(A.y1, B.y1) - std::max(A.y0, B.y0);
+-                const double dz = std::min(A.z1, B.z1) - std::max(A.z0, B.z0);
+-                if (dx <= 0 || dy <= 0 || dz <= 0 || dx * dy * dz <= minVolume) {
+-                    continue;
+-                }
+-            }
+-            int a = std::min(order[i], order[j]);
+-            int b = std::max(order[i], order[j]);
+-            if (moving && !(*moving)[a] && !(*moving)[b]) {
+-                continue;
+-            }
+-            candidates.emplace_back(a, b);
+-        }
+-    }
+-    std::sort(candidates.begin(), candidates.end());
+-    auto t1 = clock::now();
+-
+-    std::vector<double> volume(candidates.size(), 0.0);
+-    std::vector<gp_Pnt> centre(candidates.size());
+-    const int nthreads = std::min<int>(most, std::max<int>(1, (int)candidates.size()));
+-    interferencePairsDone = 0;
+-    interferencePairs = candidates.size();
+-    std::mutex errorMutex;
+-    std::string firstError;
+-    // Pairs of the same two parts lying the same way to each other (the same bracket with the
+-    // same screw, twenty times in a cabinet) overlap by the same: one of them is measured, and
+-    // the others take its volume, and its centre moved to where they are.
+-    std::vector<size_t> twinOf(candidates.size());  // the pair measured for each
+-    std::vector<int> base(candidates.size());       // the shape its centre moves with
+-    std::vector<size_t> todo;
+-    std::vector<size_t> howMany(candidates.size(), 1);
+-    {
+-        std::map<Part::PairKey, size_t> known;
+-        for (size_t k = 0; k < candidates.size(); ++k) {
+-            int a = candidates[k].first;
+-            int b = candidates[k].second;
+-            twinOf[k] = k;
+-            base[k] = a;
+-            if (digests[a] && digests[b]) {
+-                const auto [key, turned] = Part::pairOf(*digests[a], shapes[a], *digests[b], shapes[b]);
+-                if (turned) {
+-                    base[k] = b;
+-                }
+-                twinOf[k] = known.emplace(key, k).first->second;
+-            }
+-            if (twinOf[k] == k) {
+-                todo.push_back(k);
+-            }
+-            else {
+-                ++howMany[twinOf[k]];
+-            }
+-        }
+-    }
+-    std::size_t measured = todo.size();
+-
+-    auto worker = [&]() {
+-        // each thread has its own copies, the geometry too: with the surfaces shared the threads
+-        // counted the users of the same ones up and down, and all of it took a tenth longer
+-        std::unordered_map<int, TopoDS_Shape> copies;
+-        auto get = [&](int i) -> const TopoDS_Shape& {
+-            if (nthreads == 1) {
+-                return shapes[i];
+-            }
+-            auto it = copies.find(i);
+-            if (it == copies.end()) {
+-                it = copies.emplace(i, BRepBuilderAPI_Copy(shapes[i], Standard_True, Standard_False).Shape())
+-                         .first;
+-            }
+-            return it->second;
+-        };
+-        Handle(InterferenceProgress) progress = new InterferenceProgress(generation, background);
+-        for (size_t at = next++; at < todo.size();
+-             interferencePairsDone += howMany[todo[at]], at = next++) {
+-            const size_t k = todo[at];
+-            progress->wait();
+-            if (progress->cancelled()) {
+-                break;  // cancelled: the pairs not done stay at 0
+-            }
+-            try {
+-                bool done = false;
+-                const TopoDS_Shape& first = get(candidates[k].first);
+-                const TopoDS_Shape& second = get(candidates[k].second);
+-                TopoDS_Shape common
+-                    = commonOf(first, second, tol, progress, done);
+-                if (progress->cancelled()) {
+-                    break;  // stopped inside the boolean: not a boolean that failed
+-                }
+-                if (!done) {
+-                    volume[k] = -1;
+-                    continue;
+-                }
+-                if (tol < 0.01 && !TopExp_Explorer(common, TopAbs_SOLID).More()) {
+-                    // empty though the boxes meet: once more with a fuzzy value (two plates with
+-                    // holes, the walls of their holes 0.0012 mm apart, came back empty with
+-                    // thousands of mm³ overlapping)
+-                    TopoDS_Shape again
+-                        = commonOf(first, second, 0.01, progress, done);
+-                    if (progress->cancelled()) {
+-                        break;
+-                    }
+-                    if (done && TopExp_Explorer(again, TopAbs_SOLID).More()) {
+-                        common = again;
+-                    }
+-                }
+-                GProp_GProps props;
+-                BRepGProp::VolumeProperties(common, props);
+-                volume[k] = std::fabs(props.Mass());
+-                if (volume[k] > 0) {
+-                    centre[k] = props.CentreOfMass();
+-                }
+-            }
+-            catch (const Standard_Failure& e) {
+-                std::lock_guard<std::mutex> lock(errorMutex);
+-                if (firstError.empty()) {
+-                    firstError = e.GetMessageString() ? e.GetMessageString() : "OCC error";
+-                }
+-                volume[k] = -1;
+-            }
+-        }
+-    };
+-    run(nthreads, worker);
+-
+-    // the pairs not measured: as their twin, but a boolean that failed for it may not fail for
+-    // them, at another place
+-    todo.clear();
+-    for (size_t k = 0; k < candidates.size(); ++k) {
+-        const size_t twin = twinOf[k];
+-        if (twin == k) {
+-            continue;
+-        }
+-        if (volume[twin] < 0) {
+-            todo.push_back(k);
+-            continue;
+-        }
+-        volume[k] = volume[twin];
+-        if (volume[k] > 0) {
+-            centre[k] = centre[twin].Transformed(
+-                shapes[base[k]].Location().Transformation()
+-                * shapes[base[twin]].Location().Transformation().Inverted()
+-            );
+-        }
+-    }
+-    if (!todo.empty() && interferenceGeneration.load() == generation) {
+-        measured += todo.size();
+-        for (size_t k : todo) {
+-            howMany[k] = 0;  // counted with their twin
+-        }
+-        next = 0;
+-        run(nthreads, worker);
+-    }
+-    if (interferenceLowMemory.load() == generation + 1) {
+-        throw Base::LowMemoryException(Base::MemoryGuard::lastWords());
+-    }
+-    auto t2 = clock::now();
+-
+-    std::vector<InterferencePair> result;
+-    for (size_t k = 0; k < candidates.size(); ++k) {
+-        if (volume[k] > minVolume) {
+-            const gp_Pnt& c = centre[k];
+-            result.push_back({candidates[k].first, candidates[k].second, volume[k], c.X(), c.Y(), c.Z()});
+-        }
+-        else if (volume[k] < 0) {
+-            // the boolean failed: report it so it is not silently taken as clear
+-            result.push_back({candidates[k].first, candidates[k].second, -1.0});
+-        }
+-    }
+-    if (stats) {
+-        stats->candidates = candidates.size();
+-        stats->measured = measured;
+-        stats->secondsBoxes = std::chrono::duration<double>(t1 - t0).count();
+-        stats->secondsBooleans = std::chrono::duration<double>(t2 - t1).count();
+-    }
+-    return result;
+-}
++// ------------------------------------------------------------------ a copy to read
+ 
+ namespace
+ {
+diff --git a/src/Mod/Part/App/ViewTools.h b/src/Mod/Part/App/ViewTools.h
+index ec035314e..8b916198d 100644
+--- a/src/Mod/Part/App/ViewTools.h
++++ b/src/Mod/Part/App/ViewTools.h
+@@ -8,8 +8,6 @@
+ 
+ #pragma once
+ 
+-#include <Python.h>
+-
+ #include <array>
+ #include <cstdint>
+ #include <string>
+@@ -23,6 +21,8 @@
+ 
+ #include <Mod/Part/PartGlobal.h>
+ 
++using PyObject = struct _object;  // Python.h is not for all who draw
++
+ namespace Part::ViewTools
+ {
+ 
+-- 
+2.43.0
+

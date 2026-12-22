@@ -1,0 +1,113 @@
+From fd8a2156cb56fe7a195acd7918e5988f28751a86 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 12:36:55 +0900
+Subject: [PATCH 1292/1306] Design files: why a step fails is said once, not in
+ English first
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CliWords.py     | 20 ++++++++++++++++++++
+ src/Mod/Unified/DesignFile.py   |  5 +++--
+ src/Mod/Unified/PartStrength.py | 21 ++-------------------
+ 3 files changed, 25 insertions(+), 21 deletions(-)
+
+diff --git a/src/Mod/Unified/CliWords.py b/src/Mod/Unified/CliWords.py
+index f23ce8040..4e7dc70d3 100644
+--- a/src/Mod/Unified/CliWords.py
++++ b/src/Mod/Unified/CliWords.py
+@@ -71,3 +71,23 @@ def _cli_translators():
+         if os.path.exists(path) and t.load(path):
+             _translators.append(t)
+     return _translators
++
++
++class Quiet:
++    """Nothing of these kinds on the console and in the report view: what is told there is told again, in the
++    words of the one who asked (the solver tells all it does, a step that fails its reason in English)"""
++
++    def __init__(self, kinds=("Log", "Msg", "Wrn", "Err")):
++        self.kinds, self.was = kinds, {}
++
++    def __enter__(self):
++        for where in App.Console.GetObservers():
++            self.was[where] = {what: App.Console.GetStatus(where, what) for what in self.kinds}
++            for what in self.kinds:
++                App.Console.SetStatus(where, what, False)
++
++    def __exit__(self, *_error):
++        for where, kinds in self.was.items():
++            for what, on in kinds.items():
++                if on is not None:
++                    App.Console.SetStatus(where, what, on)
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index 85b8ad904..e34ca214c 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -34,7 +34,7 @@ import re
+ import FreeCAD as App
+ import Part
+ 
+-from CliWords import translate
++from CliWords import Quiet, translate
+ 
+ SIZES = "Sizes"
+ _ASSIGN = re.compile(r"^([^\W\d]\w*)\s*=\s*([^=].*)$")
+@@ -523,7 +523,8 @@ class Builder:
+             before = {o.Name for o in self.doc.Objects}
+             name = None
+             try:
+-                name = self.statement(statement, why)
++                with Quiet(("Err",)):  # (why a step cannot be made is in the report)
++                    name = self.statement(statement, why)
+             except DesignError as e:
+                 row.update(result="skipped" if isinstance(e, Skipped) else "failed", why=str(e))
+             except Exception as e:  # noqa: BLE001 - what went wrong is said, the rest goes on
+diff --git a/src/Mod/Unified/PartStrength.py b/src/Mod/Unified/PartStrength.py
+index 8809f3e4a..3b4bc27e7 100644
+--- a/src/Mod/Unified/PartStrength.py
++++ b/src/Mod/Unified/PartStrength.py
+@@ -26,7 +26,7 @@ import tempfile
+ import FreeCAD as App
+ import Part
+ 
+-from CliWords import translate
++from CliWords import Quiet, translate
+ 
+ POISSON = 0.3
+ MOST_NODES = 40000  # about 20 seconds on a small PC
+@@ -192,23 +192,6 @@ def _skin(net, result, most):
+     return out
+ 
+ 
+-class _Quiet:
+-    """The meshing and the solver tell all they do on the console"""
+-
+-    def __enter__(self):
+-        self.was = {}
+-        for where in App.Console.GetObservers():
+-            self.was[where] = {what: App.Console.GetStatus(where, what) for what in ("Log", "Msg", "Wrn", "Err")}
+-            for what in ("Log", "Msg", "Wrn", "Err"):
+-                App.Console.SetStatus(where, what, False)
+-
+-    def __exit__(self, *_error):
+-        for where, kinds in self.was.items():
+-            for what, on in kinds.items():
+-                if on is not None:
+-                    App.Console.SetStatus(where, what, on)
+-
+-
+ def _once(shape, hold, load, force, young, size):
+     try:
+         import ObjectsFem
+@@ -220,7 +203,7 @@ def _once(shape, hold, load, force, young, size):
+     folder = tempfile.mkdtemp(prefix="strength_")
+     doc = App.newDocument("Strength", hidden=True, temp=True)
+     try:
+-        with _Quiet(), contextlib.redirect_stdout(io.StringIO()):  # (--json is on the standard output)
++        with Quiet(), contextlib.redirect_stdout(io.StringIO()):  # (--json is on the standard output)
+             part = doc.addObject("Part::Feature", "Part")
+             part.Shape = shape
+             way = doc.addObject("Part::Feature", "Way")
+-- 
+2.43.0
+

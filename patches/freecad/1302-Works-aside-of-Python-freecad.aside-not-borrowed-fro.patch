@@ -1,0 +1,711 @@
+From 516a70bb63ac26cf097057048f19371f44fbdc2f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 12:54:56 +0900
+Subject: [PATCH 1302/1306] Works aside of Python: freecad.aside, not borrowed
+ from the DXF reader
+
+read, write, build and program say what they do; the title was compared as a
+text to know which it was. Eighteen files used the functions of importDXF.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Ext/freecad/CMakeLists.txt         |   1 +
+ src/Ext/freecad/aside.py               | 113 +++++++++++++++++++++++++
+ src/Mod/BIM/importers/exportIFC.py     |   5 +-
+ src/Mod/BIM/importers/importDAE.py     |  11 ++-
+ src/Mod/BIM/importers/importOBJ.py     |   4 +-
+ src/Mod/BIM/importers/importWebGL.py   |   4 +-
+ src/Mod/BIM/nativeifc/ifc_generator.py |   4 +-
+ src/Mod/BIM/nativeifc/ifc_import.py    |   4 +-
+ src/Mod/BIM/nativeifc/ifc_tools.py     |   4 +-
+ src/Mod/Draft/importDWG.py             |   8 +-
+ src/Mod/Draft/importDXF.py             |  81 +-----------------
+ src/Mod/Draft/importJWW.py             |   6 +-
+ src/Mod/Draft/importSVG.py             |   6 +-
+ src/Mod/Import/importGltf.py           |   6 +-
+ src/Mod/Import/stepZ.py                |   4 +-
+ src/Mod/Unified/CliWriters.py          |   8 +-
+ src/Mod/Unified/DrawingPdf.py          |   8 +-
+ src/Mod/Unified/DwgPlan.py             |   8 +-
+ src/Mod/Unified/MotionVideo.py         |   6 +-
+ src/Mod/Unified/RenderFrames.py        |   6 +-
+ src/Mod/Unified/importMeshFormats.py   |   6 +-
+ 21 files changed, 169 insertions(+), 134 deletions(-)
+ create mode 100644 src/Ext/freecad/aside.py
+
+diff --git a/src/Ext/freecad/CMakeLists.txt b/src/Ext/freecad/CMakeLists.txt
+index 81a96f3c1..e97a189c3 100644
+--- a/src/Ext/freecad/CMakeLists.txt
++++ b/src/Ext/freecad/CMakeLists.txt
+@@ -20,6 +20,7 @@ endif()
+ configure_file(__init__.py.template ${NAMESPACE_INIT})
+ 
+ set(EXT_FILES
++    aside.py
+     deprecation.py
+     freecad_doc.py
+     module_io.py
+diff --git a/src/Ext/freecad/aside.py b/src/Ext/freecad/aside.py
+new file mode 100644
+index 000000000..d1113f414
+--- /dev/null
++++ b/src/Ext/freecad/aside.py
+@@ -0,0 +1,113 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++"""Long works of Python with a window that answers: a card says what is done and how far it is, with a
++button to stop. Without a window, or away from its thread, the work is simply done.
++
++    from freecad import aside
++
++    aside.read(filename, work)     work(check) on another thread, to read a file
++    aside.write(filename, work)    the same, to write one
++    aside.build(filename, work)    work(step) here, in steps: for what makes objects of a document
++    aside.program(args, filename)  another program
++
++check(done=None) and step(done=None) are called now and then by the work. They raise FreeCADAbort when
++it was stopped, and show how far it is (done: 0 to 1). A work on another thread leaves the document
++and the views alone. (App::WorkAside is the same for C++.)"""
++
++import os
++import subprocess
++import threading
++import time
++
++import FreeCAD
++
++READING = "Reading %1"
++WRITING = "Writing %1"
++
++
++def read(filename, work):
++    """What work(check) returns; stopped in the last of it, it is stopped all the same"""
++
++    def whole(check):
++        made = work(check)
++        check()
++        return made
++
++    return _on_a_thread(READING, filename, whole)
++
++
++def write(filename, work):
++    """What work(check) returns (stopped in the last of it: what is written by then is there)"""
++    return _on_a_thread(WRITING, filename, work)
++
++
++def build(filename, work):
++    """What work(step) returns, on this thread: the window answers where step() is called"""
++    if not _window_waits():
++        return work(_nothing_to_say)
++    import FreeCADGui
++
++    def run(answer):
++        def step(done=None):
++            if not answer(-1.0 if done is None else done):
++                raise _stopped()
++
++        return work(step)
++
++    return FreeCADGui.runInSteps(_text(READING, filename), run)
++
++
++def program(args, filename, title=WRITING, timeout=None, **options):
++    """subprocess.run(args, timeout=timeout, **options). Stopped, or the time over, it is ended"""
++
++    def run(check):
++        end = None if timeout is None else time.monotonic() + timeout
++        with subprocess.Popen(args, **options) as proc:
++            while True:
++                try:
++                    out, err = proc.communicate(timeout=0.1)
++                    return subprocess.CompletedProcess(args, proc.returncode, out, err)
++                except subprocess.TimeoutExpired:
++                    try:
++                        check()
++                        if end is not None and time.monotonic() > end:
++                            raise subprocess.TimeoutExpired(args, timeout)
++                    except BaseException:
++                        proc.kill()
++                        raise
++
++    return _on_a_thread(title, filename, run)
++
++
++def _on_a_thread(title, filename, work):
++    if not _window_waits():
++        return work(_nothing_to_say)
++    import FreeCADGui
++
++    def run(control):
++        def check(done=None):
++            if control.stopRequested():
++                raise _stopped()
++            if done is not None:
++                control.setProgress(done)
++
++        return work(check)
++
++    return FreeCADGui.runAside(_text(title, filename), run)
++
++
++def _window_waits():
++    return FreeCAD.GuiUp and threading.current_thread() is threading.main_thread()
++
++
++def _nothing_to_say(done=None):
++    pass
++
++
++def _stopped():
++    return FreeCAD.Base.FreeCADAbort("Stopped by the user")
++
++
++def _text(title, filename):
++    text = FreeCAD.Qt.translate("Gui::BackgroundWork", title)
++    return text.replace("%1", os.path.basename(filename))
+diff --git a/src/Mod/BIM/importers/exportIFC.py b/src/Mod/BIM/importers/exportIFC.py
+index 5c2d39654..f7814dbd1 100644
+--- a/src/Mod/BIM/importers/exportIFC.py
++++ b/src/Mod/BIM/importers/exportIFC.py
+@@ -291,12 +291,11 @@ def export(exportList, filename, colors=None, preferences=None):
+         ours = preferences and _onlyParts(exportList, preferences)
+     if not ours:
+         return _export(exportList, filename, colors, preferences, lambda done=None: None)
+-    from importDXF import aside
++    from freecad import aside
+ 
+     views = {ob.Name: _View(ob.ViewObject) for ob in ours if ob.ViewObject}
+     try:
+-        return aside(
+-            "Writing %1",
++        return aside.write(
+             filename,
+             lambda check: _export(exportList, filename, colors, preferences, check),
+         )
+diff --git a/src/Mod/BIM/importers/importDAE.py b/src/Mod/BIM/importers/importDAE.py
+index 4e93cfda9..6f5d45dfc 100644
+--- a/src/Mod/BIM/importers/importDAE.py
++++ b/src/Mod/BIM/importers/importDAE.py
+@@ -159,7 +159,7 @@ def _read(filename, document):
+ 
+     The window answers meanwhile, with a button to stop: nothing of the file stays then.
+     """
+-    from importDXF import aside, in_steps
++    from freecad import aside
+ 
+     def meshes(check):
+         col = collada.Collada(filename, ignore=[collada.common.DaeUnsupportedError])
+@@ -190,7 +190,7 @@ def _read(filename, document):
+         check(1.0)
+         return found, col.errors
+ 
+-    found, errors = aside("Reading %1", filename, meshes)
++    found, errors = aside.read(filename, meshes)
+     doc = document()
+     objects = []
+ 
+@@ -201,7 +201,7 @@ def _read(filename, document):
+                 objects.append(_add_mesh_to_doc(doc, mesh, material, name))
+ 
+     try:
+-        in_steps("Reading %1", filename, make)
++        aside.build(filename, make)
+     except FreeCAD.Base.FreeCADAbort:
+         for name in [obj.Name for obj in objects]:
+             doc.removeObject(name)
+@@ -271,10 +271,9 @@ def export(
+         for obj in objects:
+             if hasattr(obj.ViewObject, "ShapeColor"):
+                 shape_colors[obj.Name] = obj.ViewObject.ShapeColor[:3]
+-    from importDXF import aside
++    from freecad import aside
+ 
+-    aside(
+-        "Writing %1",
++    aside.write(
+         filename,
+         lambda check: _export(objects, filename, colors, shape_colors, check),
+     )
+diff --git a/src/Mod/BIM/importers/importOBJ.py b/src/Mod/BIM/importers/importOBJ.py
+index 24b6af2a4..5a04abbec 100644
+--- a/src/Mod/BIM/importers/importOBJ.py
++++ b/src/Mod/BIM/importers/importOBJ.py
+@@ -161,7 +161,7 @@ def export(exportList, filename, colors=None):
+     optionally colors can be a dict containing ["objectName:colorTuple"]
+     pairs for use in non-GUI mode."""
+ 
+-    from importDXF import aside
++    from freecad import aside
+ 
+     objectslist = Draft.get_group_contents(exportList, walls=True, addgroups=True)
+     objectslist = Arch.pruneIncluded(objectslist, strict=True)
+@@ -169,7 +169,7 @@ def export(exportList, filename, colors=None):
+     views = {obj: _viewOf(obj) for obj in objectslist} if FreeCAD.GuiUp else {}
+     part = filename + ".part"  # its name when it is whole: a file that was there stays else
+     try:
+-        aside("Writing %1", filename, lambda check: _export(objectslist, views, filename, colors, part, check))
++        aside.write(filename, lambda check: _export(objectslist, views, filename, colors, part, check))
+     finally:
+         if os.path.exists(part):
+             os.remove(part)
+diff --git a/src/Mod/BIM/importers/importWebGL.py b/src/Mod/BIM/importers/importWebGL.py
+index e93bd696f..efe056be9 100644
+--- a/src/Mod/BIM/importers/importWebGL.py
++++ b/src/Mod/BIM/importers/importWebGL.py
+@@ -279,9 +279,9 @@ def export(
+         items.append((objdata, objShape, mesh, deviation))
+ 
+     html = html.replace("$pagetitle", FreeCAD.ActiveDocument.Label)
+-    from importDXF import aside
++    from freecad import aside
+ 
+-    aside("Writing %1", filename, lambda check: _write(items, data, html, filename, check))
++    aside.write(filename, lambda check: _write(items, data, html, filename, check))
+     FreeCAD.Console.PrintMessage(translate("Arch", "Successfully written") + f" {filename}\n")
+     return True
+ 
+diff --git a/src/Mod/BIM/nativeifc/ifc_generator.py b/src/Mod/BIM/nativeifc/ifc_generator.py
+index 724c7d6bc..564beba2d 100644
+--- a/src/Mod/BIM/nativeifc/ifc_generator.py
++++ b/src/Mod/BIM/nativeifc/ifc_generator.py
+@@ -594,7 +594,7 @@ def get_geom_iterator(ifcfile, elements, brep_mode, faceted=False, cores_min=1):
+ def prepare_objects(objs, filename):
+     """prepare() for what these objects will ask for, the window answering meanwhile"""
+ 
+-    from importDXF import aside
++    from freecad import aside
+ 
+     wanted = {}
+     for obj in objs:
+@@ -614,7 +614,7 @@ def prepare_objects(objs, filename):
+         def work(check, ifcfile=ifcfile, elements=elements, mode=mode, cache=cache):
+             prepare(ifcfile, list(elements.values()), mode == "Shape", cache, check)
+ 
+-        aside("Reading %1", filename, work)
++        aside.read(filename, work)
+         set_cache(ifcfile, cache)
+ 
+ 
+diff --git a/src/Mod/BIM/nativeifc/ifc_import.py b/src/Mod/BIM/nativeifc/ifc_import.py
+index 6730e3fdd..28af9980e 100644
+--- a/src/Mod/BIM/nativeifc/ifc_import.py
++++ b/src/Mod/BIM/nativeifc/ifc_import.py
+@@ -87,7 +87,7 @@ def insert(
+     - When inserting IFC files, always unlocked (an IFC doc object is created)"""
+ 
+     from PySide import QtCore  # lazy loading
+-    from importDXF import in_steps
++    from freecad import aside
+     from . import ifc_generator
+ 
+     strategy, shapemode, switchwb = get_options(strategy, shapemode, switchwb, silent)
+@@ -109,7 +109,7 @@ def insert(
+         def make(step):
+             return _make_objects(document, filename, ifcfile, shapemode, strategy, singledoc, step)
+ 
+-        prj_obj = in_steps("Reading %1", filename, make)
++        prj_obj = aside.build(filename, make)
+         if not silent and PARAMS.GetBool("LoadMaterials", False):
+             ifc_materials.load_materials(prj_obj)
+         if PARAMS.GetBool("LoadLayers", False):
+diff --git a/src/Mod/BIM/nativeifc/ifc_tools.py b/src/Mod/BIM/nativeifc/ifc_tools.py
+index a6eeddd49..cbf697977 100644
+--- a/src/Mod/BIM/nativeifc/ifc_tools.py
++++ b/src/Mod/BIM/nativeifc/ifc_tools.py
+@@ -127,7 +127,7 @@ def open_ifcfile(filename):
+ 
+     import threading
+ 
+-    from importDXF import aside
++    from freecad import aside
+ 
+     def read(check):
+         # It cannot be stopped (half a minute for 300 MB): then it is left to its end, for nothing
+@@ -149,7 +149,7 @@ def open_ifcfile(filename):
+             raise error
+         return ifcfile
+ 
+-    return aside("Reading %1", filename, read)
++    return aside.read(filename, read)
+ 
+ 
+ def create_document(document, filename=None, shapemode=0, strategy=0, silent=False):
+diff --git a/src/Mod/Draft/importDWG.py b/src/Mod/Draft/importDWG.py
+index 12734d762..56b006e2b 100644
+--- a/src/Mod/Draft/importDWG.py
++++ b/src/Mod/Draft/importDWG.py
+@@ -427,16 +427,16 @@ def get_qcad_converter():
+ 
+ def _run_converter(cmdline, cwd=None, title="Reading %1", name="", creationflags=0):
+     """Run a DWG converter: (exit code, what it printed), the window answering meanwhile (title,
+-    name: see importDXF.aside). The command line (temporary paths) and
++    name: see freecad.aside). The command line (temporary paths) and
+     the converter's own lines ("Reading DXF file /tmp/tmp.../x.dxf") go to the log only; the
+     caller says them when the conversion fails (trial report 2026-12, P5)"""
+     import subprocess
+ 
+     FCC.PrintLog(translate("draft", "Converting:") + " " + str(cmdline) + "\n")
+-    import importDXF
++    from freecad import aside
+ 
+-    done = importDXF.run_aside(
+-        cmdline, title, name or str(cmdline[-1]), cwd=cwd, stdout=subprocess.PIPE,
++    done = aside.program(
++        cmdline, name or str(cmdline[-1]), title, cwd=cwd, stdout=subprocess.PIPE,
+         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=creationflags
+     )  # fmt: skip
+     out = done.stdout.decode("utf-8", "replace").strip()
+diff --git a/src/Mod/Draft/importDXF.py b/src/Mod/Draft/importDXF.py
+index 05b8fd60a..f210e7161 100644
+--- a/src/Mod/Draft/importDXF.py
++++ b/src/Mod/Draft/importDXF.py
+@@ -89,6 +89,7 @@ from draftutils import groups
+ from draftutils import params
+ from draftutils import utils
+ from draftutils.utils import pyopen
++from freecad import aside
+ from PySide import QtCore, QtGui
+ 
+ try:
+@@ -3011,8 +3012,7 @@ def _import_dxf_file(filename, doc_name=None):
+     before = set(existing.Objects) if existing else set()
+     documents = set(FreeCAD.listDocuments())
+     try:
+-        return in_steps(
+-            "Reading %1",
++        return aside.build(
+             filename,
+             lambda step: _import_dxf_objects(filename, doc_name, use_legacy, hGrp, step),
+         )
+@@ -3959,79 +3959,6 @@ def _face_colours(ob):
+     return None
+ 
+ 
+-def aside(title, filename, work):
+-    """work(check) on another thread, the window answering meanwhile with a card that has a button
+-    to stop (a DXF of 2300 solids held it for minutes); here when there is no window or this is not
+-    its thread. title: "Writing %1" or "Reading %1". check(done=None) raises FreeCADAbort when it
+-    was stopped, and shows how far the work is (0..1). The work leaves the document alone."""
+-    import threading
+-
+-    if not FreeCAD.GuiUp or threading.current_thread() is not threading.main_thread():
+-        return work(lambda done=None: None)
+-    import FreeCADGui
+-
+-    def run(control):
+-        def check(done=None):
+-            if control.stopRequested():
+-                raise FreeCAD.Base.FreeCADAbort("Stopped by the user")
+-            if done is not None:
+-                control.setProgress(done)
+-
+-        made = work(check)
+-        if title == "Reading %1":
+-            check()  # (stopped in the last of it. What is written by then is there)
+-        return made
+-
+-    text = FreeCAD.Qt.translate("Gui::BackgroundWork", title)
+-    return FreeCADGui.runAside(text.replace("%1", os.path.basename(filename)), run)
+-
+-
+-def in_steps(title, filename, work):
+-    """work(step) on this thread, for what makes the objects of a document one after the other: the
+-    window answers now and then where work calls step(done=None), with the card and the button of
+-    aside(). step() raises FreeCADAbort when it was stopped."""
+-    import threading
+-
+-    if not FreeCAD.GuiUp or threading.current_thread() is not threading.main_thread():
+-        return work(lambda done=None: None)
+-    import FreeCADGui
+-
+-    def run(answer):
+-        def step(done=None):
+-            if not answer(-1.0 if done is None else done):
+-                raise FreeCAD.Base.FreeCADAbort("Stopped by the user")
+-
+-        return work(step)
+-
+-    text = FreeCAD.Qt.translate("Gui::BackgroundWork", title)
+-    return FreeCADGui.runInSteps(text.replace("%1", os.path.basename(filename)), run)
+-
+-
+-def run_aside(args, title, filename, timeout=None, **options):
+-    """subprocess.run(args, timeout=timeout, **options), the window answering meanwhile (title,
+-    filename: see aside()). When it is stopped, or the time is over, the program is ended"""
+-    import subprocess
+-    import time
+-
+-    def run(check):
+-        end = None if timeout is None else time.monotonic() + timeout
+-        with subprocess.Popen(args, **options) as proc:
+-            while True:
+-                try:
+-                    out, err = proc.communicate(timeout=0.1)
+-                    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+-                except subprocess.TimeoutExpired:
+-                    try:
+-                        check()
+-                        if end is not None and time.monotonic() > end:
+-                            raise subprocess.TimeoutExpired(args, timeout)
+-                    except BaseException:
+-                        proc.kill()
+-                        raise
+-
+-    return aside(title, filename, run)
+-
+-
+ def acis_solids(objectslist):
+     """solids(name, shape) for Import.writeDXFObject: the solids of an object as 3DSOLID entities
+     (ACIS SAT, AcisSat.write) with the colours of their faces, the rest of its shape as lines.
+@@ -4102,7 +4029,7 @@ def acis_solids(objectslist):
+             out.append((AcisSat.encode_dxf_text(text), entity))
+         return out, rest_of(shape)
+ 
+-    solids.check = lambda done=None: None  # see aside()
++    solids.check = lambda done=None: None  # see freecad.aside
+     return solids
+ 
+ 
+@@ -4196,7 +4123,7 @@ def export(objectslist, filename, nospline=False, lwPoly=False):
+         from importDWG import _match_codepage
+ 
+         try:
+-            aside("Writing %1", filename, write)
++            aside.write(filename, write)
+             os.replace(part, filename)
+         finally:
+             if os.path.exists(part):
+diff --git a/src/Mod/Draft/importJWW.py b/src/Mod/Draft/importJWW.py
+index 14e397732..8c2fe9818 100644
+--- a/src/Mod/Draft/importJWW.py
++++ b/src/Mod/Draft/importJWW.py
+@@ -78,10 +78,10 @@ def convertToDxf(filename):
+     FCC.PrintMessage(translate("draft", "Converting:") + " " + filename + "\n")
+     # UTF-8 DXF (R2007): FreeCAD's DXF reader reads it without a code page conversion
+     flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW: no console window flashing
+-    import importDXF
++    from freecad import aside
+ 
+-    proc = importDXF.run_aside([conv, "--utf8", filename, dxf], "Reading %1", filename, stdout=subprocess.PIPE,
+-                               stderr=subprocess.PIPE, creationflags=flags)  # fmt: skip
++    proc = aside.program([conv, "--utf8", filename, dxf], filename, aside.READING, stdout=subprocess.PIPE,
++                         stderr=subprocess.PIPE, creationflags=flags)  # fmt: skip
+     err = proc.stderr.decode("utf-8", "replace").strip()
+     if err:
+         FCC.PrintWarning(err + "\n")
+diff --git a/src/Mod/Draft/importSVG.py b/src/Mod/Draft/importSVG.py
+index ff7d4875a..b928a6541 100644
+--- a/src/Mod/Draft/importSVG.py
++++ b/src/Mod/Draft/importSVG.py
+@@ -1273,7 +1273,7 @@ def _parse(filename, document):
+     """Makes the objects of the SVG file filename in document(), a function that returns the
+     document. The window answers meanwhile, with a button to stop: nothing of the file stays then.
+     (The 6500 lines of a drawing held it for 37 seconds.)"""
+-    from importDXF import aside, in_steps
++    from freecad import aside
+ 
+     def read(check):
+         # preprocess file to replace use tag to it's referenced object
+@@ -1281,7 +1281,7 @@ def _parse(filename, document):
+         check()
+         return content
+ 
+-    content = aside("Reading %1", filename, read)
++    content = aside.read(filename, read)
+     handler = svgHandler()
+     # what is asked is asked before: no dialog can be answered in the steps
+     first = _FirstElement()
+@@ -1300,7 +1300,7 @@ def _parse(filename, document):
+         doc.recompute()
+ 
+     try:
+-        in_steps("Reading %1", filename, make)
++        aside.build(filename, make)
+     except FreeCAD.Base.FreeCADAbort:
+         for name in [obj.Name for obj in doc.Objects if obj.Name not in before]:
+             if doc.getObject(name):
+diff --git a/src/Mod/Import/importGltf.py b/src/Mod/Import/importGltf.py
+index 42954e05c..8f208ae9d 100644
+--- a/src/Mod/Import/importGltf.py
++++ b/src/Mod/Import/importGltf.py
+@@ -242,7 +242,7 @@ def _mesh(file, index, bake, check):
+ 
+ def _as_meshes(file, filename, doc):
+     """The parts of file as meshes in doc (None: a new document)"""
+-    from importDXF import aside, in_steps
++    from freecad import aside
+ 
+     import numpy as np
+ 
+@@ -288,7 +288,7 @@ def _as_meshes(file, filename, doc):
+         check(1.0)  # (stopped in the last of them)
+         return made
+ 
+-    meshes = aside("Reading %1", filename, read)
++    meshes = aside.read(filename, read)
+     title = os.path.splitext(os.path.basename(filename))[0]
+     new = doc is None
+     if new:
+@@ -317,7 +317,7 @@ def _as_meshes(file, filename, doc):
+             done.append(obj)
+ 
+     try:
+-        in_steps("Reading %1", filename, make)
++        aside.build(filename, make)
+     except FreeCAD.Base.FreeCADAbort:
+         if new:
+             FreeCAD.closeDocument(doc.Name)
+diff --git a/src/Mod/Import/stepZ.py b/src/Mod/Import/stepZ.py
+index ef55850d1..87d775c40 100644
+--- a/src/Mod/Import/stepZ.py
++++ b/src/Mod/Import/stepZ.py
+@@ -172,7 +172,7 @@ def export(objs, filename):
+         os.remove(outfpathT_stp)
+         sayzw("Old temp file with the same name removed '" + outfpathT_stp + "'")
+     ImportGui.export(objs, outfpathT_stp)
+-    import importDXF
++    from freecad import aside
+ 
+     # (it was read whole and written over itself, the window held for 14 s by 140 MB)
+     packed = outfpathT_str + ".gz"
+@@ -188,7 +188,7 @@ def export(objs, filename):
+                 check(f_in.tell() / size)
+ 
+     try:
+-        importDXF.aside("Writing %1", outfpath, pack)
++        aside.write(outfpath, pack)
+         shutil.move(packed, outfpath)
+     finally:
+         for left in (packed, outfpathT_stp):
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index d06563903..20545fe96 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -701,11 +701,11 @@ def _drawing_pdf(doc, path):
+         script = os.path.join(folder, "svg_to_pdf.py")
+         with open(script, "w", encoding="utf-8") as f:
+             f.write(code)
+-        import importDXF
++        from freecad import aside
+ 
+-        proc = importDXF.run_aside([DrawingPdf._freecadcmd(), script], "Writing %1", path, 300, env=env,
+-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+-                                   stdin=subprocess.DEVNULL)  # fmt: skip
++        proc = aside.program([DrawingPdf._freecadcmd(), script], path, timeout=300, env=env,
++                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
++                             stdin=subprocess.DEVNULL)  # fmt: skip
+         if not os.path.isfile(path) or os.path.getsize(path) == 0:
+             said = proc.stdout.decode("utf-8", "replace").strip().splitlines()
+             raise RuntimeError(translate(
+diff --git a/src/Mod/Unified/DrawingPdf.py b/src/Mod/Unified/DrawingPdf.py
+index 61b1d2aed..afce770a9 100644
+--- a/src/Mod/Unified/DrawingPdf.py
++++ b/src/Mod/Unified/DrawingPdf.py
+@@ -94,11 +94,11 @@ def export(path, out, pages=None, seconds=120, line_width=None, check_layout=Fal
+         env = offscreen_env()
+         env[JOB_ENV] = json.dumps(job)
+         code = "import DrawingPdf\nDrawingPdf._child()\n"
+-        import importDXF
++        from freecad import aside
+ 
+-        proc = importDXF.run_aside([_freecadcmd(), "-c", code], "Writing %1", out, seconds + 120, env=env,
+-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+-                                   stdin=subprocess.DEVNULL)  # fmt: skip
++        proc = aside.program([_freecadcmd(), "-c", code], out, timeout=seconds + 120, env=env,
++                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
++                             stdin=subprocess.DEVNULL)  # fmt: skip
+         try:
+             with open(result, encoding="utf-8") as f:
+                 done = json.load(f)
+diff --git a/src/Mod/Unified/DwgPlan.py b/src/Mod/Unified/DwgPlan.py
+index 3293d175e..12d70b8ca 100644
+--- a/src/Mod/Unified/DwgPlan.py
++++ b/src/Mod/Unified/DwgPlan.py
+@@ -42,6 +42,7 @@ import time
+ import FreeCAD as App
+ 
+ from CliWords import translate
++from freecad import aside
+ 
+ PARAM = "User parameter:BaseApp/Preferences/Mod/Unified/DwgPlan"
+ 
+@@ -1359,12 +1360,7 @@ def write_dxf(objects, dxf_path, dwg_path=None, **options):
+         check()
+         return merge_dxf(dxf_path, out, remap)
+ 
+-    try:
+-        from importDXF import aside
+-    except ImportError:
+-        layers, by_obj = write(lambda done=None: None)
+-    else:
+-        layers, by_obj = aside("Writing %1", str(dwg_path or dxf_path), write)
++    layers, by_obj = aside.write(str(dwg_path or dxf_path), write)
+     report["layers"] = layers
+     for o in rest:
+         if by_obj.get(o.Name, 0) == 0:
+diff --git a/src/Mod/Unified/MotionVideo.py b/src/Mod/Unified/MotionVideo.py
+index ebe6c22aa..98834b6e8 100644
+--- a/src/Mod/Unified/MotionVideo.py
++++ b/src/Mod/Unified/MotionVideo.py
+@@ -112,10 +112,10 @@ def encode(pattern, count, out, fps=24):
+             elif enc in ("libopenh264", "mpeg4"):
+                 cmd += ["-b:v", "4M"]
+             cmd += ["-movflags", "+faststart", out]
+-            import importDXF
++            from freecad import aside
+ 
+-            proc = importDXF.run_aside(cmd, "Writing %1", out, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+-                                       text=True)  # fmt: skip
++            proc = aside.program(cmd, out, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++                                 text=True)  # fmt: skip
+             if proc.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 0:
+                 return out
+             App.Console.PrintWarning(translate("CommandLine", "Motion video: ffmpeg failed: {0}").format(
+diff --git a/src/Mod/Unified/RenderFrames.py b/src/Mod/Unified/RenderFrames.py
+index ad32092bd..bfb1bce79 100644
+--- a/src/Mod/Unified/RenderFrames.py
++++ b/src/Mod/Unified/RenderFrames.py
+@@ -247,10 +247,10 @@ def encode_video(pattern, count, out, fps=12, gif_if_smaller=True):
+             elif enc in ("libopenh264", "mpeg4"):
+                 cmd += ["-b:v", "2M"]
+             cmd += ["-movflags", "+faststart", out]
+-            import importDXF
++            from freecad import aside
+ 
+-            proc = importDXF.run_aside(cmd, "Writing %1", out, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+-                                       text=True)  # fmt: skip
++            proc = aside.program(cmd, out, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++                                 text=True)  # fmt: skip
+             if proc.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 0:
+                 info["video"] = out
+                 info["encoder"] = "ffmpeg (%s)" % enc
+diff --git a/src/Mod/Unified/importMeshFormats.py b/src/Mod/Unified/importMeshFormats.py
+index 594621123..73ee56b3a 100644
+--- a/src/Mod/Unified/importMeshFormats.py
++++ b/src/Mod/Unified/importMeshFormats.py
+@@ -65,10 +65,10 @@ def insert(filename, docname):
+ 
+ def _read(filename, document):
+     """document: a function that returns the document, asked for when the file has been read"""
+-    from importDXF import aside, in_steps
++    from freecad import aside
+ 
+     read = read_amf if os.path.splitext(filename)[1].lower() == ".amf" else read_vrml
+-    parts = aside("Reading %1", filename, lambda check: read(filename, check))
++    parts = aside.read(filename, lambda check: read(filename, check))
+     doc = document()
+     out = []
+ 
+@@ -88,7 +88,7 @@ def _read(filename, document):
+     import Part
+ 
+     try:
+-        in_steps("Reading %1", filename, make)
++        aside.build(filename, make)
+     except App.Base.FreeCADAbort:
+         for name in [obj.Name for obj, _ in out]:
+             doc.removeObject(name)
+-- 
+2.43.0
+

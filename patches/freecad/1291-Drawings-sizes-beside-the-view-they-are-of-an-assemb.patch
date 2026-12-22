@@ -1,0 +1,342 @@
+From d37f36932c473499d9d8f065452bdc39669c0943 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 12:32:38 +0900
+Subject: [PATCH 1291/1306] Drawings: sizes beside the view they are of, an
+ assembly without the holes of its parts
+
+- The sizes of the top view and the right view lie away from the front view
+- Callouts find room in more places; a leader across another view is the last choice
+- "Assembly drawing" in the title block for more than one part
+- Names of faces: the faces of each step are looked at once (a gear of 60 teeth: 10.9 s -> 6.3 s)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CliExport.py       |  4 +++
+ src/Mod/Unified/DrawingAuto.py     | 58 +++++++++++++++++++++++-------
+ src/Mod/Unified/OnlyParts.py       |  7 ++++
+ src/Mod/Unified/SelectionWords.py  | 32 +++++++++++++++--
+ src/Mod/Unified/TestDrawingAuto.py | 56 ++++++++++++++++++++++-------
+ src/Mod/Unified/drawings.md        |  3 +-
+ 6 files changed, 131 insertions(+), 29 deletions(-)
+
+diff --git a/src/Mod/Unified/CliExport.py b/src/Mod/Unified/CliExport.py
+index 97b311f4d..598c00932 100644
+--- a/src/Mod/Unified/CliExport.py
++++ b/src/Mod/Unified/CliExport.py
+@@ -210,6 +210,10 @@ def objects(doc, path):
+     k = kind(path)
+     if k is None:
+         return list(doc.Objects)
++    if App.ConfigGet("OnlyParts"):  # --only: the parts themselves, not the assembly they are in
++        import OnlyParts
++
++        return OnlyParts.shown(doc)
+     if k == "flat":
+         return _without_spaces(_flatten(top_level(doc, texts=True)))
+     return _without_spaces(top_level(doc))
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index 87a4d1349..e6e58df95 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -886,6 +886,11 @@ def _overlap(a, b, gap=0.0):
+     return a[0] < b[2] + gap and b[0] < a[2] + gap and a[1] < b[3] + gap and b[1] < a[3] + gap
+ 
+ 
++def _shared(a, b, gap=0.0):
++    """How much of the two boxes is one over the other (mm²; gap: so far apart is still together)"""
++    return max(0.0, min(a[2], b[2]) - max(a[0], b[0]) + gap) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]) + gap)
++
++
+ def _union(boxes):
+     boxes = [b for b in boxes if b]
+     if not boxes:
+@@ -1007,7 +1012,10 @@ def _beside(items, group, views, circles):
+             first = (1 if cx >= mx else -1, 1 if cy >= my else -1)
+         dirs = [first, (first[0], -first[1]), (-first[0], first[1]), (-first[0], -first[1])]
+         best = None
+-        for dist in (6.0, 11.0, 16.0, 22.0):
++        ways = [(6.0, 0.66), (11.0, 0.66), (16.0, 0.66), (22.0, 0.66)]
++        if it.kind == "callout":  # (steeper, flatter and farther where there is no room: between two views)
++            ways += [(d, k) for d in (16.0, 24.0, 32.0, 40.0) for k in (0.4, 1.5)]
++        for dist, slope in ways:
+             for ux, uy in dirs:
+                 if it.kind == "balloon":
+                     k = (it.r * s + dist) / math.sqrt(2)
+@@ -1015,18 +1023,24 @@ def _beside(items, group, views, circles):
+                     it.obj.OriginX, it.obj.OriginY = cx + ux * it.r / math.sqrt(2), cy + uy * it.r / math.sqrt(2)
+                 else:
+                     it.obj.X = (cx + ux * it.r) * s + ux * dist
+-                    it.obj.Y = (cy + uy * it.r) * s + uy * dist * 0.66
++                    it.obj.Y = (cy + uy * it.r) * s + uy * dist * slope
+                 b = item_box(it, group)
+-                clash = [t for t in taken + holes + others if _overlap(b, t, 0.5)]
+-                inside = own is not None and _overlap(b, own)
+-                score = (len(clash), inside if it.kind == "callout" else False)
++                clash = sum(_shared(b, t, 0.5) for t in taken + holes + others)
++                inside = _shared(b, own) if own is not None and it.kind == "callout" else 0.0
++                score = 0
++                if clash or inside or dist > 22:  # a text over another weighs most, then a leader across another view
++                    x, y = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
++                    leader = [_box(ox + cx * s + (x - ox - cx * s) * f / 8, oy + cy * s + (y - oy - cy * s) * f / 8, 1, 1)
++                              for f in range(1, 8)]  # fmt: skip
++                    crossed = sum(1 for o in others if any(_overlap(q, o) for q in leader))
++                    score = 10 * clash + 0.2 * inside + dist + 50 * crossed
+                 if best is None or score < best[0]:
+                     best = (score, float(it.obj.X.Value if hasattr(it.obj.X, "Value") else it.obj.X),
+                             float(it.obj.Y.Value if hasattr(it.obj.Y, "Value") else it.obj.Y),
+                             (float(it.obj.OriginX.Value), float(it.obj.OriginY.Value)) if it.kind == "balloon" else None)
+-                if score == (0, False):
++                if not score:
+                     break
+-            if best and best[0] == (0, False):
++            if best and not best[0]:
+                 break
+         _, x, y, origin = best
+         it.obj.X, it.obj.Y = x, y
+@@ -1370,7 +1384,15 @@ def material_of(sources):
+     return said.pop() if len(said) == 1 else ""
+ 
+ 
+-def fill_title_block(page, name, scale, material=""):
++def _several(sources):
++    """A drawing of more than one part"""
++    if len(sources) != 1:
++        return True
++    inside = sources[0].Group if hasattr(sources[0], "Group") and not sources[0].isDerivedFrom("PartDesign::Body") else []
++    return len([o for o in inside if o.Visibility and (hasattr(o, "Shape") or hasattr(o, "LinkedObject"))]) > 1
++
++
++def fill_title_block(page, name, scale, material="", kind="Part drawing"):
+     tpl = page.Template
+     if tpl is None or not hasattr(tpl, "EditableTexts"):
+         return
+@@ -1382,7 +1404,7 @@ def fill_title_block(page, name, scale, material=""):
+         "sheet_number": "1 / 1", "FC-SH": "1 / 1",
+         "language_code": "JA",
+         "general_tolerances": "JIS B 0405-m",
+-        "document_type": translate("DrawingAuto", "Part drawing"),
++        "document_type": translate("DrawingAuto", kind),
+         "creator": "", "approval_person": "", "part_material": material, "drawing_number": "", "revision_index": "",
+         "Designed_by_Name": "", "Subtitle": "", "Weight": "", "Drawing_number": "",
+     }
+@@ -1494,8 +1516,10 @@ def _complete(page, group, name, dimensions, rescale):
+     marks, named = hole_symbols(page, holes_view, sources, groups)
+     items += marks
+     added["symbols"] = len(marks)
++    # (the holes of a part are for the drawing of that part: in an assembly their sizes lay over each other)
++    several = _several(sources)
+     if dimensions:
+-        for diameter, circles in sorted(groups.items()):
++        for diameter, circles in sorted(groups.items()) if not several else ():
+             if all(i in named for i, _ in circles):
+                 continue  # the table says their size, by the symbols
+             n = len(circles)
+@@ -1507,10 +1531,10 @@ def _complete(page, group, name, dimensions, rescale):
+             items.append(Placed(d, holes_view, "callout", at=(c.x, c.y), r=r,
+                                 text=spec.replace("%.2w", _number(diameter))))
+             added["dimensions"] += 1
+-        found = slots(holes_view)
++        found = slots(holes_view) if not several else []
+         added["dimensions"] += len(slot_sizes(page, holes_view, found, items))
+         ends = [e for _r, a, b, _i in found for e in (a, b)]
+-        if groups or ends:
++        if (groups or ends) and not several:
+             added["dimensions"] += len(hole_positions(page, holes_view, groups, items, extra=ends))
+         added["dimensions"] += len(outer_sizes(page, front, items=items))
+         # The depth: the width of the right view (or the left, the top), and the steps there
+@@ -1520,6 +1544,14 @@ def _complete(page, group, name, dimensions, rescale):
+             added["dimensions"] += len(outer_sizes(page, side, horizontal=horizontal, vertical=not horizontal,
+                                                    items=items))
+             added["dimensions"] += len(step_sizes(page, front, side, items))
++    # away from the front view: below the top view the sizes were written into the front view
++    ox, oy = _page_xy(front)
++    for it in items:
++        x, y = _page_xy(it.view)
++        if it.kind == "x" and it.side == "below" and y > oy + 1e-6:
++            it.side = "above"
++        elif it.kind == "y" and it.side == "left" and x > ox + 1e-6:
++            it.side = "right"
+     # The hole table (記号・穴・深さ・個数) of the holes made for screws (Fastener.py), at the bottom left
+     added["hole_table"] = 0
+     table = None
+@@ -1537,6 +1569,6 @@ def _complete(page, group, name, dimensions, rescale):
+     added["scale"] = float(group.Scale)
+     # The name of the part is the name of its file
+     title = name or doc.Label
+-    fill_title_block(page, title, group.Scale, material_of(sources))
++    fill_title_block(page, title, group.Scale, material_of(sources), "Assembly drawing" if several else "Part drawing")
+     doc.recompute()
+     return added
+diff --git a/src/Mod/Unified/OnlyParts.py b/src/Mod/Unified/OnlyParts.py
+index cbd752444..e2914092f 100644
+--- a/src/Mod/Unified/OnlyParts.py
++++ b/src/Mod/Unified/OnlyParts.py
+@@ -35,6 +35,13 @@ def show_only(doc, names):
+     return [o for o in parts if o.Name in chosen]
+ 
+ 
++def shown(doc):
++    """The parts that are left to see"""
++    import DesignCheck
++
++    return [doc.getObject(n) for n in DesignCheck.parts(doc)]
++
++
+ def cli_main():
+     doc = App.ActiveDocument
+     if doc is None:
+diff --git a/src/Mod/Unified/SelectionWords.py b/src/Mod/Unified/SelectionWords.py
+index 17bee3f55..a18effc0a 100644
+--- a/src/Mod/Unified/SelectionWords.py
++++ b/src/Mod/Unified/SelectionWords.py
+@@ -151,7 +151,11 @@ def _near(box, p):
+ 
+ def _is_on(face, p, n, kind):
+     """The point is on the face, which is of this kind and looks along n there"""
+-    if type(face.Surface).__name__ != kind or not _near(face.BoundBox, p) or face.distToShape(Part.Vertex(p))[0] > 1e-5:
++    return type(face.Surface).__name__ == kind and _near(face.BoundBox, p) and _touches(face, p, n)
++
++
++def _touches(face, p, n):
++    if face.distToShape(Part.Vertex(p))[0] > 1e-5:
+         return False
+     try:
+         return face.normalAt(*face.Surface.parameter(p)).dot(n) >= 0.999
+@@ -163,6 +167,23 @@ def _has_face(shape, p, n, kind):
+     return any(_is_on(f, p, n, kind) for f in shape.Faces)
+ 
+ 
++_FACES = {}  # of the steps looked at last: {(document, step, its shape): {kind: [(face, box)]}}
++
++
++def _step_has_face(step, p, n, kind):
++    """_has_face of the shape of a step. Each face of a part is looked for in all of its steps: their faces were
++    taken out of the shape and measured anew for each of them (a third of the time a gear took)"""
++    key = (step.Document.Name, step.Name, step.Shape.hashCode())
++    if key not in _FACES:
++        kinds = {}
++        for f in Part.getShape(step).Faces:
++            kinds.setdefault(type(f.Surface).__name__, []).append((f, f.BoundBox))
++        if len(_FACES) > 60:
++            _FACES.clear()
++        _FACES[key] = kinds
++    return any(_near(box, p) and _touches(f, p, n) for f, box in _FACES[key].get(kind, ()))
++
++
+ def _has_edge(shape, p, d, kind):
+     v = Part.Vertex(p)
+     for e in shape.Edges:
+@@ -206,7 +227,14 @@ def producer(leaf, element, shape=None):
+     kind = element.rstrip("0123456789")
+     if kind == "Face":
+         p, n = _face_sample(shape)
+-        test = lambda s: _has_face(s, p, n, type(shape.Surface).__name__)  # noqa: E731
++        kind = type(shape.Surface).__name__
++        for step in steps:
++            try:
++                if _step_has_face(step, p, n, kind):
++                    return step
++            except Exception:
++                continue
++        return steps[-1]
+     elif kind == "Edge":
+         p, d = _edge_sample(shape)
+         test = lambda s: _has_edge(s, p, d, type(shape.Curve).__name__)  # noqa: E731
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 9bec15495..a23f570c2 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -13,6 +13,7 @@ import tempfile
+ import unittest
+ 
+ import FreeCAD as App
++import Part
+ 
+ import DrawingAuto
+ import FirstSteps
+@@ -616,19 +617,6 @@ class TestDrawingAuto(unittest.TestCase):
+         finally:
+             App.closeDocument(doc.Name)
+ 
+-    def test_the_end_of_a_shaft_is_no_hole(self):
+-        """A shaft in the bore of its gear was given the size of a hole to drill (trial report 2026-12)"""
+-        import types
+-
+-        gear = self.doc.addObject("Part::Feature", "Gear")
+-        gear.Shape = Part.makeCylinder(20, 6).cut([Part.makeCylinder(4, 6), Part.makeCylinder(3, 6, App.Vector(12, 0, 0))])
+-        shaft = self.doc.addObject("Part::Feature", "Shaft")
+-        shaft.Shape = Part.makeCylinder(4, 40, App.Vector(0, 0, -10))
+-        view = types.SimpleNamespace(Source=[gear, shaft], XSource=[])
+-        self.assertEqual(DrawingAuto.hole_radii(view), [3.0])
+-        shaft.Placement.Base = App.Vector(100, 0, 0)  # (beside it, the bore is one again)
+-        self.assertEqual(sorted(DrawingAuto.hole_radii(view)), [3.0, 4.0])
+-
+     def test_rounded_corners_are_not_holes(self):
+         # Usability test 0.6.9: the R5 corners were called "4×⌀10 drill" over the real holes
+         doc = FirstSteps.sample_plate("DrawingAutoRounded")
+@@ -779,6 +767,48 @@ class TestAutomaticDimensions(unittest.TestCase):
+         table = [o for o in page.Views if o.isDerivedFrom("TechDraw::DrawViewAnnotation")][0]
+         self.assertIn("A1〜A4", table.Text[1])
+ 
++    def test_the_end_of_a_shaft_is_no_hole(self):
++        """A shaft in the bore of its gear was given the size of a hole to drill (trial report 2026-12)"""
++        import types
++
++        gear = self.doc.addObject("Part::Feature", "Gear")
++        gear.Shape = Part.makeCylinder(20, 6).cut([Part.makeCylinder(4, 6), Part.makeCylinder(3, 6, App.Vector(12, 0, 0))])
++        shaft = self.doc.addObject("Part::Feature", "Shaft")
++        shaft.Shape = Part.makeCylinder(4, 40, App.Vector(0, 0, -10))
++        view = types.SimpleNamespace(Source=[gear, shaft], XSource=[])
++        self.assertEqual(DrawingAuto.hole_radii(view), [3.0])
++        shaft.Placement.Base = App.Vector(100, 0, 0)  # (beside it, the bore is one again)
++        self.assertEqual(sorted(DrawingAuto.hole_radii(view)), [3.0, 4.0])
++
++    def test_a_bracket_and_an_assembly(self):
++        """The sizes of the top view lay over the front view; the material was not in the title block; the holes of
++        all parts of an assembly had their sizes, one over the other (trial report 2026-12)"""
++        import MassReport
++
++        doc = self.doc
++        leg = Part.makeBox(40, 30, 2).cut([Part.makeCylinder(2.2, 9, App.Vector(x, 20, -2)) for x in (8, 32)])
++        bracket = doc.addObject("Part::Feature", "Bracket")
++        bracket.Shape = leg.fuse(Part.makeBox(40, 2, 30)).removeSplitter()
++        MassReport.set_material(bracket, "SS400")
++        page = _page(doc)
++        g = _three_views(doc, page, [bracket])
++        DrawingAuto.complete(page, g)
++        front = next(v for v in g.Views if v.Type == "Front")
++        for d in _dims(doc):
++            view = d.References2D[0][0]
++            if d.Type == "DistanceX" and DrawingAuto._page_xy(view)[1] > DrawingAuto._page_xy(front)[1]:
++                self.assertGreater(d.Y.Value, 0)
++        self.assertEqual(DrawingAuto.material_of([bracket]), "SS400")
++        self.assertIn("SS400", dict(page.Template.EditableTexts).values())
++        box = doc.addObject("Part::Feature", "Block")
++        box.Shape = Part.makeBox(40, 30, 10, App.Vector(0, 0, -10))
++        before = {o.Name for o in doc.Objects}
++        page = _page(doc)
++        DrawingAuto.complete(page, _three_views(doc, page, [bracket, box]))
++        kinds = {o.Type for o in doc.Objects if o.Name not in before and o.isDerivedFrom("TechDraw::DrawViewDimension")}
++        self.assertEqual(kinds, {"DistanceX", "DistanceY"})
++        self.assertNotIn("SS400", dict(page.Template.EditableTexts).values())
++
+     def test_sizes_survive_save_reload_and_recompute(self):
+         doc = self.doc
+         plate = _screwed_plate(doc)
+diff --git a/src/Mod/Unified/drawings.md b/src/Mod/Unified/drawings.md
+index b20d519f8..14d980518 100644
+--- a/src/Mod/Unified/drawings.md
++++ b/src/Mod/Unified/drawings.md
+@@ -17,7 +17,8 @@
+ - 長穴: 幅を「長穴 幅8」、両端の円の中心の位置を穴と同じく辺から。
+ - 段: 1 つの部品の、外に開いた段（段差の面）の高さ・位置を、広い方の端の面から。正面の縦・横と、
+   右側面の奥行きの向きで調べます。
+-- 組み立ての図では、軸やねじの通った穴に「キリ」の寸法を付けません（見えているのは軸の端です）。
++- 部品がいくつもある組み立ての図には、全体の大きさ・中心線・穴の表だけを入れます。穴の位置と大きさは、部品ごとの図面で
++  出します（`--only 部品名 -o 部品.pdf`）。軸やねじの通った穴は、部品をまとめて 1 つにした形でも穴として数えません。
+ - 表題欄: 名前（ファイルの名前）・材料（部品に付けた材質。部品ごとに違えば空ける）・尺度・日付・普通公差 JIS B 0405-m。
+ 
+ 寸法の並べ方:
+-- 
+2.43.0
+

@@ -1,0 +1,330 @@
+From 526c29059806fc558f2c24bba2096d35eb32ef95 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 12:57:11 +0900
+Subject: [PATCH 1303/1306] Whether an object is shown, or in a body: asked in
+ one place (DocObjects.py)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt |  1 +
+ src/Mod/Unified/DesignCheck.py | 49 ++++++++--------------------------
+ src/Mod/Unified/DocObjects.py  | 33 +++++++++++++++++++++++
+ src/Mod/Unified/Fastener.py    | 10 ++-----
+ src/Mod/Unified/PartsShelf.py  | 21 ++-------------
+ src/Mod/Unified/SnapMath.py    | 13 ++++-----
+ 6 files changed, 54 insertions(+), 73 deletions(-)
+ create mode 100644 src/Mod/Unified/DocObjects.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index a5835d45d..4592b7b84 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -25,6 +25,7 @@ set(Unified_Scripts
+     TestCommandSearch.py
+     ContextRules.py
+     TestContextRules.py
++    DocObjects.py
+     DrawingAuto.py
+     DrawingPdf.py
+     GuiScript.py
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index a37a7b8d4..34dc9c5c3 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -9,6 +9,7 @@ import FreeCAD as App
+ import Part
+ 
+ from CliWords import reason, translate
++from DocObjects import in_body, visible
+ 
+ QT_TRANSLATE_NOOP = App.Qt.QT_TRANSLATE_NOOP
+ 
+@@ -134,34 +135,6 @@ class Issue:
+ 
+ 
+ # ------------------------------------------------------------------ 部品を集める
+-def _visible(o):
+-    """o も、o を入れている入れ物（App::Part・グループ・Body）も見えているか"""
+-    seen = set()
+-    while o is not None and o.Name not in seen:
+-        seen.add(o.Name)
+-        try:
+-            if not o.Visibility:
+-                return False
+-        except Exception:
+-            pass
+-        parent = None
+-        for getter in ("getParentGeoFeatureGroup", "getParentGroup"):
+-            try:
+-                parent = getattr(o, getter)()
+-            except Exception:
+-                parent = None
+-            if parent is not None:
+-                break
+-        o = parent
+-    return True
+-
+-
+-def _in_body(o):
+-    try:
+-        g = o.getParentGeoFeatureGroup()
+-    except Exception:
+-        return False
+-    return g is not None and g.isDerivedFrom("PartDesign::Body")
+ 
+ 
+ def _global_placement(o):
+@@ -231,7 +204,7 @@ def _raw_material(doc):
+     names = set()
+     for o in doc.Objects:
+         props = _MADE_OF.get(o.TypeId)
+-        if not props or not _visible(o) or o.Shape.isNull():
++        if not props or not visible(o) or o.Shape.isNull():
+             continue  # (of one that could not be made, what it was to be made of is what is there)
+         for prop in props:
+             made_of = getattr(o, prop, None)
+@@ -283,10 +256,10 @@ def cut_tools(doc):
+     simple shape. What is left out is said (cut_tools_line), since a plain shaft could be among them"""
+     names = set()
+     for cut in doc.Objects:
+-        if cut.TypeId != "Part::Cut" or not _visible(cut) or cut.Shape.isNull():
++        if cut.TypeId != "Part::Cut" or not visible(cut) or cut.Shape.isNull():
+             continue
+         tool = cut.Tool
+-        if tool is None or tool.Name in names or tool.Document.Name != doc.Name or not _visible(tool):
++        if tool is None or tool.Name in names or tool.Document.Name != doc.Name or not visible(tool):
+             continue
+         others = [p for p in tool.InList if not (p.TypeId == "Part::Cut" and p.Tool is tool and p.Base is not tool)
+                   and not p.hasExtension("App::GroupExtension")]  # fmt: skip
+@@ -310,14 +283,14 @@ def _part_candidates(doc, shown=True):
+     shown=False the hidden ones, that would be parts if they were shown"""
+     raw = _raw_material(doc) | cut_tools(doc)
+     for o in doc.Objects:
+-        if o.Name in raw or _visible(o) != shown:
++        if o.Name in raw or visible(o) != shown:
+             continue
+         if o.isDerivedFrom("PartDesign::Body"):
+             pass
+         elif o.isDerivedFrom("App::Link"):
+             pass
+         elif o.isDerivedFrom("Part::Feature"):
+-            if _in_body(o) or o.isDerivedFrom("Part::Part2DObject") or o.isDerivedFrom("Part::Datum"):
++            if in_body(o) or o.isDerivedFrom("Part::Part2DObject") or o.isDerivedFrom("Part::Datum"):
+                 continue
+             if o.TypeId.startswith(("PartDesign::", "Sketcher::", "App::", "TechDraw::", "Measure::")):
+                 continue
+@@ -833,12 +806,12 @@ def check_hidden(doc, issues, opt):
+     """見えていない部品は、形・干渉・浮きの検査の対象から外している（わざと。組立に使っていない物が多い）。その数を知らせる"""
+     hidden = []
+     for o in doc.Objects:
+-        if _visible(o):
++        if visible(o):
+             continue
+         if "ShelfKey" in o.PropertiesList:
+             continue  # the hidden originals of the parts shelf (their links are the parts)
+         if o.isDerivedFrom("PartDesign::Body") or o.isDerivedFrom("App::Link") or (
+-                o.isDerivedFrom("Part::Feature") and not _in_body(o) and not o.isDerivedFrom("Part::Part2DObject")
++                o.isDerivedFrom("Part::Feature") and not in_body(o) and not o.isDerivedFrom("Part::Part2DObject")
+                 and not o.isDerivedFrom("Part::Datum")
+                 and not o.TypeId.startswith(("PartDesign::", "Sketcher::", "App::", "TechDraw::", "Measure::"))):
+             hidden.append(o)
+@@ -852,7 +825,7 @@ def check_hidden(doc, issues, opt):
+ def check_bodies(doc, issues, opt):
+     """部品（Body）ごと: 形の無い部品と、最後の手順（Tip）より後にあって形に使われていない手順"""
+     for b in doc.Objects:
+-        if not b.isDerivedFrom("PartDesign::Body") or not _visible(b):
++        if not b.isDerivedFrom("PartDesign::Body") or not visible(b):
+             continue
+         steps = _solid_steps(b)
+         shape = getattr(b, "Shape", None)
+@@ -5151,14 +5124,14 @@ def skipped_parts(doc):
+     out = []
+     lost = None
+     for o in doc.Objects:
+-        if o.Name in found or not _visible(o):
++        if o.Name in found or not visible(o):
+             continue
+         why = None
+         if o.isDerivedFrom("Mesh::Feature"):
+             why = "a mesh; make it a solid to check it"
+         elif o.isDerivedFrom("Points::Feature"):
+             why = "a point cloud"
+-        elif o.isDerivedFrom("Part::Feature") and not _in_body(o) and not o.TypeId.startswith(
++        elif o.isDerivedFrom("Part::Feature") and not in_body(o) and not o.TypeId.startswith(
+                 ("PartDesign::", "Sketcher::", "App::", "TechDraw::", "Measure::")) \
+                 and not o.isDerivedFrom("Part::Part2DObject") and not o.isDerivedFrom("Part::Datum"):
+             s = _global_shape(o)
+diff --git a/src/Mod/Unified/DocObjects.py b/src/Mod/Unified/DocObjects.py
+new file mode 100644
+index 000000000..993ab3bcd
+--- /dev/null
++++ b/src/Mod/Unified/DocObjects.py
+@@ -0,0 +1,33 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Questions about an object of a document that several tools ask, answered in one place."""
++
++
++def visible(obj):
++    """Whether obj and all it is in (App::Part, group, body) are shown"""
++    seen = set()
++    while obj is not None and obj.Name not in seen:
++        seen.add(obj.Name)
++        if not getattr(obj, "Visibility", True):
++            return False
++        obj = _holder(obj)
++    return True
++
++
++def in_body(obj):
++    """Whether obj is a feature of a PartDesign body"""
++    try:
++        holder = obj.getParentGeoFeatureGroup()
++    except Exception:  # noqa: BLE001  (not every kind of object can say)
++        return False
++    return holder is not None and holder.isDerivedFrom("PartDesign::Body")
++
++
++def _holder(obj):
++    for getter in ("getParentGeoFeatureGroup", "getParentGroup"):
++        try:
++            holder = getattr(obj, getter)()
++        except Exception:  # noqa: BLE001
++            holder = None
++        if holder is not None:
++            return holder
++    return None
+diff --git a/src/Mod/Unified/Fastener.py b/src/Mod/Unified/Fastener.py
+index 4d2cf3661..c00ff0360 100644
+--- a/src/Mod/Unified/Fastener.py
++++ b/src/Mod/Unified/Fastener.py
+@@ -55,6 +55,7 @@ import FreeCAD as App
+ import PartsShelf
+ 
+ from CliWords import translate
++from DocObjects import visible
+ 
+ TOL = 1e-6
+ HERE = os.path.dirname(os.path.abspath(__file__))
+@@ -378,13 +379,6 @@ def _part_of(obj):
+     return obj
+ 
+ 
+-def _visible(obj):
+-    try:
+-        return PartsShelf._visible(obj)
+-    except Exception:
+-        return True
+-
+-
+ def _is_fastener(obj):
+     return PartsShelf.is_fastener(obj)
+ 
+@@ -412,7 +406,7 @@ def other_solids(doc, skip=()):
+                 continue
+         else:
+             continue
+-        if not _visible(o):
++        if not visible(o):
+             continue
+         try:
+             s = _global_shape(o)
+diff --git a/src/Mod/Unified/PartsShelf.py b/src/Mod/Unified/PartsShelf.py
+index 42cf5ca52..fef092b46 100644
+--- a/src/Mod/Unified/PartsShelf.py
++++ b/src/Mod/Unified/PartsShelf.py
+@@ -29,6 +29,7 @@ import UnifiedFiles
+ 
+ import SnapMath
+ from CliWords import translate
++from DocObjects import visible
+ 
+ TOL = 1e-6
+ 
+@@ -1201,7 +1202,7 @@ def solids_of_document(doc, skip=(), line=None):
+                 continue
+         else:
+             continue
+-        if not _visible(o):
++        if not visible(o):
+             continue
+         if line is not None and _box_is_global(o) and not near(o.Shape.BoundBox):
+             continue  # off the line, known from its box without a copy of its shape
+@@ -1231,24 +1232,6 @@ def _box_is_global(o):
+         return False
+ 
+ 
+-def _visible(o):
+-    seen = set()
+-    while o is not None and o.Name not in seen:
+-        seen.add(o.Name)
+-        if not getattr(o, "Visibility", True):
+-            return False
+-        parent = None
+-        for getter in ("getParentGeoFeatureGroup", "getParentGroup"):
+-            try:
+-                parent = getattr(o, getter)()
+-            except Exception:
+-                parent = None
+-            if parent is not None:
+-                break
+-        o = parent
+-    return True
+-
+-
+ def thread_engagement(obj):
+     """For the design check: (nominal diameter, tap drill, length) of a shelf screw, or None"""
+     try:
+diff --git a/src/Mod/Unified/SnapMath.py b/src/Mod/Unified/SnapMath.py
+index efd29b2f3..72520a2b8 100644
+--- a/src/Mod/Unified/SnapMath.py
++++ b/src/Mod/Unified/SnapMath.py
+@@ -12,6 +12,8 @@ import math
+ 
+ import FreeCAD as App
+ 
++from DocObjects import in_body
++
+ TOL = 1e-7
+ 
+ 
+@@ -199,18 +201,13 @@ def _is_link(obj):
+         return False
+ 
+ 
+-def _in_body(obj):
+-    parent = obj.getParentGeoFeatureGroup() if hasattr(obj, "getParentGeoFeatureGroup") else None
+-    return parent is not None and parent.isDerivedFrom("PartDesign::Body")
+-
+-
+ def _placeable(obj):
+     if not hasattr(obj, "Placement") or obj.isDerivedFrom("App::Origin"):
+         return False
+     if obj.isDerivedFrom("App::DatumElement") or obj.isDerivedFrom("App::OriginFeature"):
+         return False
+     # A step of a PartDesign body moves with its body, not on its own
+-    if obj.isDerivedFrom("PartDesign::Feature") or (_in_body(obj) and not obj.isDerivedFrom("PartDesign::Body")):
++    if obj.isDerivedFrom("PartDesign::Feature") or (in_body(obj) and not obj.isDerivedFrom("PartDesign::Body")):
+         return False
+     return True
+ 
+@@ -269,7 +266,7 @@ def movable_candidates(pick):
+     # The owner of the element may be a step of a body picked on its own: add the body
+     owner = objs[-1]
+     extra = []
+-    if last == len(objs) - 1 and _in_body(owner):
++    if last == len(objs) - 1 and in_body(owner):
+         body = owner.getParentGeoFeatureGroup()
+         if body not in objs:
+             extra.append(body)
+@@ -313,7 +310,7 @@ def is_attached(obj):
+ def contains(movable, pick):
+     """Whether the picked element moves with `movable` (then it cannot be the target)."""
+     return movable.obj in pick.objects() or (
+-        _in_body(pick.owner()) and pick.owner().getParentGeoFeatureGroup() == movable.obj
++        in_body(pick.owner()) and pick.owner().getParentGeoFeatureGroup() == movable.obj
+     )
+ 
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,2523 @@
+From bdd260ee5a9119f5f8159a2ea993f0f23d4a9273 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 12:11:54 +0900
+Subject: [PATCH 1288/1306] The run of the command line, the held visuals and
+ the main thread check in files of their own
+
+Moved out of Application.cpp, ViewProviderExt.cpp and TopoShapePyImp.cpp; the options that only
+run a module are one table.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp              | 881 +--------------------------
+ src/App/CMakeLists.txt               |   3 +
+ src/App/CliRun.cpp                   | 829 +++++++++++++++++++++++++
+ src/App/CliRun.h                     |  57 ++
+ src/App/DocumentFile.cpp             |  31 +
+ src/Mod/Part/App/ShapeWork.cpp       |  26 +
+ src/Mod/Part/App/TopoShapePyImp.cpp  |  30 +-
+ src/Mod/Part/Gui/CMakeLists.txt      |   1 +
+ src/Mod/Part/Gui/HoldVisuals.cpp     | 234 +++++++
+ src/Mod/Part/Gui/HoldVisuals.h       |   8 +
+ src/Mod/Part/Gui/ViewProviderExt.cpp | 206 +------
+ 11 files changed, 1194 insertions(+), 1112 deletions(-)
+ create mode 100644 src/App/CliRun.cpp
+ create mode 100644 src/App/CliRun.h
+ create mode 100644 src/App/DocumentFile.cpp
+ create mode 100644 src/Mod/Part/Gui/HoldVisuals.cpp
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index f09c4a75b..7168e7720 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -120,6 +120,7 @@
+ 
+ #include "Annotation.h"
+ #include "Application.h"
++#include "CliRun.h"
+ #include "DocumentFile.h"
+ #include "ApplicationDirectories.h"
+ #include "ApplicationDirectoriesPy.h"
+@@ -224,28 +225,6 @@ namespace fs = std::filesystem;
+ namespace
+ {
+ 
+-// An error of the command line in the language of the user (as --help: ProgramHelp::japanese)
+-template<typename... Args>
+-void sayError(const char* english, const char* japanese, const Args&... args)
+-{
+-    Base::Console().error("{}", std::vformat(App::ProgramHelp::japanese() ? japanese : english,
+-                                             std::make_format_args(args...)));
+-}
+-
+-// Why a file cannot be opened (whyNotADocument, damagedDocumentReason) in the language of the user
+-std::string sayReason(const std::string& why)
+-{
+-    static const std::map<std::string, std::string> japanese {
+-        {"no permission to read it", "読む権限がありません"},
+-        {"the file is empty", "ファイルが空です"},
+-        {"not a FreeCAD document (a .FCStd is a zip archive; this file is not one)",
+-         "FreeCAD の文書ではありません（.FCStd は zip の書庫ですが、このファイルは違います）"},
+-        {App::damagedDocumentReason(), "ファイルが途中で切れているか壊れています（中の zip を読めません）"},
+-    };
+-    const auto found = App::ProgramHelp::japanese() ? japanese.find(why) : japanese.end();
+-    return found == japanese.end() ? why : found->second;
+-}
+-
+ RecomputeRequest takeNextRecomputeRequest(std::deque<RecomputeRequest>& requests)
+ {
+     RecomputeRequest request = std::move(requests.front());
+@@ -1417,31 +1396,6 @@ std::string Application::getExecutableName()
+     return mConfig["ExeName"];
+ }
+ 
+-// Why a .FCStd cannot be opened when it is not one at all (a FCStd is a zip archive): said instead of
+-// "basic_ios::clear: iostream error" (trial report 2026-12, N2 and G16); "" when it starts like a zip
+-std::string App::whyNotADocument(const std::string& path)
+-{
+-    // Base::ifstream: on Windows a std::ifstream takes the name in the code page of the system,
+-    // not in UTF-8, and did not open a file in a folder with a Japanese name. That was told as
+-    // "the file is empty" and no document under such a path opened at all (0.10.29 and before).
+-    Base::ifstream in(Base::FileInfo(path), std::ios::in | std::ios::binary);
+-    if (!in) {
+-        // (told as "cut short or damaged" by the opening)
+-        return Base::FileInfo(path).isReadable() ? "" : "no permission to read it";
+-    }
+-    char head[4] = {};
+-    in.read(head, sizeof(head));
+-    if (in.gcount() == 4 && head[0] == 'P' && head[1] == 'K' && head[2] == 3 && head[3] == 4) {
+-        return {};
+-    }
+-    return in.gcount() == 0 ? "the file is empty" : "not a FreeCAD document (a .FCStd is a zip archive; this file is not one)";
+-}
+-
+-const char* App::damagedDocumentReason()
+-{
+-    return "the file is cut short or damaged (its zip archive cannot be read)";
+-}
+-
+ std::string Application::getNameWithVersion()
+ {
+     auto appname = QCoreApplication::applicationName().toStdString();
+@@ -2529,15 +2483,6 @@ void Application::initTypes()
+ 
+ namespace {
+ 
+-bool stdinIsTerminal()
+-{
+-#ifdef FC_OS_WIN32
+-    return _isatty(_fileno(stdin)) != 0;
+-#else
+-    return isatty(fileno(stdin)) != 0;
+-#endif
+-}
+-
+ // Arguments following '--' on the command line; they are handed to scripts via sys.argv
+ std::vector<std::string> dashDashArgs;
+ 
+@@ -3758,830 +3703,6 @@ std::list<std::string> Application::getCmdLineFiles()
+     return files;
+ }
+ 
+-namespace {
+-// Report a Python error the way the Python executable does: full traceback and
+-// "ValueError: message" (not "<class 'ValueError'>: message")
+-void reportScriptError(const std::string& source, const Base::PyException& e)
+-{
+-    std::string type = e.getErrorType();
+-    if (type.starts_with("<class '") && type.ends_with("'>")) {
+-        type = type.substr(8, type.size() - 10);
+-    }
+-    sayError("Exception while processing file: {}\n{}{}: {}\n",
+-                     "実行中に誤りが起きました: {}\n{}{}: {}\n",
+-                          source, e.getStackTrace(), type, e.what());
+-}
+-
+-// Run source read from stdin in __main__, reporting errors like runFile() does
+-void runStdinScript(const std::string& source)
+-{
+-    Base::PyGILStateLocker lock;
+-    PyObject* code = Py_CompileString(source.c_str(), "<stdin>", Py_file_input);
+-    if (code) {
+-        PyObject* dict = PyModule_GetDict(PyImport_AddModule("__main__"));  // borrowed
+-        PyObject* result = PyEval_EvalCode(code, dict, dict);
+-        Py_DECREF(code);
+-        if (result) {
+-            Py_DECREF(result);
+-            return;
+-        }
+-    }
+-    if (PyErr_ExceptionMatches(PyExc_SystemExit)) {
+-        throw Base::SystemExitException();
+-    }
+-    throw Base::PyException();
+-}
+-
+-// Make sys.argv look like it does for 'python script.py arg1 arg2': the script path
+-// followed by the arguments given after '--' or '--pass'.
+-void setScriptArgv(const std::string& script)
+-{
+-    auto& cfg = Application::Config();
+-    const int count = std::atoi(cfg["ScriptArgCount"].c_str());
+-    Base::PyGILStateLocker lock;
+-    // Decode like Python does for its own sys.argv (the file system encoding: UTF-8;
+-    // undecodable bytes become surrogates on POSIX). A failure raises the Python error
+-    // (e.g. UnicodeDecodeError) so it is reported instead of "Unknown exception".
+-    auto toStr = [](const std::string& arg) {
+-        PyObject* str = PyUnicode_DecodeFSDefaultAndSize(arg.data(), Py_ssize_t(arg.size()));
+-        if (!str) {
+-            throw Base::PyException();
+-        }
+-        return Py::asObject(str);
+-    };
+-    Py::List argv;
+-    argv.append(toStr(script));
+-    for (int i = 0; i < count; i++) {
+-        argv.append(toStr(cfg["ScriptArg" + std::to_string(i)]));
+-    }
+-    PySys_SetObject("argv", argv.ptr());
+-}
+-
+-bool isScriptFile(const Base::FileInfo& file)
+-{
+-    return file.hasExtension("py") || file.hasExtension("fcmacro") || file.hasExtension("fcscript");
+-}
+-
+-// Run Module.cli_main() for an option (--design-check, --render...). An error the user can cause
+-// (a file not found or not readable, JSON that is not valid, a wrong name refused with its reason:
+-// OSError, ValueError, RuntimeError) is said in one line, without the traceback (it was printed
+-// twice, as "<class 'OSError'>: ...", and the sentence again; trial report 2026-12, N9-N12), and
+-// ends in SystemExit(1). Other errors (a bug) keep their traceback.
+-void runCliMain(const char* module)
+-{
+-    // the step and its seconds on stderr (CliProgress; on unless --quiet)
+-    std::string code = std::string("def _fc_cli_main():\n"
+-                                   "    import FreeCAD\n"
+-                                   "    import CliProgress\n"
+-                                   "    import ") + module + "\n"
+-        "    try:\n"
+-        "        with CliProgress.step(CliProgress.label_of('" + module + "')):\n"
+-        "            " + module + ".cli_main()\n"
+-        "    except (OSError, ValueError, RuntimeError) as e:\n"
+-        "        if isinstance(e, OSError) and e.filename:\n"
+-        "            msg = '%s: %s' % (e.filename, e.strerror or e)\n"
+-        "        else:\n"
+-        "            msg = str(e).strip() or type(e).__name__\n"
+-        "        FreeCAD.Console.PrintError(msg + '\\n')\n"
+-        "        raise SystemExit(1)\n"
+-        "try:\n"
+-        "    _fc_cli_main()\n"
+-        "finally:\n"
+-        "    del _fc_cli_main\n";
+-    Base::Interpreter().runString(code.c_str());
+-}
+-
+-// The size of a file as people read it: "512 B", "3.4 KB", "1.2 MB", "2.1 GB" (1 KB = 1024 B)
+-std::string sizeText(std::uintmax_t bytes)
+-{
+-    if (bytes == static_cast<std::uintmax_t>(-1)) {
+-        return "?";
+-    }
+-    if (bytes < 1024) {
+-        return std::to_string(bytes) + " B";
+-    }
+-    double size = static_cast<double>(bytes);
+-    const char* unit = "B";
+-    for (const char* u : {"KB", "MB", "GB", "TB"}) {
+-        if (size < 1024.0) {
+-            break;
+-        }
+-        size /= 1024.0;
+-        unit = u;
+-    }
+-    std::ostringstream out;
+-    out << std::fixed << std::setprecision(1) << size << " " << unit;
+-    return out.str();
+-}
+-
+-// Ends a run that does not go on to a prompt or a window with the exit code 1
+-[[noreturn]] void exitFailed()
+-{
+-    Base::PyGILStateLocker lock;
+-    PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
+-    throw Base::SystemExitException();
+-}
+-
+-// What is asked alone, before any file (--step-info, --update): its error is said and ends the
+-// run with the exit code 1
+-void runAlone(const char* what, const std::function<void()>& run)
+-{
+-    try {
+-        run();
+-    }
+-    catch (const Base::SystemExitException&) {
+-        throw;
+-    }
+-    catch (const Base::PyException& e) {
+-        reportScriptError(what, e);
+-        exitFailed();
+-    }
+-}
+-
+-// Runs Module.cli_main() for the option that asked for it. Failed, the option goes into `failed`
+-// and the run goes on with what else was asked
+-void runCliStep(const char* module, const char* option, std::list<std::string>& failed)
+-{
+-    try {
+-        runCliMain(module);
+-    }
+-    catch (const Base::SystemExitException&) {  // it has said why
+-        failed.emplace_back(option);
+-    }
+-    catch (const Base::PyException& e) {
+-        reportScriptError(module, e);
+-        failed.emplace_back(option);
+-    }
+-    catch (const Base::Exception& e) {
+-        Base::Console().error("{}\n", e.what());
+-        failed.emplace_back(option);
+-    }
+-}
+-
+-// The rough estimates asked for (--thermal: ThermalEstimate; --beam, --pullout, --loosening:
+-// QuickStrength; --print-fit: PrintFit), each once; the options that failed go into `failed`
+-bool estimatesAsked(const std::map<std::string, std::string>& cfg)
+-{
+-    for (const char* key : {"ThermalSpec", "BeamSpec", "PulloutSpec", "Loosening", "PrintFit", "PrintParts", "PrintSplit"}) {
+-        if (cfg.contains(key)) {
+-            return true;
+-        }
+-    }
+-    return false;
+-}
+-
+-void runEstimates(const std::map<std::string, std::string>& cfg, std::list<std::string>& failed)
+-{
+-    struct Estimate
+-    {
+-        const char* module;
+-        const char* option;
+-        std::vector<const char*> keys;
+-    };
+-    static const std::vector<Estimate> estimates = {
+-        {"ThermalEstimate", "--thermal", {"ThermalSpec"}},
+-        {"QuickStrength", "--beam/--pullout/--loosening", {"BeamSpec", "PulloutSpec", "Loosening"}},
+-        {"PrintFit", "--print-fit", {"PrintFit", "PrintParts", "PrintSplit"}},
+-    };
+-    for (const auto& est : estimates) {
+-        if (std::none_of(est.keys.begin(), est.keys.end(), [&cfg](const char* k) { return cfg.contains(k); })) {
+-            continue;
+-        }
+-        runCliStep(est.module, est.option, failed);
+-    }
+-}
+-
+-// -o FILE: writes what the active document has to the file, in the format of its extension.
+-// Returns whether the file was written; not written, why was said
+-bool writeOutput(const std::string& given)
+-{
+-    const std::map<std::string, std::string>& cfg = Application::Config();
+-    std::string output = given;
+-    output = Base::Tools::escapeEncodeFilename(output);
+-
+-    const Base::FileInfo fi(output);
+-    // Some exporters only print an error and return, so check that the file was
+-    // actually written (created or modified) before reporting success
+-    const fs::path target = Base::FileInfo::stringToPath(given);  // UTF-8, on Windows too
+-    std::error_code ec;
+-    const bool existedBefore = fs::exists(target, ec);
+-    const auto timeBefore = existedBefore ? fs::last_write_time(target, ec) : fs::file_time_type {};
+-    bool exported = false;
+-    // Each module that writes the format, in turn, until one has written the file: the first
+-    // could be one for other objects (STL: FEM's exporter, "No FEM mesh for export selected",
+-    // where Mesh writes the parts; reported on 0.8.2)
+-    std::vector<std::string> mods = GetApplication().getExportModules(fi.extension());
+-    // A project file and a PDF have no exporter: Mod/Unified/CliWriters.py writes them (the
+-    // document as read; a drawing of the model). "File format not supported" before
+-    // (conversion survey 2026-12)
+-    if (mods.empty() && (fi.hasExtension("FCStd") || fi.hasExtension("pdf"))) {
+-        mods.emplace_back("CliWriters");
+-    }
+-    const bool isFolder = fs::is_directory(target, ec);
+-    if (!GetApplication().getActiveDocument()) {
+-        sayError("Cannot export to {}: no document is open\n",
+-                     "{} に書き出せません: 開いている文書がありません\n", given);
+-    }
+-    else if (isFolder) {
+-        sayError("Cannot export to {}: it is a directory (give a file name, "
+-                              "e.g. -o {}/model.step)\n",
+-                     "{} に書き出せません: フォルダです（ファイルの名前まで書いてください。"
+-                     "例 -o {}/model.step）\n", given,
+-                              target.has_filename() ? given : target.parent_path().string());
+-    }
+-    else if (mods.empty()) {
+-        sayError("File format not supported: {}\n",
+-                     "この形式には対応していません: {}\n", output);
+-    }
+-    // The folders above the file made when missing, as --render, --export-web and the other
+-    // outputs do; removed again if nothing was written (trial report 2026-12, O1)
+-    std::vector<fs::path> madeFolders;
+-    if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
+-        for (fs::path up = fs::absolute(target, ec).parent_path(); !up.empty() && !fs::exists(up, ec);
+-             up = up.parent_path()) {
+-            madeFolders.push_back(up);
+-            if (up == up.parent_path()) {
+-                break;
+-            }
+-        }
+-        if (!madeFolders.empty()) {
+-            fs::create_directories(madeFolders.front(), ec);
+-        }
+-    }
+-    std::string reasons;
+-    // The objects to write: for the 3D formats and DXF those at the top of the tree, as a user
+-    // selects them in the GUI (Mod/Unified/CliExport.py). Every object of the document was
+-    // given: the features of a body were written next to it (4 solids, 4.1 times the volume)
+-    // and the parts of an App::Part twice, once 100 mm off (conversion survey 2026-12-08)
+-    // --outputs-cache: the file left as it is when what it is made of did not change
+-    // (Mod/Unified/OutputsCache.py); the key is made before the export, which may tessellate
+-    bool unchanged = false;
+-    if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
+-        try {
+-            Base::PyGILStateLocker lock;
+-            const Py::Object result = Base::Interpreter().runStringObject(
+-                ("__import__('OutputsCache').cli_output_unchanged('" + output + "')").c_str());
+-            unchanged = result.isTrue();
+-        }
+-        catch (const Base::PyException& e) {
+-            if (std::string(e.getErrorType()).find("ModuleNotFoundError") == std::string::npos) {
+-                reportScriptError("OutputsCache", e);  // a bug: the file is written, as without
+-            }
+-        }
+-    }
+-    if (unchanged) {
+-        exported = true;
+-        mods.clear();
+-    }
+-    bool chosen = false;
+-    if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
+-        try {
+-            Base::Interpreter().runString(
+-                ("import CliExport\nCliExport.prepare('" + output + "')\n").c_str());
+-            chosen = true;
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("CliExport", e);  // a bug: every object, as before
+-        }
+-    }
+-    for (const auto& mod : GetApplication().getActiveDocument() && !isFolder ? mods : std::vector<std::string> {}) {
+-        try {
+-            Base::Interpreter().loadModule(mod.c_str());
+-            Base::Interpreter().runStringArg("import %s", mod.c_str());
+-            // evaluated, not run: an error is said once, in the "Export failed" line below,
+-            // not first with its traceback (a DWG with nothing to write; trial report 2026-12)
+-            {
+-                Base::PyGILStateLocker lock;  // the result is released here
+-                Base::Interpreter().runStringObject(
+-                    (chosen ? "CliExport.export('" + mod + "', '" + output + "')"
+-                            : mod + ".export(App.ActiveDocument.Objects, '" + output + "')").c_str());
+-            }
+-            exported = fs::exists(target, ec)
+-                && (!existedBefore || fs::last_write_time(target, ec) != timeBefore);
+-            if (!exported) {
+-                reasons += "\n  " + mod + ": the file was not written";
+-            }
+-        }
+-        catch (const Base::SystemExitException&) {
+-            throw;
+-        }
+-        catch (const Base::PyException& e) {
+-            const std::string type = e.getErrorType();
+-            for (const char* bug : {"TypeError", "AttributeError", "NameError", "KeyError", "IndexError"}) {
+-                if (type.find(bug) != std::string::npos) {
+-                    reportScriptError(mod, e);  // a bug in the exporter: its traceback
+-                    break;
+-                }
+-            }
+-            reasons += "\n  " + mod + ": " + e.what();
+-        }
+-        catch (const Base::Exception& e) {
+-            reasons += "\n  " + mod + ": " + e.what();
+-        }
+-        catch (...) {
+-            reasons += "\n  " + mod + ": unknown error";
+-        }
+-        if (exported) {
+-            break;
+-        }
+-    }
+-    if (!exported && !reasons.empty()) {
+-        sayError("Export failed: {} was not written{}\n",
+-                     "書き出せませんでした: {} は書いていません{}\n", given, reasons);
+-    }
+-    if (chosen) {
+-        try {
+-            Base::PyGILStateLocker lock;  // evaluated: the error is said once, below
+-            Base::Interpreter().runStringObject(
+-                ("CliExport.finish('" + output + "', " + (exported ? "True" : "False") + ")").c_str());
+-        }
+-        catch (const Base::PyException& e) {
+-            // the file was written but lost what was given (CliExport says what)
+-            const std::string type = e.getErrorType();
+-            if (type.find("RuntimeError") != std::string::npos) {
+-                sayError("Export failed: {}\n",
+-                     "書き出せませんでした: {}\n", e.what());
+-            }
+-            else {
+-                reportScriptError("CliExport", e);
+-            }
+-            exported = false;
+-        }
+-    }
+-    if (exported && !unchanged) {
+-        try {
+-            Base::Interpreter().runString(
+-                ("__import__('OutputsCache').cli_output_written('" + output + "')").c_str());
+-        }
+-        catch (const Base::PyException&) {  // without the Unified module: nothing recorded
+-        }
+-    }
+-    if (!exported) {
+-        for (const auto& folder : madeFolders) {  // the deepest first; only while empty
+-            if (!fs::remove(folder, ec)) {
+-                break;
+-            }
+-        }
+-    }
+-    else if (cfg.contains("RenderProgress") && cfg.at("RenderProgress") == "1" && !unchanged) {
+-        // the file and its size in one line (nothing was said on success, 2026-12); on stderr
+-        // with the progress, so that stdout stays the output's (a pipe, --json); not with --quiet
+-        std::cerr << "書き出した: " << given << "（" << sizeText(fs::file_size(target, ec)) << "）"
+-                  << std::endl;
+-    }
+-    return exported;
+-}
+-}  // namespace
+-
+-std::list<std::string> Application::processFiles(const std::list<std::string>& files)
+-{
+-    std::list<std::string> processed;
+-    Base::Console().log("Init: Processing command line files\n");
+-    bool sawScript = false;
+-    for (const auto & it : files) {
+-        Base::FileInfo file(it);
+-        if (!QFileInfo(QString::fromUtf8(file.filePath().c_str())).isAbsolute()) {
+-            // Keep command-line-opened documents registered to their real filesystem path.
+-            const QString absolutePath = QFileInfo(QString::fromUtf8(it.c_str())).absoluteFilePath();
+-            file = Base::FileInfo(absolutePath.toUtf8().constData());
+-        }
+-        // Can we safely remove the isSymlink check and directly query the canonical
+-        // path for every string? The reason for avoiding it currently is that
+-        // getCannonicalPath will log an error if the file doesn't exist
+-        if (file.isSymlink()) {
+-            if (auto cannonicalPath = file.getCannonicalPath()) {
+-                file = Base::FileInfo(*cannonicalPath);
+-            } else {
+-                sayError("Failed to process symlink file: {}\n",
+-                     "リンクの先をたどれません: {}\n", file.filePath());
+-            }
+-        }
+-
+-        Base::Console().log("Init:     Processing file: {}\n",file.filePath());
+-
+-        if (!file.exists()) {
+-            if (sawScript) {
+-                // 'FreeCADCmd script.py value': arguments for the script go after '--'
+-                sayError("No such file: {} (to pass it to the script use: "
+-                                      "script.py -- {})\n",
+-                     "{} というファイルはありません（スクリプトに渡す値なら "
+-                     "script.py -- {} と書いてください）\n", it, it);
+-            }
+-            else {
+-                // the path as typed, not the absolute one made above
+-                sayError("No such file: {}\n",
+-                     "{} というファイルはありません\n", it);
+-            }
+-            continue;
+-        }
+-        if (isScriptFile(file)) {
+-            sawScript = true;
+-        }
+-        if (file.isDir()) {
+-            // a folder is not a file of an unknown format ("File format not supported: /tmp ";
+-            // trial report 2026-12, P4)
+-            sayError("Could not open {}: it is a directory (give a model file in it)\n",
+-                     "{} を開けません: フォルダです（中のモデルのファイルを渡してください）\n", it);
+-            continue;
+-        }
+-
+-        try {
+-            if (file.hasExtension("fcstd") || file.hasExtension("fcbak")
+-                || file.hasExtension("std")) {
+-                const std::string why = whyNotADocument(file.filePath());
+-                if (!why.empty()) {
+-                    sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, sayReason(why));
+-                    continue;
+-                }
+-                // try to open
+-                Application::_pcSingleton->openDocument(file.filePath().c_str());
+-                processed.push_back(it);
+-            }
+-            else if (file.hasExtension("fcscript") || file.hasExtension("fcmacro")) {
+-                setScriptArgv(file.filePath());
+-                Base::Interpreter().runFile(file.filePath().c_str(), true);
+-                processed.push_back(it);
+-            }
+-            else if (file.hasExtension("py")) {
+-                // Run the script exactly once as __main__, like the Python executable does.
+-                // It used to be imported as a module first and, if that raised, executed a
+-                // second time with runFile(), so a failing script ran twice and
+-                // 'if __name__ == "__main__":' blocks never ran.
+-                Base::Interpreter().addPythonPath(file.dirPath().c_str());
+-                setScriptArgv(file.filePath());
+-                Base::Interpreter().runFile(file.filePath().c_str(), true);
+-                processed.push_back(it);
+-            }
+-            else {
+-                std::vector<std::string> mods = GetApplication().getImportModules(file.extension());
+-                if (!mods.empty()) {
+-                    Base::Interpreter().loadModule(mods.front().c_str());
+-                    {
+-                        // what the importer returns (Import: the colours of the shapes) is kept for
+-                        // -o, which has no view providers to take them from. Called, not run as a
+-                        // string: that printed the traceback of a file that cannot be read
+-                        Base::PyGILStateLocker lock;
+-                        Py::Tuple args(2);
+-                        args.setItem(0, Py::String(mods.front()));
+-                        args.setItem(1, Py::String(file.filePath(), "utf-8"));
+-                        Py::Module(PyImport_ImportModule("CliExport"), true)
+-                            .callMemberFunction("open_file", args);
+-                    }
+-                    processed.push_back(it);
+-                    Base::Console().log("Command line open: {}.open({})\n", mods.front(), file.filePath());
+-                }
+-                else if (file.exists()) {
+-                    Base::Console().warning("{}", (App::ProgramHelp::japanese() ? "この形式には対応していません: " : "File format not supported: ") + file.filePath() + "\n");
+-                }
+-            }
+-        }
+-        catch (const Base::SystemExitException&) {
+-            throw; // re-throw to main() function
+-        }
+-        catch (const Base::PyException& e) {
+-            if (isScriptFile(file)) {
+-                reportScriptError(file.filePath(), e);
+-            }
+-            else {  // a document or a file to import: the reason, not the importer's traceback
+-                sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, e.what());
+-            }
+-        }
+-        catch (const Base::Exception& e) {
+-            if (isScriptFile(file)) {
+-                sayError("Exception while processing file: {} [{}]\n",
+-                     "{} の実行中に誤りが起きました [{}]\n", file.filePath(), e.what());
+-            }
+-            else if (std::string(e.what()).starts_with("Could not open ")) {
+-                if (!e.getReported()) {
+-                    // already says which file and why
+-                    const std::string text = e.what();
+-                    const std::string damaged = App::damagedDocumentReason();
+-                    if (text.ends_with(damaged)) {
+-                        sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, sayReason(damaged));
+-                    }
+-                    else {
+-                        Base::Console().error("{}\n", text);
+-                    }
+-                }
+-            }
+-            else {
+-                sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, e.what());
+-            }
+-        }
+-        catch (const Py::Exception&) {
+-            // a Python error raised through PyCXX: report it with its message and traceback
+-            Base::PyGILStateLocker lock;
+-            const Base::PyException e;
+-            if (isScriptFile(file)) {
+-                reportScriptError(file.filePath(), e);
+-            }
+-            else {
+-                sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, e.what());
+-            }
+-        }
+-        catch (const std::exception& e) {
+-            if (isScriptFile(file)) {
+-                sayError("Exception while processing file: {} [{}]\n",
+-                     "{} の実行中に誤りが起きました [{}]\n", file.filePath(), e.what());
+-            }
+-            else if (std::string(e.what()).find("iostream") != std::string::npos) {
+-                sayError("Could not open {}: the file is damaged or cut short ({})\n",
+-                     "{} を開けません: ファイルが壊れているか、途中で切れています（{}）\n", it, e.what());
+-            }
+-            else {
+-                sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, e.what());
+-            }
+-        }
+-        catch (...) {
+-            sayError("Unknown exception while processing file: {} \n",
+-                     "{} を読む途中で、分からない誤りが起きました\n", file.filePath());
+-        }
+-    }
+-
+-    return processed; // successfully processed files
+-}
+-
+-void Application::processCmdLineFiles()
+-{
+-    const std::list<std::string> files = getCmdLineFiles();
+-    std::list<std::string> failed;
+-
+-    if (mConfig.contains("Watch") && mConfig["RunMode"] != "Gui") {
+-        sayError("--watch shows a model again in the window when its file changes: "
+-                              "use freecad-plus, not the command line program\n",
+-                     "--watch は、ファイルが変わるたびに画面のモデルを出し直します。"
+-                     "コマンドラインのプログラムではなく freecad-plus で使ってください\n");
+-        mConfig["RunMode"] = "Exit";
+-        exitFailed();
+-    }
+-
+-    // --step-info part.step: the file is the option's, nothing is opened
+-    if (mConfig.contains("StepInfo")) {
+-        mConfig["RunMode"] = "Exit";
+-        runAlone("StepTools", [] { runCliMain("StepTools"); });
+-        return;
+-    }
+-
+-    // --pullout, --beam of a section, --thermal of a box: the estimates that need no model
+-    if (files.empty() && estimatesAsked(mConfig)) {
+-        mConfig["RunMode"] = "Exit";
+-        std::list<std::string> estimateFailed;
+-        runEstimates(mConfig, estimateFailed);
+-        if (!estimateFailed.empty()) {
+-            exitFailed();
+-        }
+-        return;
+-    }
+-
+-    // --install-launchers [AppImage]: asked alone, before any file
+-    if (mConfig.contains("InstallLaunchersAsked")) {
+-        mConfig["RunMode"] = "Exit";
+-        runAlone("Update", [] {
+-            Base::Interpreter().runString("import Update\nUpdate.cli_install()\n");
+-        });
+-        return;
+-    }
+-
+-    // --check-update / --update: asked alone, before any file
+-    if (mConfig.contains("CheckUpdate") || mConfig.contains("UpdateDir")) {
+-        mConfig["RunMode"] = "Exit";
+-        runAlone("Update", [] {
+-            Base::Interpreter().runString("import Update\nUpdate.cli_main()\n");
+-        });
+-        return;
+-    }
+-
+-    if (files.size() == 1 && mConfig["RunMode"] == "Cmd" && !Base::FileInfo(files.front()).exists()) {
+-        // In case we are in console mode and the argument is not a file but Python code
+-        // then execute it. This is to behave like the standard Python executable.
+-        // Its error is said with its traceback as a script's: a Python error raised through
+-        // PyCXX (a property that refused its value) ended in "Application unexpectedly
+-        // terminated", without the error and without what the code had printed (0.7.9)
+-        mConfig["RunMode"] = "Exit";
+-        try {
+-            Base::Interpreter().runString(files.front().c_str());
+-        }
+-        catch (const Base::SystemExitException&) {
+-            throw;
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("-c", e);
+-            failed.emplace_back("-c");
+-        }
+-        catch (const Py::Exception&) {
+-            Base::PyGILStateLocker lock;
+-            reportScriptError("-c", Base::PyException());
+-            failed.emplace_back("-c");
+-        }
+-        catch (const Base::Exception&) {
+-            failed.emplace_back("-c");  // a Python error: runString has said it with its traceback
+-        }
+-        catch (const std::exception& e) {
+-            Base::Console().error("{}\n", e.what());
+-            failed.emplace_back("-c");
+-        }
+-    }
+-    else if (files.empty() && mConfig["RunMode"] == "Exit" && !stdinIsTerminal()
+-             && !mConfig.contains("GuiScript")) {  // --gui-script reads no script from stdin
+-        // 'FreeCADCmd < script.py' or 'cat script.py | FreeCADCmd': run the input as one
+-        // script like the Python executable does, instead of feeding it line by line to
+-        // the interactive console (prompts in the output, blank lines required after
+-        // blocks, and exit code 0 on errors).
+-        std::stringstream script;
+-        script << std::cin.rdbuf();
+-        setScriptArgv("-");
+-        try {
+-            runStdinScript(script.str());
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("<stdin>", e);
+-            failed.emplace_back("<stdin>");
+-        }
+-    }
+-    else {
+-        // The checks and exports work on one model: with several, only the last was checked or
+-        // written and the others were left out without a word (trial report 2026-12, N4). Said
+-        // before anything is opened; run the command once a file
+-        static const char* oneModelKeys[] = {"DesignCheck", "RenderFile", "RenderList", "InterferenceReport",
+-                                             "ExportSvg", "ExportPolygons", "ExportPptx", "ExportWeb",
+-                                             "ExportDrawings", "ExportPlates", "ExportMjcf", "SaveFile",
+-                                             "PlaceSpec", "FitCheck", "MassReport", "AssemblySequence", "BomFile", "BomFields", "Require", "ShapeFaces",
+-                                             "JointPose",
+-                                             "SnapSpec"};
+-        const bool asked = std::any_of(std::begin(oneModelKeys), std::end(oneModelKeys),
+-                                       [](const char* key) { return mConfig.contains(key); })
+-            || mConfig.contains("CableSpec");
+-        std::vector<std::string> models;
+-        for (const auto& file : files) {
+-            if (!isScriptFile(Base::FileInfo(file))) {
+-                models.push_back(file);
+-            }
+-        }
+-        if (asked && models.size() > 1 && mConfig["RunMode"] == "Exit") {
+-            std::string names;
+-            for (const auto& m : models) {
+-                names += (names.empty() ? "" : ", ") + m;
+-            }
+-            sayError("One model at a time: {} files were given ({}); run the command once for "
+-                                  "each file (a shell loop: for f in *.FCStd; do ...; done)\n",
+-                     "モデルは 1 回に 1 つです。{} 個渡されました（{}）。ファイルごとに 1 回ずつ"
+-                     "実行してください（例 for f in *.FCStd; do ...; done）\n",
+-                                  models.size(), names);
+-            exitFailed();
+-        }
+-        // the opening of the model said with its seconds when a long operation follows (the
+-        // progress, on unless --quiet; stderr, stdout stays the output's)
+-        const bool sayOpening = asked && mConfig["RenderProgress"] == "1" && mConfig["RunMode"] == "Exit"
+-            && !models.empty();
+-        const auto openStart = std::chrono::steady_clock::now();
+-        if (sayOpening) {
+-            std::cerr << "進行: " << Base::FileInfo(models.front()).fileName() << " を開く …" << std::endl;
+-        }
+-        const std::list<std::string> processed = processFiles(files);
+-        if (sayOpening) {
+-            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - openStart).count();
+-            // not "opened" for a file that was not (its error is printed above this line)
+-            const bool opened = std::ranges::find(processed, models.front()) != processed.end();
+-            std::cerr << "進行: " << Base::FileInfo(models.front()).fileName()
+-                      << (opened ? " を開いた " : " を開けなかった ") << std::fixed << std::setprecision(1)
+-                      << secs << " 秒" << std::endl;
+-        }
+-        if (files.empty()) {
+-            if (mConfig["RunMode"] == "Exit")
+-                mConfig["RunMode"] = "Cmd";
+-        }
+-        for (const auto& file : files) {
+-            if (std::find(processed.begin(), processed.end(), file) != processed.end()) {
+-                continue;
+-            }
+-            failed.push_back(file);
+-        }
+-        // A file that does not exist ends the run there, after its "No such file": the checks
+-        // and exports asked for after it said "no document is open" with a traceback instead of
+-        // the cause (trial report 2026-12-05, F4). So does a model that could not be opened, after
+-        // its "Could not open" (N2); a script that failed does not (the run goes on as before)
+-        if (mConfig["RunMode"] == "Exit"
+-            && std::any_of(failed.begin(), failed.end(), [](const std::string& f) {
+-                   return !Base::FileInfo(f).exists() || !isScriptFile(Base::FileInfo(f));
+-               })) {
+-            exitFailed();
+-        }
+-    }
+-
+-    const std::map<std::string, std::string>& cfg = Application::Config();
+-
+-    // --pose: before all that measures, draws and writes
+-    if (cfg.contains("JointPose")) {
+-        runCliStep("JointTree", "--pose", failed);
+-        if (!failed.empty() && failed.back() == "--pose") {
+-            exitFailed();  // (nothing is drawn or written as if it had been moved)
+-        }
+-    }
+-
+-    // --place / --fit-check: before -o, so that what is written is the part where it was put
+-    if (cfg.contains("PlaceSpec") || cfg.contains("FitCheck") || cfg.contains("SnapSpec")) {
+-        runCliStep(
+-            "MatePlace",
+-            cfg.contains("PlaceSpec") ? "--place" : cfg.contains("SnapSpec") ? "--snap" : "--fit-check",
+-            failed
+-        );
+-    }
+-
+-    // --cables: before -o, so that what is written has the cables, and before --design-check
+-    if (cfg.contains("CableSpec")) {
+-        runCliStep("CableRoute", "--cables", failed);
+-    }
+-
+-    // --bom-fields / --bom: before -o, so that what is written has the fields put on the parts
+-    if (cfg.contains("BomFile") || cfg.contains("BomFields")) {
+-        runCliStep("Bom", cfg.contains("BomFile") ? "--bom" : "--bom-fields", failed);
+-    }
+-
+-    // --require: before -o too, which keeps the conditions
+-    if (cfg.contains("Require")) {
+-        runCliStep("Requirements", "--require", failed);
+-    }
+-    if (cfg.contains("ShapeFaces")) {
+-        runCliStep("ShapeNames", "--faces", failed);
+-    }
+-
+-    const auto it = cfg.find("SaveFile");
+-    if (it != cfg.end() && !writeOutput(it->second)) {
+-        failed.push_back(it->second);
+-    }
+-
+-    if (cfg.contains("GuiScript")) {
+-        mConfig["RunMode"] = "Exit";  // a script run, not the console
+-        try {
+-            Base::Interpreter().runString(
+-                "import GuiScript, FreeCAD\n"
+-                "_n = int(FreeCAD.ConfigGet('ScriptArgCount') or 0)\n"
+-                "_code = GuiScript.run(FreeCAD.ConfigGet('GuiScript'),"
+-                " [FreeCAD.ConfigGet('ScriptArg%d' % i) for i in range(_n)])\n"
+-                "if _code:\n"
+-                "    raise SystemExit(_code)\n");
+-        }
+-        catch (const Base::SystemExitException&) {
+-            failed.emplace_back(cfg.at("GuiScript"));
+-        }
+-        catch (const Base::PyException& e) {
+-            reportScriptError("GuiScript", e);
+-            failed.emplace_back(cfg.at("GuiScript"));
+-        }
+-    }
+-
+-    if (cfg.contains("DesignCheck")) {
+-        runCliStep("DesignCheck", "--design-check", failed);
+-    }
+-
+-    if (estimatesAsked(cfg)) {
+-        runEstimates(cfg, failed);
+-    }
+-
+-    if (cfg.contains("MassReport")) {
+-        runCliStep("MassReport", "--mass", failed);
+-    }
+-
+-    if (cfg.contains("AssemblySequence")) {
+-        runCliStep("AssemblySequence", "--assembly-sequence", failed);
+-    }
+-
+-    if (cfg.contains("ExportPlates")) {
+-        runCliStep("PlateCut", "--export-plates", failed);
+-    }
+-
+-    if (cfg.contains("ExportMjcf")) {
+-        runCliStep("MjcfExport", "--export-mjcf", failed);
+-    }
+-
+-    static const char* viewKeys[] = {
+-        "RenderFile",
+-        "RenderList",
+-        "InterferenceReport",
+-        "ExportSvg",
+-        "ExportPolygons",
+-        "ExportPptx",
+-        "ExportWeb",
+-        "ExportDrawings",
+-    };
+-    if (std::any_of(std::begin(viewKeys), std::end(viewKeys), [&cfg](const char* key) {
+-            return cfg.contains(key);
+-        })) {
+-        runCliStep("PartViews", "PartViews", failed);
+-    }
+-
+-    // When running non-interactively, a file that could not be processed must not end
+-    // in exit code 0, otherwise scripts and CI cannot detect the failure.
+-    // a step of a design file was not made (DesignFile.py has said which): what could be made was
+-    // written, and the run says that it is not all of it
+-    if (mConfig.contains("DesignFileFailed")) {
+-        failed.emplace_back("DesignFile");
+-    }
+-    if (!failed.empty() && mConfig["RunMode"] == "Exit") {
+-        exitFailed();
+-    }
+-}
+-
+ void Application::runApplication()
+ {
+     LowMemory::start(true);
+diff --git a/src/App/CMakeLists.txt b/src/App/CMakeLists.txt
+index 1729a1e14..fdecd7c09 100644
+--- a/src/App/CMakeLists.txt
++++ b/src/App/CMakeLists.txt
+@@ -316,6 +316,7 @@ SET(FreeCADApp_CPP_SRCS
+     Branding.cpp
+     ByteArray.cpp
+     CleanupProcess.cpp
++    CliRun.cpp
+     ColorModel.cpp
+     ComplexGeoData.cpp
+     ComplexGeoDataPyImp.cpp
+@@ -338,6 +339,7 @@ SET(FreeCADApp_CPP_SRCS
+     LowMemory.cpp
+     ProgramHelp.cpp
+     Services.cpp
++    DocumentFile.cpp
+     StringHasher.cpp
+     StringHasherPyImp.cpp
+     StringIDPyImp.cpp
+@@ -352,6 +354,7 @@ SET(FreeCADApp_HPP_SRCS
+     Branding.h
+     ByteArray.h
+     CleanupProcess.h
++    CliRun.h
+     ColorModel.h
+     ComplexGeoData.h
+     ElementMap.h
+diff --git a/src/App/CliRun.cpp b/src/App/CliRun.cpp
+new file mode 100644
+index 000000000..7278b826a
+--- /dev/null
++++ b/src/App/CliRun.cpp
+@@ -0,0 +1,829 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++// What the command line asked for, run after the start: the files opened, the scripts, the checks and
++// the outputs (Application::processCmdLineFiles). The options themselves are read in Application.cpp.
++
++#include <FCConfig.h>
++
++#include <algorithm>
++#include <chrono>
++#include <filesystem>
++#include <functional>
++#include <iomanip>
++#include <iostream>
++#include <list>
++#include <map>
++#include <sstream>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <QFileInfo>
++
++#include <Base/Console.h>
++#include <Base/Exception.h>
++#include <Base/FileInfo.h>
++#include <Base/Interpreter.h>
++#include <Base/Tools.h>
++#include <CXX/Objects.hxx>
++
++#include "Application.h"
++#include "CliRun.h"
++#include "Document.h"
++#include "DocumentFile.h"
++#include "ProgramHelp.h"
++
++using namespace App;
++namespace fs = std::filesystem;
++
++namespace {
++// Report a Python error the way the Python executable does: full traceback and
++// "ValueError: message" (not "<class 'ValueError'>: message")
++void reportScriptError(const std::string& source, const Base::PyException& e)
++{
++    std::string type = e.getErrorType();
++    if (type.starts_with("<class '") && type.ends_with("'>")) {
++        type = type.substr(8, type.size() - 10);
++    }
++    sayError("Exception while processing file: {}\n{}{}: {}\n",
++                     "実行中に誤りが起きました: {}\n{}{}: {}\n",
++                          source, e.getStackTrace(), type, e.what());
++}
++
++// Run source read from stdin in __main__, reporting errors like runFile() does
++void runStdinScript(const std::string& source)
++{
++    Base::PyGILStateLocker lock;
++    PyObject* code = Py_CompileString(source.c_str(), "<stdin>", Py_file_input);
++    if (code) {
++        PyObject* dict = PyModule_GetDict(PyImport_AddModule("__main__"));  // borrowed
++        PyObject* result = PyEval_EvalCode(code, dict, dict);
++        Py_DECREF(code);
++        if (result) {
++            Py_DECREF(result);
++            return;
++        }
++    }
++    if (PyErr_ExceptionMatches(PyExc_SystemExit)) {
++        throw Base::SystemExitException();
++    }
++    throw Base::PyException();
++}
++
++// Make sys.argv look like it does for 'python script.py arg1 arg2': the script path
++// followed by the arguments given after '--' or '--pass'.
++void setScriptArgv(const std::string& script)
++{
++    auto& cfg = Application::Config();
++    const int count = std::atoi(cfg["ScriptArgCount"].c_str());
++    Base::PyGILStateLocker lock;
++    // Decode like Python does for its own sys.argv (the file system encoding: UTF-8;
++    // undecodable bytes become surrogates on POSIX). A failure raises the Python error
++    // (e.g. UnicodeDecodeError) so it is reported instead of "Unknown exception".
++    auto toStr = [](const std::string& arg) {
++        PyObject* str = PyUnicode_DecodeFSDefaultAndSize(arg.data(), Py_ssize_t(arg.size()));
++        if (!str) {
++            throw Base::PyException();
++        }
++        return Py::asObject(str);
++    };
++    Py::List argv;
++    argv.append(toStr(script));
++    for (int i = 0; i < count; i++) {
++        argv.append(toStr(cfg["ScriptArg" + std::to_string(i)]));
++    }
++    PySys_SetObject("argv", argv.ptr());
++}
++
++bool isScriptFile(const Base::FileInfo& file)
++{
++    return file.hasExtension("py") || file.hasExtension("fcmacro") || file.hasExtension("fcscript");
++}
++
++// Run Module.cli_main() for an option (--design-check, --render...). An error the user can cause
++// (a file not found or not readable, JSON that is not valid, a wrong name refused with its reason:
++// OSError, ValueError, RuntimeError) is said in one line, without the traceback (it was printed
++// twice, as "<class 'OSError'>: ...", and the sentence again; trial report 2026-12, N9-N12), and
++// ends in SystemExit(1). Other errors (a bug) keep their traceback.
++void runCliMain(const char* module)
++{
++    // the step and its seconds on stderr (CliProgress; on unless --quiet)
++    std::string code = std::string("def _fc_cli_main():\n"
++                                   "    import FreeCAD\n"
++                                   "    import CliProgress\n"
++                                   "    import ") + module + "\n"
++        "    try:\n"
++        "        with CliProgress.step(CliProgress.label_of('" + module + "')):\n"
++        "            " + module + ".cli_main()\n"
++        "    except (OSError, ValueError, RuntimeError) as e:\n"
++        "        if isinstance(e, OSError) and e.filename:\n"
++        "            msg = '%s: %s' % (e.filename, e.strerror or e)\n"
++        "        else:\n"
++        "            msg = str(e).strip() or type(e).__name__\n"
++        "        FreeCAD.Console.PrintError(msg + '\\n')\n"
++        "        raise SystemExit(1)\n"
++        "try:\n"
++        "    _fc_cli_main()\n"
++        "finally:\n"
++        "    del _fc_cli_main\n";
++    Base::Interpreter().runString(code.c_str());
++}
++
++// The size of a file as people read it: "512 B", "3.4 KB", "1.2 MB", "2.1 GB" (1 KB = 1024 B)
++std::string sizeText(std::uintmax_t bytes)
++{
++    if (bytes == static_cast<std::uintmax_t>(-1)) {
++        return "?";
++    }
++    if (bytes < 1024) {
++        return std::to_string(bytes) + " B";
++    }
++    double size = static_cast<double>(bytes);
++    const char* unit = "B";
++    for (const char* u : {"KB", "MB", "GB", "TB"}) {
++        if (size < 1024.0) {
++            break;
++        }
++        size /= 1024.0;
++        unit = u;
++    }
++    std::ostringstream out;
++    out << std::fixed << std::setprecision(1) << size << " " << unit;
++    return out.str();
++}
++
++// Ends a run that does not go on to a prompt or a window with the exit code 1
++[[noreturn]] void exitFailed()
++{
++    Base::PyGILStateLocker lock;
++    PyErr_SetObject(PyExc_SystemExit, Py::Long(1).ptr());
++    throw Base::SystemExitException();
++}
++
++// What is asked alone, before any file (--step-info, --update): its error is said and ends the
++// run with the exit code 1
++void runAlone(const char* what, const std::function<void()>& run)
++{
++    try {
++        run();
++    }
++    catch (const Base::SystemExitException&) {
++        throw;
++    }
++    catch (const Base::PyException& e) {
++        reportScriptError(what, e);
++        exitFailed();
++    }
++}
++
++// Runs Module.cli_main() for the option that asked for it. Failed, the option goes into `failed`
++// and the run goes on with what else was asked
++void runCliStep(const char* module, const char* option, std::list<std::string>& failed)
++{
++    try {
++        runCliMain(module);
++    }
++    catch (const Base::SystemExitException&) {  // it has said why
++        failed.emplace_back(option);
++    }
++    catch (const Base::PyException& e) {
++        reportScriptError(module, e);
++        failed.emplace_back(option);
++    }
++    catch (const Base::Exception& e) {
++        Base::Console().error("{}\n", e.what());
++        failed.emplace_back(option);
++    }
++}
++
++// What a module does (its cli_main) when one of the keys of the configuration is there, and the option
++// said when it failed: that of the first key found
++struct CliStep
++{
++    const char* module;
++    std::vector<std::pair<const char*, const char*>> options;  // key, option
++};
++
++using Config = std::map<std::string, std::string>;
++
++const char* askedBy(const CliStep& step, const Config& cfg)
++{
++    const auto found = std::ranges::find_if(step.options, [&cfg](const auto& o) { return cfg.contains(o.first); });
++    return found == step.options.end() ? nullptr : found->second;
++}
++
++// The steps that were asked for, in turn, each once; the options that failed go into `failed`
++void runCliSteps(const std::vector<CliStep>& steps, const Config& cfg, std::list<std::string>& failed)
++{
++    for (const auto& step : steps) {
++        if (const char* option = askedBy(step, cfg)) {
++            runCliStep(step.module, option, failed);
++        }
++    }
++}
++
++// The rough estimates: some need no model
++const std::vector<CliStep> estimates = {
++    {"ThermalEstimate", {{"ThermalSpec", "--thermal"}}},
++    {"QuickStrength", {{"BeamSpec", "--beam"}, {"PulloutSpec", "--pullout"}, {"Loosening", "--loosening"}}},
++    {"PrintFit", {{"PrintFit", "--print-fit"}, {"PrintParts", "--print-fit"}, {"PrintSplit", "--print-fit"}}},
++};
++
++// -o FILE: writes what the active document has to the file, in the format of its extension.
++// Returns whether the file was written; not written, why was said
++bool writeOutput(const std::string& given)
++{
++    const std::map<std::string, std::string>& cfg = Application::Config();
++    std::string output = given;
++    output = Base::Tools::escapeEncodeFilename(output);
++
++    const Base::FileInfo fi(output);
++    // Some exporters only print an error and return, so check that the file was
++    // actually written (created or modified) before reporting success
++    const fs::path target = Base::FileInfo::stringToPath(given);  // UTF-8, on Windows too
++    std::error_code ec;
++    const bool existedBefore = fs::exists(target, ec);
++    const auto timeBefore = existedBefore ? fs::last_write_time(target, ec) : fs::file_time_type {};
++    bool exported = false;
++    // Each module that writes the format, in turn, until one has written the file: the first
++    // could be one for other objects (STL: FEM's exporter, "No FEM mesh for export selected",
++    // where Mesh writes the parts; reported on 0.8.2)
++    std::vector<std::string> mods = GetApplication().getExportModules(fi.extension());
++    // A project file and a PDF have no exporter: Mod/Unified/CliWriters.py writes them (the
++    // document as read; a drawing of the model). "File format not supported" before
++    // (conversion survey 2026-12)
++    if (mods.empty() && (fi.hasExtension("FCStd") || fi.hasExtension("pdf"))) {
++        mods.emplace_back("CliWriters");
++    }
++    const bool isFolder = fs::is_directory(target, ec);
++    if (!GetApplication().getActiveDocument()) {
++        sayError("Cannot export to {}: no document is open\n",
++                     "{} に書き出せません: 開いている文書がありません\n", given);
++    }
++    else if (isFolder) {
++        sayError("Cannot export to {}: it is a directory (give a file name, "
++                              "e.g. -o {}/model.step)\n",
++                     "{} に書き出せません: フォルダです（ファイルの名前まで書いてください。"
++                     "例 -o {}/model.step）\n", given,
++                              target.has_filename() ? given : target.parent_path().string());
++    }
++    else if (mods.empty()) {
++        sayError("File format not supported: {}\n",
++                     "この形式には対応していません: {}\n", output);
++    }
++    // The folders above the file made when missing, as --render, --export-web and the other
++    // outputs do; removed again if nothing was written (trial report 2026-12, O1)
++    std::vector<fs::path> madeFolders;
++    if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
++        for (fs::path up = fs::absolute(target, ec).parent_path(); !up.empty() && !fs::exists(up, ec);
++             up = up.parent_path()) {
++            madeFolders.push_back(up);
++            if (up == up.parent_path()) {
++                break;
++            }
++        }
++        if (!madeFolders.empty()) {
++            fs::create_directories(madeFolders.front(), ec);
++        }
++    }
++    std::string reasons;
++    // The objects to write: for the 3D formats and DXF those at the top of the tree, as a user
++    // selects them in the GUI (Mod/Unified/CliExport.py). Every object of the document was
++    // given: the features of a body were written next to it (4 solids, 4.1 times the volume)
++    // and the parts of an App::Part twice, once 100 mm off (conversion survey 2026-12-08)
++    // --outputs-cache: the file left as it is when what it is made of did not change
++    // (Mod/Unified/OutputsCache.py); the key is made before the export, which may tessellate
++    bool unchanged = false;
++    if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
++        try {
++            Base::PyGILStateLocker lock;
++            const Py::Object result = Base::Interpreter().runStringObject(
++                ("__import__('OutputsCache').cli_output_unchanged('" + output + "')").c_str());
++            unchanged = result.isTrue();
++        }
++        catch (const Base::PyException& e) {
++            if (std::string(e.getErrorType()).find("ModuleNotFoundError") == std::string::npos) {
++                reportScriptError("OutputsCache", e);  // a bug: the file is written, as without
++            }
++        }
++    }
++    if (unchanged) {
++        exported = true;
++        mods.clear();
++    }
++    bool chosen = false;
++    if (GetApplication().getActiveDocument() && !mods.empty() && !isFolder) {
++        try {
++            Base::Interpreter().runString(
++                ("import CliExport\nCliExport.prepare('" + output + "')\n").c_str());
++            chosen = true;
++        }
++        catch (const Base::PyException& e) {
++            reportScriptError("CliExport", e);  // a bug: every object, as before
++        }
++    }
++    for (const auto& mod : GetApplication().getActiveDocument() && !isFolder ? mods : std::vector<std::string> {}) {
++        try {
++            Base::Interpreter().loadModule(mod.c_str());
++            Base::Interpreter().runStringArg("import %s", mod.c_str());
++            // evaluated, not run: an error is said once, in the "Export failed" line below,
++            // not first with its traceback (a DWG with nothing to write; trial report 2026-12)
++            {
++                Base::PyGILStateLocker lock;  // the result is released here
++                Base::Interpreter().runStringObject(
++                    (chosen ? "CliExport.export('" + mod + "', '" + output + "')"
++                            : mod + ".export(App.ActiveDocument.Objects, '" + output + "')").c_str());
++            }
++            exported = fs::exists(target, ec)
++                && (!existedBefore || fs::last_write_time(target, ec) != timeBefore);
++            if (!exported) {
++                reasons += "\n  " + mod + ": the file was not written";
++            }
++        }
++        catch (const Base::SystemExitException&) {
++            throw;
++        }
++        catch (const Base::PyException& e) {
++            const std::string type = e.getErrorType();
++            for (const char* bug : {"TypeError", "AttributeError", "NameError", "KeyError", "IndexError"}) {
++                if (type.find(bug) != std::string::npos) {
++                    reportScriptError(mod, e);  // a bug in the exporter: its traceback
++                    break;
++                }
++            }
++            reasons += "\n  " + mod + ": " + e.what();
++        }
++        catch (const Base::Exception& e) {
++            reasons += "\n  " + mod + ": " + e.what();
++        }
++        catch (...) {
++            reasons += "\n  " + mod + ": unknown error";
++        }
++        if (exported) {
++            break;
++        }
++    }
++    if (!exported && !reasons.empty()) {
++        sayError("Export failed: {} was not written{}\n",
++                     "書き出せませんでした: {} は書いていません{}\n", given, reasons);
++    }
++    if (chosen) {
++        try {
++            Base::PyGILStateLocker lock;  // evaluated: the error is said once, below
++            Base::Interpreter().runStringObject(
++                ("CliExport.finish('" + output + "', " + (exported ? "True" : "False") + ")").c_str());
++        }
++        catch (const Base::PyException& e) {
++            // the file was written but lost what was given (CliExport says what)
++            const std::string type = e.getErrorType();
++            if (type.find("RuntimeError") != std::string::npos) {
++                sayError("Export failed: {}\n",
++                     "書き出せませんでした: {}\n", e.what());
++            }
++            else {
++                reportScriptError("CliExport", e);
++            }
++            exported = false;
++        }
++    }
++    if (exported && !unchanged) {
++        try {
++            Base::Interpreter().runString(
++                ("__import__('OutputsCache').cli_output_written('" + output + "')").c_str());
++        }
++        catch (const Base::PyException&) {  // without the Unified module: nothing recorded
++        }
++    }
++    if (!exported) {
++        for (const auto& folder : madeFolders) {  // the deepest first; only while empty
++            if (!fs::remove(folder, ec)) {
++                break;
++            }
++        }
++    }
++    else if (cfg.contains("RenderProgress") && cfg.at("RenderProgress") == "1" && !unchanged) {
++        // the file and its size in one line (nothing was said on success, 2026-12); on stderr
++        // with the progress, so that stdout stays the output's (a pipe, --json); not with --quiet
++        std::cerr << "書き出した: " << given << "（" << sizeText(fs::file_size(target, ec)) << "）"
++                  << std::endl;
++    }
++    return exported;
++}
++}  // namespace
++
++std::list<std::string> Application::processFiles(const std::list<std::string>& files)
++{
++    std::list<std::string> processed;
++    Base::Console().log("Init: Processing command line files\n");
++    bool sawScript = false;
++    for (const auto & it : files) {
++        Base::FileInfo file(it);
++        if (!QFileInfo(QString::fromUtf8(file.filePath().c_str())).isAbsolute()) {
++            // Keep command-line-opened documents registered to their real filesystem path.
++            const QString absolutePath = QFileInfo(QString::fromUtf8(it.c_str())).absoluteFilePath();
++            file = Base::FileInfo(absolutePath.toUtf8().constData());
++        }
++        // Can we safely remove the isSymlink check and directly query the canonical
++        // path for every string? The reason for avoiding it currently is that
++        // getCannonicalPath will log an error if the file doesn't exist
++        if (file.isSymlink()) {
++            if (auto cannonicalPath = file.getCannonicalPath()) {
++                file = Base::FileInfo(*cannonicalPath);
++            } else {
++                sayError("Failed to process symlink file: {}\n",
++                     "リンクの先をたどれません: {}\n", file.filePath());
++            }
++        }
++
++        Base::Console().log("Init:     Processing file: {}\n",file.filePath());
++
++        if (!file.exists()) {
++            if (sawScript) {
++                // 'FreeCADCmd script.py value': arguments for the script go after '--'
++                sayError("No such file: {} (to pass it to the script use: "
++                                      "script.py -- {})\n",
++                     "{} というファイルはありません（スクリプトに渡す値なら "
++                     "script.py -- {} と書いてください）\n", it, it);
++            }
++            else {
++                // the path as typed, not the absolute one made above
++                sayError("No such file: {}\n",
++                     "{} というファイルはありません\n", it);
++            }
++            continue;
++        }
++        if (isScriptFile(file)) {
++            sawScript = true;
++        }
++        if (file.isDir()) {
++            // a folder is not a file of an unknown format ("File format not supported: /tmp ";
++            // trial report 2026-12, P4)
++            sayError("Could not open {}: it is a directory (give a model file in it)\n",
++                     "{} を開けません: フォルダです（中のモデルのファイルを渡してください）\n", it);
++            continue;
++        }
++
++        try {
++            if (file.hasExtension("fcstd") || file.hasExtension("fcbak")
++                || file.hasExtension("std")) {
++                const std::string why = whyNotADocument(file.filePath());
++                if (!why.empty()) {
++                    sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, sayReason(why));
++                    continue;
++                }
++                // try to open
++                Application::_pcSingleton->openDocument(file.filePath().c_str());
++                processed.push_back(it);
++            }
++            else if (file.hasExtension("fcscript") || file.hasExtension("fcmacro")) {
++                setScriptArgv(file.filePath());
++                Base::Interpreter().runFile(file.filePath().c_str(), true);
++                processed.push_back(it);
++            }
++            else if (file.hasExtension("py")) {
++                // Run the script exactly once as __main__, like the Python executable does.
++                // It used to be imported as a module first and, if that raised, executed a
++                // second time with runFile(), so a failing script ran twice and
++                // 'if __name__ == "__main__":' blocks never ran.
++                Base::Interpreter().addPythonPath(file.dirPath().c_str());
++                setScriptArgv(file.filePath());
++                Base::Interpreter().runFile(file.filePath().c_str(), true);
++                processed.push_back(it);
++            }
++            else {
++                std::vector<std::string> mods = GetApplication().getImportModules(file.extension());
++                if (!mods.empty()) {
++                    Base::Interpreter().loadModule(mods.front().c_str());
++                    {
++                        // what the importer returns (Import: the colours of the shapes) is kept for
++                        // -o, which has no view providers to take them from. Called, not run as a
++                        // string: that printed the traceback of a file that cannot be read
++                        Base::PyGILStateLocker lock;
++                        Py::Tuple args(2);
++                        args.setItem(0, Py::String(mods.front()));
++                        args.setItem(1, Py::String(file.filePath(), "utf-8"));
++                        Py::Module(PyImport_ImportModule("CliExport"), true)
++                            .callMemberFunction("open_file", args);
++                    }
++                    processed.push_back(it);
++                    Base::Console().log("Command line open: {}.open({})\n", mods.front(), file.filePath());
++                }
++                else if (file.exists()) {
++                    Base::Console().warning("{}", (App::ProgramHelp::japanese() ? "この形式には対応していません: " : "File format not supported: ") + file.filePath() + "\n");
++                }
++            }
++        }
++        catch (const Base::SystemExitException&) {
++            throw; // re-throw to main() function
++        }
++        catch (const Base::PyException& e) {
++            if (isScriptFile(file)) {
++                reportScriptError(file.filePath(), e);
++            }
++            else {  // a document or a file to import: the reason, not the importer's traceback
++                sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, e.what());
++            }
++        }
++        catch (const Base::Exception& e) {
++            if (isScriptFile(file)) {
++                sayError("Exception while processing file: {} [{}]\n",
++                     "{} の実行中に誤りが起きました [{}]\n", file.filePath(), e.what());
++            }
++            else if (std::string(e.what()).starts_with("Could not open ")) {
++                if (!e.getReported()) {
++                    // already says which file and why
++                    const std::string text = e.what();
++                    const std::string damaged = App::damagedDocumentReason();
++                    if (text.ends_with(damaged)) {
++                        sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, sayReason(damaged));
++                    }
++                    else {
++                        Base::Console().error("{}\n", text);
++                    }
++                }
++            }
++            else {
++                sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, e.what());
++            }
++        }
++        catch (const Py::Exception&) {
++            // a Python error raised through PyCXX: report it with its message and traceback
++            Base::PyGILStateLocker lock;
++            const Base::PyException e;
++            if (isScriptFile(file)) {
++                reportScriptError(file.filePath(), e);
++            }
++            else {
++                sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, e.what());
++            }
++        }
++        catch (const std::exception& e) {
++            if (isScriptFile(file)) {
++                sayError("Exception while processing file: {} [{}]\n",
++                     "{} の実行中に誤りが起きました [{}]\n", file.filePath(), e.what());
++            }
++            else if (std::string(e.what()).find("iostream") != std::string::npos) {
++                sayError("Could not open {}: the file is damaged or cut short ({})\n",
++                     "{} を開けません: ファイルが壊れているか、途中で切れています（{}）\n", it, e.what());
++            }
++            else {
++                sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, e.what());
++            }
++        }
++        catch (...) {
++            sayError("Unknown exception while processing file: {} \n",
++                     "{} を読む途中で、分からない誤りが起きました\n", file.filePath());
++        }
++    }
++
++    return processed; // successfully processed files
++}
++
++void Application::processCmdLineFiles()
++{
++    const std::list<std::string> files = getCmdLineFiles();
++    std::list<std::string> failed;
++
++    if (mConfig.contains("Watch") && mConfig["RunMode"] != "Gui") {
++        sayError("--watch shows a model again in the window when its file changes: "
++                              "use freecad-plus, not the command line program\n",
++                     "--watch は、ファイルが変わるたびに画面のモデルを出し直します。"
++                     "コマンドラインのプログラムではなく freecad-plus で使ってください\n");
++        mConfig["RunMode"] = "Exit";
++        exitFailed();
++    }
++
++    // --step-info part.step: the file is the option's, nothing is opened
++    if (mConfig.contains("StepInfo")) {
++        mConfig["RunMode"] = "Exit";
++        runAlone("StepTools", [] { runCliMain("StepTools"); });
++        return;
++    }
++
++    // --pullout, --beam of a section, --thermal of a box: the estimates that need no model
++    if (files.empty() && std::ranges::any_of(estimates, [](const CliStep& e) { return askedBy(e, mConfig); })) {
++        mConfig["RunMode"] = "Exit";
++        std::list<std::string> estimateFailed;
++        runCliSteps(estimates, mConfig, estimateFailed);
++        if (!estimateFailed.empty()) {
++            exitFailed();
++        }
++        return;
++    }
++
++    // --install-launchers [AppImage]: asked alone, before any file
++    if (mConfig.contains("InstallLaunchersAsked")) {
++        mConfig["RunMode"] = "Exit";
++        runAlone("Update", [] {
++            Base::Interpreter().runString("import Update\nUpdate.cli_install()\n");
++        });
++        return;
++    }
++
++    // --check-update / --update: asked alone, before any file
++    if (mConfig.contains("CheckUpdate") || mConfig.contains("UpdateDir")) {
++        mConfig["RunMode"] = "Exit";
++        runAlone("Update", [] {
++            Base::Interpreter().runString("import Update\nUpdate.cli_main()\n");
++        });
++        return;
++    }
++
++    if (files.size() == 1 && mConfig["RunMode"] == "Cmd" && !Base::FileInfo(files.front()).exists()) {
++        // In case we are in console mode and the argument is not a file but Python code
++        // then execute it. This is to behave like the standard Python executable.
++        // Its error is said with its traceback as a script's: a Python error raised through
++        // PyCXX (a property that refused its value) ended in "Application unexpectedly
++        // terminated", without the error and without what the code had printed (0.7.9)
++        mConfig["RunMode"] = "Exit";
++        try {
++            Base::Interpreter().runString(files.front().c_str());
++        }
++        catch (const Base::SystemExitException&) {
++            throw;
++        }
++        catch (const Base::PyException& e) {
++            reportScriptError("-c", e);
++            failed.emplace_back("-c");
++        }
++        catch (const Py::Exception&) {
++            Base::PyGILStateLocker lock;
++            reportScriptError("-c", Base::PyException());
++            failed.emplace_back("-c");
++        }
++        catch (const Base::Exception&) {
++            failed.emplace_back("-c");  // a Python error: runString has said it with its traceback
++        }
++        catch (const std::exception& e) {
++            Base::Console().error("{}\n", e.what());
++            failed.emplace_back("-c");
++        }
++    }
++    else if (files.empty() && mConfig["RunMode"] == "Exit" && !stdinIsTerminal()
++             && !mConfig.contains("GuiScript")) {  // --gui-script reads no script from stdin
++        // 'FreeCADCmd < script.py' or 'cat script.py | FreeCADCmd': run the input as one
++        // script like the Python executable does, instead of feeding it line by line to
++        // the interactive console (prompts in the output, blank lines required after
++        // blocks, and exit code 0 on errors).
++        std::stringstream script;
++        script << std::cin.rdbuf();
++        setScriptArgv("-");
++        try {
++            runStdinScript(script.str());
++        }
++        catch (const Base::PyException& e) {
++            reportScriptError("<stdin>", e);
++            failed.emplace_back("<stdin>");
++        }
++    }
++    else {
++        // The checks and exports work on one model: with several, only the last was checked or
++        // written and the others were left out without a word (trial report 2026-12, N4). Said
++        // before anything is opened; run the command once a file
++        static const char* oneModelKeys[] = {"DesignCheck", "RenderFile", "RenderList", "InterferenceReport",
++                                             "ExportSvg", "ExportPolygons", "ExportPptx", "ExportWeb",
++                                             "ExportDrawings", "ExportPlates", "ExportMjcf", "SaveFile",
++                                             "PlaceSpec", "FitCheck", "MassReport", "AssemblySequence", "BomFile", "BomFields", "Require", "ShapeFaces",
++                                             "JointPose",
++                                             "SnapSpec"};
++        const bool asked = std::any_of(std::begin(oneModelKeys), std::end(oneModelKeys),
++                                       [](const char* key) { return mConfig.contains(key); })
++            || mConfig.contains("CableSpec");
++        std::vector<std::string> models;
++        for (const auto& file : files) {
++            if (!isScriptFile(Base::FileInfo(file))) {
++                models.push_back(file);
++            }
++        }
++        if (asked && models.size() > 1 && mConfig["RunMode"] == "Exit") {
++            std::string names;
++            for (const auto& m : models) {
++                names += (names.empty() ? "" : ", ") + m;
++            }
++            sayError("One model at a time: {} files were given ({}); run the command once for "
++                                  "each file (a shell loop: for f in *.FCStd; do ...; done)\n",
++                     "モデルは 1 回に 1 つです。{} 個渡されました（{}）。ファイルごとに 1 回ずつ"
++                     "実行してください（例 for f in *.FCStd; do ...; done）\n",
++                                  models.size(), names);
++            exitFailed();
++        }
++        // the opening of the model said with its seconds when a long operation follows (the
++        // progress, on unless --quiet; stderr, stdout stays the output's)
++        const bool sayOpening = asked && mConfig["RenderProgress"] == "1" && mConfig["RunMode"] == "Exit"
++            && !models.empty();
++        const auto openStart = std::chrono::steady_clock::now();
++        if (sayOpening) {
++            std::cerr << "進行: " << Base::FileInfo(models.front()).fileName() << " を開く …" << std::endl;
++        }
++        const std::list<std::string> processed = processFiles(files);
++        if (sayOpening) {
++            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - openStart).count();
++            // not "opened" for a file that was not (its error is printed above this line)
++            const bool opened = std::ranges::find(processed, models.front()) != processed.end();
++            std::cerr << "進行: " << Base::FileInfo(models.front()).fileName()
++                      << (opened ? " を開いた " : " を開けなかった ") << std::fixed << std::setprecision(1)
++                      << secs << " 秒" << std::endl;
++        }
++        if (files.empty()) {
++            if (mConfig["RunMode"] == "Exit")
++                mConfig["RunMode"] = "Cmd";
++        }
++        for (const auto& file : files) {
++            if (std::find(processed.begin(), processed.end(), file) != processed.end()) {
++                continue;
++            }
++            failed.push_back(file);
++        }
++        // A file that does not exist ends the run there, after its "No such file": the checks
++        // and exports asked for after it said "no document is open" with a traceback instead of
++        // the cause (trial report 2026-12-05, F4). So does a model that could not be opened, after
++        // its "Could not open" (N2); a script that failed does not (the run goes on as before)
++        if (mConfig["RunMode"] == "Exit"
++            && std::any_of(failed.begin(), failed.end(), [](const std::string& f) {
++                   return !Base::FileInfo(f).exists() || !isScriptFile(Base::FileInfo(f));
++               })) {
++            exitFailed();
++        }
++    }
++
++    const std::map<std::string, std::string>& cfg = Application::Config();
++
++    // --pose: before all that measures, draws and writes
++    if (cfg.contains("JointPose")) {
++        runCliStep("JointTree", "--pose", failed);
++        if (!failed.empty() && failed.back() == "--pose") {
++            exitFailed();  // (nothing is drawn or written as if it had been moved)
++        }
++    }
++
++    // before -o, which then writes the parts where they were put, the cables, the fields and the conditions
++    runCliSteps(
++        {
++            {"MatePlace", {{"PlaceSpec", "--place"}, {"SnapSpec", "--snap"}, {"FitCheck", "--fit-check"}}},
++            {"CableRoute", {{"CableSpec", "--cables"}}},
++            {"Bom", {{"BomFile", "--bom"}, {"BomFields", "--bom-fields"}}},
++            {"Requirements", {{"Require", "--require"}}},
++            {"ShapeNames", {{"ShapeFaces", "--faces"}}},
++        },
++        cfg,
++        failed
++    );
++
++    const auto it = cfg.find("SaveFile");
++    if (it != cfg.end() && !writeOutput(it->second)) {
++        failed.push_back(it->second);
++    }
++
++    if (cfg.contains("GuiScript")) {
++        mConfig["RunMode"] = "Exit";  // a script run, not the console
++        try {
++            Base::Interpreter().runString(
++                "import GuiScript, FreeCAD\n"
++                "_n = int(FreeCAD.ConfigGet('ScriptArgCount') or 0)\n"
++                "_code = GuiScript.run(FreeCAD.ConfigGet('GuiScript'),"
++                " [FreeCAD.ConfigGet('ScriptArg%d' % i) for i in range(_n)])\n"
++                "if _code:\n"
++                "    raise SystemExit(_code)\n");
++        }
++        catch (const Base::SystemExitException&) {
++            failed.emplace_back(cfg.at("GuiScript"));
++        }
++        catch (const Base::PyException& e) {
++            reportScriptError("GuiScript", e);
++            failed.emplace_back(cfg.at("GuiScript"));
++        }
++    }
++
++    runCliSteps({{"DesignCheck", {{"DesignCheck", "--design-check"}}}}, cfg, failed);
++    runCliSteps(estimates, cfg, failed);
++    runCliSteps(
++        {
++            {"MassReport", {{"MassReport", "--mass"}}},
++            {"AssemblySequence", {{"AssemblySequence", "--assembly-sequence"}}},
++            {"PlateCut", {{"ExportPlates", "--export-plates"}}},
++            {"MjcfExport", {{"ExportMjcf", "--export-mjcf"}}},
++            {"PartViews",
++             {{"RenderFile", "PartViews"},
++              {"RenderList", "PartViews"},
++              {"InterferenceReport", "PartViews"},
++              {"ExportSvg", "PartViews"},
++              {"ExportPolygons", "PartViews"},
++              {"ExportPptx", "PartViews"},
++              {"ExportWeb", "PartViews"},
++              {"ExportDrawings", "PartViews"}}},
++        },
++        cfg,
++        failed
++    );
++
++    // When running non-interactively, a file that could not be processed must not end
++    // in exit code 0, otherwise scripts and CI cannot detect the failure.
++    // a step of a design file was not made (DesignFile.py has said which): what could be made was
++    // written, and the run says that it is not all of it
++    if (mConfig.contains("DesignFileFailed")) {
++        failed.emplace_back("DesignFile");
++    }
++    if (!failed.empty() && mConfig["RunMode"] == "Exit") {
++        exitFailed();
++    }
++}
+diff --git a/src/App/CliRun.h b/src/App/CliRun.h
+new file mode 100644
+index 000000000..69325d27f
+--- /dev/null
++++ b/src/App/CliRun.h
+@@ -0,0 +1,57 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <cstdio>
++#include <format>
++#include <map>
++#include <string>
++
++#include <FCConfig.h>
++#ifdef FC_OS_WIN32
++# include <io.h>
++#else
++# include <unistd.h>
++#endif
++
++#include <Base/Console.h>
++
++#include "DocumentFile.h"
++#include "ProgramHelp.h"
++
++// What the parsing of the command line (Application.cpp) and its run (CliRun.cpp) both say
++namespace App
++{
++
++// An error of the command line in the language of the user (as --help: ProgramHelp::japanese)
++template<typename... Args>
++void sayError(const char* english, const char* japanese, const Args&... args)
++{
++    Base::Console().error("{}", std::vformat(App::ProgramHelp::japanese() ? japanese : english,
++                                             std::make_format_args(args...)));
++}
++
++// Why a file cannot be opened (whyNotADocument, damagedDocumentReason) in the language of the user
++inline std::string sayReason(const std::string& why)
++{
++    static const std::map<std::string, std::string> japanese {
++        {"no permission to read it", "読む権限がありません"},
++        {"the file is empty", "ファイルが空です"},
++        {"not a FreeCAD document (a .FCStd is a zip archive; this file is not one)",
++         "FreeCAD の文書ではありません（.FCStd は zip の書庫ですが、このファイルは違います）"},
++        {App::damagedDocumentReason(), "ファイルが途中で切れているか壊れています（中の zip を読めません）"},
++    };
++    const auto found = App::ProgramHelp::japanese() ? japanese.find(why) : japanese.end();
++    return found == japanese.end() ? why : found->second;
++}
++
++inline bool stdinIsTerminal()
++{
++#ifdef FC_OS_WIN32
++    return _isatty(_fileno(stdin)) != 0;
++#else
++    return isatty(fileno(stdin)) != 0;
++#endif
++}
++
++}  // namespace App
+diff --git a/src/App/DocumentFile.cpp b/src/App/DocumentFile.cpp
+new file mode 100644
+index 000000000..b85ad864e
+--- /dev/null
++++ b/src/App/DocumentFile.cpp
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <Base/FileInfo.h>
++#include <Base/Stream.h>
++
++#include "DocumentFile.h"
++
++// Why a .FCStd cannot be opened when it is not one at all (a FCStd is a zip archive): said instead of
++// "basic_ios::clear: iostream error" (trial report 2026-12, N2 and G16); "" when it starts like a zip
++std::string App::whyNotADocument(const std::string& path)
++{
++    // Base::ifstream: on Windows a std::ifstream takes the name in the code page of the system,
++    // not in UTF-8, and did not open a file in a folder with a Japanese name. That was told as
++    // "the file is empty" and no document under such a path opened at all (0.10.29 and before).
++    Base::ifstream in(Base::FileInfo(path), std::ios::in | std::ios::binary);
++    if (!in) {
++        // (told as "cut short or damaged" by the opening)
++        return Base::FileInfo(path).isReadable() ? "" : "no permission to read it";
++    }
++    char head[4] = {};
++    in.read(head, sizeof(head));
++    if (in.gcount() == 4 && head[0] == 'P' && head[1] == 'K' && head[2] == 3 && head[3] == 4) {
++        return {};
++    }
++    return in.gcount() == 0 ? "the file is empty" : "not a FreeCAD document (a .FCStd is a zip archive; this file is not one)";
++}
++
++const char* App::damagedDocumentReason()
++{
++    return "the file is cut short or damaged (its zip archive cannot be read)";
++}
+diff --git a/src/Mod/Part/App/ShapeWork.cpp b/src/Mod/Part/App/ShapeWork.cpp
+index 1fd2be4cf..84b65810d 100644
+--- a/src/Mod/Part/App/ShapeWork.cpp
++++ b/src/Mod/Part/App/ShapeWork.cpp
+@@ -254,6 +254,32 @@ bool ShapeWork::isValid(const TopoDS_Shape& shape)
+     return valid;
+ }
+ 
++bool Part::offMainThread()
++{
++    static unsigned long mainIdent = 0;
++    if (mainIdent == 0) {
++        PyObject* threading = PyImport_ImportModule("threading");
++        if (!threading) {
++            PyErr_Clear();
++            return false;
++        }
++        PyObject* main = PyObject_CallMethod(threading, "main_thread", nullptr);
++        PyObject* ident = main ? PyObject_GetAttrString(main, "ident") : nullptr;
++        if (ident) {
++            mainIdent = PyLong_AsUnsignedLong(ident);
++        }
++        Py_XDECREF(ident);
++        Py_XDECREF(main);
++        Py_DECREF(threading);
++        if (PyErr_Occurred()) {
++            PyErr_Clear();
++            mainIdent = 0;
++            return false;
++        }
++    }
++    return PyThread_get_thread_ident() != mainIdent;
++}
++
+ void Part::measureAside(const TopoDS_Shape& shape, const std::function<void()>& work)
+ {
+     if (offMainThread()) {
+diff --git a/src/Mod/Part/App/TopoShapePyImp.cpp b/src/Mod/Part/App/TopoShapePyImp.cpp
+index 10d1926bd..d59187cd0 100644
+--- a/src/Mod/Part/App/TopoShapePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapePyImp.cpp
+@@ -771,37 +771,11 @@ PyObject* TopoShapePy::check(PyObject* args) const
+     Py_Return;
+ }
+ 
++namespace
++{
+ // A boolean called from a thread other than the main one (a check left running in the
+ // background) lets go of the GIL while OCC computes, so the main thread and its window go on
+ // meanwhile. On the main thread nothing changes.
+-bool Part::offMainThread()
+-{
+-    static unsigned long mainIdent = 0;
+-    if (mainIdent == 0) {
+-        PyObject* threading = PyImport_ImportModule("threading");
+-        if (!threading) {
+-            PyErr_Clear();
+-            return false;
+-        }
+-        PyObject* main = PyObject_CallMethod(threading, "main_thread", nullptr);
+-        PyObject* ident = main ? PyObject_GetAttrString(main, "ident") : nullptr;
+-        if (ident) {
+-            mainIdent = PyLong_AsUnsignedLong(ident);
+-        }
+-        Py_XDECREF(ident);
+-        Py_XDECREF(main);
+-        Py_DECREF(threading);
+-        if (PyErr_Occurred()) {
+-            PyErr_Clear();
+-            mainIdent = 0;
+-            return false;
+-        }
+-    }
+-    return PyThread_get_thread_ident() != mainIdent;
+-}
+-
+-namespace
+-{
+ TopoShape booleanOffMain(const char* op, const std::vector<TopoShape>& shapes, double tol,
+                          ElementMapPolicy policy = ElementMapPolicy::Propagate)
+ {
+diff --git a/src/Mod/Part/Gui/CMakeLists.txt b/src/Mod/Part/Gui/CMakeLists.txt
+index 7a6103196..fc68ea884 100644
+--- a/src/Mod/Part/Gui/CMakeLists.txt
++++ b/src/Mod/Part/Gui/CMakeLists.txt
+@@ -192,6 +192,7 @@ SET(PartGui_SRCS
+     FarFaces.h
+     PickRay.cpp
+     PickRay.h
++    HoldVisuals.cpp
+     HoldVisuals.h
+     MeshTwins.cpp
+     MeshTwins.h
+diff --git a/src/Mod/Part/Gui/HoldVisuals.cpp b/src/Mod/Part/Gui/HoldVisuals.cpp
+new file mode 100644
+index 000000000..88e17d1c0
+--- /dev/null
++++ b/src/Mod/Part/Gui/HoldVisuals.cpp
+@@ -0,0 +1,234 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <algorithm>
++#include <map>
++#include <memory>
++#include <set>
++#include <string>
++#include <vector>
++
++#include <QCoreApplication>
++#include <QThread>
++#include <QTimer>
++
++#include <Standard_Failure.hxx>
++
++#include <App/Application.h>
++#include <App/Document.h>
++#include <App/DocumentObject.h>
++#include <App/DocumentObserver.h>
++#include <Base/Console.h>
++#include <Base/Exception.h>
++#include <Gui/Application.h>
++#include <Gui/WorkAhead.h>
++
++#include "HoldVisuals.h"
++#include "ViewProviderExt.h"
++
++using namespace PartGui;
++
++namespace
++{
++// HoldVisuals: how many live, and the objects whose shape came meanwhile
++int visualsHeld = 0;
++std::vector<App::DocumentObjectT> heldObjects;
++// a held one being drawn now, not held again
++bool drawingHeld = false;
++}  // namespace
++
++bool PartGui::holdVisual(App::DocumentObject* obj)
++{
++    if (visualsHeld == 0 || drawingHeld || !obj) {
++        return false;
++    }
++    heldObjects.emplace_back(obj);
++    return true;
++}
++
++HoldVisuals::HoldVisuals()
++    : holding(Gui::workAheadEnabled())
++{
++    if (holding) {
++        ++visualsHeld;
++    }
++}
++
++HoldVisuals::~HoldVisuals()
++{
++    if (!holding || visualsHeld > 1) {
++        if (holding) {
++            --visualsHeld;
++        }
++        return;
++    }
++    // still held while the meshes come: a shape changed meanwhile (by a timer) is drawn after,
++    // not meshed here while a thread meshes it
++    std::vector<App::DocumentObjectT> objects;
++    objects.swap(heldObjects);
++    std::vector<ViewProviderPartExt*> vps;
++    std::vector<Gui::ViewProviderDocumentObject*> work;
++    std::map<Gui::ViewProviderDocumentObject*, App::DocumentObjectT> owners;
++    for (const auto& objT : objects) {
++        auto obj = objT.getObject();
++        auto vp = obj ? freecad_cast<ViewProviderPartExt*>(
++                            Gui::Application::Instance->getViewProvider(obj)
++                        )
++                      : nullptr;
++        if (vp && std::find(vps.begin(), vps.end(), vp) == vps.end()) {
++            vps.push_back(vp);
++            work.push_back(vp);
++            owners[vp] = objT;
++        }
++    }
++    // the window answered while it waited: an object may have gone meanwhile
++    auto alive = [&owners](Gui::ViewProviderDocumentObject* vp) {
++        auto it = owners.find(vp);
++        auto obj = it == owners.end() ? nullptr : it->second.getObject();
++        return obj && Gui::Application::Instance->getViewProvider(obj) == vp;
++    };
++    std::set<Gui::ViewProviderDocumentObject*> drawn;
++    auto draw = [&drawn, &alive](Gui::ViewProviderDocumentObject* vp) {
++        drawn.insert(vp);
++        if (!alive(vp)) {
++            return;
++        }
++        // drawn as it would have been when its shape came, now from the mesh made ahead
++        drawingHeld = true;
++        try {
++            if (auto shape = vp->getObject()->getPropertyByName("Shape")) {
++                vp->updateData(shape);
++            }
++        }
++        catch (const Base::Exception& e) {
++            // drawn when it is shown or its shape changes
++            Base::Console().log("%s is not drawn ahead: %s\n", vp->getObject()->getNameInDocument(), e.what());
++        }
++        catch (const Standard_Failure& e) {
++            Base::Console().log(
++                "%s is not drawn ahead: %s\n",
++                vp->getObject()->getNameInDocument(),
++                e.GetMessageString()
++            );
++        }
++        catch (...) {
++            Base::Console().log("%s is not drawn ahead\n", vp->getObject()->getNameInDocument());
++        }
++        drawingHeld = false;
++    };
++    std::vector<Gui::ViewProviderDocumentObject*> taken;
++    // one shape (a feature edited in its panel, recomputed at each change) is meshed here as
++    // before: no threads, no events run while waiting
++    if (work.size() > 1) {
++        try {
++            taken = Gui::runWorkAhead(work, draw, /*drawAsTheyCome=*/true);
++        }
++        catch (...) {
++            // a view provider left undrawn draws when it is shown or its shape changes
++        }
++    }
++    --visualsHeld;
++    for (auto vp : vps) {
++        if (!drawn.count(vp)) {
++            draw(vp);
++        }
++    }
++    for (auto vp : taken) {
++        if (alive(vp)) {
++            vp->workAheadDone();
++        }
++    }
++    // those whose shape changed while the window waited
++    std::vector<App::DocumentObjectT> later;
++    later.swap(heldObjects);
++    for (const auto& objT : later) {
++        auto obj = objT.getObject();
++        auto vp = obj ? freecad_cast<ViewProviderPartExt*>(
++                            Gui::Application::Instance->getViewProvider(obj)
++                        )
++                      : nullptr;
++        if (vp) {
++            if (auto shape = obj->getPropertyByName("Shape")) {
++                vp->updateData(shape);
++            }
++        }
++    }
++}
++
++namespace
++{
++// The holds of the documents recomputing now, by name (a document may go while held)
++std::map<std::string, std::unique_ptr<HoldVisuals>>& recomputeHolds()
++{
++    static std::map<std::string, std::unique_ptr<HoldVisuals>> holds;
++    return holds;
++}
++
++void letGoRecomputeHold(const std::string& name)
++{
++    auto& holds = recomputeHolds();
++    auto it = holds.find(name);
++    if (it == holds.end()) {
++        return;
++    }
++    auto hold = std::move(it->second);
++    holds.erase(it);
++    hold.reset();  // the held shapes meshed on all the cores and drawn, here
++}
++
++// A recompute that did not end by saying so (an exception out of it): let go once it is over
++void letGoWhenOver(const std::string& name)
++{
++    if (!recomputeHolds().count(name)) {
++        return;
++    }
++    auto doc = App::GetApplication().getDocument(name.c_str());
++    if (doc && doc->testStatus(App::Document::Recomputing)) {
++        QTimer::singleShot(50, [name]() { letGoWhenOver(name); });
++        return;
++    }
++    letGoRecomputeHold(name);
++}
++}  // namespace
++
++void PartGui::holdVisualsWhileRecomputing()
++{
++    static bool installed = false;
++    if (installed) {
++        return;
++    }
++    installed = true;
++    auto& app = App::GetApplication();
++    app.signalBeforeRecomputeDocument.connect([](const App::Document& doc) {
++        auto qapp = QCoreApplication::instance();
++        if (!qapp || QThread::currentThread() != qapp->thread() || !doc.getName()) {
++            return;
++        }
++        std::string name = doc.getName();
++        auto& holds = recomputeHolds();
++        if (holds.count(name)) {
++            return;
++        }
++        holds[name] = std::make_unique<HoldVisuals>();
++        QTimer::singleShot(0, [name]() { letGoWhenOver(name); });
++    });
++    // let go as soon as the document is stable again, still within its recompute(): a script
++    // reading the 3D view after it sees the new shapes
++    auto whenStable = [](App::Document& doc) {
++        doc.signalBecameStable.connect([](const App::Document& stable) {
++            if (stable.getName()) {
++                letGoRecomputeHold(stable.getName());
++            }
++        });
++    };
++    for (auto doc : app.getDocuments()) {  // open before the module came
++        whenStable(*doc);
++    }
++    app.signalNewDocument.connect([whenStable](const App::Document& doc, bool) {
++        whenStable(const_cast<App::Document&>(doc));
++    });
++    app.signalDeleteDocument.connect([](const App::Document& doc) {
++        if (doc.getName()) {
++            letGoRecomputeHold(doc.getName());
++        }
++    });
++}
+diff --git a/src/Mod/Part/Gui/HoldVisuals.h b/src/Mod/Part/Gui/HoldVisuals.h
+index f3424c4d7..a720d16f1 100644
+--- a/src/Mod/Part/Gui/HoldVisuals.h
++++ b/src/Mod/Part/Gui/HoldVisuals.h
+@@ -4,6 +4,11 @@
+ 
+ #include <Mod/Part/PartGlobal.h>
+ 
++namespace App
++{
++class DocumentObject;
++}
++
+ namespace PartGui
+ {
+ 
+@@ -26,6 +31,9 @@ private:
+     bool holding;
+ };
+ 
++/// The shape of the object has come: true when it is held, and drawn when the last HoldVisuals goes
++bool holdVisual(App::DocumentObject* obj);
++
+ /** From now on the shapes of a document recomputing are held (HoldVisuals) until it is stable
+  * again, then meshed on all the cores: 200 features recomputed were meshed one after the other on
+  * the main thread, the window jerking for half a minute. Recomputes on other threads are left
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index 05e9e16a5..58cca7a18 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -56,10 +56,7 @@
+ #include <TopTools_IndexedMapOfShape.hxx>
+ 
+ #include <QAction>
+-#include <QCoreApplication>
+ #include <QMenu>
+-#include <QThread>
+-#include <QTimer>
+ #include <sstream>
+ #include <functional>
+ #include <map>
+@@ -330,15 +327,6 @@ PyObject* ViewProviderPartExt::getPyObject()
+     return pyViewObject;
+ }
+ 
+-namespace
+-{
+-// HoldVisuals: how many live, and the objects whose shape came meanwhile
+-int visualsHeld = 0;
+-std::vector<App::DocumentObjectT> heldObjects;
+-// a held one being drawn now, not held again
+-bool drawingHeld = false;
+-}  // namespace
+-
+ void ViewProviderPartExt::onChanged(const App::Property* prop)
+ {
+     // The lower limit of the deviation has been increased to avoid
+@@ -349,9 +337,8 @@ void ViewProviderPartExt::onChanged(const App::Property* prop)
+         // Not while the document is read: the shape was meshed once for each of the two as
+         // they were read (and the first mesh thrown away), then the parts are meshed together
+         // as the reading ends (Gui::Document::workAhead) and drawn from that
+-        if (visualsHeld > 0 && !drawingHeld && !isRestoring() && getObject()) {
++        if (!isRestoring() && holdVisual(getObject())) {
+             VisualTouched = true;
+-            heldObjects.emplace_back(getObject());
+         }
+         else if (!isRestoring() && (isUpdateForced() || Visibility.getValue())) {
+             updateVisual();
+@@ -1022,198 +1009,10 @@ void ViewProviderPartExt::reload()
+     }
+ }
+ 
+-HoldVisuals::HoldVisuals()
+-    : holding(Gui::workAheadEnabled())
+-{
+-    if (holding) {
+-        ++visualsHeld;
+-    }
+-}
+-
+-HoldVisuals::~HoldVisuals()
+-{
+-    if (!holding || visualsHeld > 1) {
+-        if (holding) {
+-            --visualsHeld;
+-        }
+-        return;
+-    }
+-    // still held while the meshes come: a shape changed meanwhile (by a timer) is drawn after,
+-    // not meshed here while a thread meshes it
+-    std::vector<App::DocumentObjectT> objects;
+-    objects.swap(heldObjects);
+-    std::vector<ViewProviderPartExt*> vps;
+-    std::vector<Gui::ViewProviderDocumentObject*> work;
+-    std::map<Gui::ViewProviderDocumentObject*, App::DocumentObjectT> owners;
+-    for (const auto& objT : objects) {
+-        auto obj = objT.getObject();
+-        auto vp = obj ? freecad_cast<ViewProviderPartExt*>(
+-                            Gui::Application::Instance->getViewProvider(obj)
+-                        )
+-                      : nullptr;
+-        if (vp && std::find(vps.begin(), vps.end(), vp) == vps.end()) {
+-            vps.push_back(vp);
+-            work.push_back(vp);
+-            owners[vp] = objT;
+-        }
+-    }
+-    // the window answered while it waited: an object may have gone meanwhile
+-    auto alive = [&owners](Gui::ViewProviderDocumentObject* vp) {
+-        auto it = owners.find(vp);
+-        auto obj = it == owners.end() ? nullptr : it->second.getObject();
+-        return obj && Gui::Application::Instance->getViewProvider(obj) == vp;
+-    };
+-    std::set<Gui::ViewProviderDocumentObject*> drawn;
+-    auto draw = [&drawn, &alive](Gui::ViewProviderDocumentObject* vp) {
+-        drawn.insert(vp);
+-        if (!alive(vp)) {
+-            return;
+-        }
+-        // drawn as it would have been when its shape came, now from the mesh made ahead
+-        drawingHeld = true;
+-        try {
+-            if (auto shape = vp->getObject()->getPropertyByName("Shape")) {
+-                vp->updateData(shape);
+-            }
+-        }
+-        catch (const Base::Exception& e) {
+-            // drawn when it is shown or its shape changes
+-            Base::Console().log("%s is not drawn ahead: %s\n", vp->getObject()->getNameInDocument(), e.what());
+-        }
+-        catch (const Standard_Failure& e) {
+-            Base::Console().log(
+-                "%s is not drawn ahead: %s\n",
+-                vp->getObject()->getNameInDocument(),
+-                e.GetMessageString()
+-            );
+-        }
+-        catch (...) {
+-            Base::Console().log("%s is not drawn ahead\n", vp->getObject()->getNameInDocument());
+-        }
+-        drawingHeld = false;
+-    };
+-    std::vector<Gui::ViewProviderDocumentObject*> taken;
+-    // one shape (a feature edited in its panel, recomputed at each change) is meshed here as
+-    // before: no threads, no events run while waiting
+-    if (work.size() > 1) {
+-        try {
+-            taken = Gui::runWorkAhead(work, draw, /*drawAsTheyCome=*/true);
+-        }
+-        catch (...) {
+-            // a view provider left undrawn draws when it is shown or its shape changes
+-        }
+-    }
+-    --visualsHeld;
+-    for (auto vp : vps) {
+-        if (!drawn.count(vp)) {
+-            draw(vp);
+-        }
+-    }
+-    for (auto vp : taken) {
+-        if (alive(vp)) {
+-            vp->workAheadDone();
+-        }
+-    }
+-    // those whose shape changed while the window waited
+-    std::vector<App::DocumentObjectT> later;
+-    later.swap(heldObjects);
+-    for (const auto& objT : later) {
+-        auto obj = objT.getObject();
+-        auto vp = obj ? freecad_cast<ViewProviderPartExt*>(
+-                            Gui::Application::Instance->getViewProvider(obj)
+-                        )
+-                      : nullptr;
+-        if (vp) {
+-            if (auto shape = obj->getPropertyByName("Shape")) {
+-                vp->updateData(shape);
+-            }
+-        }
+-    }
+-}
+-
+-namespace
+-{
+-// The holds of the documents recomputing now, by name (a document may go while held)
+-std::map<std::string, std::unique_ptr<HoldVisuals>>& recomputeHolds()
+-{
+-    static std::map<std::string, std::unique_ptr<HoldVisuals>> holds;
+-    return holds;
+-}
+-
+-void letGoRecomputeHold(const std::string& name)
+-{
+-    auto& holds = recomputeHolds();
+-    auto it = holds.find(name);
+-    if (it == holds.end()) {
+-        return;
+-    }
+-    auto hold = std::move(it->second);
+-    holds.erase(it);
+-    hold.reset();  // the held shapes meshed on all the cores and drawn, here
+-}
+-
+-// A recompute that did not end by saying so (an exception out of it): let go once it is over
+-void letGoWhenOver(const std::string& name)
+-{
+-    if (!recomputeHolds().count(name)) {
+-        return;
+-    }
+-    auto doc = App::GetApplication().getDocument(name.c_str());
+-    if (doc && doc->testStatus(App::Document::Recomputing)) {
+-        QTimer::singleShot(50, [name]() { letGoWhenOver(name); });
+-        return;
+-    }
+-    letGoRecomputeHold(name);
+-}
+-}  // namespace
+-
+-void PartGui::holdVisualsWhileRecomputing()
+-{
+-    static bool installed = false;
+-    if (installed) {
+-        return;
+-    }
+-    installed = true;
+-    auto& app = App::GetApplication();
+-    app.signalBeforeRecomputeDocument.connect([](const App::Document& doc) {
+-        auto qapp = QCoreApplication::instance();
+-        if (!qapp || QThread::currentThread() != qapp->thread() || !doc.getName()) {
+-            return;
+-        }
+-        std::string name = doc.getName();
+-        auto& holds = recomputeHolds();
+-        if (holds.count(name)) {
+-            return;
+-        }
+-        holds[name] = std::make_unique<HoldVisuals>();
+-        QTimer::singleShot(0, [name]() { letGoWhenOver(name); });
+-    });
+-    // let go as soon as the document is stable again, still within its recompute(): a script
+-    // reading the 3D view after it sees the new shapes
+-    auto whenStable = [](App::Document& doc) {
+-        doc.signalBecameStable.connect([](const App::Document& stable) {
+-            if (stable.getName()) {
+-                letGoRecomputeHold(stable.getName());
+-            }
+-        });
+-    };
+-    for (auto doc : app.getDocuments()) {  // open before the module came
+-        whenStable(*doc);
+-    }
+-    app.signalNewDocument.connect([whenStable](const App::Document& doc, bool) {
+-        whenStable(const_cast<App::Document&>(doc));
+-    });
+-    app.signalDeleteDocument.connect([](const App::Document& doc) {
+-        if (doc.getName()) {
+-            letGoRecomputeHold(doc.getName());
+-        }
+-    });
+-}
+-
+ void ViewProviderPartExt::updateData(const App::Property* prop)
+ {
+     const char* propName = prop->getName();
+-    if (visualsHeld > 0 && !drawingHeld && propName && strcmp(propName, "Shape") == 0 && getObject()) {
++    if (propName && strcmp(propName, "Shape") == 0 && holdVisual(getObject())) {
+         // drawn when the HoldVisuals goes; only moved (the same shape elsewhere), it is not
+         // meshed again then: the placement moves it (a part moved by Snap Contact was meshed
+         // again, 6 s on the main thread for a plate with 400 holes)
+@@ -1225,7 +1024,6 @@ void ViewProviderPartExt::updateData(const App::Property* prop)
+         catch (...) {
+             VisualTouched = true;
+         }
+-        heldObjects.emplace_back(getObject());
+         Gui::ViewProviderGeometryObject::updateData(prop);
+         return;
+     }
+-- 
+2.43.0
+

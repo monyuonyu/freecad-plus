@@ -1,0 +1,1451 @@
+From 50c8d6d1be18ab7f810b07485da0c26c2507800e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 12:20:27 +0900
+Subject: [PATCH 1289/1306] Design files: what a first-time user ran into
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- The wall of a blind hole kept the name of a later hole: the box of a round face is that of its mesh
+- --pose with a copied part; the same step name in two parts is asked about, 箱/底/top is taken everywhere
+- Conditions that are not met are errors, also with --quiet, and the exit code is 1
+- safety(): the stress at the held root is extrapolated; E= and yield= for a material without values; one force only
+- --export-plates leaves out bent parts, and says so
+- The parts list has the material and the maker; buy maker= went into the part number of the maker
+- Wide letters, a bracket not closed, a name that begins with a digit, two joints between the same parts
+- Fillet and chamfer failures, --render and --export-plates in Japanese; no "Looking for thread definitions"
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/TopoShapeExpansion.cpp       |  35 +++---
+ src/Mod/Part/PartViews.py                     |   4 +-
+ src/Mod/Part/PartWebViewer.html               |   8 +-
+ src/Mod/PartDesign/App/FeatureHole.cpp        |   5 -
+ src/Mod/Unified/Bom.py                        |  39 ++++---
+ src/Mod/Unified/DesignCheck.py                |   2 +-
+ src/Mod/Unified/DesignFile.py                 |  86 +++++++++++++--
+ .../translations/UnifiedWording_ja.ts         | 100 ++++++++++++++++++
+ src/Mod/Unified/JointTree.py                  |   9 +-
+ src/Mod/Unified/MassReport.py                 |   8 +-
+ src/Mod/Unified/PartStrength.py               |  32 +++++-
+ src/Mod/Unified/PlateCut.py                   |  43 ++++++--
+ src/Mod/Unified/Requirements.py               |  47 ++++++--
+ src/Mod/Unified/RequirementsGui.py            |   2 +-
+ src/Mod/Unified/SelectionWords.py             |  30 +++---
+ src/Mod/Unified/ShapeNames.py                 |  61 +++++++++--
+ src/Mod/Unified/TestBom.py                    |  12 ++-
+ src/Mod/Unified/TestDesignFile.py             |  38 ++++++-
+ src/Mod/Unified/TestPlateCut.py               |  15 +++
+ src/Mod/Unified/TestRequirements.py           |  20 +++-
+ src/Mod/Unified/TestShapeNames.py             |  19 ++++
+ src/Mod/Unified/bom.md                        |   6 +-
+ src/Mod/Unified/design-file.md                |   8 +-
+ src/Mod/Unified/requirements.md               |   9 +-
+ 24 files changed, 520 insertions(+), 118 deletions(-)
+
+diff --git a/src/Mod/Part/App/TopoShapeExpansion.cpp b/src/Mod/Part/App/TopoShapeExpansion.cpp
+index 33e146645..d8b2bc931 100644
+--- a/src/Mod/Part/App/TopoShapeExpansion.cpp
++++ b/src/Mod/Part/App/TopoShapeExpansion.cpp
+@@ -4344,53 +4344,42 @@ TopoShape& TopoShape::makeElementFillet(
+                 case ChFiDS_WalkingFailure:
+                     FC_THROWM(
+                         Base::CADKernelError,
+-                        "Fillet failed: could not trace the blending surface along edge contour "
+-                            << ic
+-                            << ". The radius may be too large or the edge geometry too complex. "
+-                               "Try reducing the radius or selecting fewer edges."
++                        "Fillet failed: could not follow the edges with the radius. The radius may be too "
++                        "large or the edge geometry too complex. "
++                        "Try reducing the radius or selecting fewer edges."
+                     );
+                 case ChFiDS_StartsolFailure:
+                     FC_THROWM(
+                         Base::CADKernelError,
+-                        "Fillet failed to start on edge contour "
+-                            << ic
+-                            << ": the radius may be too large. "
+-                               "Reduce the radius or fillet this edge separately."
++                        "Fillet failed to start on an edge: the radius may be too large. "
++                        "Reduce the radius or fillet this edge separately."
+                     );
+                 case ChFiDS_TwistedSurface:
+                     FC_THROWM(
+                         Base::CADKernelError,
+-                        "Fillet failed on edge contour "
+-                            << ic
+-                            << ": the blending surface would be self-intersecting. "
+-                               "Try reducing the radius or selecting a different edge."
++                        "Fillet failed: the blending surface would be self-intersecting. "
++                        "Try reducing the radius or selecting a different edge."
+                     );
+                 case ChFiDS_Error:
+                     FC_THROWM(
+                         Base::CADKernelError,
+-                        "Fillet failed on edge contour "
+-                            << ic
+-                            << ": OCC internal geometry error. "
+-                               "Check that selected edges are valid and the shape has no defects."
++                        "Fillet failed: the geometry could not be calculated. "
++                        "Check that selected edges are valid and the shape has no defects."
+                     );
+                 default:
+                     break;
+             }
+             FC_THROWM(
+                 Base::CADKernelError,
+-                "Fillet failed on " << nFaulty
+-                                    << " edge contour(s). "
+-                                       "Reduce the radius or fillet edges individually."
++                "Fillet failed on some edges. Reduce the radius or fillet edges individually."
+             );
+         }
+         int nVerts = mkFillet.NbFaultyVertices();
+         if (nVerts > 0) {
+             FC_THROWM(
+                 Base::CADKernelError,
+-                "Fillet failed at " << nVerts
+-                                    << " vertex/vertices. "
+-                                       "The radius may be causing conflicts where edges meet. "
+-                                       "Try reducing the radius or filleting edges individually."
++                "Fillet failed where edges meet: the radius may be causing conflicts there. "
++                "Try reducing the radius or filleting edges individually."
+             );
+         }
+         if (mkFillet.HasResult()) {
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index 7a837648b..aeea374c2 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -1581,8 +1581,8 @@ def _check_extensions():
+     for key, (option, exts) in _EXTENSIONS.items():
+         out = _config(key)
+         if out and os.path.splitext(out)[1].lower() not in exts:
+-            bad.append("%s writes %s, not %s (give a name ending in %s)"
+-                       % (option, exts[0][1:].upper(), os.path.basename(out), " or ".join(exts)))  # fmt: skip
++            bad.append(translate("CommandLine", "{0} writes {1}, not {2} (give a name ending in {3})").format(
++                option, exts[0][1:].upper(), os.path.basename(out), " / ".join(exts)))  # fmt: skip
+     if bad:  # said plainly, without a traceback, and nothing written
+         import sys
+ 
+diff --git a/src/Mod/Part/PartWebViewer.html b/src/Mod/Part/PartWebViewer.html
+index 80aedee3a..f7452939e 100644
+--- a/src/Mod/Part/PartWebViewer.html
++++ b/src/Mod/Part/PartWebViewer.html
+@@ -535,7 +535,7 @@ function renderList() { const box = $("list"), B = mode === "build"; box.textCon
+   const kit = toolsFor(all); if (kit.length) { head(L("道具", "Tools")); for (const t of kit) { const key = "tool:" + t.key, r = row(`<input type="checkbox" aria-label="${L("そろった", "Have it")}" ${ready.has(key) ? "checked" : ""}><b>${esc(t.name)}${t.note ? `<br><small class="wrap">${esc(t.note)}</small>` : ""}</b>`, false, e => { if (e.target.closest("input")) return; const on = !parts.some(p => p.glow2); parts.forEach(p => p.glow2 = on && t.ix.has(p.index)); kick(); });
+     r.classList.toggle("done", ready.has(key)); r.querySelector("input").onchange = e => { ready[e.target.checked ? "add" : "delete"](key); r.classList.toggle("done", e.target.checked); keep(); }; } }
+   for (const buy of [true, false]) { const some = all.filter(o => o.buy === buy); if (!some.length) continue; if (all.some(o => o.buy)) head(buy ? L("買う物", "To buy") : L("作る物", "To make"));
+-    for (const o of some) { const facts = [o.pn, o.mpn, o.size, o.standard, o.from].filter(Boolean).map(esc), dims = buy && facts.length ? "" : sizeOf(o.dims) + " mm";
++    for (const o of some) { const facts = [o.pn, o.maker, o.mpn, o.material, o.size, o.standard, o.from].filter(Boolean).map(esc), dims = buy && facts.length ? "" : sizeOf(o.dims) + " mm";
+       const r = row(`<input type="checkbox" aria-label="${L("そろった", "Have it")}" ${ready.has(o.name) ? "checked" : ""}><span class="sw" style="background:${hex(o.color)}"></span><b>${esc(o.name)}<br><small class="wrap">${[dims, ...facts].filter(Boolean).join(" · ")}</small></b><small class="far">× ${o.n}${o.price != null ? "<br>" + esc(money(o.price * o.n, o.cur)) : ""}</small>`, false, e => { if (e.target.closest("input,a,button")) return; hot = o.ix.includes(hot) ? -1 : o.ix[0]; kick(); });
+       r.classList.toggle("done", ready.has(o.name)); r.querySelector("input").onchange = e => { ready[e.target.checked ? "add" : "delete"](o.name); r.classList.toggle("done", e.target.checked); keep(); };
+       if (o.url || o.files.length || o.make) { const l = document.createElement("div"); l.className = "links"; r.querySelector("b").append(l);
+@@ -561,7 +561,7 @@ function toolsFor(all) { const m = new Map(), use = (key, name, o, v) => { if (!
+   const rank = t => ["rule", "saw", "drill"].indexOf(t.key) + 1 || (t.key.startsWith("bit") ? 4 : t.key.startsWith("wide") ? 5 : t.key === "round" ? 6 : 7), size = t => parseFloat(t.key.replace(/^\D+/, "")) || 0;
+   return [...m.values()].sort((a, b) => rank(a) - rank(b) || size(a) - size(b)).map(t => ({ ...t, note: t.key.startsWith("bit") ? L(`いちばん深い穴 ${num(Math.max(...t.v))} mm`, `deepest hole ${num(Math.max(...t.v))} mm`) : t.key === "saw" && t.v.length ? L("斜めに切る: ", "slanted cuts: ") + uniq(t.v).join(L("、", ", ")) : uniq(t.v).join(L("、", ", ")) })); }
+ // 部品表（Bom.py）が付いていればそれを、無ければ名前で数えたものを
+-function listed() { if (!DATA.bom) return counted().map(o => ({ ...o, dims: o.size, size: "", standard: "", pn: "", mpn: "", from: "", url: "", price: null, cur: "", buy: false, files: [] }));
++function listed() { if (!DATA.bom) return counted().map(o => ({ ...o, dims: o.size, size: "", standard: "", material: "", pn: "", maker: "", mpn: "", from: "", url: "", price: null, cur: "", buy: false, files: [] }));
+   return DATA.bom.map(o => ({ ...o, color: parts[o.ix[0]].color, url: /^https?:\/\//i.test(o.url) ? o.url : "" })); }
+ const money = (v, cur) => { try { return new Intl.NumberFormat(EN ? "en" : "ja", { style: "currency", currency: cur }).format(v); } catch (e) { return +v.toFixed(2) + " " + cur; } };
+ function sums(all) { const t = new Map(); all.forEach(o => { if (o.price != null) t.set(o.cur, (t.get(o.cur) || 0) + o.price * o.n); }); return [...t].map(([c, v]) => money(v, c)).join(" + "); }
+@@ -571,8 +571,8 @@ function keep() { try { localStorage.setItem(KEEP, JSON.stringify([...ready]));
+ function download(blob, name) { const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
+ async function saveFile(f) { const raw = Uint8Array.from(atob(f.z), c => c.charCodeAt(0)); download(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate"))).blob(), f.name); }
+ function saveList() { const q = v => { v = String(v ?? ""); if (/^[=+\-@\t]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; }, all = listed(), full = !!DATA.bom;
+-  const rows = [[L("品名", "Name"), L("数", "Count"), L("外形 mm", "Size mm"), ...(full ? L("買う・作る,品番,型番,呼び,規格,購入先,URL,単価,通貨,小計", "Buy or make,Part number,MPN,Size,Standard,Supplier,URL,Unit price,Currency,Subtotal").split(",") : [])],
+-    ...all.map(o => [o.name, o.n, sizeOf(o.dims), ...(full ? [o.buy ? L("買う", "Buy") : L("作る", "Make"), o.pn, o.mpn, o.size, o.standard, o.from, o.url, o.price, o.price != null ? o.cur : "", o.price != null ? +(o.price * o.n).toFixed(4) : ""] : [])])];
++  const rows = [[L("品名", "Name"), L("数", "Count"), L("外形 mm", "Size mm"), ...(full ? L("買う・作る,材質,品番,メーカー,型番,呼び,規格,購入先,URL,単価,通貨,小計", "Buy or make,Material,Part number,Maker,MPN,Size,Standard,Supplier,URL,Unit price,Currency,Subtotal").split(",") : [])],
++    ...all.map(o => [o.name, o.n, sizeOf(o.dims), ...(full ? [o.buy ? L("買う", "Buy") : L("作る", "Make"), o.material, o.pn, o.maker, o.mpn, o.size, o.standard, o.from, o.url, o.price, o.price != null ? o.cur : "", o.price != null ? +(o.price * o.n).toFixed(4) : ""] : [])])];
+   download(new Blob(["\ufeff" + rows.map(r => r.map(q).join(",")).join("\r\n") + "\r\n"], { type: "text/csv" }), (DATA.title || "parts") + ".csv"); }
+ let shownStep = -2; function showStep() { if (!build) return; const end = build.t >= build.total, k = end ? build.n : stepAt(); $("pp").textContent = build.playing ? "⏸" : end ? "↺" : "▶"; $("pp").setAttribute("aria-label", build.playing ? L("止める", "Pause") : L("再生", "Play"));
+   if (k !== shownStep) { if (build.making && !touched && shownStep !== -2) goTo(home(), 700); shownStep = k; const s = end ? null : build.steps[k]; $("say").innerHTML = end ? `<b>${build.making ? L("できあがり", "Ready") : L("完成", "Done")}</b>` : `<b>${k + 1}. ${esc(s.name)}</b>${s.note ? `<span>${esc(s.note)}</span>` : ""}${s.bad ? `<br><em>⚠ ${esc(s.bad)}</em>` : ""}`;
+diff --git a/src/Mod/PartDesign/App/FeatureHole.cpp b/src/Mod/PartDesign/App/FeatureHole.cpp
+index 9adb4d4a2..d2ad03094 100644
+--- a/src/Mod/PartDesign/App/FeatureHole.cpp
++++ b/src/Mod/PartDesign/App/FeatureHole.cpp
+@@ -2822,11 +2822,6 @@ void Hole::readCutDefinitions()
+         ::App::Application::getUserAppDataDir() + "PartDesign/Hole"
+     };
+ 
+-    std::clog << "Looking for thread definitions in: ";
+-    for (auto& i : dirs) {
+-        std::clog << i << " ";
+-    }
+-    std::clog << "\n";
+     for (auto& dir : dirs) {
+         std::vector<::Base::FileInfo> files {::Base::FileInfo(dir).getDirectoryContent()};
+         for (const auto& f : files) {
+diff --git a/src/Mod/Unified/Bom.py b/src/Mod/Unified/Bom.py
+index 9521078f0..c9d3b12bb 100644
+--- a/src/Mod/Unified/Bom.py
++++ b/src/Mod/Unified/Bom.py
+@@ -47,6 +47,7 @@ GROUP = "Purchase"
+ FIELDS = (
+     ("PartNumber", "App::PropertyString", "品番", ("PartNumber", "part_number", "Part Number", "P/N", "品番")),
+     ("MPN", "App::PropertyString", "型番", ("MPN", "mpn", "型番", "メーカー型番", "Manufacturer Part Number")),
++    ("Maker", "App::PropertyString", "メーカー", ("Maker", "maker", "Manufacturer", "manufacturer", "メーカー", "製造元")),
+     ("Supplier", "App::PropertyString", "購入先", ("Supplier", "supplier", "購入先", "Vendor", "仕入先")),
+     ("URL", "App::PropertyString", "URL", ("URL", "url", "購入URL", "Link", "リンク")),
+     ("UnitPrice", "App::PropertyFloat", "単価", ("UnitPrice", "unit_price", "Unit Price", "Price", "単価", "価格")),
+@@ -54,9 +55,9 @@ FIELDS = (
+ )
+ NAME_KEYS = ("name", "Name", "part", "Part", "品名", "部品", "部品名", "Label")
+ # the columns of a parts list written here that are not fields: its CSV, filled in, can be read back
+-TABLE_ONLY = ("No", "数量", "呼び", "規格", "小計", "足りない欄")
++TABLE_ONLY = ("No", "数量", "材質", "呼び", "規格", "小計", "足りない欄")
+ DEFAULT_CURRENCY = "JPY"
+-HEADER = ["No", "品名", "数量", "品番", "型番", "呼び", "規格", "購入先", "URL", "単価", "通貨", "小計", "足りない欄"]
++HEADER = ["No", "品名", "数量", "材質", "品番", "メーカー", "型番", "呼び", "規格", "購入先", "URL", "単価", "通貨", "小計", "足りない欄"]
+ # what a row needs to be bought: (its label, the fields any of which will do)
+ NEED = (("品番か型番", ("PartNumber", "MPN")), ("購入先", ("Supplier",)), ("URL", ("URL",)), ("単価", ("UnitPrice",)))
+ 
+@@ -106,13 +107,13 @@ def _set(obj, name, kind, value):
+ 
+ 
+ def set_purchase(obj, part_number=None, mpn=None, supplier=None, url=None, unit_price=None, currency=None,
+-                 on_original=True):
++                 maker=None, on_original=True):
+     """Keep what buying the part needs on it (None leaves a field as it is, "" clears it). A link
+     passes them to its original (on_original), so every link of it has them. unit_price: a number
+     or a text with its currency ('¥1,200', '$0.35'); the currency is JPY unless said. Returns the
+     object that has them."""
+     target = _original(obj) if on_original else obj
+-    values = {"PartNumber": part_number, "MPN": mpn, "Supplier": supplier, "URL": url}
++    values = {"PartNumber": part_number, "MPN": mpn, "Maker": maker, "Supplier": supplier, "URL": url}
+     for name, kind, _label, _keys in FIELDS:
+         if name in values and values[name] is not None:
+             _set(target, name, kind, str(values[name]).strip())
+@@ -147,7 +148,7 @@ def purchase_of(obj):
+             elif str(v).strip():
+                 out[name] = str(v).strip()
+     out.setdefault("UnitPrice", None)
+-    for name in ("PartNumber", "MPN", "Supplier", "URL", "Currency"):
++    for name in ("PartNumber", "MPN", "Maker", "Supplier", "URL", "Currency"):
+         out.setdefault(name, "")
+     if out["UnitPrice"] is not None and not out["Currency"]:
+         out["Currency"] = DEFAULT_CURRENCY
+@@ -165,9 +166,22 @@ def _parts(doc):
+             if not DesignCheck.is_reserved_space(doc.getObject(n))]  # fmt: skip
+ 
+ 
++def _material_of(obj):
++    """What the part is said to be of ("": nothing is said)"""
++    import MassReport
++
++    if getattr(obj, "MaterialName", ""):  # (also of one whose mass was weighed)
++        return str(obj.MaterialName)
++    try:
++        known = MassReport.density_of(obj)
++    except ValueError:
++        return ""
++    return "" if known["from"].startswith("仮定") else str(known.get("material") or "")
++
++
+ def rows(doc):
+     """The rows of the parts list: [{"name", "objects" (labels), "quantity", PartNumber, MPN,
+-    Supplier, URL, UnitPrice, Currency, "size", "standard", "subtotal", "missing" [labels],
++    Maker, Supplier, URL, UnitPrice, Currency, "material", "size", "standard", "subtotal", "missing" [labels],
+     "names" (of the objects)}]"""
+     groups = {}
+     order = []
+@@ -187,6 +201,7 @@ def rows(doc):
+                 except (TypeError, ValueError):
+                     pass
+             groups[key] = dict(p, name=_name_of(orig), original=orig.Name, objects=[], names=[], quantity=0, size=size,
++                               material=_material_of(orig),
+                                standard=str(getattr(orig, "Standard", "") or getattr(orig, "FastenerStandard", "")
+                                             or ""))  # fmt: skip
+             order.append(key)
+@@ -232,11 +247,11 @@ def table(lines):
+     """The rows of the CSV: the header, a row a part, a total a currency"""
+     out = [list(HEADER)]
+     for i, g in enumerate(lines, 1):
+-        out.append([i, g["name"], g["quantity"], g["PartNumber"], g["MPN"], g["size"], g["standard"],
++        out.append([i, g["name"], g["quantity"], g["material"], g["PartNumber"], g["Maker"], g["MPN"], g["size"], g["standard"],
+                     g["Supplier"], g["URL"], _num(g["UnitPrice"]), g["Currency"] if g["UnitPrice"] is not None else "",
+                     _num(g["subtotal"]), "・".join(g["missing"])])  # fmt: skip
+     for cur, v in totals(lines).items():
+-        out.append(["", "合計", "", "", "", "", "", "", "", "", cur, _num(v), ""])
++        out.append([{"品名": "合計", "通貨": cur, "小計": _num(v)}.get(column, "") for column in HEADER])
+     return out
+ 
+ 
+@@ -262,7 +277,7 @@ def read_csv(path):
+ def load_fields(path):
+     """{part name or pattern: {field: value}} from a JSON file ({"name": {...}} or [{"name", ...}])
+     or a CSV with a column of names (name・品名・部品) and columns of fields (PartNumber or 品番,
+-    MPN or 型番, Supplier or 購入先, URL, UnitPrice or 単価, Currency or 通貨)"""
++    MPN or 型番, Maker or メーカー, Supplier or 購入先, URL, UnitPrice or 単価, Currency or 通貨)"""
+     ext = os.path.splitext(path)[1].lower()
+     with open(path, encoding="utf-8-sig", newline="") as f:
+         if ext == ".csv":
+@@ -334,7 +349,7 @@ def merge_fields(doc, source):
+             orig = _original(o)
+             if orig.Name in done:
+                 continue
+-            set_purchase(o, part_number=fields.get("PartNumber"), mpn=fields.get("MPN"),
++            set_purchase(o, part_number=fields.get("PartNumber"), mpn=fields.get("MPN"), maker=fields.get("Maker"),
+                          supplier=fields.get("Supplier"), url=fields.get("URL"),
+                          unit_price=fields.get("UnitPrice"), currency=fields.get("Currency"))  # fmt: skip
+             done.append(orig.Name)
+@@ -388,7 +403,7 @@ def page_rows(doc, files=False):
+         for g in rows(doc):
+             shape = _own_shape(doc.getObject(g["names"][0]))
+             box = StepTools.true_box(shape)
+-            buy = any(g[k] for k in ("PartNumber", "MPN", "Supplier", "URL", "standard"))
++            buy = any(g[k] for k in ("PartNumber", "MPN", "Maker", "Supplier", "URL", "standard"))
+             name = re.sub(r"[ _-]?\d{3,}$", "", g["name"]) or g["name"]
+             # copies that are not links (Leg, Leg001, ...): the same name, form and fields are one row
+             key = (name, round(shape.Volume, 1), round(shape.Area, 1), g["size"], g["standard"],
+@@ -398,7 +413,7 @@ def page_rows(doc, files=False):
+                 same[key]["n"] += g["quantity"]
+                 continue
+             row = same[key] = {"name": name, "names": list(g["names"]), "n": g["quantity"], "buy": buy, "size": g["size"],
+-                   "standard": g["standard"], "pn": g["PartNumber"], "mpn": g["MPN"], "from": g["Supplier"],
++                   "standard": g["standard"], "material": g["material"], "pn": g["PartNumber"], "mpn": g["MPN"], "maker": g["Maker"], "from": g["Supplier"],
+                    "url": g["URL"] if re.match(r"https?://", g["URL"], re.I) else "",
+                    "price": g["UnitPrice"], "cur": g["Currency"],
+                    "dims": sorted((round(v, 2) for v in (box.XLength, box.YLength, box.ZLength)), reverse=True),
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index ca8c88a82..a37a7b8d4 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -247,7 +247,7 @@ _CUTTERS = ("Part::Box", "Part::Cylinder", "Part::Cone", "Part::Sphere", "Part::
+ _CUTTERS_TOGETHER = {"Part::Fuse": ("Base", "Tool"), "Part::MultiFuse": ("Shapes",),
+                      "Part::Compound": ("Links",), "Part::Compound2": ("Links",)}  # fmt: skip
+ # What is kept on a part that is weighed, bought or screwed in
+-_PART_FACTS = ("Mass", "Density", "MaterialName", "PartNumber", "MPN", "Supplier", "URL", "UnitPrice",
++_PART_FACTS = ("Mass", "Density", "MaterialName", "PartNumber", "MPN", "Maker", "Supplier", "URL", "UnitPrice",
+                "FastenerKind", "ThreadLength", "FastenerThreadLength")  # fmt: skip
+ 
+ 
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index b6b3d5a96..85b8ad904 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -170,14 +170,57 @@ def bare(text):
+ # ------------------------------------------------------------------ the lines
+ 
+ 
++_WIDE = {ord(w): n for w, n in zip("＝：，．＋－＊／；＆＠＜＞　", "=:,.+-*/;&@<> ")}
++
++
++def narrow(text):
++    """What a Japanese keyboard writes wide counts as the plain one: 幅　＝　６０, rect（60、40）. Not in quotes, and
++    not in a name (板１, 板（左））"""
++    if text.isascii():
++        return text
++    out, quote, word, open_ = [], "", False, []
++    for c in text:
++        if quote:
++            quote = "" if c == quote else quote
++        elif c in "\"'":
++            quote = c
++        elif c == "（" and not (word and not out[-1].isascii()):
++            open_.append(True)
++            c = "("
++        elif c in "(（":
++            open_.append(c == "(")
++        elif c in "）)":
++            c = ")" if (open_.pop() if open_ else True) else c
++        elif c == "、" and any(open_):
++            c = ","
++        elif not word and "０" <= c <= "９":
++            c = chr(ord(c) - ord("０") + ord("0"))
++        else:
++            c = c.translate(_WIDE)
++        # (a word begins with a letter; the digits and wide brackets after it belong to it)
++        word = c.isalpha() or c == "_" or word and (c.isalnum() or c in "（）")
++        out.append(c)
++    return "".join(out)
++
++
++def _begins(line):
++    """The line begins a statement of its own: 幅 = 60, 穴: hole ..., extrude ..."""
++    word = split(line)[0] if line.strip() else ""
++    return bool(_ASSIGN.match(line) or _NAMED.match(line)) or hasattr(Builder, "do_" + JAPANESE.get(word, word))
++
++
+ def statements(text):
+     """[(number of the line, statement, comment)]; one goes on to the next line while a bracket is open"""
+     out, first, now, why = [], 0, "", ""
+     for k, line in enumerate(text.lstrip("\ufeff").splitlines(), 1):
+-        body, _, comment = (" " + line).partition(" #")
++        body, _, comment = (" " + line.replace("\u3000", " ").replace(" ＃", " #")).partition(" #")
++        body = narrow(body).strip()
++        if now and _begins(body):  # (the bracket above was forgotten: that one fails, not both)
++            out.append((first, now, why))
++            now, why = "", ""
+         if not now:
+             first = k
+-        now = (now + " " + body.strip()).strip()
++        now = (now + " " + body).strip()
+         why = why or comment.strip()
+         if now.count("(") > now.count(")"):
+             continue
+@@ -415,6 +458,7 @@ class Report:
+         self.rows = []
+         self.parts = {}
+         self.rough = []  # sizes that are not settled: (name, why)
++        self.unmet = []  # what results() found of the conditions that are not met, or not known
+         self.written = {}  # label of a step: its name in the text, where they differ (the same name in two parts)
+ 
+     @property
+@@ -440,7 +484,9 @@ class Report:
+             out.append(T("{}: {} × {} × {} mm, x {}…{}, y {}…{}, z {}…{}, {} mm³", name, *(
+                 "%.6g" % (round(v, 3) + 0.0) for v in (b.XLength, b.YLength, b.ZLength, b.XMin, b.XMax, b.YMin, b.YMax,
+                                                        b.ZMin, b.ZMax)), "%.1f" % shape.Volume))  # fmt: skip
+-        out += [Requirements.text(r) for r in Requirements.check(doc, quick=App.GuiUp)]
++        conditions = [(r["result"], Requirements.text(r)) for r in Requirements.check(doc, quick=App.GuiUp)]
++        self.unmet = [text for result, text in conditions if result != "pass"]
++        out += [text for _result, text in conditions]
+         if self.rough:
+             out.append(T("not settled yet: {}", ", ".join("%s（%s）" % r if r[1] else r[0] for r in self.rough)))
+         return out
+@@ -526,6 +572,12 @@ class Builder:
+         self.doc.recompute()
+ 
+     def statement(self, text, why):
++        if text.count("(") != text.count(")") and not re.search("[\"']", text):
++            raise DesignError(T("a bracket is not closed") if text.count("(") > text.count(")") else
++                              T("there is a “)” without its “(”"))  # fmt: skip
++        m = re.match(r"^(\d\w*)\s*=", text)
++        if m:
++            raise DesignError(T("“{}” cannot be a name: it begins with a digit", m.group(1)))
+         m = _ASSIGN.match(text)
+         if m:
+             return self.size(m.group(1), m.group(2), why)
+@@ -548,6 +600,7 @@ class Builder:
+                 raise Skipped(T("its part was not made (line {})", self.lost["part"]))
+             raise DesignError(T("a step belongs to a part: write “part NAME” before it"))
+         args = Args(words[1:])
++        self.verb = words[0]
+         if verb == "need":
+             args = text.partition(" ")[2] + ("  # " + why if why else "")
+         return do(args, name)
+@@ -789,17 +842,21 @@ class Builder:
+         self.placed = (sketch, [] if shape[0] in ("path", "corner") else [outline.local(p) for p in places])
+         self.doc.recompute()
+         if "Invalid" in sketch.State or not sketch.Shape.Edges:
+-            raise DesignError(T("the outline cannot be drawn: {}", " ".join(sketch.getStatusString().split())))
++            raise DesignError(T("the outline cannot be drawn: {}", self._status(sketch)))
+         return sketch, plane, round(normal.dot(up)) or 1
+ 
+     def _volume(self):
+         return self.body.Shape.Volume if self.body.Tip is not None and not self.body.Shape.isNull() else 0.0
+ 
++    @staticmethod
++    def _status(feature):
++        return translate("Exception", " ".join(feature.getStatusString().split()))
++
+     def _made(self, feature, name, before, grows=None, placed=None):
+         """The step is there and did something, at each of its places too (placed: the sketch, the places in it)"""
+         self.doc.recompute()
+         if "Invalid" in feature.State or not feature.isValid():
+-            raise DesignError(T("the shape cannot be made: {}", " ".join(feature.getStatusString().split())))
++            raise DesignError(T("the shape cannot be made: {}", self._status(feature)))
+         after = self._volume()
+         least = 1e-9 * max(before, after, 1.0)
+         if grows and after <= before + least or grows is False and after >= before - least:
+@@ -811,10 +868,13 @@ class Builder:
+             raise DesignError(T("the part would be in {} pieces", len(self.body.Shape.Solids)))
+         if placed:
+             self._everywhere(feature, *placed)
+-        if name:
++        if not name:  # (it goes by the word that was written: cut/floor, 切り抜く/floor)
++            feature.Label = self.verb
++        else:
+             feature.Label = name
+             if feature.Label != name:
+                 self.report.written[feature.Label] = name
++                feature.addProperty("App::PropertyString", "WrittenName", "Design", "", 4).WrittenName = name  # (hidden)
+         self.steps[name or feature.Label] = feature
+         return name or feature.Label
+ 
+@@ -898,6 +958,11 @@ class Builder:
+         on = self._part(args) if args.words else next(iter(self.parts.values()))
+         if on is moves:
+             raise DesignError(T("“{}” cannot move on itself: name the part it moves on", moves.Label))
++        for old, _row in self.joints.values():
++            if {old.Reference1[0], old.Reference2[0]} == {on, moves}:
++                raise DesignError(T("“{}” and “{}” are joined by “{}” already: one joint says all that moves between two parts "
++                                    "(turnslide turns and slides); else put a part between them",
++                                    moves.Label, on.Label, old.Label))  # fmt: skip
+         way = args.keys.get("about", args.keys.get("along", "z"))
+         if way.lstrip("-") in _AXES:
+             way = _AXES[way.lstrip("-")] * (-1 if way.startswith("-") else 1)
+@@ -1044,7 +1109,7 @@ class Builder:
+         import Bom
+ 
+         part = self._part(args)
+-        keys = {"number": "part_number", "maker": "mpn", "shop": "supplier", "url": "url", "price": "unit_price"}
++        keys = {"number": "part_number", "maker": "maker", "model": "mpn", "shop": "supplier", "url": "url", "price": "unit_price"}
+         given = {keys[k]: bare(v) for k, v in args.keys.items() if k in keys}
+         args.done(*keys)
+         Bom.set_purchase(part, **given)
+@@ -1291,8 +1356,11 @@ def insert(path, docname):
+         import CliProgress
+ 
+         for line in results:
+-            CliProgress.say(line)
+-    if not report.ok:
++            if line in report.unmet:  # (said with --quiet too)
++                App.Console.PrintError("%s: %s\n" % (os.path.basename(path), line))
++            else:
++                CliProgress.say(line)
++    if not report.ok or report.unmet:
+         App.ConfigSet("DesignFileFailed", os.path.basename(path))  # (the outputs are written; the run ends with 1)
+     if not any(o.isDerivedFrom("Part::Feature") for o in doc.Objects):
+         raise RuntimeError(T("{}: no part could be made", os.path.basename(path)))
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 9a7f30f13..5ca60c181 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -1670,6 +1670,26 @@ so that self intersection is avoided.</source>
+         <source>“{}” is not written as Hinge=60</source>
+         <translation>「{}」は「丁番=60」の形になっていません</translation>
+     </message>
++    <message>
++        <source>{0} writes {1}, not {2} (give a name ending in {3})</source>
++        <translation>{0} が書くのは {1} で、{2} は書けません（{3} で終わる名前にしてください）</translation>
++    </message>
++    <message>
++        <source>“{}” is not written as Hinge=60 (several with a ; between: Hinge=60;Drawer=100)</source>
++        <translation>「{}」は「丁番=60」の形になっていません（いくつも動かすときは ; で区切ります: 丁番=60;引出=100）</translation>
++    </message>
++    <message>
++        <source>the material “{}” is not known</source>
++        <translation>知らない材質です: 「{}」</translation>
++    </message>
++    <message>
++        <source>{0}: {1} mm thick, {2} x {3} mm, holes: {4} -&gt; {5}</source>
++        <translation>{0}: 厚さ {1} mm、{2} × {3} mm、穴 {4} -&gt; {5}</translation>
++    </message>
++    <message>
++        <source>{0}: left out, it is not one flat plate (it is bent or has a leg)</source>
++        <translation>{0}: 平らな 1 枚の板ではないので、書いていません（曲がっているか、立ち上がりがあります）</translation>
++    </message>
+ </context>
+ <context>
+     <name>CmdMeshAddFacet</name>
+@@ -3653,6 +3673,42 @@ Intersecting sketch entities or multiple faces in a sketch are not allowed for m
+         <source>Failed to make thick solid</source>
+         <translation>厚みのある立体を作れませんでした</translation>
+     </message>
++    <message>
++        <source>Fillet failed: could not follow the edges with the radius. The radius may be too large or the edge geometry too complex. Try reducing the radius or selecting fewer edges.</source>
++        <translation>丸めを作れません。縁に沿って丸めを通せませんでした。半径が大きすぎるか、縁の形が複雑すぎるようです。半径を小さくするか、縁を減らしてください。</translation>
++    </message>
++    <message>
++        <source>Fillet failed to start on an edge: the radius may be too large. Reduce the radius or fillet this edge separately.</source>
++        <translation>丸めを作れません。半径が大きすぎるようです。半径を小さくするか、この縁だけ別に丸めてください。</translation>
++    </message>
++    <message>
++        <source>Fillet failed: the blending surface would be self-intersecting. Try reducing the radius or selecting a different edge.</source>
++        <translation>丸めを作れません。丸めの面が自分自身と交わってしまいます。半径を小さくするか、別の縁を選んでください。</translation>
++    </message>
++    <message>
++        <source>Fillet failed: the geometry could not be calculated. Check that selected edges are valid and the shape has no defects.</source>
++        <translation>丸めを作れません。形を計算できませんでした。選んだ縁と、元の形に傷がないかを確かめてください。</translation>
++    </message>
++    <message>
++        <source>Fillet failed on some edges. Reduce the radius or fillet edges individually.</source>
++        <translation>丸めを作れない縁があります。半径を小さくするか、縁を 1 本ずつ丸めてください。</translation>
++    </message>
++    <message>
++        <source>Fillet failed where edges meet: the radius may be causing conflicts there. Try reducing the radius or filleting edges individually.</source>
++        <translation>縁が集まる角で丸めを作れません。半径がぶつかっているようです。半径を小さくするか、縁を 1 本ずつ丸めてください。</translation>
++    </message>
++    <message>
++        <source>Fillet partially applied: some edges could not be filleted. Reduce the radius or fillet edges individually.</source>
++        <translation>丸めが一部の縁にしかできませんでした。半径を小さくするか、縁を 1 本ずつ丸めてください。</translation>
++    </message>
++    <message>
++        <source>Chamfer failed: the parameters are incompatible with this shape geometry. Try reducing the size, selecting fewer edges, or ensuring the selected edges have sufficient width.</source>
++        <translation>面取りを作れません。この形に合わない大きさです。小さくするか、縁を減らすか、縁のまわりに幅があるかを確かめてください。</translation>
++    </message>
++    <message>
++        <source>No solid</source>
++        <translation>立体がありません</translation>
++    </message>
+ </context>
+ <context>
+     <name>Exceptions</name>
+@@ -13665,9 +13721,37 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>Assembly</source>
+         <translation>組み立て</translation>
+     </message>
++    <message>
++        <source>“{}” cannot be a name: it begins with a digit</source>
++        <translation>「{}」は名前にできません。数字で始まっています</translation>
++    </message>
++    <message>
++        <source>a bracket is not closed</source>
++        <translation>かっこが閉じていません</translation>
++    </message>
++    <message>
++        <source>there is a “)” without its “(”</source>
++        <translation>「)」に対応する「(」がありません</translation>
++    </message>
++    <message>
++        <source>“{}” and “{}” are joined by “{}” already: one joint says all that moves between two parts (turnslide turns and slides); else put a part between them</source>
++        <translation>「{}」と「{}」は、もう「{}」でつながっています。2 つの部品の間の動きは関節 1 つで書きます（回って滑るのは turnslide）。別々に動かすなら、間に部品を 1 つ入れてください</translation>
++    </message>
+ </context>
+ <context>
+     <name>Requirements</name>
++    <message>
++        <source>several parts have a face “{}”: write {}</source>
++        <translation>「{}」という面は、いくつもの部品にあります。{} のように部品の名前から書いてください</translation>
++    </message>
++    <message>
++        <source>one force only: force= or kg=</source>
++        <translation>力は 1 つだけ書きます（force= か kg=）</translation>
++    </message>
++    <message>
++        <source>a face is held and pushed at once: it cannot give way</source>
++        <translation>留める面と押す面が同じです。それでは動きようがありません</translation>
++    </message>
+     <message>
+         <source>(rough: a finer mesh would take too long)</source>
+         <translation>（粗い計算です。細かくすると時間がかかりすぎます）</translation>
+@@ -13880,6 +13964,18 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>at {}</source>
+         <translation>{} のとき</translation>
+     </message>
++    <message>
++        <source>E= is in GPa and yield= in MPa: E=9, yield=30</source>
++        <translation>E= は GPa、yield= は MPa の数で書きます: E=9, yield=30</translation>
++    </message>
++    <message>
++        <source>how much {} bears is not known here (it differs with its grade): write yield= (MPa) as well</source>
++        <translation>{} がどこまで耐えるかの値を持っていません（種類や調質で違うため）。yield=（MPa）を書き足してください</translation>
++    </message>
++    <message>
++        <source>how stiff {} is, is not known here: write E= (GPa) and yield= (MPa) as well, or take one of these: {}</source>
++        <translation>{} の硬さの値を持っていません。E=（GPa）と yield=（MPa）を書き足すか、次のどれかを使ってください: {}</translation>
++    </message>
+ </context>
+ <context>
+     <name>ShapeNames</name>
+@@ -13951,6 +14047,10 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>Several steps are called “{}”.</source>
+         <translation>「{}」という手順が複数あります。</translation>
+     </message>
++    <message>
++        <source>“{}” became one with a face of an earlier step, and goes by the name of that one: {}.</source>
++        <translation>「{}」は前の手順の面と 1 枚になったので、その名前で呼びます: {}</translation>
++    </message>
+ </context>
+ <context>
+     <name>Unified_ExportWeb</name>
+diff --git a/src/Mod/Unified/JointTree.py b/src/Mod/Unified/JointTree.py
+index 4b4e34a49..24b9dffed 100644
+--- a/src/Mod/Unified/JointTree.py
++++ b/src/Mod/Unified/JointTree.py
+@@ -166,6 +166,8 @@ def pose(tree, went):
+ def move(doc, given):
+     """Put the joints of these names as far from where they stand ({name: degrees or mm}); what gears and the like
+     tie to them goes along. ValueError with the reason when one cannot go there"""
++    import DesignCheck
++
+     tree = read(doc)
+     names = [] if tree is None else list(dict.fromkeys(j["n"] for j in tree["joints"]))
+     went = {}
+@@ -190,7 +192,7 @@ def move(doc, given):
+         obj = doc.getObject(part)
+         for path in [x for x, _text in obj.ExpressionEngine if x.lstrip(".").startswith("Placement")]:
+             obj.setExpression(path, None)  # (it would put the part back)
+-        above = obj.getGlobalPlacement().multiply(obj.Placement.inverse())
++        above = DesignCheck._global_placement(obj).multiply(obj.Placement.inverse())  # (a copy is a link)
+         obj.Placement = above.inverse().multiply(placement).multiply(above).multiply(obj.Placement)
+ 
+ 
+@@ -208,8 +210,9 @@ def cli_main():
+             given[name.strip()] = float(value.strip().rstrip("°").removesuffix("mm"))
+         except ValueError:
+             eq = ""
+-        if not eq or not name.strip():
+-            raise RuntimeError("--pose: " + translate("CommandLine", "“{}” is not written as Hinge=60").format(text.strip()))
++        if not eq or not name.strip() or "=" in name:
++            raise RuntimeError("--pose: " + translate(
++                "CommandLine", "“{}” is not written as Hinge=60 (several with a ; between: Hinge=60;Drawer=100)").format(text.strip()))
+     doc.recompute()
+     try:
+         move(doc, given)
+diff --git a/src/Mod/Unified/MassReport.py b/src/Mod/Unified/MassReport.py
+index b13d0788d..8d67a51af 100644
+--- a/src/Mod/Unified/MassReport.py
++++ b/src/Mod/Unified/MassReport.py
+@@ -155,7 +155,13 @@ def set_material(obj, material):
+         obj.Density = float(material)
+         return obj
+     if material_density(material) is None:
+-        raise ValueError("知らない材質: %s（MassReport.MATERIALS の名前か、密度 kg/m³ の数）" % material)
++        import difflib
++
++        near = difflib.get_close_matches(_norm(material).upper().replace("O", "0"), [k.upper() for k in MATERIALS], 1, 0.6)
++        near = next((k for k in MATERIALS if near and k.upper() == near[0]), "")
++        raise ValueError(translate("CommandLine", "the material “{}” is not known").format(material) + (
++            translate("DesignFile", " (did you mean {}?)").format(near) if near else
++            translate("DesignFile", ". There are: {}").format(", ".join(MATERIALS))))  # fmt: skip
+     if "MaterialName" not in obj.PropertiesList:
+         obj.addProperty("App::PropertyString", "MaterialName", "Mass", "材質の名前（MassReport.MATERIALS）")
+     obj.MaterialName = str(material)
+diff --git a/src/Mod/Unified/PartStrength.py b/src/Mod/Unified/PartStrength.py
+index 83a19fed7..8809f3e4a 100644
+--- a/src/Mod/Unified/PartStrength.py
++++ b/src/Mod/Unified/PartStrength.py
+@@ -6,7 +6,8 @@
+ 
+ One part, linear and static, of one material the same in all directions. The faces of hold do not
+ move at all (as if welded); the force is spread over the faces of load. Right at a held face the
+-stress of such a model has no end, so the points on it are left out of the greatest stress. The
++stress of such a model has no end, so the points on it are left out; what it comes to there is
++reckoned from how it grows towards the face (_at_the_hold: the root of a beam is what breaks). The
+ mesh is made finer until the two numbers stay ("settled"); where a corner without a radius is what
+ decides, the stress goes on growing ("grows") and that is said.
+ 
+@@ -123,6 +124,32 @@ def solve(shape, hold, load, force, young, say=None, again=False):
+     return last
+ 
+ 
++def _at_the_hold(at, held, stress, size):
++    """(the greatest stress at the held faces, the point nearest to it): from the greatest one a little off them and
++    that further off, in a straight line; None where it does not grow towards them"""
++    import numpy
++
++    if not held or not stress:
++        return None
++    root = numpy.array([tuple(at[n]) for n in held])
++    values = numpy.array([s for s, _n in stress])
++    points = numpy.array([tuple(at[n]) for _s, n in stress])
++    near = numpy.concatenate([
++        numpy.sqrt(((chunk[:, None, :] - root[None, :, :]) ** 2).sum(axis=2).min(axis=1))
++        for chunk in numpy.array_split(points, len(points) // 500 + 1)])  # fmt: skip
++    best = []
++    for low, high in ((0.5, 1.5), (1.5, 3.0)):
++        ring = numpy.flatnonzero((near > low * size) & (near <= high * size))
++        if not len(ring):
++            return None
++        k = ring[values[ring].argmax()]
++        best.append((values[k], near[k], stress[k][1]))
++    (a, da, node), (b, db, _node) = best
++    if a <= b or db - da < 0.1 * size:
++        return None
++    return float(min(a + (a - b) * da / (db - da), 1.5 * a)), node
++
++
+ def _flat(net):
+     """Whether an element of the mesh has next to no volume"""
+     import numpy
+@@ -249,6 +276,9 @@ def _once(shape, hold, load, force, young, size):
+             if not stress:  # (all of it is held)
+                 stress = list(zip(result.vonMises, result.NodeNumbers))
+             most, node = max(stress)
++            root = _at_the_hold(net.Nodes, held, stress, size)
++            if root and root[0] > most:
++                most, node = root
+             sag, low = max(zip(result.DisplacementLengths, result.NodeNumbers))
+             points = net.Nodes
+             return {"stress": most, "stress_at": tuple(points[node]), "sag": sag, "sag_at": tuple(points[low]),
+diff --git a/src/Mod/Unified/PlateCut.py b/src/Mod/Unified/PlateCut.py
+index 7152fe7fb..413236927 100644
+--- a/src/Mod/Unified/PlateCut.py
++++ b/src/Mod/Unified/PlateCut.py
+@@ -4,7 +4,8 @@
+     FreeCADCmd model.FCStd --export-plates out_dir
+ 
+ A plate is a solid with two large flat faces facing away from each other, as far apart as it is
+-thick, and thin beside its other two sizes (at most a fifth of the smaller). For each, the
++thick, and thin beside its other two sizes (at most a fifth of the smaller); a bent one or one
++with a leg standing on it is left out, and that is said. For each, the
+ outline of its larger flat face is laid flat, the longest straight edge along x, and written to
+ out_dir as
+ 
+@@ -66,7 +67,13 @@ def _mid(f):
+ 
+ 
+ def plate_of(solid, thin=0.2):
+-    """(face drawn, thickness) if the solid is a plate, else None"""
++    """(face drawn, thickness) if the solid is a flat plate, else None"""
++    got = _sheet_of(solid, thin)
++    return got if got and _is_flat(solid, *got) else None
++
++
++def _sheet_of(solid, thin):
++    """plate_of, and a bent sheet too"""
+     flats = sorted((f for f in solid.Faces if _planar(f)), key=lambda f: -f.Area)
+     if len(flats) < 2:
+         return None
+@@ -90,6 +97,18 @@ def plate_of(solid, thin=0.2):
+     return None
+ 
+ 
++def _is_flat(solid, face, thickness):
++    """Whether the solid is no higher than its thickness: a bracket has two such faces as well, and
++    a leg that the drawing of its largest face does not show"""
++    n = _normal(face)
++    heights = [v.Point.dot(n) for v in solid.Vertexes]
++    if heights and max(heights) - min(heights) > thickness * 1.01 + 1e-3:
++        return False
++    turned = solid.copy()
++    turned.Placement = App.Placement(V(), App.Rotation(n, V(0, 0, 1))).multiply(solid.Placement)
++    return turned.optimalBoundingBox(False).ZLength <= thickness * 1.01 + 1e-3  # (what bulges)
++
++
+ def _lay_flat(face):
+     """The face moved onto the XY plane, its longest straight edge along +x, its box at the origin"""
+     n = _normal(face)
+@@ -212,10 +231,11 @@ def _file_name(label):
+     return s or "plate"
+ 
+ 
+-def export(doc=None, out_dir="plates", thin=0.2, cache=None):
++def export(doc=None, out_dir="plates", thin=0.2, cache=None, not_flat=None):
+     """Write <name>.dxf and <name>.svg of each plate and plates.json into out_dir; returns the list.
+     cache: an OutputsCache.Run; a plate whose solid, label and thickness limit are as when its
+-    files were written is not worked out and written again (part by part)"""
++    files were written is not worked out and written again (part by part).
++    not_flat: a list that gets the names of the parts left out because they are bent or have a leg"""
+     doc = doc or App.ActiveDocument
+     os.makedirs(out_dir, exist_ok=True)
+     found, used = [], set()
+@@ -234,9 +254,13 @@ def export(doc=None, out_dir="plates", thin=0.2, cache=None):
+                 OutputsCache.say("変わっていないので飛ばした: %s" % ", ".join(
+                     os.path.join(out_dir, f) for f in done["summary"]["files"]))
+                 continue
+-        got = plate_of(s, thin)
++        got = _sheet_of(s, thin)
+         if not got:
+             continue
++        if not _is_flat(s, *got):
++            if not_flat is not None:
++                not_flat.append(label)
++            continue
+         p = Plate(solid_name, label, s, got[0], got[1])
+         base = _file_name(p.label)
+         k, name = 2, base
+@@ -268,8 +292,11 @@ def cli_main():
+         cache = OutputsCache.run(doc)
+     except ImportError:
+         cache = None
+-    found = export(doc, out_dir, cache=cache)
++    not_flat = []
++    found = export(doc, out_dir, cache=cache, not_flat=not_flat)
+     for p in found:
+-        print("%s: t=%g, %g x %g mm, %d holes -> %s" % (p["label"], p["thickness"], p["size"][0], p["size"][1],
+-                                                        p["holes"], ", ".join(p["files"])))  # fmt: skip
++        print(translate("CommandLine", "{0}: {1} mm thick, {2} x {3} mm, holes: {4} -> {5}").format(
++            p["label"], "%g" % p["thickness"], *("%g" % x for x in p["size"]), p["holes"], ", ".join(p["files"])))
++    for label in not_flat:
++        print(translate("CommandLine", "{0}: left out, it is not one flat plate (it is bent or has a leg)").format(label))
+     print("Wrote %d plates to %s (plates.json)" % (len(found), out_dir))
+diff --git a/src/Mod/Unified/Requirements.py b/src/Mod/Unified/Requirements.py
+index 8db3bcd9b..94b7d5536 100644
+--- a/src/Mod/Unified/Requirements.py
++++ b/src/Mod/Unified/Requirements.py
+@@ -176,17 +176,27 @@ class _Model:
+         import ShapeNames
+ 
+         found, why = [], None
+-        for n, shape in self.shapes.items():
++        first, _slash, rest = name.partition("/")
++        among = self.shapes
++        if "/" in rest:  # 箱/底/top: of that part
++            n = self.part(first.strip())
++            among = {n: self.shapes[n]}
++        for n, shape in among.items():
+             obj = self.doc.getObject(n)
+             try:
+                 found.append((n, shape.getElement(ShapeNames.one(obj, name))))
+             except ShapeNames.ShapeNameError as e:
++                if e.many:
++                    raise Unknown(str(e)) from None
+                 step = name.split("/")[0].strip()
+-                if why is None or step in {x for r in ShapeNames._rows(obj) for x in (r["step"].Name, r["step"].Label)}:
++                if why is None or step in (n, obj.Label) or step in {x for r in ShapeNames._rows(obj) for x in (r["step"].Name, ShapeNames.label_of(r["step"]))}:
+                     why = e
+-        if len(found) != 1:
+-            raise Unknown(str(why) if why is not None and not found
+-                          else translate("Requirements", "several parts have a face “{}”").format(name))  # fmt: skip
++        if not found:
++            raise Unknown(str(why))
++        if len(found) > 1:
++            names = [self.label(n) if first.strip() == self.label(n) else "%s/%s" % (self.label(n), first) for n, _f in found]
++            raise Unknown(translate("Requirements", "several parts have a face “{}”: write {}").format(
++                name, ", ".join("%s/%s" % (x, rest) for x in names)))  # fmt: skip
+         return found[0]
+ 
+ 
+@@ -359,9 +369,11 @@ def _load(model, args):
+     given = {}
+     for a in args[1:]:
+         name, eq, value = a.partition("=")
+-        if not eq or name.strip() not in ("hold", "load", "force", "kg"):
++        if not eq or name.strip() not in ("hold", "load", "force", "kg", "E", "yield"):
+             raise Unknown(translate("Requirements", "“{}” is not understood: hold=, load= and force= (N) or kg=").format(a))
+         given.setdefault(name.strip(), []).append(value.strip())
++    if len(given.get("force", []) + given.get("kg", [])) > 1:
++        raise Unknown(translate("Requirements", "one force only: force= or kg="))
+     for name in ("hold", "load"):
+         if name not in given:
+             raise Unknown(translate("Requirements", "{} is missing: the face that is held, the face that is pushed").format(name + "="))
+@@ -374,6 +386,7 @@ def _load(model, args):
+         if text.startswith("("):
+             force = App.Vector(*(float(x) for x in text.strip("()").split(",")))
+         else:
++            text = re.sub(r"\s*(N|kg)$", lambda m: "" if (m.group(1) == "N") == ("force" in given) else m.group(0), text)
+             force = App.Vector(0, 0, -float(text) * (1.0 if "force" in given else 9.80665))
+     except (KeyError, ValueError, TypeError):
+         raise Unknown(translate("Requirements", "how much: force=500 (N, downwards), force=(0, 100, 0) or kg=50")) from None
+@@ -390,10 +403,22 @@ def _load(model, args):
+             if not found.startswith("Face"):
+                 raise Unknown(translate("Requirements", "“{}” is no face").format(text))
+             faces[name].append(found)
++    if set(faces["hold"]) & set(faces["load"]):
++        raise Unknown(translate("Requirements", "a face is held and pushed at once: it cannot give way"))
+     known = MassReport.density_of(obj)
+-    matter = None if known["from"].startswith("仮定") else MassReport.mechanical(known.get("material"))
+-    if matter is None:
+-        raise Unknown(translate("Requirements", "how stiff “{}” is, is not known: give it a material (SS400, A6063, PLA...)").format(obj.Label))
++    name = "" if known["from"].startswith("仮定") else known.get("material") or ""
++    matter = MassReport.mechanical(name) if name else None
++    try:
++        own = {k: float(re.sub(r"\s*(GPa|MPa)$", "", given[k][0])) for k in ("E", "yield") if k in given}
++    except ValueError:
++        raise Unknown(translate("Requirements", "E= is in GPa and yield= in MPa: E=9, yield=30")) from None
++    if own:  # (as the maker of the material says)
++        matter = dict(matter or {"material": name or "?", "E": None, "yield": None}, **own)
++    if matter is None or not matter["E"]:
++        raise Unknown((translate("Requirements", "how stiff {} is, is not known here: write E= (GPa) and yield= (MPa) as well, or "
++                                                 "take one of these: {}").format(name, ", ".join(MassReport.MECHANICAL)) if name else
++                       translate("Requirements", "how stiff “{}” is, is not known: give it a material (SS400, A6063, PLA...)").format(
++                           obj.Label)))  # fmt: skip
+     return obj, matter, (shape, faces["hold"], faces["load"], force, matter["E"])
+ 
+ 
+@@ -474,7 +499,9 @@ def _guide(found):
+ def _safety(model, args):
+     found, matter = _bears(model, args)
+     if not matter["yield"]:
+-        raise Unknown(translate("Requirements", "how much {} bears is not known").format(matter["material"]))
++        raise Unknown(translate(
++            "Requirements", "how much {} bears is not known here (it differs with its grade): write yield= (MPa) as well").format(
++                matter["material"]))  # fmt: skip
+     return matter["yield"] / max(found["stress"], 1e-9), {"at": found["stress_at"], "note": translate(
+         "Requirements", "{0:.3g} MPa of the {1:g} MPa of {2}; a guide, no proof").format(
+             found["stress"], matter["yield"], matter["material"]) + _guide(found)}  # fmt: skip
+diff --git a/src/Mod/Unified/RequirementsGui.py b/src/Mod/Unified/RequirementsGui.py
+index 986e2b34d..b1046be74 100644
+--- a/src/Mod/Unified/RequirementsGui.py
++++ b/src/Mod/Unified/RequirementsGui.py
+@@ -130,7 +130,7 @@ def picked(faces):
+                     out.append(name_of_part(obj))
+                 elif rest.split(".")[-1]:
+                     try:
+-                        out.append(ShapeNames.name(obj, rest))
++                        out.append(ShapeNames.name_in(obj.Document, obj, rest))
+                     except ShapeNames.ShapeNameError as e:
+                         why = str(e)
+                 break
+diff --git a/src/Mod/Unified/SelectionWords.py b/src/Mod/Unified/SelectionWords.py
+index bb4decb90..17bee3f55 100644
+--- a/src/Mod/Unified/SelectionWords.py
++++ b/src/Mod/Unified/SelectionWords.py
+@@ -138,7 +138,10 @@ def _edge_sample(edge):
+     return p, d
+ 
+ 
+-def _near(box, p, tol=1e-4):
++def _near(box, p):
++    """Whether p can be on what the box is around (a quick look before the distance is measured).
++    The box of a curved face with a mesh is that of the mesh: a little inside of the face"""
++    tol = 1e-4 + 0.1 * box.DiagonalLength
+     return (
+         box.XMin - tol <= p.x <= box.XMax + tol
+         and box.YMin - tol <= p.y <= box.YMax + tol
+@@ -146,21 +149,18 @@ def _near(box, p, tol=1e-4):
+     )
+ 
+ 
++def _is_on(face, p, n, kind):
++    """The point is on the face, which is of this kind and looks along n there"""
++    if type(face.Surface).__name__ != kind or not _near(face.BoundBox, p) or face.distToShape(Part.Vertex(p))[0] > 1e-5:
++        return False
++    try:
++        return face.normalAt(*face.Surface.parameter(p)).dot(n) >= 0.999
++    except Exception:
++        return False
++
++
+ def _has_face(shape, p, n, kind):
+-    v = Part.Vertex(p)
+-    for f in shape.Faces:
+-        if type(f.Surface).__name__ != kind or not _near(f.BoundBox, p):
+-            continue
+-        if f.distToShape(v)[0] > 1e-5:
+-            continue
+-        try:
+-            u, w = f.Surface.parameter(p)
+-            if f.normalAt(u, w).dot(n) < 0.999:
+-                continue
+-        except Exception:
+-            continue
+-        return True
+-    return False
++    return any(_is_on(f, p, n, kind) for f in shape.Faces)
+ 
+ 
+ def _has_edge(shape, p, d, kind):
+diff --git a/src/Mod/Unified/ShapeNames.py b/src/Mod/Unified/ShapeNames.py
+index 6ff8c34df..f3985dc92 100644
+--- a/src/Mod/Unified/ShapeNames.py
++++ b/src/Mod/Unified/ShapeNames.py
+@@ -14,6 +14,7 @@ long as there is one:
+ 
+     押し出し/上面          the step by its label, the role in Japanese
+     Lid/top              the part itself: made by any of its steps
++    Lid/Pad/top          that step of that part
+ 
+     ShapeNames.name(obj, "Face6")       -> "Pad/top": the shortest name that means this one alone
+     ShapeNames.find(obj, "Pad/side")    -> ["Face1", ...]: all that go by the name
+@@ -53,13 +54,14 @@ _NAME = re.compile(
+ class ShapeNameError(ValueError):
+     """No element, or more than one, goes by the name; candidates: names that would do"""
+ 
+-    def __init__(self, message, candidates=()):
++    def __init__(self, message, candidates=(), many=False):
+         self.candidates = list(candidates)
+         if self.candidates:
+             message += " " + translate("ShapeNames", "There are: {}").format(", ".join(self.candidates[:12]))
+             if len(self.candidates) > 12:
+                 message += " …"
+         super().__init__(message)
++        self.many = many
+ 
+ 
+ def _direction(face):
+@@ -148,7 +150,7 @@ def _rows(obj):
+             known[step.Name] = (W._extrude_axis(step), *_lines(step))
+         axis, lines, into = known[step.Name]
+         role, _size = W.face_role(face, step, axis)
+-        rows.append({"face": element, "step": made, "role": role, "dir": _direction(face),
++        rows.append({"face": element, "shape": face, "step": made, "role": role, "dir": _direction(face),
+                      # (a copy lies elsewhere than the line it comes from)
+                      "line": _line_of(face, lines, into) if made is step else None,
+                      "at": W._face_sample(face)[0]})  # fmt: skip
+@@ -162,10 +164,18 @@ def _plain(text):
+     return not re.search(r"[/&@#()]", text) and text == text.strip() and bool(text)
+ 
+ 
++def label_of(step):
++    """What the step is called. Two parts of a design file can both have a step 板: the label of the second is
++    板001 (a document has no label twice), and it goes by the name in the text all the same"""
++    written = getattr(step, "WrittenName", "")
++    return written if written and re.fullmatch(re.escape(written) + r"\d{3,}", step.Label) else step.Label
++
++
+ def _step_name(step, rows):
+     """The label of the step when it means that step alone, else its internal name"""
+-    labels = {r["step"].Name for r in rows if r["step"].Label == step.Label}
+-    return step.Label if _plain(step.Label) and len(labels) == 1 else step.Name
++    label = label_of(step)
++    labels = {r["step"].Name for r in rows if label_of(r["step"]) == label}
++    return label if _plain(label) and len(labels) == 1 else step.Name
+ 
+ 
+ def _sorted(rows):
+@@ -190,17 +200,39 @@ def _names(rows):
+     return [_name_of(r, rows) for r in rows]
+ 
+ 
++def _became(rows, of_step, role, way=None):
++    """The names of the faces in which those of this role lie now, that the step made and that are not its own"""
++    out = []
++    for step in {r["step"].Name: r["step"] for r in of_step}.values():
++        tool = getattr(step, "AddSubShape", None)
++        if tool is None or tool.isNull():
++            continue
++        axis = W._extrude_axis(step)
++        for face in tool.Faces:
++            try:
++                if W.face_role(face, step, axis)[0] != role:
++                    continue
++                p, n = W._face_sample(face)
++                out += [_name_of(r, rows) for r in rows if r["step"] is not step and way in (None, r["dir"]) and W._is_on(r["shape"], p, n, type(face.Surface).__name__)]
++            except Exception:
++                continue
++    return list(dict.fromkeys(out))
++
++
+ def _faces_named(obj, text):
+     """The rows of the faces that go by one name (no "&")"""
+     rows = _rows(obj)
+     text = text.strip()
++    part, _slash, rest = text.partition("/")
++    if "/" in rest and part.strip() in (obj.Name, obj.Label):
++        text = _within(obj, rest)
+     m = _NAME.match(text)
+     if m is None:
+         raise ShapeNameError(translate("ShapeNames", "“{}” is not a name of a face: it is written step/role.").format(text),
+                              _names(rows))  # fmt: skip
+     step, role = m.group("step").strip(), m.group("role").strip()
+     role = JAPANESE.get(role, role.lower())
+-    of_step = [r for r in rows if step in (r["step"].Name, r["step"].Label)]
++    of_step = [r for r in rows if step in (r["step"].Name, r["step"].Label, label_of(r["step"]))]
+     if len({r["step"].Name for r in of_step}) > 1:
+         # a label two steps have: the internal name says which
+         named = [r for r in of_step if r["step"].Name == step]
+@@ -228,6 +260,10 @@ def _faces_named(obj, text):
+         n = int(m.group("nth"))
+         found = _sorted(found)[n - 1:n] if n > 0 else []
+     if not found:
++        now = _became(rows, of_step, role, m.group("dir")) if not m.group("nth") else []
++        if now:
++            raise ShapeNameError(translate("ShapeNames", "“{}” became one with a face of an earlier step, and goes by the name "
++                                                         "of that one: {}.").format(text, ", ".join(now)))  # fmt: skip
+         raise ShapeNameError(translate("ShapeNames", "No face goes by “{}”.").format(text) + (
+             " " + translate("ShapeNames", "(A face that became one with that of an earlier step has the name of that step.)")
+             if role in ("top", "bottom", "start", "end", "side", "floor") and not m.group("nth") else ""),
+@@ -273,7 +309,7 @@ def one(obj, text):
+         if found[0] in rows:  # (where each is: "#2" alone does not say)
+             names = ["%s (%s)" % (_name_of(rows[f], list(rows.values())), ", ".join(
+                 "%.4g" % (round(v, 3) + 0.0) for v in rows[f]["at"])) for f in found]  # fmt: skip
+-        raise ShapeNameError(translate("ShapeNames", "{} go by “{}”.").format(len(found), text), names)
++        raise ShapeNameError(translate("ShapeNames", "{} go by “{}”.").format(len(found), text), names, many=True)
+     return found[0]
+ 
+ 
+@@ -294,6 +330,17 @@ def name(obj, sub):
+     return " & ".join(_name_of(r, rows) for r in beside)
+ 
+ 
++def name_in(doc, obj, sub):
++    """name(), with the part before it when another part has a step of that name"""
++    said = name(obj, sub)
++    steps = {half.strip().partition("/")[0] for half in said.split("&")}
++    own = {s.Name for s in W._steps_until(_leaf(obj))}
++    if "/" in obj.Label or "&" in obj.Label or not any(
++            label_of(o) in steps and o.Name not in own for o in doc.Objects if o.isDerivedFrom("Part::Feature")):  # fmt: skip
++        return said
++    return " & ".join("%s/%s" % (obj.Label, half.strip()) for half in said.split("&"))
++
++
+ def faces(obj):
+     """All faces, to choose from: number, name, words, kind, what it looks along, area, centre and box"""
+     leaf = _leaf(obj)
+@@ -323,7 +370,7 @@ def _colours():
+ 
+ def _within(obj, text):
+     """The name as it is in this part: two parts with a step 底 each have 底 and 底001"""
+-    labels = {row["step"].Label for row in _rows(obj)}
++    labels = {x for row in _rows(obj) for x in (row["step"].Label, label_of(row["step"]))}
+ 
+     def there(half):
+         step, slash, role = half.strip().partition("/")
+diff --git a/src/Mod/Unified/TestBom.py b/src/Mod/Unified/TestBom.py
+index 8cf2cf420..92747995f 100644
+--- a/src/Mod/Unified/TestBom.py
++++ b/src/Mod/Unified/TestBom.py
+@@ -119,20 +119,24 @@ class TestBom(unittest.TestCase):
+         with open(path, encoding="utf-8-sig", newline="") as f:
+             data = list(csv.reader(f))
+         self.assertEqual(data[0], Bom.HEADER)
++        at = {name: k for k, name in enumerate(Bom.HEADER)}
+         rows = {r[1]: r for r in data[1:]}
+         self.assertEqual(rows["Rail"][2], "3")
+-        self.assertEqual(rows["Rail"][9:12], ["520", "JPY", "1560"])
+-        self.assertEqual(data[-1][1:2] + data[-1][10:12], ["合計", "JPY", "1560"])
+-        self.assertEqual(rows["Plate"][12], "品番か型番・購入先・URL・単価")
++        self.assertEqual(rows["Rail"][at["単価"]:at["小計"] + 1], ["520", "JPY", "1560"])
++        self.assertEqual(data[-1][1:2] + data[-1][at["通貨"]:at["小計"] + 1], ["合計", "JPY", "1560"])
++        self.assertEqual(rows["Plate"][at["足りない欄"]], "品番か型番・購入先・URL・単価")
+         # the other way: the CSV filled in (as in Excel) and read back onto the parts
+         for r in data[1:]:
+             if r[1] == "Plate":
+-                r[3], r[7], r[8], r[9], r[10] = "PL-80-50-5", "Shop A", "https://example.com/pl", "¥1,980", ""
++                for name, value in (("品番", "PL-80-50-5"), ("メーカー", "Maker A"), ("購入先", "Shop A"),
++                                    ("URL", "https://example.com/pl"), ("単価", "¥1,980"), ("通貨", "")):  # fmt: skip
++                    r[at[name]] = value
+         with open(path, "w", encoding="utf-8-sig", newline="") as f:
+             csv.writer(f).writerows(data)
+         res = Bom.merge_fields(self.doc, path)
+         self.assertEqual(res["unmatched"], [])
+         self.assertEqual(self.plate.PartNumber, "PL-80-50-5")
++        self.assertEqual(self.plate.Maker, "Maker A")
+         self.assertEqual(self.plate.UnitPrice, 1980.0)
+         self.assertEqual(self.plate.Currency, "JPY")
+         Bom.write_csv(self.doc, path)
+diff --git a/src/Mod/Unified/TestDesignFile.py b/src/Mod/Unified/TestDesignFile.py
+index a36da4410..a1144aab0 100644
+--- a/src/Mod/Unified/TestDesignFile.py
++++ b/src/Mod/Unified/TestDesignFile.py
+@@ -13,6 +13,7 @@ import FreeCAD as App
+ 
+ import DesignFile
+ import Requirements
++import ShapeNames
+ 
+ BOX = """
+ 幅 = 60            # 基板と両側の余裕
+@@ -145,7 +146,7 @@ class DesignFileTest(unittest.TestCase):
+         other = App.newDocument("Other", hidden=True)
+         DesignFile.build(text % "x", other)
+         row = Requirements.check(other)[0]
+-        self.assertEqual((row["result"], row["parts"]), ("fail", ["Box", "Lid"]))
++        self.assertEqual((row["result"], row["parts"]), ("fail", ["Lid", "Box"]))
+ 
+     def test_gears_and_racks_and_joints_that_cannot_be(self):
+         import JointTree
+@@ -324,6 +325,39 @@ need wall(穴) >= 5
+         lines = DesignFile.build("part A\n  a: extrude rect(60, 40, r=5) 20\n  fillet 0.8 a/bottom", doc).results(doc)
+         self.assertIn("60 × 40 × 20", lines[0])
+ 
++    def test_written_with_wide_letters(self):
++        """幅　＝　６０ from a Japanese keyboard was “no step” (trial report 2026-12)"""
++        text = "幅　＝　６０　＃　基板（＝の右）\n部品　板１\n　底：　押し出す　rect（幅、４０）　５\n　穴　３　through　on＝底/top　at＝（１０，０）\n"
++        report = self.build(text)
++        self.assertTrue(report.ok, report.lines())
++        self.assertAlmostEqual(self.part("板１").Shape.Volume, 60 * 40 * 5 - math.pi * 1.5**2 * 5, 3)
++        self.assertEqual(DesignFile.narrow("板（左） '＝' x＝１０"), "板（左） '＝' x=10")
++
++    def test_what_is_wrong_is_called_by_its_name(self):
++        """Each of these was said to be something else, or nothing was said (trial report 2026-12)"""
++        report = self.build("2x = 5\npart 箱 material=SS4OO\npart 箱\n底: extrude rect(60, 40 20\n板: extrude rect(60, 40) 20\n"
++                            "先: hole 5 8 on=板/top at=(10, 0)\ncut circle(4) 8 on=板/top at=(-10, 0)\n上: extrude rect(60, 40) 5 on=板/top\n"
++                            "part 棒\n底: extrude rect(6, 4) 20\nd: joint slide 棒 箱 to=5\ne: joint turn 棒 箱 to=5\n"
++                            "need diameter(先/inner) = 5\nneed area(棒/底/top) = 24\nneed area(底/top) = 24\n")  # fmt: skip
++        why = {row["line"]: row.get("why", "") for row in report.rows}
++        self.assertIn("2x", why[1])
++        self.assertIn("SS400", why[2])
++        self.assertNotIn("板", why[4])  # (the line below was swallowed)
++        self.assertEqual([k for k, x in why.items() if x], [1, 2, 4, 12], why)
++        self.assertIn("“d”" if "“" in why[12] else "「d」", why[12])
++        self.assertEqual([r["result"] for r in Requirements.check(self.doc)], ["pass"] * 3)
++        box = self.part("箱")
++        names = {row["name"] for row in ShapeNames.faces(box)}
++        self.assertTrue({"先/inner", "cut/inner", "cut/floor"} <= names, names)  # (a step without a name: the word written)
++        with self.assertRaises(ShapeNames.ShapeNameError) as e:
++            ShapeNames.one(box, "上/side@+x")
++        self.assertIn("板/side@+x", str(e.exception))  # (the two are one face now)
++
++    def test_who_made_what_is_bought(self):
++        self.build('part ねじ\n軸: extrude circle(5) 20\nbuy ねじ number=B-5 maker=ACME model=X5 price=30\n')
++        bolt = self.part("ねじ")
++        self.assertEqual((bolt.PartNumber, bolt.Maker, bolt.MPN, bolt.UnitPrice), ("B-5", "ACME", "X5", 30))
++
+     def test_words_in_japanese_and_copies(self):
+         report = self.build("""部品 足
+ 柱: 押し出す circle(8) 10
+@@ -343,7 +377,7 @@ need wall(穴) >= 5
+ 
+         folder = tempfile.mkdtemp(prefix="設計 ")
+         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+-        for text, code in ((BOX, 0), (BOX + "part 余り\nextrude rect(5,5) 0\n", 1)):
++        for text, code in ((BOX, 0), (BOX + "part 余り\nextrude rect(5,5) 0\n", 1), (BOX + "need wall(箱) >= 9\n", 1)):
+             path, out = os.path.join(folder, "箱.fcdesign"), os.path.join(folder, "箱.FCStd")
+             with open(path, "w", encoding="utf-8") as f:
+                 f.write(text)
+diff --git a/src/Mod/Unified/TestPlateCut.py b/src/Mod/Unified/TestPlateCut.py
+index 8f5b6208d..f3a594e05 100644
+--- a/src/Mod/Unified/TestPlateCut.py
++++ b/src/Mod/Unified/TestPlateCut.py
+@@ -55,6 +55,21 @@ class PlateCutTest(unittest.TestCase):
+         self.assertEqual(sorted((round(bb.XLength, 3), round(bb.YLength, 3))), [120, 200])
+         self.assertEqual(p.summary()["holes"], 2)
+ 
++    def test_a_bracket_is_no_flat_plate(self):
++        """A bent bracket was drawn as the flat plate of its larger leg, without a word (trial report 2026-12)"""
++        base = Part.makeBox(140, 40, 3)
++        self.doc.addObject("Part::Feature", "Bracket").Shape = base.fuse(Part.makeBox(3, 40, 60)).removeSplitter()
++        dome = base.fuse(Part.makeSphere(15, V(70, 20, -5))).removeSplitter()  # (no corner of it is higher than the plate)
++        self.doc.addObject("Part::Feature", "Dome").Shape = dome
++        pocket = base.cut(Part.makeBox(20, 20, 2, V(10, 10, 2)))
++        self.doc.addObject("Part::Feature", "Pocket").Shape = pocket
++        self.doc.recompute()
++        left_out = []
++        found = PlateCut.export(self.doc, self.tmp, not_flat=left_out)
++        self.assertEqual([p["name"] for p in found], ["Pocket"])
++        self.assertEqual(sorted(left_out), ["Bracket", "Dome"])
++        self.assertEqual([p.name for p in PlateCut.plates(self.doc)], ["Pocket"])
++
+     def test_files_written(self):
+         self.doc.addObject("Part::Feature", "Plate").Shape = tilted_plate()
+         self.doc.recompute()
+diff --git a/src/Mod/Unified/TestRequirements.py b/src/Mod/Unified/TestRequirements.py
+index 1065dba24..cced61525 100644
+--- a/src/Mod/Unified/TestRequirements.py
++++ b/src/Mod/Unified/TestRequirements.py
+@@ -136,7 +136,7 @@ class RequirementsTest(unittest.TestCase):
+         self.assertEqual(late["result"], "unknown")  # (never calculated)
+         row = self.one("safety(%s, force=100) >= 2" % held)
+         self.assertEqual(row["result"], "pass", row)
+-        self.assertAlmostEqual(row["measured"], 245 / 15.0, delta=1.5)  # M / W = 100 * 100 / 667
++        self.assertAlmostEqual(row["measured"], 245 / 15.0, delta=0.7)  # M / W = 100 * 100 / 667
+         row = self.one("sag(%s, force=100) <= 0.05" % held)
+         self.assertEqual(row["result"], "fail", row)
+         self.assertAlmostEqual(row["measured"], 0.0732, delta=0.003)  # F L³ / 8 E I
+@@ -148,11 +148,27 @@ class RequirementsTest(unittest.TestCase):
+         self.assertEqual(row["result"], "pass", row)
+         self.assertAlmostEqual(row["measured"], 196.1 * 400**3 / (384 * 3000 * 200 * 18**3 / 12), delta=0.02)
+         for line in ("safety(棒) >= 2", "safety(%s) >= 2" % held, "sag(%s, force=x) <= 2" % held, "sag(%s, wind=3) <= 2" % held,
+-                     "sag(棒, hold=棒/nothing, load=棒/top, force=1) <= 2", "sag(%s, force=0) <= 2" % held):  # fmt: skip
++                     "sag(棒, hold=棒/nothing, load=棒/top, force=1) <= 2", "sag(%s, force=0) <= 2" % held,
++                     "sag(%s, force=100, kg=5) <= 2" % held, "sag(棒, hold=棒/top, load=棒/top, force=1) <= 2",
++                     "sag(%s, force=100, E=hard) <= 2" % held):  # fmt: skip
+             row = self.one(line)
+             self.assertEqual(row["result"], "unknown", row)
+             self.assertNotIn("Error", row["reason"])
+ 
++    def test_a_material_without_values(self):
++        """Wood has a weight here and no stiffness: that is said, and the values can be written"""
++        import MassReport
++
++        MassReport.set_material(self.add("板", Part.makeBox(200, 10, 20)), "wood")
++        held = "sag(板, hold=板/side@-x, load=板/top, kg=2 kg"
++        row = self.one(held + ") <= 2")
++        self.assertEqual(row["result"], "unknown")
++        self.assertIn("E=", row["reason"])
++        self.assertIn("wood", row["reason"])
++        row = self.one(held + ", E=9) <= 2")
++        self.assertEqual(row["result"], "pass", row)
++        self.assertAlmostEqual(row["measured"], 19.61 * 200**3 / (8 * 9000 * 10 * 20**3 / 12), delta=0.02)
++
+     def test_kept_in_the_file_and_checked_with_the_design(self):
+         self.add("A", Part.makeBox(10, 10, 10))
+         with self.assertRaises(R.ConditionError):
+diff --git a/src/Mod/Unified/TestShapeNames.py b/src/Mod/Unified/TestShapeNames.py
+index 2170e73e4..dc5c8592c 100644
+--- a/src/Mod/Unified/TestShapeNames.py
++++ b/src/Mod/Unified/TestShapeNames.py
+@@ -88,6 +88,25 @@ class ShapeNamesTest(unittest.TestCase):
+         check(60, 30)
+         self.assertEqual(len(N.find(body, "Round/face")), 2)
+ 
++    def test_the_wall_of_a_blind_hole_keeps_its_name(self):
++        """The box of a round face is that of its mesh, a little inside of it: the wall was not found in the
++        shape of the step that made it, and went by the name of the last step"""
++        base = self.doc.addObject("Part::Box", "Base")
++        base.Length, base.Width, base.Height = 60, 40, 20
++        last = base
++        for k, (r, x) in enumerate(((2.5, 40), (2, 20))):
++            pin = self.doc.addObject("Part::Cylinder", "Pin%d" % k)
++            pin.Radius, pin.Height, pin.Placement.Base = r, 30, V(x, 20, 12)
++            cut = self.doc.addObject("Part::Cut", "Cut%d" % k)
++            cut.Base, cut.Tool = last, pin
++            self.doc.recompute()
++            cut.Shape.tessellate(0.1)
++            last = cut
++        wall = next(f for f in last.Shape.Faces if type(f.Surface).__name__ == "Cylinder" and f.Surface.Radius == 2.5)
++        p, n = SelectionWords._face_sample(wall)
++        for shape in (self.doc.Cut0.Shape, last.Shape):
++            self.assertTrue(SelectionWords._has_face(shape, p, n, "Cylinder"))
++
+     def test_the_part_moved_and_turned(self):
+         body = plate(self.doc)
+         before = [r["name"] for r in N.faces(body)]
+diff --git a/src/Mod/Unified/bom.md b/src/Mod/Unified/bom.md
+index 74e691f9b..89286efe8 100644
+--- a/src/Mod/Unified/bom.md
++++ b/src/Mod/Unified/bom.md
+@@ -2,12 +2,12 @@
+ 
+ ## 何をするか
+ 
+-モデルの部品表（BOM）を CSV に書きます。部品ごとに 1 行で、数・品番・型番（MPN）・呼び・規格・
++モデルの部品表（BOM）を CSV に書きます。部品ごとに 1 行で、数・材質・品番・メーカー・型番（MPN）・呼び・規格・
+ 購入先・URL・単価・通貨・小計と、その行に足りない欄を出し、最後に通貨ごとの合計を足します。
+ 
+ - 部品は設計の検査が見る物と同じ（見えているボディ、ボディの外の形、リンク）。同じ元のリンク
+   （部品の棚のねじ、何か所にも置いた部品）はまとめて 1 行、`FastenerQuantity` も数えます。
+-- 購入の情報は部品のプロパティに持ちます（グループ「Purchase」）: `PartNumber`（品番）・`MPN`（型番）・
++- 購入の情報は部品のプロパティに持ちます（グループ「Purchase」）: `PartNumber`（品番）・`Maker`（メーカー）・`MPN`（型番）・
+   `Supplier`（購入先）・`URL`・`UnitPrice`（単価、数）・`Currency`（通貨、無ければ JPY）。
+   部品、無ければリンクの元から読みます。別のファイルで二重に持ちません。
+ - 部品の棚の会社の部品は、棚の表（shelf.csv）の品番が `PartNumber` に入っています。
+@@ -42,7 +42,7 @@ buy.json:
+  "Plate": {"MPN": "A5052P-5", "UnitPrice": "$12.5"}}
+ ```
+ 
+-CSV なら、品名（name・部品）の列と、欄の列（品番 / PartNumber・型番 / MPN・購入先 / Supplier・URL・
++CSV なら、品名（name・部品）の列と、欄の列（品番 / PartNumber・メーカー / Maker・型番 / MPN・購入先 / Supplier・URL・
+ 単価 / UnitPrice・通貨 / Currency）。`--bom` で書いた CSV に書き込んだ物をそのまま読めます
+ （数量・小計などの列と合計の行は読み飛ばします）。単価は「¥1,200」「120円」「$0.35」「0.35 USD」も読めます。
+ 
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index 07d81dbbd..c9f7cdfbc 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -44,7 +44,7 @@ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ - まだ決まっていない寸法は `幅 = 60  # 仮: 基板が届いたら測る` のように、理由を「仮」で始めます。作るたびに「まだ仮の寸法」として出ます。
+ - 長さは mm、角度は度。数の所には式が書けます: `幅/2 - 8`、`sqrt(2)*幅`、`max(3, 肉)`。
+ - `名前: 手順` と書くと、その手順に名前が付きます。面は「手順/役」で呼びます: `底/top`、`底/side@+x`、`足穴/inner`（[面の名前](requirements.md)）。
+-- **位置は部品の軸で書きます。** 上や下を向いた面では (x, y)、前後を向いた面では (x, z)、左左右を向いた面では (y, z)。原点は部品の原点で、面の真ん中や角ではありません。
++- **位置は部品の軸で書きます。** 上や下を向いた面では (x, y)、前後を向いた面では (x, z)、左右を向いた面では (y, z)。原点は部品の原点で、面の真ん中や角ではありません。
+ - 平面は `xy`（+z へ押し出す）・`xz`（+y へ）・`yz`（+x へ）。`xz+10` は y=10 の所です。`down` で逆へ、`both` は両側へ半分ずつ（高さは合計）。
+ - 何度も使う場所には名前を付けられます: `四隅 = (x1, y1)(-x1, y1)(-x1, -y1)(x1, -y1)` と書いて `at=四隅`、`at=四隅(0, 0)`。
+ - 手順の名前は部品の中だけのものです。別の部品で同じ名前を使えます。
+@@ -69,7 +69,7 @@ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ 
+ | 役 | 面 |
+ |---|---|
+-| `top`・`bottom` | 上を向いた面・下を向いた面 |
++| `top`・`bottom` | 上下に押し出した手順の、上を向いた面・下を向いた面。横に押し出した手順では、上の面も `side@+z`、両端は `start`・`end` |
+ | `side@+x`・`side@-y` など | 横の面。向きで選ぶ |
+ | `start`・`end` | 横へ押し出したときの、始まりの面と終わりの面 |
+ | `floor`・`cone` | くぼみや平らな穴の底・先のとがった穴の底 |
+@@ -103,7 +103,7 @@ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ | `丁番: joint turn ふた 箱 about=-x at=(0, 20, 20) to=110` | 動き方（下の「関節」） |
+ | `need 条件  # 理由` | [満たすべき条件](requirements.md) |
+ | `say 名前 "2人で持つ"` | 組み立ての手順に出る一言（[3D のページ](conversion.md)） |
+-| `buy 名前 number=… maker=… shop=… url=… price=…` | 買う部品の情報（[部品表](bom.md)） |
++| `buy 名前 number=品番 maker=メーカー model=型番 shop=購入先 url=… price=…` | 買う部品の情報（[部品表](bom.md)） |
+ 
+ ## 関節
+ 
+@@ -126,8 +126,10 @@ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ - `from`・`to` は、置いた所を 0 とした端です（度、mm）。片方だけ書くと、もう片方は 0。
+ - 2 つめの部品を省くと、最初の部品の上で動きます。どの関節でも動かない部品は固定されます。
+ - 部品の `place` は、関節より前に書きます。
++- 2 つの部品の間の動きは、関節 1 つで書きます（回って滑るなら `turnslide`）。別々に動かすなら、間に部品を 1 つ入れます。
+ - 日本語でも書けます: 関節・回る・滑る・回って滑る・玉・固定・歯車・ラック・送りねじ。
+ - 動かした姿の絵やファイルは `--pose` で作れます: `FreeCADCmd 箱.fcdesign --pose "丁番=60" --render 開いた箱.png`。
++  いくつも動かすときは `;` で区切ります: `--pose "丁番=60;引出=20"`。
+ - `need moving(丁番) >= 0` と書いておくと、端から端まで動かしてぶつからないかを、作るたびに確かめます。
+ 
+ ## 強さとたわみ
+diff --git a/src/Mod/Unified/requirements.md b/src/Mod/Unified/requirements.md
+index 476c09d4f..7e29b097d 100644
+--- a/src/Mod/Unified/requirements.md
++++ b/src/Mod/Unified/requirements.md
+@@ -17,7 +17,8 @@ FreeCADCmd 箱.FCStd --require 条件.txt     # 1 行に 1 つ書いたファイ
+ - 結果は **満たしている・満たしていない・分からない** の 3 つ。測れなかったもの（部品が無い、材質が無くて質量が出ない、
+   名前が 2 つの面に当てはまる…）は「分からない」で、理由を出します。満たしたことにはしません。
+ - どれかが満たしていないか分からないと、終了コードは 1 です。`--json` で JSON になります（測った値と場所つき）。
+-- 設計の検査（`--design-check`、画面の「検査」、保存のときの検査）も、入っている条件を一緒に測ります。
++- 設計の検査（`--design-check`、画面の「検査」、保存のときの検査）も、入っている条件を一緒に測ります。こちらでは、
++  「満たしていない」は間違い（終了コード 1）、「分からない」は警告です。
+ 
+ | 書き方 | 測るもの |
+ |---|---|
+@@ -38,9 +39,13 @@ FreeCADCmd 箱.FCStd --require 条件.txt     # 1 行に 1 つ書いたファイ
+ すべりと、閉じた輪になった関節（クランクなど）は「分からない」になります。後のほうは `--sweep` で調べます。
+ 
+ `safety` と `sag` は、有限要素法（Gmsh と CalculiX）で計算します。`hold=` と `load=` は何度書いてもよく、力は `force=500`（N、下向き）、
+-`force=(0, 100, 0)`（向きつき）、`kg=20`（その重さ）のどれかです。1 回に数秒から 20 秒かかるので、結果は文書と手元に覚えておきます。
++`force=(0, 100, 0)`（向きつき）、`kg=20`（その重さ）のどれか 1 つです。1 回に数秒から 20 秒かかるので、結果は文書と手元に覚えておきます。
+ 保存のときの検査では計算せず、形が変わっていれば「分からない」と知らせます。`--require` か、条件の窓の「全部はかる」で計算し直せます。
+ 条件の窓の「力のかかり方を色で見る」を押すと、部品がたわんだ姿と、力のかかる所（赤いほど大きい）が 3D の画面に出ます。
++硬さと強さは部品の材質から取ります。両方そろっているのは SS400・S45C・SCM435・SUS304・SUS303・SUS316・SUS430・A5052・A6061・A6063 と、
++おもな樹脂（POM・ABS・PC・PA6・アクリル・PLA・PETG など）です。SPCC・A2017・黄銅などは硬さだけ、木は何もありません。足りない分は、
++材料の表を見て書き足します: `safety(棚板, …, kg=20, E=9, yield=30) >= 3`（`E=` は GPa、`yield=` は MPa）。
++留めた面のきわの力は、少し離れた所の値から延ばして見積もります。
+ **目安であって、保証ではありません。** 部品 1 つだけを、同じ材質が詰まった物として、ゆっくり一度だけ押したときの計算です。くり返しの疲れ・衝撃・
+ 座屈・ねじや溶接のつなぎ目・木目・3D 印刷の層は入っていません。人が乗る物や頭の上に吊る物は、この値だけで決めないでください。
+ 
+-- 
+2.43.0
+

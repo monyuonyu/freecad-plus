@@ -17,7 +17,9 @@
 - 長穴: 幅を「長穴 幅8」、両端の円の中心の位置を穴と同じく辺から。
 - 段: 1 つの部品の、外に開いた段（段差の面）の高さ・位置を、広い方の端の面から。正面の縦・横と、
   右側面の奥行きの向きで調べます。
-- 表題欄: 名前（ファイルの名前）・尺度・日付・普通公差 JIS B 0405-m。
+- 部品がいくつもある組み立ての図には、全体の大きさ・中心線・穴の表だけを入れます。穴の位置と大きさは、部品ごとの図面で
+  出します（`--only 部品名 -o 部品.pdf`）。軸やねじの通った穴は、部品をまとめて 1 つにした形でも穴として数えません。
+- 表題欄: 名前（ファイルの名前）・材料（部品に付けた材質。部品ごとに違えば空ける）・尺度・日付・普通公差 JIS B 0405-m。
 
 寸法の並べ方:
 
@@ -39,6 +41,7 @@
 FreeCADCmd part.step -o part.pdf                         図面を作って PDF に（寸法つき）
 FreeCADCmd part.step -o part.pdf --no-dimensions         寸法なし（中心線・穴の記号と表・表題欄はある）
 FreeCADCmd model.FCStd --export-drawings sheet.pdf       図面のページがあればそれを、無ければ作って
+FreeCADCmd 箱.fcdesign --only ふた -o ふた.pdf            部品 1 つだけの図面（--render などでも使える）
 FreeCADCmd model.FCStd --export-drawings sheet.pdf --check-layout   図枠・表題欄からのはみ出しを警告
 ```
 

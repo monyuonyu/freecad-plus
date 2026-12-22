@@ -1,0 +1,1229 @@
+From 047b34568680620f744cd337cbaaf9e096ecacde Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 12:47:58 +0900
+Subject: [PATCH 1293/1306] The options of the command line in one table, in a
+ file of their own
+
+CliOptions.cpp has them once: what is read, what --help shows and the key of
+the configuration. They stood in five places of Application.cpp, which is
+back near the form it has in FreeCAD.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp | 511 +-----------------------------------
+ src/App/CMakeLists.txt  |   2 +
+ src/App/CliOptions.cpp  | 564 ++++++++++++++++++++++++++++++++++++++++
+ src/App/CliOptions.h    |  37 +++
+ 4 files changed, 617 insertions(+), 497 deletions(-)
+ create mode 100644 src/App/CliOptions.cpp
+ create mode 100644 src/App/CliOptions.h
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 19c28c6bf..6f43282e4 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -120,6 +120,7 @@
+ 
+ #include "Annotation.h"
+ #include "Application.h"
++#include "CliOptions.h"
+ #include "CliRun.h"
+ #include "DocumentFile.h"
+ #include "ApplicationDirectories.h"
+@@ -2486,82 +2487,6 @@ namespace {
+ // Arguments following '--' on the command line; they are handed to scripts via sys.argv
+ std::vector<std::string> dashDashArgs;
+ 
+-// The last line of an error about the options
+-std::string seeHelp(const std::string& prog)
+-{
+-    return std::vformat(App::ProgramHelp::japanese() ? "オプションの説明は {} --help で出ます。\n"
+-                                                     : "See '{} --help' for the options.\n",
+-                        std::make_format_args(prog));
+-}
+-
+-// What boost says about the options, in the language of the user
+-std::string sayOptionError(const std::exception& e)
+-{
+-    namespace po = boost::program_options;
+-    if (!App::ProgramHelp::japanese()) {
+-        return e.what();
+-    }
+-    if (const auto* named = dynamic_cast<const po::error_with_option_name*>(&e)) {
+-        const std::string option = named->get_option_name();
+-        if (const auto* syntax = dynamic_cast<const po::invalid_syntax*>(&e)) {
+-            if (syntax->kind() == po::invalid_syntax::missing_parameter) {
+-                return option + " には値が要ります";
+-            }
+-            if (syntax->kind() == po::invalid_syntax::extra_parameter) {
+-                return option + " に値は付けられません";
+-            }
+-        }
+-        if (dynamic_cast<const po::multiple_occurrences*>(&e)) {
+-            return option + " は 1 回だけ書けます";
+-        }
+-        if (dynamic_cast<const po::validation_error*>(&e)) {
+-            return option + " の値が正しくありません";
+-        }
+-        if (dynamic_cast<const po::ambiguous_option*>(&e)) {
+-            return option + " だけでは、どのオプションか決まりません";
+-        }
+-        if (!option.empty()) {
+-            return option + " の書き方が正しくありません";
+-        }
+-    }
+-    return std::string("オプションの書き方が正しくありません: ") + e.what();
+-}
+-
+-// The option of `options` nearest to `name` (a typing mistake: two letters at most, or three for
+-// a long name), or "" if none is that near
+-std::string nearestOption(const std::string& name, const boost::program_options::options_description& options)
+-{
+-    auto distance = [](const std::string& a, const std::string& b) {
+-        std::vector<size_t> row(b.size() + 1);
+-        for (size_t j = 0; j <= b.size(); j++) {
+-            row[j] = j;
+-        }
+-        for (size_t i = 1; i <= a.size(); i++) {
+-            size_t diagonal = row[0];
+-            row[0] = i;
+-            for (size_t j = 1; j <= b.size(); j++) {
+-                const size_t up = row[j];
+-                row[j] = std::min({row[j] + 1, row[j - 1] + 1, diagonal + (a[i - 1] == b[j - 1] ? 0 : 1)});
+-                diagonal = up;
+-            }
+-        }
+-        return row[b.size()];
+-    };
+-    std::string best;
+-    size_t bestDistance = name.size() > 8 ? 3 : 2;
+-    for (const auto& option : options.options()) {
+-        const std::string& candidate = option->long_name();
+-        if (candidate.empty()) {
+-            continue;
+-        }
+-        const size_t d = distance(name, candidate);
+-        if (d <= bestDistance && (best.empty() || d < distance(name, best))) {
+-            best = candidate;
+-        }
+-    }
+-    return best;
+-}
+-
+ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::program_options::variables_map& vm)
+ {
+     // Declare a group of options that will be
+@@ -2606,113 +2531,6 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+ 
+     // Hidden options, will be allowed both on the command line and
+     // in the config file, but will not be shown to the user.
+-    boost::program_options::options_description unified_files("Pictures and other files from a model (freecad-plus; the model is the files given)");
+-    unified_files.add_options()
+-    ("output,o", boost::program_options::value<std::string>(), "Export the active document to this file after processing the input files (format from the extension, e.g. --output part.stl)")
+-    ("with-2d", "With -o to STEP, IGES or BREP of a DWG, DXF or Jw_cad drawing that has 3D solids: also write its 2D objects (lines, curves, flat regions); without it only the 3D bodies are written")
+-    ("render", boost::program_options::value<std::string>(), "Write a PNG picture of the visible objects after processing the input files; needs no display or OpenGL (e.g. --render out.png)")
+-    ("render-list", boost::program_options::value<std::string>(), "Write several PNG pictures from one opened file: a JSON list of {\"name\": \"out.png\", \"view\", \"section\", \"region\", \"focus\", \"size\", \"style\", \"up\", \"section_color\"} (what an entry leaves out comes from the other options; the file is opened once)")
+-    ("view", boost::program_options::value<std::vector<std::string>>()->composing(), "View for --render/--export-svg/--export-polygons: iso (default), front, back, right, left, top, bottom (right: seen from the +X side, looking towards -X; left: from -X; front: from -Y; back: from +Y; top: from +Z), iso-{front,back}-{left,right} (also rear, and -bottom- from below, in any order), iso-low, dimetric, trimetric, dx,dy,dz (direction from the eye into the model); four (--render: top, iso, front and right in one picture); several names separated by commas, or --view given more than once, write one picture each")
+-    ("size", boost::program_options::value<std::string>(), "Picture size for --render, WxH or W (default 1200x900)")
+-    ("render-style", boost::program_options::value<std::string>(), "Style for --render: shaded (default), shaded-only, hidden-lines, lines")
+-    ("up", boost::program_options::value<std::string>(), "Direction that is up in the picture for --render/--export-*, x,y,z (default 0,0,1)")
+-    ("region", boost::program_options::value<std::string>(), "Zoom --render/--export-* to a box in model coordinates: xmin,ymin,zmin,xmax,ymax,zmax")
+-    ("focus", boost::program_options::value<std::string>(), "Zoom --render/--export-* to objects (names or labels, separated by commas)")
+-    ("section", boost::program_options::value<std::string>(), "Cut --render/--export-* with a plane and fill the cut faces: z=10 (cut away z > 10), -x=5 (cut away x < 5) or px,py,pz,nx,ny,nz (cut away the side the normal points to)")
+-    ("section-color", boost::program_options::value<std::string>(), "Colour of the cut faces of --section: part (a darker shade of each part's colour; the default) or r,g,b (0-1)")
+-    ("deflection", boost::program_options::value<std::string>(), "Tessellation tolerance for --render/--export-* in model units (larger is coarser and faster; default from the size of the model)")
+-    ("max-seconds", boost::program_options::value<std::string>(), "Stop --export-svg/--export-polygons/--export-pptx after this many seconds and write what is done (the nearest faces) with a warning")
+-    ("colors", boost::program_options::value<std::string>(), "Colours of parts for --render/--export-svg/--export-polygons/--export-pptx/--export-web: 'Frame*=#808080;Screw*=200,40,40' or a JSON file {\"pattern\": \"#rrggbb\"} (labels or names; * and ? match any characters; a later pattern wins)")
+-    ("progress", "Progress of --render/--export-*/--design-check on stderr, with the seconds of each step (on by default since 0.10.1; --quiet turns it off)")
+-    ("quiet", "No progress and seconds of each step on stderr (--render, --export-web, --export-drawings, --design-check, --mass and others print them by default)")
+-    ("json", "The result of --step-info, --mass, --place, --fit-check, --require and --faces as JSON on stdout; --design-check writes JSON anyway (given, it changes nothing)")
+-    ("pose", boost::program_options::value<std::string>(), "Move the joints of an assembly first: \"Hinge=60; Drawer=20\" (degrees or mm from where they stand, + as the joint turns). What is drawn, measured, checked and written is the model so")
+-    ("only", boost::program_options::value<std::string>(), "Draw, measure, check and write these parts only (names or labels, * and ? match, separated by commas); the others are hidden")
+-    ("mark", boost::program_options::value<std::string>(), "With --render: paint these faces and edges, a colour each, the rest pale: their names (see --faces), separated by commas: Pad/top or Plate/Pad/top,Pad/top&Pad/side@+x")
+-    ("highlight-interference", "With --render: paint only the volumes where parts overlap red (as the design check reports them: what is excluded or allowed is not), the other parts faded")
+-    ("export-svg", boost::program_options::value<std::string>(), "Write an SVG of the view with hidden lines removed (filled visible faces and visible edges)")
+-    ("export-polygons", boost::program_options::value<std::string>(), "Write the visible face polygons and edges of the view as JSON (hidden parts removed, sorted far to near)")
+-    ("export-pptx", boost::program_options::value<std::string>(), "Write a PowerPoint file with one slide: the visible faces of the view as freeform shapes and the visible edges as lines")
+-    ("jww-paper", boost::program_options::value<std::string>(), "The sheet of -o x.jww (Jw_cad): A0..A4, 2A..5A (default A3)")
+-    ("jww-scale", boost::program_options::value<std::string>(), "The scale of -o x.jww: N or 1/N (default: the smallest usual scale that puts the drawing on the sheet)")
+-    ("wrl-units", boost::program_options::value<std::string>(), "The unit of -o x.wrl (VRML): m (default, as VRML says; the coordinates stay in mm under a scale of 0.001), mm (the numbers as millimetres, as before), kicad (1 = 0.1 inch, KiCad's 3D models)")
+-    ("export-edges", boost::program_options::value<std::string>(), "Edges for --export-svg/--export-polygons/--export-pptx: none, outline (each face region's outline as its own line; PPTX default), all (separate lines; SVG and JSON default)")
+-    ("export-web", boost::program_options::value<std::string>(), "Write a 3D view to turn in a browser as one HTML file (WebGL, no libraries, works offline and on phones); --deflection sets the triangles' error in mm")
+-    ("web-exclude", boost::program_options::value<std::string>(), "With --export-web: leave out these parts (labels or names of parts or of their groups, comma separated; * and ?)")
+-    ("web-simplify", boost::program_options::value<std::string>(), "With --export-web: draw these parts as cylinders or boxes, without edges (patterns as --web-exclude; fasteners: bolts, nuts, washers, screws). A page over 30 MB is warned of (some antivirus programs stop it)")
+-    ("web-small", boost::program_options::value<std::string>(), "With --export-web: small parts (screws and the like) in coarser triangles: the largest size in mm (the diagonal of the outline)[,how many times coarser]; default auto (3 % of the model's diagonal, 6 times), 0 turns it off; e.g. --web-small 40,8")
+-    ("web-build", boost::program_options::value<std::string>(), "With --export-web: the page also shows how the parts go together, in the order of the tree (nothing is checked; --assembly-sequence gives another order and checks it), and the parts to buy and to make (with the fields of --bom). list: that; files: the page also holds the STEP file of each part that is made and the DXF of the plates, to save from it")
+-    ("export-drawings", boost::program_options::value<std::string>(), "Write the drawing pages (TechDraw) as PDF: one page to this file, more to <name>_<page>.pdf")
+-    ("check-layout", "With --export-drawings: warn of views, texts and dimensions out of the sheet's frame or on its title block")
+-    ("no-dimensions", "With -o x.pdf or --export-drawings of a 3D model without drawing pages: leave out the automatic sizes of the drawing made for it (overall sizes, hole positions and sizes, steps, slots); the center lines, the hole table with its symbols and the title block stay")
+-    ("line-width", boost::program_options::value<std::string>(), "Visible lines of --export-drawings in mm (hidden lines and dimensions half of it; default: the views' own widths, or the line group of the preferences)")
+-    ("export-plates", boost::program_options::value<std::string>(), "Write full-size cutting drawings of the flat plates (a solid with two large flat faces as far apart as it is thick, thin beside its other sizes) into this folder: <name>.dxf (mm) and <name>.svg (1:1, to print at 100 %) of each, and plates.json (thickness, size, holes)")
+-    ("export-mjcf", boost::program_options::value<std::string>(), "Write a rough MuJoCo model (MJCF): the parts as bodies with mass, centre of mass and inertia (material density, else 7850 kg/m3), a box each for contacts, the assembly's joints as hinges and slides (loops as equality constraints)")
+-    ("mjcf-density", boost::program_options::value<std::string>(), "With --export-mjcf: a JSON file of densities and masses by part name: {\"density\": {\"Floor_*\": 2700}, \"mass\": {\"PSU_*\": 0.3}}")
+-    ("mjcf-mesh", "With --export-mjcf: also each part's mesh (STL next to the file) for the looks")
+-    ("outputs-cache", "Make again only the outputs whose model, options or release changed (-o, --render, --render-list a picture each, --export-*, --export-plates a plate each, --mass, --bom, --design-check-out): the others are left as they are, \"skipped, unchanged\". Each run records what each output is made of in .freecad-plus/outputs.json beside the model (also the preference Mod/Unified/OutputsCache)")
+-    ("force", "With --outputs-cache: make every output again (and record it)");
+-    boost::program_options::options_description unified_checks("Checks of the design (freecad-plus)");
+-    unified_checks.add_options()
+-    ("design-check", boost::program_options::value<std::string>()->implicit_value("all"), "Check the design of one file (overlapping parts, broken shapes, shapes not read from the file, joints that do not hold...): the issues as JSON on standard output (> report.json, or --design-check-out), with the rules checked and their seconds; exit code 1 on an error; with --progress the step on stderr. The checks: all (the default), interference (the overlap check alone: overlaps, and parts floating or screws as 'all' says them), sweep (parts turned, --sweep), contact (parts touching nothing, clusters not joined to the ground --ground, screws in no thread; also in all); several with commas: interference,sweep")
+-    ("design-check-out", boost::program_options::value<std::string>(), "With --design-check: write the JSON to this file instead of standard output (then a line with the counts on standard output)")
+-    ("strict", "With --design-check: exit code 1 on a warning too (--design-check interference: also on a pair that could not be checked); what is excluded does not fail the run unless --no-ignore is given")
+-    ("no-ignore", "With --design-check: check as if nothing were excluded (the rules ignored on objects, the pairs allowed to overlap kept in the file, --ignore-pairs): the final check before a release")
+-    ("ignore-pairs", boost::program_options::value<std::string>(), "With --design-check: a text file of the pairs of parts that overlap on purpose, one pair a line: A, B (labels or names of parts or of their groups; * and ? match any characters; # a comment); A, B | cylinder px py pz dx dy dz diameter length (or | box x0 y0 z0 x1 y1 z1) allows only the overlap inside that region")
+-    ("board", boost::program_options::value<std::string>(), "With --design-check (implied): a board's mechanical data (the JSON of kicad-plus mech export) put into the document for this run: its outline, holes, tall parts and connectors checked against the enclosure, and the offset of each mounting hole to the enclosure's hole or boss (\"board\" in the JSON)")
+-    ("board-placement", boost::program_options::value<std::string>(), "With --board: x,y,z,rx,ry,rz, where the board goes (mm) and its rotation (degrees about x, then y, then z of the document)")
+-    ("board-shapes", boost::program_options::value<std::string>(), "With --board: box (the default: boxes of the tall parts and connectors) or step (the solids of the STEP written with the JSON, kicad-plus mech export --step: what touches on purpose is no overlap)")
+-    ("ground", boost::program_options::value<std::vector<std::string>>()->composing(), "With --design-check contact (or all): the parts that hold the rest (a glob on the label or name of a part or of its group, e.g. \"F1_*\"; give it more than once for several). The parts and clusters not joined to them by touching are reported. Without it: the largest cluster and the parts on the floor (the lowest point of the model); the result says so")
+-    ("contact-tolerance", boost::program_options::value<std::string>(), "With --design-check contact (or all): parts closer than this (mm, default 0.1) touch")
+-    ("assembly-sequence", boost::program_options::value<std::string>(), "Check an assembly order: the parts placed one at a time (a JSON or YAML file of steps, or tree for the document tree's order from above), each step's insertion path, the tool room of its screws and its support checked against the parts placed before; a summary on stdout, -o report.json for the JSON; exit code 1 when blocked")
+-    ("service", boost::program_options::value<std::vector<std::string>>()->composing(), "With --assembly-sequence: can a part be pulled out, \"Battery:+X:140\" (label or name, * and ? match; the direction it moves; mm); give it more than once for several")
+-    ("stills", boost::program_options::value<std::string>(), "With --assembly-sequence: a picture a step in this folder (step_01.png...)")
+-    ("video", boost::program_options::value<std::string>(), "With --assembly-sequence: the video of the steps (out.mp4 with ffmpeg, a GIF beside it if smaller; out.gif or no ffmpeg: a GIF)")
+-    ("frames-dir", boost::program_options::value<std::string>(), "With --assembly-sequence: keep the PNG frames of the video in this folder")
+-    ("frames-per-step", boost::program_options::value<std::string>(), "With --assembly-sequence: frames a step in the video (default 12)")
+-    ("cables", boost::program_options::value<std::string>(), "Route cables around the parts (a JSON or YAML file: {\"cables\": [{\"name\", \"from\": {\"part\", \"direction\"}, \"to\", \"diameter\", \"min_bend_radius\", \"clearance\", \"via\", \"along\"}]}): the length of each, the bend radius it got, the room to plug and unplug at each connector; the cables added as tubes Cable_<name> in the group 配線 (-o out.FCStd saves them; --design-check sees them); exit code 1 when there is no route, a cable cuts into a part or a plug is blocked")
+-    ("report", boost::program_options::value<std::string>(), "With --cables: the JSON of the routes to this file")
+-    ("cable-region", boost::program_options::value<std::string>(), "With --cables: only the parts in this box x0,y0,z0,x1,y1,z1 (mm) are in the way (for a large model; each cable's own \"region\" wins)")
+-    ("compare", boost::program_options::value<std::string>(), "With --design-check: the JSON of an earlier run; says which overlaps were fixed, which are new and which are still there (\"compare\" in the JSON)")
+-    ("sweep", boost::program_options::value<std::string>(), "Turn parts and check their overlaps at each step (implies --design-check sweep): a JSON file {\"moving\": [\"Bar*\"], \"axis\": [px, py, pz, dx, dy, dz], \"from\": 0, \"to\": 80, \"step\": 5}; \"carry\": {\"from\": [\"Bolts\"], \"margin\": 3} also turns the solids of those parts whose centre is in the moving parts' box; {\"joint\": \"Revolute\", \"from\": 0, \"to\": 360, \"step\": 10} turns an assembly's revolute joint instead, the parts moving as the joints and formulas say")
+-    ("sweep-linear", boost::program_options::value<std::string>(), "Move parts along a direction and check them at each step (implies --design-check sweep): \"Idler:+X:0:4[:steps]\" (the parts: labels or names, * and ?, several with commas; the direction +X, -Y, Z or dx,dy,dz; from and to in mm; 20 steps by default, and both ends). At each position the overlaps of the moving parts and what touches nothing; the clean ranges are said (\"sweep\" of the JSON: at, clean). The same in a --sweep file: {\"moving\": [\"Idler\"], \"direction\": [1, 0, 0], \"from\": 0, \"to\": 4, \"steps\": 20}")
+-    ("sweep-video", boost::program_options::value<std::string>(), "With --sweep or --sweep-linear: draw the motion, one picture a step, the overlaps red as --highlight-interference: out.mp4 (ffmpeg; a GIF when there is none), out.gif, or a folder for the PNG frames")
+-    ("sweep-video-only", "With --sweep-video: the video only, quickly (a model of 200 parts took 4 minutes for 24 pictures): no overlap measured, nothing red, no clean ranges; the JSON says the positions only. --size and --view set the picture")
+-    ("no-check-on-save", "For saves in bulk only: do not run the design check when a script or a command saves a document (it always runs otherwise, the result on stderr; each save then says NOT checked)")
+-    ("interference", "Report overlapping solids of the visible objects (the solids only; --design-check interference is the check of the parts: their names, where they overlap, the pairs kept in the file, the parts not checked)")
+-    ("interference-report", boost::program_options::value<std::string>(), "Like --interference and also write the pairs as JSON to this file");
+-    boost::program_options::options_description unified_parts("Maker's parts, placing, mass (freecad-plus)");
+-    unified_parts.add_options()
+-    ("step-info", boost::program_options::value<std::string>(), "What a STEP (also IGES, BREP) is like: overall size, principal axes, round faces (axis, radius, length), flat faces by direction, likely mounting faces (-o info.json: a JSON file; --json: JSON on stdout). The face names can be given to MatePlace.place as they are")
+-    ("place", boost::program_options::value<std::string>(), "Place parts by faces and axes and save: JSON [{\"object\": \"TNut\", \"face_on\": [\"TNut.Face10\", \"Rail.Face7\"], \"axis_to\" or \"parallel\": [...], \"offset\": 0, \"ref\", \"at\", \"fit\": [\"Rail\"]}]; the smallest rotation is chosen and what is left over is said")
+-    ("snap", boost::program_options::value<std::string>(), "Move until touching: the first part moved straight until it touches the second, and saved: \"Idler,Belt\" (the nearest way), \"Lid,Box,-Z\" or \"Lid,Box,0,0,-1\" (that way). Never into it (overlapping: out of it, stopped where they touch); ; for several")
+-    ("fit-check", boost::program_options::value<std::string>(), "Does a part sit in its slot or hole as meant: \"TNut,Rail\" (the first against the second; ; for several). The gap or penetration of facing faces, the gap of round faces on one axis, the volume sunk in; exit code 1 on a penetration")
+-    ("mass", boost::program_options::value<std::string>()->implicit_value("-"), "Material, density, mass and centre of gravity of each part; mass and centre of gravity of each group and of the whole (--mass mass.json: also a JSON file; --json: JSON on stdout)")
+-    ("mass-density", boost::program_options::value<std::string>(), "Materials or densities for --mass by name: a JSON file or the JSON itself {\"Frame*\": \"A6063\", \"Plate_*\": 2700, \"Motor*\": {\"mass\": 1.2}}")
+-    ("bom", boost::program_options::value<std::string>(), "Write the parts list (BOM) as CSV: a row for each part (the links of one original counted together), its part number, MPN, supplier, URL and unit price kept on the parts (Bom.set_purchase), the subtotals, a total for each currency and the fields each row lacks (also said at the end); .json for JSON. Shop pages are not read")
+-    ("require", boost::program_options::value<std::string>()->implicit_value("-"), "Measure the conditions of the design: \"wall(Plate) >= 3; gap(Plate, Lid) >= 0.2\" or a text file with one a line. They are put in the document in place of those there (-o keeps them; the design check then looks at them too); alone: those the document has. What cannot be measured is \"not known\", never met. Exit code 1 when one is not met or not known; --json: JSON on stdout")
+-    ("faces", boost::program_options::value<std::string>()->implicit_value("-"), "The faces of the parts (--faces Plate: of one part) with names that last when the numbers change (Pad/top, Hole/inner(2)), for the conditions and for scripts (ShapeNames.py); --json: JSON on stdout")
+-    ("bom-fields", boost::program_options::value<std::string>(), "Put the purchase fields on the parts from a JSON {\"part\": {\"PartNumber\", \"MPN\", \"Supplier\", \"URL\", \"UnitPrice\", \"Currency\"}} or a CSV with a column of part names (the CSV of --bom, filled in, will do); names or labels, * and ? match. Before -o, which then keeps them in the file");
+-    boost::program_options::options_description unified_estimates("Rough estimates (freecad-plus; formulas and assumptions in the output)");
+-    unified_estimates.add_options()
+-    ("thermal", boost::program_options::value<std::string>(), "Rough temperature rise inside an enclosure: a JSON file or the JSON itself (the spec below); convection, radiation, the vents\' stack effect; the heat resistance of the contact to a plate on a line of its own")
+-    ("beam", boost::program_options::value<std::string>(), "Rough deflection, stress and safety factor of a beam: JSON {\"part\": \"Frame_1\" | \"profile\": \"20-6\" | \"section\": {\"rect\": [b, h]}, \"span\": mm, \"support\": \"simple|cantilever|fixed\", \"load\": {\"force\": N, \"at\": mm} | {\"uniform\": N}, \"material\": \"A6063\"}")
+-    ("pullout", boost::program_options::value<std::string>(), "Rough force to pull a screw out of a 3D-printed wall: JSON {\"size\": \"M3\", \"engagement\": 6, \"material\": \"PLA\", \"method\": \"insert|self_tap\", \"insert_od\": 4.6, \"safety\": 4}")
+-    ("loosening", boost::program_options::value<std::string>()->implicit_value("1"), "Whether the screws of vibrating parts (--vibrating or Vibrates=True) have a spring washer or a threadlocker (ThreadLocker) recorded")
+-    ("vibrating", boost::program_options::value<std::string>(), "With --loosening (implied): the vibrating parts, a glob on the label or name of a part or its group (commas for several)")
+-    ("print-fit", boost::program_options::value<std::string>(), "Does each printed part fit a 3D printer\'s build volume: \"Bambu X1\", \"Bambu P1\", \"Prusa MK4\", \"Ender-3\" (nominal, approximate) or x,y,z mm; the way it fits and the room left, else where to cut")
+-    ("print-parts", boost::program_options::value<std::string>(), "With --print-fit: the printed parts (globs, commas); default: the property Process=\"3DP\" or a material PLA, PETG, ABS...")
+-    ("split", "With --print-fit: cut the parts that do not fit into pieces, saved as <name>_split.FCStd and <name>_split/*.stl");
+-    boost::program_options::options_description unified_scripts("Scripts and updates (freecad-plus)");
+-    unified_scripts.add_options()
+-    ("hidden", "GUI only: do not show the main window and exit after processing the input files; for running scripts that need the GUI (e.g. saving images)")
+-    ("gui-script", boost::program_options::value<std::string>(), "Run a Python script that needs the GUI (e.g. TechDraw's view providers) without a screen: its output and errors as from any script, exit code 1 on an exception; arguments after --")
+-    ("check-update", "Say whether a newer release of freecad-plus is out: the newest, its file for this system, the address and the SHA256 (exit code 10 when newer)")
+-    ("update", boost::program_options::value<std::string>(), "Download the newest release's file for this system into this folder and check its SHA256; on Linux it then becomes the version the launchers freecad-plus and freecadcmd-plus (~/.local/bin) start, and the launchers of earlier versions found there are pointed at it too (--no-launchers: download only)")
+-    ("install-launchers", boost::program_options::value<std::string>()->implicit_value(""), "Linux: make the launchers freecad-plus and freecadcmd-plus in ~/.local/bin start this AppImage (or a given AppImage or squashfs-root folder), through one link so that they never start different versions; launchers of earlier versions found there are pointed at it too")
+-    ("no-launchers", "With --update: download only, leave the launchers as they are")
+-    ("watch", "GUI: watch the files opened (and the script of --watch-script, or the one kept in the document) and show them again when they change on disk; never over changes not saved")
+-    ("watch-script", boost::program_options::value<std::string>(), "GUI: the Python script that builds the model: run again when it changes, its document put in place of the one shown (implies --watch)");
+     boost::program_options::options_description hidden("Hidden options");
+     hidden.add_options()
+     ("input-file", boost::program_options::value< std::vector<std::string> >(), "input file")
+@@ -2785,13 +2603,18 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     // 0000659: SIGABRT on startup in boost::program_options (Boost 1.49)
+     // Add some text to the constructor
+     boost::program_options::options_description cmdline_options("Command-line options");
+-    cmdline_options.add(generic).add(config).add(unified_files).add(unified_checks).add(unified_parts).add(unified_estimates).add(unified_scripts).add(hidden);
++    cmdline_options.add(generic).add(config);
++    App::CliOptions::declare(cmdline_options);
++    cmdline_options.add(hidden);
+ 
+     boost::program_options::options_description config_file_options("Config");
+-    config_file_options.add(config).add(unified_files).add(unified_checks).add(unified_parts).add(unified_estimates).add(unified_scripts).add(hidden);
++    config_file_options.add(config);
++    App::CliOptions::declare(config_file_options);
++    config_file_options.add(hidden);
+ 
+     boost::program_options::options_description visible("Allowed options");
+-    visible.add(generic).add(config).add(unified_files).add(unified_checks).add(unified_parts).add(unified_estimates).add(unified_scripts);
++    visible.add(generic).add(config);
++    App::CliOptions::declare(visible);
+ 
+     boost::program_options::positional_options_description p;
+     p.add("input-file", -1);
+@@ -2807,36 +2630,12 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+             store(parse_config_file(ifs, config_file_options), vm);
+         notify(vm);
+     }
+-    // A wrong option is said in one line, with the option meant if it is a typing mistake, not with
+-    // the pages of every option after it (trial report 2026-12, N13 and N14)
+-    catch (const boost::program_options::unknown_option& e) {
+-        std::string name = e.get_option_name();
+-        name.erase(0, name.find_first_not_of('-'));
+-        std::stringstream str;
+-        const bool japanese = App::ProgramHelp::japanese();
+-        const std::string option = (name.size() == 1 ? "-" : "--") + name;
+-        if (japanese) {
+-            str << option << " というオプションはありません";
+-        }
+-        else {
+-            str << "unknown option " << option;
+-        }
+-        const std::string closest = name.size() == 1 ? std::string() : nearestOption(name, visible);
+-        if (!closest.empty()) {
+-            str << (japanese ? "（--" : " (did you mean --") << closest << (japanese ? " のことですか？）" : "?)");
+-        }
+-        str << '\n' << seeHelp(prog);
+-        throw Base::UnknownProgramOption(str.str());
+-    }
+     catch (const std::exception& e) {
+-        std::stringstream str;
+-        str << sayOptionError(e) << '\n' << seeHelp(prog);
+-        throw Base::UnknownProgramOption(str.str());
++        throw Base::UnknownProgramOption(App::CliOptions::sayError(e, visible, prog));
+     }
+     catch (...) {
+-        std::stringstream str;
+-        str << (App::ProgramHelp::japanese() ? "オプションが正しくありません。" : "Wrong or unknown option. ") << seeHelp(prog);
+-        throw Base::UnknownProgramOption(str.str());
++        throw Base::UnknownProgramOption(
++            App::CliOptions::sayError(std::runtime_error("unknown error"), visible, prog));
+     }
+ 
+     // --help, --help <topic>, --help all (ProgramHelp.cpp): the topic is the first word after it
+@@ -2897,83 +2696,9 @@ std::string releaseOfThisBuild()
+     return number == std::string::npos ? std::string() : tag.substr(number);
+ }
+ 
+-/** An option that only changes what another one does, given without any of those: the run ended
+- * with exit code 0 and nothing was made, and a forgotten --render was not noticed. */
+-void checkOptionsWithoutTheirs(const boost::program_options::variables_map& vm)
+-{
+-    struct Rule
+-    {
+-        std::vector<const char*> options;
+-        std::vector<const char*> need;  // one of them; the first ones are named in the message
+-    };
+-    static const std::vector<const char*> pictures {
+-        "render", "render-list", "export-svg", "export-polygons", "export-pptx", "export-web", "output",
+-        "export-drawings", "assembly-sequence", "stills", "video", "frames-dir", "service",
+-        "sweep-video", "sweep", "sweep-linear"};
+-    static const std::vector<const char*> checks {
+-        "design-check", "output", "interference", "interference-report", "highlight-interference",
+-        "strict", "design-check-out", "compare", "no-ignore", "ground", "contact-tolerance", "sweep",
+-        "sweep-linear", "board", "place", "snap", "cables", "bom-fields"};
+-    static const std::vector<Rule> rules {
+-        {{"view", "size", "render-style", "up", "region", "focus", "section", "section-color", "colors",
+-          "deflection", "max-seconds"},
+-         pictures},
+-        {{"highlight-interference", "mark"}, {"render", "render-list"}},
+-        {{"pose", "only"},
+-         {"render", "render-list", "output", "export-web", "export-svg", "export-polygons", "export-pptx",
+-          "export-drawings", "design-check", "interference", "interference-report", "require", "mass", "faces",
+-          "export-plates", "bom", "export-mjcf"}},
+-        {{"export-edges"}, {"export-svg", "export-polygons", "export-pptx"}},
+-        {{"web-exclude", "web-simplify", "web-small", "web-build"}, {"export-web"}},
+-        {{"check-layout", "line-width"}, {"export-drawings", "output"}},
+-        {{"no-dimensions"}, {"output", "export-drawings"}},
+-        {{"with-2d", "wrl-units", "jww-paper", "jww-scale"}, {"output"}},
+-        {{"mjcf-density", "mjcf-mesh"}, {"export-mjcf"}},
+-        {{"ignore-pairs"}, checks},
+-        {{"mass-density"}, {"mass", "bom", "export-mjcf"}},
+-        {{"cable-region", "report"}, {"cables"}},
+-        {{"print-parts", "split"}, {"print-fit"}},
+-        {{"sweep-video"}, {"sweep", "sweep-linear"}},
+-        {{"sweep-video-only"}, {"sweep-video"}},
+-        {{"no-launchers"}, {"update"}},
+-    };
+-    if (vm.contains("gui-script")) {
+-        return;
+-    }
+-    if (vm.contains("input-file")) {
+-        // a script reads the options for itself
+-        for (const auto& name : vm["input-file"].as<std::vector<std::string>>()) {
+-            const Base::FileInfo file(name);
+-            if (!file.exists() || file.hasExtension({"py", "fcmacro", "fcscript"})) {
+-                return;
+-            }
+-        }
+-    }
+-    for (const auto& rule : rules) {
+-        const auto given = std::ranges::find_if(rule.options, [&vm](const char* o) { return vm.contains(o); });
+-        if (given == rule.options.end()
+-            || std::ranges::any_of(rule.need, [&vm](const char* o) { return vm.contains(o); })) {
+-            continue;
+-        }
+-        constexpr std::size_t named = 3;
+-        std::stringstream str;
+-        const bool japanese = App::ProgramHelp::japanese();
+-        str << "--" << *given << (japanese ? " だけでは何も起きません。一緒に要るもの: " : " does nothing without ");
+-        for (std::size_t i = 0; i < std::min(named, rule.need.size()); ++i) {
+-            const std::string need = rule.need[i];
+-            str << (i ? (japanese ? " か " : " or ") : "") << (need == "output" ? "-o" : "--" + need);
+-        }
+-        if (rule.need.size() > named) {
+-            str << (japanese ? "（ほかの出力でもよい）" : " (or another output)");
+-        }
+-        str << (japanese ? "\nオプションの説明は --help で出ます。\n" : "\nSee '--help' for the options.\n");
+-        throw Base::UnknownProgramOption(str.str());
+-    }
+-}
+-
+ void processProgramOptions(const boost::program_options::variables_map& vm, std::map<std::string,std::string>& mConfig)
+ {
+-    checkOptionsWithoutTheirs(vm);
++    App::CliOptions::checkTogether(vm);
+ 
+     if (vm.contains("version") && !vm.contains("verbose")) {
+         std::stringstream str;
+@@ -3048,215 +2773,7 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+         mConfig["OpenFileCount"] = buffer.str();
+     }
+ 
+-    if (vm.contains("output")) {
+-        mConfig["SaveFile"] = vm["output"].as<std::string>();
+-    }
+-
+-    if (vm.contains("hidden")) {
+-        mConfig["StartHidden"] = "1";
+-    }
+-
+-    // headless views and checks, run by the Python module PartViews after the input files
+-    static const std::pair<const char*, const char*> viewOptions[] = {
+-        {"render", "RenderFile"},
+-        {"render-list", "RenderList"},
+-        {"size", "RenderSize"},
+-        {"render-style", "RenderStyle"},
+-        {"up", "RenderUp"},
+-        {"region", "RenderRegion"},
+-        {"focus", "RenderFocus"},
+-        {"section", "RenderSection"},
+-        {"section-color", "RenderSectionColor"},
+-        {"colors", "RenderColors"},
+-        {"deflection", "RenderDeflection"},
+-        {"max-seconds", "RenderMaxSeconds"},
+-        {"export-svg", "ExportSvg"},
+-        {"export-polygons", "ExportPolygons"},
+-        {"export-pptx", "ExportPptx"},
+-        {"export-web", "ExportWeb"},
+-        {"web-exclude", "WebExclude"},
+-        {"web-simplify", "WebSimplify"},
+-        {"export-edges", "ExportEdges"},
+-        {"wrl-units", "WrlUnits"},
+-        {"jww-paper", "JwwPaper"},
+-        {"jww-scale", "JwwScale"},
+-        {"interference-report", "InterferenceReport"},
+-        {"export-drawings", "ExportDrawings"},
+-        {"line-width", "DrawingLineWidth"},
+-        {"gui-script", "GuiScript"},
+-        {"design-check", "DesignCheck"},
+-        {"export-mjcf", "ExportMjcf"},
+-        {"export-plates", "ExportPlates"},
+-        {"mjcf-density", "MjcfDensity"},
+-        {"ignore-pairs", "DesignCheckIgnorePairs"},
+-        {"sweep", "DesignCheckSweep"},
+-        {"sweep-linear", "DesignCheckSweepLinear"},
+-        {"sweep-video", "DesignCheckSweepVideo"},
+-        {"snap", "SnapSpec"},
+-        {"design-check-out", "DesignCheckOut"},
+-        {"web-small", "WebSmall"},
+-        {"web-build", "WebBuild"},
+-        {"step-info", "StepInfo"},
+-        {"place", "PlaceSpec"},
+-        {"fit-check", "FitCheck"},
+-        {"mass", "MassReport"},
+-        {"bom", "BomFile"},
+-        {"bom-fields", "BomFields"},
+-        {"require", "Require"},
+-        {"pose", "JointPose"},
+-        {"only", "OnlyParts"},
+-        {"faces", "ShapeFaces"},
+-        {"mass-density", "MassDensity"},
+-        {"thermal", "ThermalSpec"},
+-        {"beam", "BeamSpec"},
+-        {"pullout", "PulloutSpec"},
+-        {"loosening", "Loosening"},
+-        {"vibrating", "Vibrating"},
+-        {"print-fit", "PrintFit"},
+-        {"print-parts", "PrintParts"},
+-        {"compare", "DesignCheckCompare"},
+-        {"assembly-sequence", "AssemblySequence"},
+-        {"stills", "AssemblyStills"},
+-        {"video", "AssemblyVideo"},
+-        {"frames-dir", "AssemblyFramesDir"},
+-        {"frames-per-step", "AssemblyFramesPerStep"},
+-        {"cables", "CableSpec"},
+-        {"report", "CableReport"},
+-        {"cable-region", "CableRegion"},
+-        {"board", "BoardMech"},
+-        {"board-placement", "BoardPlacement"},
+-        {"board-shapes", "BoardShapes"},
+-        {"contact-tolerance", "DesignCheckContactTolerance"},
+-    };
+-    for (const auto& [option, key] : viewOptions) {
+-        if (vm.contains(option)) {
+-            mConfig[key] = vm[option].as<std::string>();
+-        }
+-    }
+-    if (vm.contains("view")) {
+-        // --view a --view b: one picture each (a single value may itself be "a,b" or a direction)
+-        std::string views;
+-        for (const auto& v : vm["view"].as<std::vector<std::string>>()) {
+-            views += (views.empty() ? "" : ";") + v;
+-        }
+-        mConfig["RenderView"] = views;
+-    }
+-    if ((vm.contains("sweep") || vm.contains("sweep-linear") || vm.contains("sweep-video"))
+-        && !vm.contains("design-check")) {
+-        mConfig["DesignCheck"] = "sweep";
+-    }
+-    if (vm.contains("ground")) {
+-        // --ground A --ground B: one glob a line
+-        std::string globs;
+-        for (const auto& g : vm["ground"].as<std::vector<std::string>>()) {
+-            globs += (globs.empty() ? "" : "\n") + g;
+-        }
+-        mConfig["DesignCheckGround"] = globs;
+-    }
+-    if ((vm.contains("ground") || vm.contains("contact-tolerance")) && !vm.contains("design-check")) {
+-        mConfig["DesignCheck"] = "contact";  // options of the contact check: they ask for it
+-    }
+-    if (vm.contains("sweep-video-only")) {
+-        mConfig["DesignCheckSweepVideoOnly"] = "1";
+-    }
+-    if (vm.contains("strict")) {
+-        mConfig["DesignCheckStrict"] = "1";
+-    }
+-    if (vm.contains("no-ignore")) {
+-        mConfig["DesignCheckNoIgnore"] = "1";
+-    }
+-    if (vm.contains("mark")) {
+-        mConfig["RenderMark"] = vm["mark"].as<std::string>();
+-    }
+-    if (vm.contains("highlight-interference")) {
+-        mConfig["RenderHighlightInterference"] = "1";
+-    }
+-    if ((vm.contains("strict") || vm.contains("design-check-out") || vm.contains("no-ignore")
+-         || vm.contains("compare") || vm.contains("board")
+-         || vm.contains("board-placement") || vm.contains("board-shapes"))
+-        && !mConfig.contains("DesignCheck")) {
+-        mConfig["DesignCheck"] = "all";  // options of the check: they ask for it
+-    }
+-    if (vm.contains("with-2d")) {
+-        mConfig["ExportWith2d"] = "1";
+-    }
+-    if (vm.contains("mjcf-mesh")) {
+-        mConfig["MjcfMesh"] = "1";
+-    }
+-    if (vm.contains("check-layout")) {
+-        mConfig["DrawingCheckLayout"] = "1";
+-    }
+-    if (vm.contains("no-dimensions")) {
+-        mConfig["DrawingNoDimensions"] = "1";
+-    }
+-    if (vm.contains("outputs-cache") || vm.contains("force")) {
+-        mConfig["OutputsCache"] = "1";  // --force: made again, and recorded for the next run
+-    }
+-    if (vm.contains("force")) {
+-        mConfig["OutputsForce"] = "1";
+-    }
+-    if (vm.contains("watch") || vm.contains("watch-script")) {
+-        mConfig["Watch"] = "1";
+-    }
+-    if (vm.contains("watch-script")) {
+-        mConfig["WatchScript"] = vm["watch-script"].as<std::string>();
+-    }
+-    // the progress of the long operations and the seconds of each step on stderr: on by default
+-    // (field report 2026-12-09: 15 minutes without a word), --quiet turns it off
+-    mConfig["RenderProgress"] = vm.contains("quiet") && !vm.contains("progress") ? "0" : "1";
+-    if (vm.contains("json")) {
+-        mConfig["CliJson"] = "1";
+-    }
+-    if (vm.contains("step-info") && vm.contains("output")) {
+-        // --step-info part.step -o info.json: the JSON of the information, not an export
+-        mConfig["StepInfoOut"] = vm["output"].as<std::string>();
+-        mConfig.erase("SaveFile");
+-    }
+-    if (vm.contains("assembly-sequence") && vm.contains("output")) {
+-        // --assembly-sequence seq.json -o report.json: the JSON of the check, not an export
+-        mConfig["AssemblySequenceOut"] = vm["output"].as<std::string>();
+-        mConfig.erase("SaveFile");
+-    }
+-    if (vm.contains("service")) {
+-        // --service A --service B: one a line
+-        std::string specs;
+-        for (const auto& s : vm["service"].as<std::vector<std::string>>()) {
+-            specs += (specs.empty() ? "" : "\n") + s;
+-        }
+-        mConfig["AssemblyService"] = specs;
+-    }
+-    if ((vm.contains("service") || vm.contains("stills") || vm.contains("video") || vm.contains("frames-dir")
+-         || vm.contains("frames-per-step"))
+-        && !vm.contains("assembly-sequence")) {
+-        // options of the sequence check: --service alone pulls out only, the pictures take the tree's order
+-        mConfig["AssemblySequence"] = vm.contains("service") && !vm.contains("stills") && !vm.contains("video")
+-                && !vm.contains("frames-dir") ? "none" : "tree";
+-    }
+-    if (vm.contains("install-launchers")) {
+-        mConfig["InstallLaunchers"] = vm["install-launchers"].as<std::string>();
+-        mConfig["InstallLaunchersAsked"] = "1";
+-    }
+-    if (vm.contains("no-launchers")) {
+-        mConfig["NoLaunchers"] = "1";
+-    }
+-    if (vm.contains("split")) {
+-        mConfig["PrintSplit"] = "1";  // with --print-fit
+-    }
+-    if (vm.contains("vibrating") && !vm.contains("loosening")) {
+-        mConfig["Loosening"] = "1";  // an option of the loosening list: it asks for it
+-    }
+-    if (vm.contains("no-check-on-save")) {
+-        mConfig["NoCheckOnSave"] = "1";
+-    }
+-    if (vm.contains("check-update")) {
+-        mConfig["CheckUpdate"] = "1";
+-    }
+-    if (vm.contains("update")) {
+-        mConfig["UpdateDir"] = vm["update"].as<std::string>();
+-    }
+-    if (vm.contains("interference") && !vm.contains("interference-report")) {
+-        mConfig["InterferenceReport"] = "-";
+-    }
++    App::CliOptions::toConfig(vm, mConfig);
+ 
+     if (vm.contains("write-log")) {
+         mConfig["LoggingFile"] = "1";
+diff --git a/src/App/CMakeLists.txt b/src/App/CMakeLists.txt
+index fdecd7c09..384a6e40a 100644
+--- a/src/App/CMakeLists.txt
++++ b/src/App/CMakeLists.txt
+@@ -316,6 +316,7 @@ SET(FreeCADApp_CPP_SRCS
+     Branding.cpp
+     ByteArray.cpp
+     CleanupProcess.cpp
++    CliOptions.cpp
+     CliRun.cpp
+     ColorModel.cpp
+     ComplexGeoData.cpp
+@@ -354,6 +355,7 @@ SET(FreeCADApp_HPP_SRCS
+     Branding.h
+     ByteArray.h
+     CleanupProcess.h
++    CliOptions.h
+     CliRun.h
+     ColorModel.h
+     ComplexGeoData.h
+diff --git a/src/App/CliOptions.cpp b/src/App/CliOptions.cpp
+new file mode 100644
+index 000000000..b26dd6ae0
+--- /dev/null
++++ b/src/App/CliOptions.cpp
+@@ -0,0 +1,564 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++// The options of the command line that freecad-plus adds: one table for what is read, what
++// --help all shows of it and where it goes in the configuration (see CliOptions.h).
++
++#include <algorithm>
++#include <ranges>
++#include <sstream>
++#include <stdexcept>
++#include <vector>
++
++#include <boost/program_options.hpp>
++
++#include <Base/Exception.h>
++#include <Base/FileInfo.h>
++
++#include "CliOptions.h"
++#include "ProgramHelp.h"
++
++namespace po = boost::program_options;
++
++namespace
++{
++
++enum class Takes
++{
++    Nothing,  // a switch: "1" in the configuration
++    Value,
++    Values,  // given more than once: joined with `text`
++    ValueOrNot,  // --name alone is --name `text`
++};
++
++struct Option
++{
++    const char* name;  // "output,o": with the short one
++    const char* key;  // in the configuration; nullptr: see implied()
++    Takes takes;
++    const char* text;  // the separator of Values, what ValueOrNot is without a value
++    const char* help;
++};
++
++struct Group
++{
++    const char* title;
++    std::vector<Option> options;
++};
++
++// clang-format off
++const std::vector<Group>& groups()
++{
++    static const std::vector<Group> all {
++        {"Pictures and other files from a model (freecad-plus; the model is the files given)",
++         {
++             {"output,o", "SaveFile", Takes::Value, "",
++              "Export the active document to this file after processing the input files (format from the extension, e.g. --output part.stl)"},
++             {"with-2d", "ExportWith2d", Takes::Nothing, "",
++              "With -o to STEP, IGES or BREP of a DWG, DXF or Jw_cad drawing that has 3D solids: also write its 2D objects (lines, curves, flat regions); without it only the 3D bodies are written"},
++             {"render", "RenderFile", Takes::Value, "",
++              "Write a PNG picture of the visible objects after processing the input files; needs no display or OpenGL (e.g. --render out.png)"},
++             {"render-list", "RenderList", Takes::Value, "",
++              "Write several PNG pictures from one opened file: a JSON list of {\"name\": \"out.png\", \"view\", \"section\", \"region\", \"focus\", \"size\", \"style\", \"up\", \"section_color\"} (what an entry leaves out comes from the other options; the file is opened once)"},
++             {"view", "RenderView", Takes::Values, ";",
++              "View for --render/--export-svg/--export-polygons: iso (default), front, back, right, left, top, bottom (right: seen from the +X side, looking towards -X; left: from -X; front: from -Y; back: from +Y; top: from +Z), iso-{front,back}-{left,right} (also rear, and -bottom- from below, in any order), iso-low, dimetric, trimetric, dx,dy,dz (direction from the eye into the model); four (--render: top, iso, front and right in one picture); several names separated by commas, or --view given more than once, write one picture each"},
++             {"size", "RenderSize", Takes::Value, "",
++              "Picture size for --render, WxH or W (default 1200x900)"},
++             {"render-style", "RenderStyle", Takes::Value, "",
++              "Style for --render: shaded (default), shaded-only, hidden-lines, lines"},
++             {"up", "RenderUp", Takes::Value, "",
++              "Direction that is up in the picture for --render/--export-*, x,y,z (default 0,0,1)"},
++             {"region", "RenderRegion", Takes::Value, "",
++              "Zoom --render/--export-* to a box in model coordinates: xmin,ymin,zmin,xmax,ymax,zmax"},
++             {"focus", "RenderFocus", Takes::Value, "",
++              "Zoom --render/--export-* to objects (names or labels, separated by commas)"},
++             {"section", "RenderSection", Takes::Value, "",
++              "Cut --render/--export-* with a plane and fill the cut faces: z=10 (cut away z > 10), -x=5 (cut away x < 5) or px,py,pz,nx,ny,nz (cut away the side the normal points to)"},
++             {"section-color", "RenderSectionColor", Takes::Value, "",
++              "Colour of the cut faces of --section: part (a darker shade of each part's colour; the default) or r,g,b (0-1)"},
++             {"deflection", "RenderDeflection", Takes::Value, "",
++              "Tessellation tolerance for --render/--export-* in model units (larger is coarser and faster; default from the size of the model)"},
++             {"max-seconds", "RenderMaxSeconds", Takes::Value, "",
++              "Stop --export-svg/--export-polygons/--export-pptx after this many seconds and write what is done (the nearest faces) with a warning"},
++             {"colors", "RenderColors", Takes::Value, "",
++              "Colours of parts for --render/--export-svg/--export-polygons/--export-pptx/--export-web: 'Frame*=#808080;Screw*=200,40,40' or a JSON file {\"pattern\": \"#rrggbb\"} (labels or names; * and ? match any characters; a later pattern wins)"},
++             {"progress", nullptr, Takes::Nothing, "",
++              "Progress of --render/--export-*/--design-check on stderr, with the seconds of each step (on by default since 0.10.1; --quiet turns it off)"},
++             {"quiet", nullptr, Takes::Nothing, "",
++              "No progress and seconds of each step on stderr (--render, --export-web, --export-drawings, --design-check, --mass and others print them by default)"},
++             {"json", "CliJson", Takes::Nothing, "",
++              "The result of --step-info, --mass, --place, --fit-check, --require and --faces as JSON on stdout; --design-check writes JSON anyway (given, it changes nothing)"},
++             {"pose", "JointPose", Takes::Value, "",
++              "Move the joints of an assembly first: \"Hinge=60; Drawer=20\" (degrees or mm from where they stand, + as the joint turns). What is drawn, measured, checked and written is the model so"},
++             {"only", "OnlyParts", Takes::Value, "",
++              "Draw, measure, check and write these parts only (names or labels, * and ? match, separated by commas); the others are hidden"},
++             {"mark", "RenderMark", Takes::Value, "",
++              "With --render: paint these faces and edges, a colour each, the rest pale: their names (see --faces), separated by commas: Pad/top or Plate/Pad/top,Pad/top&Pad/side@+x"},
++             {"highlight-interference", "RenderHighlightInterference", Takes::Nothing, "",
++              "With --render: paint only the volumes where parts overlap red (as the design check reports them: what is excluded or allowed is not), the other parts faded"},
++             {"export-svg", "ExportSvg", Takes::Value, "",
++              "Write an SVG of the view with hidden lines removed (filled visible faces and visible edges)"},
++             {"export-polygons", "ExportPolygons", Takes::Value, "",
++              "Write the visible face polygons and edges of the view as JSON (hidden parts removed, sorted far to near)"},
++             {"export-pptx", "ExportPptx", Takes::Value, "",
++              "Write a PowerPoint file with one slide: the visible faces of the view as freeform shapes and the visible edges as lines"},
++             {"jww-paper", "JwwPaper", Takes::Value, "",
++              "The sheet of -o x.jww (Jw_cad): A0..A4, 2A..5A (default A3)"},
++             {"jww-scale", "JwwScale", Takes::Value, "",
++              "The scale of -o x.jww: N or 1/N (default: the smallest usual scale that puts the drawing on the sheet)"},
++             {"wrl-units", "WrlUnits", Takes::Value, "",
++              "The unit of -o x.wrl (VRML): m (default, as VRML says; the coordinates stay in mm under a scale of 0.001), mm (the numbers as millimetres, as before), kicad (1 = 0.1 inch, KiCad's 3D models)"},
++             {"export-edges", "ExportEdges", Takes::Value, "",
++              "Edges for --export-svg/--export-polygons/--export-pptx: none, outline (each face region's outline as its own line; PPTX default), all (separate lines; SVG and JSON default)"},
++             {"export-web", "ExportWeb", Takes::Value, "",
++              "Write a 3D view to turn in a browser as one HTML file (WebGL, no libraries, works offline and on phones); --deflection sets the triangles' error in mm"},
++             {"web-exclude", "WebExclude", Takes::Value, "",
++              "With --export-web: leave out these parts (labels or names of parts or of their groups, comma separated; * and ?)"},
++             {"web-simplify", "WebSimplify", Takes::Value, "",
++              "With --export-web: draw these parts as cylinders or boxes, without edges (patterns as --web-exclude; fasteners: bolts, nuts, washers, screws). A page over 30 MB is warned of (some antivirus programs stop it)"},
++             {"web-small", "WebSmall", Takes::Value, "",
++              "With --export-web: small parts (screws and the like) in coarser triangles: the largest size in mm (the diagonal of the outline)[,how many times coarser]; default auto (3 % of the model's diagonal, 6 times), 0 turns it off; e.g. --web-small 40,8"},
++             {"web-build", "WebBuild", Takes::Value, "",
++              "With --export-web: the page also shows how the parts go together, in the order of the tree (nothing is checked; --assembly-sequence gives another order and checks it), and the parts to buy and to make (with the fields of --bom). list: that; files: the page also holds the STEP file of each part that is made and the DXF of the plates, to save from it"},
++             {"export-drawings", "ExportDrawings", Takes::Value, "",
++              "Write the drawing pages (TechDraw) as PDF: one page to this file, more to <name>_<page>.pdf"},
++             {"check-layout", "DrawingCheckLayout", Takes::Nothing, "",
++              "With --export-drawings: warn of views, texts and dimensions out of the sheet's frame or on its title block"},
++             {"no-dimensions", "DrawingNoDimensions", Takes::Nothing, "",
++              "With -o x.pdf or --export-drawings of a 3D model without drawing pages: leave out the automatic sizes of the drawing made for it (overall sizes, hole positions and sizes, steps, slots); the center lines, the hole table with its symbols and the title block stay"},
++             {"line-width", "DrawingLineWidth", Takes::Value, "",
++              "Visible lines of --export-drawings in mm (hidden lines and dimensions half of it; default: the views' own widths, or the line group of the preferences)"},
++             {"export-plates", "ExportPlates", Takes::Value, "",
++              "Write full-size cutting drawings of the flat plates (a solid with two large flat faces as far apart as it is thick, thin beside its other sizes) into this folder: <name>.dxf (mm) and <name>.svg (1:1, to print at 100 %) of each, and plates.json (thickness, size, holes)"},
++             {"export-mjcf", "ExportMjcf", Takes::Value, "",
++              "Write a rough MuJoCo model (MJCF): the parts as bodies with mass, centre of mass and inertia (material density, else 7850 kg/m3), a box each for contacts, the assembly's joints as hinges and slides (loops as equality constraints)"},
++             {"mjcf-density", "MjcfDensity", Takes::Value, "",
++              "With --export-mjcf: a JSON file of densities and masses by part name: {\"density\": {\"Floor_*\": 2700}, \"mass\": {\"PSU_*\": 0.3}}"},
++             {"mjcf-mesh", "MjcfMesh", Takes::Nothing, "",
++              "With --export-mjcf: also each part's mesh (STL next to the file) for the looks"},
++             {"outputs-cache", "OutputsCache", Takes::Nothing, "",
++              "Make again only the outputs whose model, options or release changed (-o, --render, --render-list a picture each, --export-*, --export-plates a plate each, --mass, --bom, --design-check-out): the others are left as they are, \"skipped, unchanged\". Each run records what each output is made of in .freecad-plus/outputs.json beside the model (also the preference Mod/Unified/OutputsCache)"},
++             {"force", "OutputsForce", Takes::Nothing, "",
++              "With --outputs-cache: make every output again (and record it)"},
++         }},
++        {"Checks of the design (freecad-plus)",
++         {
++             {"design-check", "DesignCheck", Takes::ValueOrNot, "all",
++              "Check the design of one file (overlapping parts, broken shapes, shapes not read from the file, joints that do not hold...): the issues as JSON on standard output (> report.json, or --design-check-out), with the rules checked and their seconds; exit code 1 on an error; with --progress the step on stderr. The checks: all (the default), interference (the overlap check alone: overlaps, and parts floating or screws as 'all' says them), sweep (parts turned, --sweep), contact (parts touching nothing, clusters not joined to the ground --ground, screws in no thread; also in all); several with commas: interference,sweep"},
++             {"design-check-out", "DesignCheckOut", Takes::Value, "",
++              "With --design-check: write the JSON to this file instead of standard output (then a line with the counts on standard output)"},
++             {"strict", "DesignCheckStrict", Takes::Nothing, "",
++              "With --design-check: exit code 1 on a warning too (--design-check interference: also on a pair that could not be checked); what is excluded does not fail the run unless --no-ignore is given"},
++             {"no-ignore", "DesignCheckNoIgnore", Takes::Nothing, "",
++              "With --design-check: check as if nothing were excluded (the rules ignored on objects, the pairs allowed to overlap kept in the file, --ignore-pairs): the final check before a release"},
++             {"ignore-pairs", "DesignCheckIgnorePairs", Takes::Value, "",
++              "With --design-check: a text file of the pairs of parts that overlap on purpose, one pair a line: A, B (labels or names of parts or of their groups; * and ? match any characters; # a comment); A, B | cylinder px py pz dx dy dz diameter length (or | box x0 y0 z0 x1 y1 z1) allows only the overlap inside that region"},
++             {"board", "BoardMech", Takes::Value, "",
++              "With --design-check (implied): a board's mechanical data (the JSON of kicad-plus mech export) put into the document for this run: its outline, holes, tall parts and connectors checked against the enclosure, and the offset of each mounting hole to the enclosure's hole or boss (\"board\" in the JSON)"},
++             {"board-placement", "BoardPlacement", Takes::Value, "",
++              "With --board: x,y,z,rx,ry,rz, where the board goes (mm) and its rotation (degrees about x, then y, then z of the document)"},
++             {"board-shapes", "BoardShapes", Takes::Value, "",
++              "With --board: box (the default: boxes of the tall parts and connectors) or step (the solids of the STEP written with the JSON, kicad-plus mech export --step: what touches on purpose is no overlap)"},
++             {"ground", "DesignCheckGround", Takes::Values, "\n",
++              "With --design-check contact (or all): the parts that hold the rest (a glob on the label or name of a part or of its group, e.g. \"F1_*\"; give it more than once for several). The parts and clusters not joined to them by touching are reported. Without it: the largest cluster and the parts on the floor (the lowest point of the model); the result says so"},
++             {"contact-tolerance", "DesignCheckContactTolerance", Takes::Value, "",
++              "With --design-check contact (or all): parts closer than this (mm, default 0.1) touch"},
++             {"assembly-sequence", "AssemblySequence", Takes::Value, "",
++              "Check an assembly order: the parts placed one at a time (a JSON or YAML file of steps, or tree for the document tree's order from above), each step's insertion path, the tool room of its screws and its support checked against the parts placed before; a summary on stdout, -o report.json for the JSON; exit code 1 when blocked"},
++             {"service", "AssemblyService", Takes::Values, "\n",
++              "With --assembly-sequence: can a part be pulled out, \"Battery:+X:140\" (label or name, * and ? match; the direction it moves; mm); give it more than once for several"},
++             {"stills", "AssemblyStills", Takes::Value, "",
++              "With --assembly-sequence: a picture a step in this folder (step_01.png...)"},
++             {"video", "AssemblyVideo", Takes::Value, "",
++              "With --assembly-sequence: the video of the steps (out.mp4 with ffmpeg, a GIF beside it if smaller; out.gif or no ffmpeg: a GIF)"},
++             {"frames-dir", "AssemblyFramesDir", Takes::Value, "",
++              "With --assembly-sequence: keep the PNG frames of the video in this folder"},
++             {"frames-per-step", "AssemblyFramesPerStep", Takes::Value, "",
++              "With --assembly-sequence: frames a step in the video (default 12)"},
++             {"cables", "CableSpec", Takes::Value, "",
++              "Route cables around the parts (a JSON or YAML file: {\"cables\": [{\"name\", \"from\": {\"part\", \"direction\"}, \"to\", \"diameter\", \"min_bend_radius\", \"clearance\", \"via\", \"along\"}]}): the length of each, the bend radius it got, the room to plug and unplug at each connector; the cables added as tubes Cable_<name> in the group 配線 (-o out.FCStd saves them; --design-check sees them); exit code 1 when there is no route, a cable cuts into a part or a plug is blocked"},
++             {"report", "CableReport", Takes::Value, "",
++              "With --cables: the JSON of the routes to this file"},
++             {"cable-region", "CableRegion", Takes::Value, "",
++              "With --cables: only the parts in this box x0,y0,z0,x1,y1,z1 (mm) are in the way (for a large model; each cable's own \"region\" wins)"},
++             {"compare", "DesignCheckCompare", Takes::Value, "",
++              "With --design-check: the JSON of an earlier run; says which overlaps were fixed, which are new and which are still there (\"compare\" in the JSON)"},
++             {"sweep", "DesignCheckSweep", Takes::Value, "",
++              "Turn parts and check their overlaps at each step (implies --design-check sweep): a JSON file {\"moving\": [\"Bar*\"], \"axis\": [px, py, pz, dx, dy, dz], \"from\": 0, \"to\": 80, \"step\": 5}; \"carry\": {\"from\": [\"Bolts\"], \"margin\": 3} also turns the solids of those parts whose centre is in the moving parts' box; {\"joint\": \"Revolute\", \"from\": 0, \"to\": 360, \"step\": 10} turns an assembly's revolute joint instead, the parts moving as the joints and formulas say"},
++             {"sweep-linear", "DesignCheckSweepLinear", Takes::Value, "",
++              "Move parts along a direction and check them at each step (implies --design-check sweep): \"Idler:+X:0:4[:steps]\" (the parts: labels or names, * and ?, several with commas; the direction +X, -Y, Z or dx,dy,dz; from and to in mm; 20 steps by default, and both ends). At each position the overlaps of the moving parts and what touches nothing; the clean ranges are said (\"sweep\" of the JSON: at, clean). The same in a --sweep file: {\"moving\": [\"Idler\"], \"direction\": [1, 0, 0], \"from\": 0, \"to\": 4, \"steps\": 20}"},
++             {"sweep-video", "DesignCheckSweepVideo", Takes::Value, "",
++              "With --sweep or --sweep-linear: draw the motion, one picture a step, the overlaps red as --highlight-interference: out.mp4 (ffmpeg; a GIF when there is none), out.gif, or a folder for the PNG frames"},
++             {"sweep-video-only", "DesignCheckSweepVideoOnly", Takes::Nothing, "",
++              "With --sweep-video: the video only, quickly (a model of 200 parts took 4 minutes for 24 pictures): no overlap measured, nothing red, no clean ranges; the JSON says the positions only. --size and --view set the picture"},
++             {"no-check-on-save", "NoCheckOnSave", Takes::Nothing, "",
++              "For saves in bulk only: do not run the design check when a script or a command saves a document (it always runs otherwise, the result on stderr; each save then says NOT checked)"},
++             {"interference", nullptr, Takes::Nothing, "",
++              "Report overlapping solids of the visible objects (the solids only; --design-check interference is the check of the parts: their names, where they overlap, the pairs kept in the file, the parts not checked)"},
++             {"interference-report", "InterferenceReport", Takes::Value, "",
++              "Like --interference and also write the pairs as JSON to this file"},
++         }},
++        {"Maker's parts, placing, mass (freecad-plus)",
++         {
++             {"step-info", "StepInfo", Takes::Value, "",
++              "What a STEP (also IGES, BREP) is like: overall size, principal axes, round faces (axis, radius, length), flat faces by direction, likely mounting faces (-o info.json: a JSON file; --json: JSON on stdout). The face names can be given to MatePlace.place as they are"},
++             {"place", "PlaceSpec", Takes::Value, "",
++              "Place parts by faces and axes and save: JSON [{\"object\": \"TNut\", \"face_on\": [\"TNut.Face10\", \"Rail.Face7\"], \"axis_to\" or \"parallel\": [...], \"offset\": 0, \"ref\", \"at\", \"fit\": [\"Rail\"]}]; the smallest rotation is chosen and what is left over is said"},
++             {"snap", "SnapSpec", Takes::Value, "",
++              "Move until touching: the first part moved straight until it touches the second, and saved: \"Idler,Belt\" (the nearest way), \"Lid,Box,-Z\" or \"Lid,Box,0,0,-1\" (that way). Never into it (overlapping: out of it, stopped where they touch); ; for several"},
++             {"fit-check", "FitCheck", Takes::Value, "",
++              "Does a part sit in its slot or hole as meant: \"TNut,Rail\" (the first against the second; ; for several). The gap or penetration of facing faces, the gap of round faces on one axis, the volume sunk in; exit code 1 on a penetration"},
++             {"mass", "MassReport", Takes::ValueOrNot, "-",
++              "Material, density, mass and centre of gravity of each part; mass and centre of gravity of each group and of the whole (--mass mass.json: also a JSON file; --json: JSON on stdout)"},
++             {"mass-density", "MassDensity", Takes::Value, "",
++              "Materials or densities for --mass by name: a JSON file or the JSON itself {\"Frame*\": \"A6063\", \"Plate_*\": 2700, \"Motor*\": {\"mass\": 1.2}}"},
++             {"bom", "BomFile", Takes::Value, "",
++              "Write the parts list (BOM) as CSV: a row for each part (the links of one original counted together), its part number, MPN, supplier, URL and unit price kept on the parts (Bom.set_purchase), the subtotals, a total for each currency and the fields each row lacks (also said at the end); .json for JSON. Shop pages are not read"},
++             {"require", "Require", Takes::ValueOrNot, "-",
++              "Measure the conditions of the design: \"wall(Plate) >= 3; gap(Plate, Lid) >= 0.2\" or a text file with one a line. They are put in the document in place of those there (-o keeps them; the design check then looks at them too); alone: those the document has. What cannot be measured is \"not known\", never met. Exit code 1 when one is not met or not known; --json: JSON on stdout"},
++             {"faces", "ShapeFaces", Takes::ValueOrNot, "-",
++              "The faces of the parts (--faces Plate: of one part) with names that last when the numbers change (Pad/top, Hole/inner(2)), for the conditions and for scripts (ShapeNames.py); --json: JSON on stdout"},
++             {"bom-fields", "BomFields", Takes::Value, "",
++              "Put the purchase fields on the parts from a JSON {\"part\": {\"PartNumber\", \"MPN\", \"Supplier\", \"URL\", \"UnitPrice\", \"Currency\"}} or a CSV with a column of part names (the CSV of --bom, filled in, will do); names or labels, * and ? match. Before -o, which then keeps them in the file"},
++         }},
++        {"Rough estimates (freecad-plus; formulas and assumptions in the output)",
++         {
++             {"thermal", "ThermalSpec", Takes::Value, "",
++              "Rough temperature rise inside an enclosure: a JSON file or the JSON itself (the spec below); convection, radiation, the vents\' stack effect; the heat resistance of the contact to a plate on a line of its own"},
++             {"beam", "BeamSpec", Takes::Value, "",
++              "Rough deflection, stress and safety factor of a beam: JSON {\"part\": \"Frame_1\" | \"profile\": \"20-6\" | \"section\": {\"rect\": [b, h]}, \"span\": mm, \"support\": \"simple|cantilever|fixed\", \"load\": {\"force\": N, \"at\": mm} | {\"uniform\": N}, \"material\": \"A6063\"}"},
++             {"pullout", "PulloutSpec", Takes::Value, "",
++              "Rough force to pull a screw out of a 3D-printed wall: JSON {\"size\": \"M3\", \"engagement\": 6, \"material\": \"PLA\", \"method\": \"insert|self_tap\", \"insert_od\": 4.6, \"safety\": 4}"},
++             {"loosening", "Loosening", Takes::ValueOrNot, "1",
++              "Whether the screws of vibrating parts (--vibrating or Vibrates=True) have a spring washer or a threadlocker (ThreadLocker) recorded"},
++             {"vibrating", "Vibrating", Takes::Value, "",
++              "With --loosening (implied): the vibrating parts, a glob on the label or name of a part or its group (commas for several)"},
++             {"print-fit", "PrintFit", Takes::Value, "",
++              "Does each printed part fit a 3D printer\'s build volume: \"Bambu X1\", \"Bambu P1\", \"Prusa MK4\", \"Ender-3\" (nominal, approximate) or x,y,z mm; the way it fits and the room left, else where to cut"},
++             {"print-parts", "PrintParts", Takes::Value, "",
++              "With --print-fit: the printed parts (globs, commas); default: the property Process=\"3DP\" or a material PLA, PETG, ABS..."},
++             {"split", "PrintSplit", Takes::Nothing, "",
++              "With --print-fit: cut the parts that do not fit into pieces, saved as <name>_split.FCStd and <name>_split/*.stl"},
++         }},
++        {"Scripts and updates (freecad-plus)",
++         {
++             {"hidden", "StartHidden", Takes::Nothing, "",
++              "GUI only: do not show the main window and exit after processing the input files; for running scripts that need the GUI (e.g. saving images)"},
++             {"gui-script", "GuiScript", Takes::Value, "",
++              "Run a Python script that needs the GUI (e.g. TechDraw's view providers) without a screen: its output and errors as from any script, exit code 1 on an exception; arguments after --"},
++             {"check-update", "CheckUpdate", Takes::Nothing, "",
++              "Say whether a newer release of freecad-plus is out: the newest, its file for this system, the address and the SHA256 (exit code 10 when newer)"},
++             {"update", "UpdateDir", Takes::Value, "",
++              "Download the newest release's file for this system into this folder and check its SHA256; on Linux it then becomes the version the launchers freecad-plus and freecadcmd-plus (~/.local/bin) start, and the launchers of earlier versions found there are pointed at it too (--no-launchers: download only)"},
++             {"install-launchers", "InstallLaunchers", Takes::ValueOrNot, "",
++              "Linux: make the launchers freecad-plus and freecadcmd-plus in ~/.local/bin start this AppImage (or a given AppImage or squashfs-root folder), through one link so that they never start different versions; launchers of earlier versions found there are pointed at it too"},
++             {"no-launchers", "NoLaunchers", Takes::Nothing, "",
++              "With --update: download only, leave the launchers as they are"},
++             {"watch", "Watch", Takes::Nothing, "",
++              "GUI: watch the files opened (and the script of --watch-script, or the one kept in the document) and show them again when they change on disk; never over changes not saved"},
++             {"watch-script", "WatchScript", Takes::Value, "",
++              "GUI: the Python script that builds the model: run again when it changes, its document put in place of the one shown (implies --watch)"},
++         }},
++    };
++    return all;
++}
++// clang-format on
++
++std::string longName(const Option& option)
++{
++    const std::string name = option.name;
++    return name.substr(0, name.find(','));
++}
++
++po::value_semantic* semantic(const Option& option)
++{
++    switch (option.takes) {
++        case Takes::Value:
++            return po::value<std::string>();
++        case Takes::Values:
++            return po::value<std::vector<std::string>>()->composing();
++        case Takes::ValueOrNot:
++            return po::value<std::string>()->implicit_value(option.text);
++        case Takes::Nothing:
++            break;
++    }
++    return new po::untyped_value(true);  // owned by the option_description, as the others
++}
++
++std::string valueOf(const Option& option, const po::variable_value& given)
++{
++    if (option.takes == Takes::Nothing) {
++        return "1";
++    }
++    if (option.takes != Takes::Values) {
++        return given.as<std::string>();
++    }
++    std::string joined;
++    for (const auto& one : given.as<std::vector<std::string>>()) {
++        joined += (joined.empty() ? "" : option.text) + one;
++    }
++    return joined;
++}
++
++// What an option asks for besides its own key
++void implied(const po::variables_map& vm, std::map<std::string, std::string>& config)
++{
++    const auto given = [&vm](std::initializer_list<const char*> names) {
++        return std::ranges::any_of(names, [&vm](const char* name) { return vm.contains(name); });
++    };
++    // an option of a check asks for the check
++    if (!given({"design-check"})) {
++        if (given({"ground", "contact-tolerance"})) {
++            config["DesignCheck"] = "contact";
++        }
++        else if (given({"sweep", "sweep-linear", "sweep-video"})) {
++            config["DesignCheck"] = "sweep";
++        }
++        else if (given({"strict", "design-check-out", "no-ignore", "compare", "board",
++                        "board-placement", "board-shapes"})) {
++            config["DesignCheck"] = "all";
++        }
++    }
++    if (given({"interference"}) && !given({"interference-report"})) {
++        config["InterferenceReport"] = "-";
++    }
++    if (given({"vibrating"}) && !given({"loosening"})) {
++        config["Loosening"] = "1";
++    }
++    // --service alone pulls out only, the pictures take the order of the tree
++    if (!given({"assembly-sequence"})) {
++        if (given({"stills", "video", "frames-dir"})) {
++            config["AssemblySequence"] = "tree";
++        }
++        else if (given({"service"})) {
++            config["AssemblySequence"] = "none";
++        }
++        else if (given({"frames-per-step"})) {
++            config["AssemblySequence"] = "tree";
++        }
++    }
++    if (given({"force"})) {
++        config["OutputsCache"] = "1";  // made again, and recorded for the next run
++    }
++    if (given({"watch-script"})) {
++        config["Watch"] = "1";
++    }
++    if (given({"install-launchers"})) {
++        config["InstallLaunchersAsked"] = "1";  // its value may be empty
++    }
++    // the progress of the long operations and the seconds of each step on stderr: on by default
++    // (field report 2026-12-09: 15 minutes without a word), --quiet turns it off
++    config["RenderProgress"] = given({"quiet"}) && !given({"progress"}) ? "0" : "1";
++    // -o info.json with these: the JSON of the result, not an export
++    if (given({"output"})) {
++        for (const auto& [option, key] : {std::pair {"step-info", "StepInfoOut"},
++                                          std::pair {"assembly-sequence", "AssemblySequenceOut"}}) {
++            if (given({option})) {
++                config[key] = vm["output"].as<std::string>();
++                config.erase("SaveFile");
++            }
++        }
++    }
++}
++
++// The last line of an error about the options
++std::string seeHelp(const std::string& prog)
++{
++    return std::vformat(App::ProgramHelp::japanese() ? "オプションの説明は {} --help で出ます。\n"
++                                                     : "See '{} --help' for the options.\n",
++                        std::make_format_args(prog));
++}
++
++// What boost says about the options, in the language of the user
++std::string sayBoostError(const std::exception& e)
++{
++    if (!App::ProgramHelp::japanese()) {
++        return e.what();
++    }
++    if (const auto* named = dynamic_cast<const po::error_with_option_name*>(&e)) {
++        const std::string option = named->get_option_name();
++        if (const auto* syntax = dynamic_cast<const po::invalid_syntax*>(&e)) {
++            if (syntax->kind() == po::invalid_syntax::missing_parameter) {
++                return option + " には値が要ります";
++            }
++            if (syntax->kind() == po::invalid_syntax::extra_parameter) {
++                return option + " に値は付けられません";
++            }
++        }
++        if (dynamic_cast<const po::multiple_occurrences*>(&e)) {
++            return option + " は 1 回だけ書けます";
++        }
++        if (dynamic_cast<const po::validation_error*>(&e)) {
++            return option + " の値が正しくありません";
++        }
++        if (dynamic_cast<const po::ambiguous_option*>(&e)) {
++            return option + " だけでは、どのオプションか決まりません";
++        }
++        if (!option.empty()) {
++            return option + " の書き方が正しくありません";
++        }
++    }
++    return std::string("オプションの書き方が正しくありません: ") + e.what();
++}
++
++// The option of `options` nearest to `name` (a typing mistake: two letters at most, or three for
++// a long name), or "" if none is that near
++std::string nearestOption(const std::string& name, const po::options_description& options)
++{
++    auto distance = [](const std::string& a, const std::string& b) {
++        std::vector<size_t> row(b.size() + 1);
++        for (size_t j = 0; j <= b.size(); j++) {
++            row[j] = j;
++        }
++        for (size_t i = 1; i <= a.size(); i++) {
++            size_t diagonal = row[0];
++            row[0] = i;
++            for (size_t j = 1; j <= b.size(); j++) {
++                const size_t up = row[j];
++                row[j] = std::min({row[j] + 1, row[j - 1] + 1, diagonal + (a[i - 1] == b[j - 1] ? 0 : 1)});
++                diagonal = up;
++            }
++        }
++        return row[b.size()];
++    };
++    std::string best;
++    size_t bestDistance = name.size() > 8 ? 3 : 2;
++    for (const auto& option : options.options()) {
++        const std::string& candidate = option->long_name();
++        if (candidate.empty()) {
++            continue;
++        }
++        const size_t d = distance(name, candidate);
++        if (d <= bestDistance && (best.empty() || d < distance(name, best))) {
++            best = candidate;
++        }
++    }
++    return best;
++}
++
++}  // namespace
++
++namespace App::CliOptions
++{
++
++void declare(po::options_description& shown)
++{
++    for (const auto& group : groups()) {
++        po::options_description options(group.title);
++        for (const auto& option : group.options) {
++            options.add_options()(option.name, semantic(option), option.help);
++        }
++        shown.add(options);
++    }
++}
++
++void toConfig(const po::variables_map& vm, std::map<std::string, std::string>& config)
++{
++    for (const auto& group : groups()) {
++        for (const auto& option : group.options) {
++            const std::string name = longName(option);
++            if (option.key && vm.contains(name)) {
++                config[option.key] = valueOf(option, vm[name]);
++            }
++        }
++    }
++    implied(vm, config);
++}
++
++void checkTogether(const po::variables_map& vm)
++{
++    struct Rule
++    {
++        std::vector<const char*> options;
++        std::vector<const char*> need;  // one of them; the first ones are named in the message
++    };
++    static const std::vector<const char*> pictures {
++        "render", "render-list", "export-svg", "export-polygons", "export-pptx", "export-web", "output",
++        "export-drawings", "assembly-sequence", "stills", "video", "frames-dir", "service",
++        "sweep-video", "sweep", "sweep-linear"};
++    static const std::vector<const char*> checks {
++        "design-check", "output", "interference", "interference-report", "highlight-interference",
++        "strict", "design-check-out", "compare", "no-ignore", "ground", "contact-tolerance", "sweep",
++        "sweep-linear", "board", "place", "snap", "cables", "bom-fields"};
++    static const std::vector<Rule> rules {
++        {{"view", "size", "render-style", "up", "region", "focus", "section", "section-color", "colors",
++          "deflection", "max-seconds"},
++         pictures},
++        {{"highlight-interference", "mark"}, {"render", "render-list"}},
++        {{"pose", "only"},
++         {"render", "render-list", "output", "export-web", "export-svg", "export-polygons", "export-pptx",
++          "export-drawings", "design-check", "interference", "interference-report", "require", "mass", "faces",
++          "export-plates", "bom", "export-mjcf"}},
++        {{"export-edges"}, {"export-svg", "export-polygons", "export-pptx"}},
++        {{"web-exclude", "web-simplify", "web-small", "web-build"}, {"export-web"}},
++        {{"check-layout", "line-width"}, {"export-drawings", "output"}},
++        {{"no-dimensions"}, {"output", "export-drawings"}},
++        {{"with-2d", "wrl-units", "jww-paper", "jww-scale"}, {"output"}},
++        {{"mjcf-density", "mjcf-mesh"}, {"export-mjcf"}},
++        {{"ignore-pairs"}, checks},
++        {{"mass-density"}, {"mass", "bom", "export-mjcf"}},
++        {{"cable-region", "report"}, {"cables"}},
++        {{"print-parts", "split"}, {"print-fit"}},
++        {{"sweep-video"}, {"sweep", "sweep-linear"}},
++        {{"sweep-video-only"}, {"sweep-video"}},
++        {{"no-launchers"}, {"update"}},
++    };
++    if (vm.contains("gui-script")) {
++        return;
++    }
++    if (vm.contains("input-file")) {
++        // a script reads the options for itself
++        for (const auto& name : vm["input-file"].as<std::vector<std::string>>()) {
++            const Base::FileInfo file(name);
++            if (!file.exists() || file.hasExtension({"py", "fcmacro", "fcscript"})) {
++                return;
++            }
++        }
++    }
++    for (const auto& rule : rules) {
++        const auto given = std::ranges::find_if(rule.options, [&vm](const char* o) { return vm.contains(o); });
++        if (given == rule.options.end()
++            || std::ranges::any_of(rule.need, [&vm](const char* o) { return vm.contains(o); })) {
++            continue;
++        }
++        constexpr std::size_t named = 3;
++        std::stringstream str;
++        const bool japanese = App::ProgramHelp::japanese();
++        str << "--" << *given << (japanese ? " だけでは何も起きません。一緒に要るもの: " : " does nothing without ");
++        for (std::size_t i = 0; i < std::min(named, rule.need.size()); ++i) {
++            const std::string need = rule.need[i];
++            str << (i ? (japanese ? " か " : " or ") : "") << (need == "output" ? "-o" : "--" + need);
++        }
++        if (rule.need.size() > named) {
++            str << (japanese ? "（ほかの出力でもよい）" : " (or another output)");
++        }
++        str << (japanese ? "\nオプションの説明は --help で出ます。\n" : "\nSee '--help' for the options.\n");
++        throw Base::UnknownProgramOption(str.str());
++    }
++}
++
++std::string sayError(const std::exception& error, const po::options_description& shown, const std::string& prog)
++{
++    const auto* unknown = dynamic_cast<const po::unknown_option*>(&error);
++    if (!unknown) {
++        return sayBoostError(error) + '\n' + seeHelp(prog);
++    }
++    std::string name = unknown->get_option_name();
++    name.erase(0, name.find_first_not_of('-'));
++    std::stringstream str;
++    const bool japanese = App::ProgramHelp::japanese();
++    const std::string option = (name.size() == 1 ? "-" : "--") + name;
++    if (japanese) {
++        str << option << " というオプションはありません";
++    }
++    else {
++        str << "unknown option " << option;
++    }
++    const std::string closest = name.size() == 1 ? std::string() : nearestOption(name, shown);
++    if (!closest.empty()) {
++        str << (japanese ? "（--" : " (did you mean --") << closest << (japanese ? " のことですか？）" : "?)");
++    }
++    str << '\n' << seeHelp(prog);
++    return str.str();
++}
++
++}  // namespace App::CliOptions
+diff --git a/src/App/CliOptions.h b/src/App/CliOptions.h
+new file mode 100644
+index 000000000..0c0007528
+--- /dev/null
++++ b/src/App/CliOptions.h
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <exception>
++#include <map>
++#include <string>
++
++namespace boost::program_options
++{
++class options_description;
++class variables_map;
++}  // namespace boost::program_options
++
++// The options of the command line that freecad-plus adds. Application.cpp keeps those of FreeCAD
++// and asks here for the rest: a new option is one line of the table in CliOptions.cpp.
++namespace App::CliOptions
++{
++
++// Adds the options, group by group
++void declare(boost::program_options::options_description& shown);
++
++// The options given into the configuration (App::GetApplication().Config())
++void toConfig(const boost::program_options::variables_map& vm, std::map<std::string, std::string>& config);
++
++/** An option that only changes what another one does, given without any of those: the run ended
++ * with exit code 0 and nothing was made, and a forgotten --render was not noticed.
++ * Throws Base::UnknownProgramOption. */
++void checkTogether(const boost::program_options::variables_map& vm);
++
++// What is wrong with the options, in the language of the user: one line, with the option meant if
++// it is a typing mistake, not the pages of every option (trial report 2026-12, N13 and N14)
++std::string sayError(const std::exception& error,
++                     const boost::program_options::options_description& shown,
++                     const std::string& prog);
++
++}  // namespace App::CliOptions
+-- 
+2.43.0
+
