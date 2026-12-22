@@ -1,0 +1,1163 @@
+From b71b61fa7cccec179e19d5454d71b09ff2004da7 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 23 Dec 2026 05:44:38 +0900
+Subject: [PATCH 1340/1342] Unified: the work of the AI is seen in the 3D view
+ while it is written
+
+Each line of a design is made as it arrives; what is new shines and settles, a pointer names it,
+the camera keeps it in sight. One step of Undo as before; the user's own work is never taken back.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AIAgentBridge.py |  48 +++-
+ src/Mod/Unified/AIPretend.py     |  30 ++-
+ src/Mod/Unified/AISession.py     | 121 ++++++++-
+ src/Mod/Unified/AITools.py       | 128 +++++++--
+ src/Mod/Unified/AIWatchGui.py    | 447 +++++++++++++++++++++++++++++++
+ src/Mod/Unified/CMakeLists.txt   |   2 +-
+ src/Mod/Unified/DesignFile.py    |  62 +++--
+ src/Mod/Unified/TestAISession.py |  47 +++-
+ src/Mod/Unified/UnifiedChrome.py |   3 +
+ 9 files changed, 828 insertions(+), 60 deletions(-)
+ create mode 100644 src/Mod/Unified/AIWatchGui.py
+
+diff --git a/src/Mod/Unified/AIAgentBridge.py b/src/Mod/Unified/AIAgentBridge.py
+index 90c2ccab3..5e3e995c2 100644
+--- a/src/Mod/Unified/AIAgentBridge.py
++++ b/src/Mod/Unified/AIAgentBridge.py
+@@ -5,6 +5,8 @@ FreeCAD（AIChatGui）とは標準入出力の JSON 行でやり取りする。
+   FreeCAD → ここ: {"type": "user", "text"} / {"type": "result", "id", "content", "is_error"} /
+                   {"type": "interrupt"} / {"type": "reset"} / {"type": "resume", "id"}（前の会話の続きから）
+   ここ → FreeCAD: {"type": "ready"} / {"type": "text", "text"} / {"type": "call", "id", "tool", "args"} /
++                  {"type": "preparing", "tool"}（これから使う道具） /
++                  {"type": "writing", "tool", "args"}（道具へ渡すものの、ここまでに書けた分。設計の文は 1 行ごと） /
+                   {"type": "session", "id"}（この会話の識別子。履歴から戻るときに使う） /
+                   {"type": "done", "error"} / {"type": "fatal", "text"}
+ AI の道具（FreeCAD を見る・動かす）は、呼ばれるたびに FreeCAD へ頼んで結果を待つ。
+@@ -15,6 +17,7 @@ import asyncio
+ import itertools
+ import json
+ import os
++import re
+ import sys
+ 
+ try:
+@@ -200,9 +203,10 @@ TOOLS = [
+     ("get_document", "開いている文書の物の一覧と、今の選択を返す", {}, []),
+     ("make_design", "設計の文から部品を作る（1 回が元に戻すの 1 段）。できなかった手順と理由、部品の大きさ・体積、条件の値を返す。"
+                     "design を空にすると書き方の説明を返す",
+-     {"design": {"type": "string", "description": "設計の全文"},
+-      "description": {"type": "string", "description": "何を作るか（元に戻すの一覧に出る。日本語で短く）"}},
+-     ["design", "description"]),
++     # （description が先: 書いている途中から画面に形を出すとき、何を作っているかも出せる）
++     {"description": {"type": "string", "description": "何を作るか（元に戻すの一覧に出る。日本語で短く）"},
++      "design": {"type": "string", "description": "設計の全文"}},
++     ["description", "design"]),
+     ("run_python", "FreeCAD の中で Python を実行する（1 回が元に戻すの 1 段。エラーなら取り消す）。"
+                    "print の出力と、最後の式の値を返す",
+      {"code": {"type": "string", "description": "実行する Python"},
+@@ -218,6 +222,21 @@ TOOLS = [
+ ]
+ 
+ 
++_FIELD = re.compile(r'"(\w+)"\s*:\s*("(?:[^"\\]|\\u[0-9a-fA-F]{4}|\\[^u])*)')
++
++
++def so_far(text):
++    """書いている途中の JSON（文字の項目だけ）から、ここまでの値を読む"""
++    out = {}
++    for name, value in _FIELD.findall(text):
++        try:
++            # （2 つで 1 文字のものの、前半だけが届いていることがある）
++            out[name] = json.loads(value + '"').encode("utf-8", "ignore").decode("utf-8")
++        except ValueError:
++            pass
++    return out
++
++
+ # 1 回の依頼で、AI が道具を呼んで考えを進められる回数の上限
+ MAX_TURNS = 80
+ 
+@@ -229,6 +248,7 @@ class Bridge:
+         self.inbox = asyncio.Queue()
+         self.client = None
+         self.busy = False
++        self.writing = None  # [道具, 届いた JSON, もう知らせた行の数]
+ 
+     def send(self, **msg):
+         sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+@@ -252,7 +272,9 @@ class Bridge:
+         return create_sdk_mcp_server("freecad", tools=tools)
+ 
+     def options(self):
+-        env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
++        env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
++               # 道具へ渡すものも、書いたそばから届くようにする（形が 1 行ごとに現れる）
++               "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING": "1"}
+         # 受け継いだ認証の環境変数は main() で消してある。ここで渡すものだけが使われる
+         if self.oauth_token:
+             env["CLAUDE_CODE_OAUTH_TOKEN"] = self.oauth_token
+@@ -313,10 +335,26 @@ class Bridge:
+         if kind == "content_block_start" and block.get("type") == "text":
+             self.send(type="delta", start=True, text=block.get("text") or "")
+         elif kind == "content_block_start" and block.get("type") == "tool_use":
+-            self.send(type="preparing", tool=(block.get("name") or "").split("__")[-1])
++            self.writing = [(block.get("name") or "").split("__")[-1], "", 0]
++            self.send(type="preparing", tool=self.writing[0])
++        elif kind == "content_block_delta" and (event.get("delta") or {}).get("type") == "input_json_delta":
++            self.written(event["delta"].get("partial_json") or "")
+         elif kind == "content_block_delta" and (event.get("delta") or {}).get("type") == "text_delta":
+             self.send(type="delta", text=event["delta"].get("text") or "")
+ 
++    def written(self, more):
++        """設計の文の続きが届いた: 行が増えたら知らせる"""
++        if self.writing is None or self.writing[0] != "make_design":
++            return
++        self.writing[1] += more
++        if "\\n" not in more and not more.startswith("n"):
++            return
++        args = so_far(self.writing[1])
++        lines = args.get("design", "").count("\n")
++        if lines > self.writing[2]:
++            self.writing[2] = lines
++            self.send(type="writing", tool=self.writing[0], args=args)
++
+     @staticmethod
+     def question(text, images):
+         """query に渡すもの: 文だけ、または絵の付いた文"""
+diff --git a/src/Mod/Unified/AIPretend.py b/src/Mod/Unified/AIPretend.py
+index 147404733..ef6afc53c 100644
+--- a/src/Mod/Unified/AIPretend.py
++++ b/src/Mod/Unified/AIPretend.py
+@@ -4,6 +4,7 @@ Run by a plain Python; what is asked decides what it does (see TestAISession.py)
+ 
+ import json
+ import sys
++import time
+ 
+ 
+ def send(**msg):
+@@ -27,6 +28,29 @@ def call(n, tool, **args):
+             return msg
+ 
+ 
++PLATE = """幅 = 80
++part 取付板
++  板: extrude rect(幅, 60, r=4) 6
++  台: extrude circle(26) 14 on=板/top
++  軸穴: cut circle(14) through on=台/top
++  穴: hole M5 through clear on=板/top at=(30, 20)(-30, 20)(30, -20)(-30, -20)
++  丸め: fillet 1.5 台/top
++"""
++
++
++def write(n, design, pause, changed):
++    """A design that comes a line at a time, as the AI writes it"""
++    what = "取付板 80×60"
++    send(type="preparing", tool="make_design")
++    lines = design.splitlines(True)
++    for k in range(1, len(lines) + 1):
++        send(type="writing", tool="make_design", args={"description": what, "design": "".join(lines[:k])})
++        time.sleep(pause)
++    if changed:  # (the call says something else than what was written)
++        design = design.replace("幅 = 80", "幅 = 90")
++    return call(n, "make_design", description=what, design=design)
++
++
+ def say(text):
+     send(type="delta", start=True, text="")
+     for i in range(0, len(text), 7):
+@@ -43,9 +67,9 @@ def turn(text, images):
+         say("断られました" if said["is_error"] else "箱の高さを 20 mm にしました。")
+     elif "make" in text:
+         call(1, "make_design", design="", description="")
+-        done = call(2, "make_design", description="取付板 80×60",
+-                    design="part 取付板\n  板: extrude rect(80, 60, r=4) 6\n"
+-                           "  穴: hole M5 through clear on=板/top at=(30, 20)(-30, 20)(30, -20)(-30, -20)\n")
++        done = write(2, PLATE, 0.7 if "slowly" in text else 0, "changed" in text)
++        if done is None:
++            return  # stopped
+         call(3, "design_check")
+         say("**取付板 80×60×6** を作りました。\n\n- 四隅に φ5.5 の穴（M5 用）、中心間 60×40\n- 検査: 問題なし\n\n"
+             + ("（失敗: %s）" % done["content"][0]["text"] if done["is_error"] else "厚みを変えるなら、寸法を言ってください。"))
+diff --git a/src/Mod/Unified/AISession.py b/src/Mod/Unified/AISession.py
+index 02b127b4b..273d3f972 100644
+--- a/src/Mod/Unified/AISession.py
++++ b/src/Mod/Unified/AISession.py
+@@ -67,6 +67,7 @@ class Session(QtCore.QObject):
+     cleared = QtCore.Signal()         # another conversation: show all entries again
+     state_changed = QtCore.Signal()   # busy, status
+     auto_changed = QtCore.Signal(bool)
++    did = QtCore.Signal(object)       # a piece of work on the model is done: {"doc": name or None, "words"}
+ 
+     def __init__(self, parent=None):
+         super().__init__(parent)
+@@ -86,6 +87,10 @@ class Session(QtCore.QObject):
+         self._queue = []            # turns to come
+         self._later = []            # messages that came while a tool ran or a question was open
+         self._in_call = False
++        self._stopped = False       # the user stopped this turn: what still comes of it is not done
++        self._making = None         # a design that is being made (AITools.Making), and its step
++        self._making_step = None
++        self._making_call = None    # the call that asked for it, once the text is whole
+         self._asked = None          # (message, entry): code that waits for a yes
+         self._stopping = []
+         self._undo = []             # [document, undo step] of this turn
+@@ -154,13 +159,16 @@ class Session(QtCore.QObject):
+ 
+     def _start_turn(self, turn):
+         self._undo = []
++        self._stopped = False
+         self._turn = turn
+         self._set(busy=True, status=tr("Thinking…"))
+         self._write(type="user", **turn)
+ 
+     def stop(self):
+         self._queue.clear()
++        self._stopped = True
+         self._write(type="interrupt")
++        self._leave_design("利用者が止めた")
+         self._set(status=tr("Stopping…"))
+         if self._asked is not None:
+             self.answer(False)
+@@ -235,6 +243,7 @@ class Session(QtCore.QObject):
+     def _switch(self, session_id):
+         self._queue.clear()
+         self._later.clear()
++        self._leave_design("会話を始め直した")
+         AITools.reset()
+         if self._asked is not None:
+             (msg, _entry), self._asked = self._asked, None
+@@ -320,6 +329,7 @@ class Session(QtCore.QObject):
+     def _on_finished(self, *_args):
+         asked = self.key_asked  # that a key is needed has been said, which is why it ended
+         self.ready = False
++        self._leave_design()
+         self._forget_question()
+         self._close_open()
+         self._set(busy=False, status="")
+@@ -400,12 +410,108 @@ class Session(QtCore.QObject):
+ 
+     def _on_call_message(self, msg):
+         args = msg.get("args") or {}
++        if self._stopped:
++            self._reply(msg, "利用者が止めた")
++            return
+         if msg.get("tool") == "run_python" and not self.auto:
+             entry = self._add("ask", text=args.get("description", ""), code=args.get("code", ""), state="wait")
+             self._asked = (msg, entry)
+             self._set(status=tr("Waiting for your answer"))
+             return
+-        self._run(msg)
++        if msg.get("tool") == "make_design" and (args.get("design") or "").strip():
++            self._make(msg)
++        else:
++            self._run(msg)
++
++    # ---- a design is made while it is written, a statement at a time: the shape grows in the view
++    def _on_writing_message(self, msg):
++        """The design as far as it is written"""
++        args = msg.get("args") or {}
++        if self._stopped or msg.get("tool") != "make_design" or not (args.get("design") or "").strip():
++            return
++        if self._making is None and self._making_step is None:
++            self._making_step = self._step(msg)
++            self._begin_design(args)
++        if self._making is not None:
++            self._making_step["code"] = args["design"]
++            if not self._making.write(args["design"], False):
++                self._making.todo = []  # (the call will say it whole)
++            self._grow_soon()
++
++    def _begin_design(self, args):
++        try:
++            self._making = AITools.Making(args.get("description"))
++        except Exception as e:  # noqa: BLE001 - the call tells the AI
++            App.Console.PrintLog("AIChat: %s\n" % e)
++
++    def _make(self, msg):
++        """The whole of the design is here: what of it was made already stays"""
++        args = msg["args"]
++        if self._making_step is None:
++            self._making_step = self._step(msg)
++        self._making_step.update(text=words_of_step("make_design", args), code=args["design"])
++        if self._making is not None and not self._making.write(args["design"], True):
++            self._making.abort()
++            self._making = None
++        if self._making is None:
++            self._begin_design(args)
++            if self._making is None:
++                self._making_call = msg
++                self._end_design(AITools._text("作れなかった: 文書を開けない", True))
++                return
++            self._making.write(args["design"], True)
++        self._making.desc = (args.get("description") or "AI").strip()[:60]
++        self._making_call = msg
++        self._in_call = True
++        self._grow_soon()
++
++    def _grow_soon(self):
++        making = self._making
++        Later.later(0, lambda: self._grow() if self._making is making and making is not None else None)
++
++    def _grow(self):
++        """One statement; the window lives on between them"""
++        making = self._making
++        try:
++            row = making.step()
++        except Exception as e:  # noqa: BLE001 - the user changed the document, or closed it
++            making.abort()
++            self._making = None
++            if self._making_call is not None:
++                self._end_design(AITools._text("%s" % e, True))
++            return
++        if row is not None:
++            words = row.get("name") or ""
++            if words:
++                self._set(status="%s  %s" % (self._making_step["text"], words))
++            self.did.emit({"doc": making.name, "words": words})
++            self._grow_soon()
++        elif self._making_call is not None:
++            result = making.finish()
++            self._making = None
++            self.did.emit({"doc": making.name, "words": ""})
++            self._end_design(result)
++
++    def _end_design(self, result):
++        msg, step = self._making_call, self._making_step
++        self._making_call = self._making_step = None
++        self._in_call = False
++        self._finished(msg, step, result)
++        self._go_on()
++
++    def _leave_design(self, why=None):
++        """What was not finished goes; the AI is told if it waits for it"""
++        making, msg = self._making, self._making_call
++        if self._making_step is not None:
++            self._making_step["state"] = "refused"
++        self._making = self._making_step = self._making_call = None
++        if making is not None:
++            making.abort()
++            self.did.emit({"doc": making.name, "words": ""})
++        if msg is not None:
++            self._in_call = False
++            if why:
++                self._reply(msg, why)
+ 
+     def _run(self, msg):
+         step = self._step(msg)
+@@ -417,13 +523,22 @@ class Session(QtCore.QObject):
+             result = dict(AITools.call(msg.get("tool"), msg.get("args")))
+         finally:
+             self._in_call = False
+-        for name in result.pop("changed", ()):
++        self._finished(msg, step, result)
++
++    def _finished(self, msg, step, result):
++        """A tool is done: how it went is said to the user and to the AI"""
++        result = dict(result)
++        changed = result.pop("changed", ())
++        for name in changed:
+             doc = App.listDocuments().get(name)
+             if doc is not None and doc.UndoCount:
+                 self._undo.append([name, doc.UndoNames[0]])
+         step["state"] = "failed" if result.get("is_error") else "done"
+         self._change(self.entries_work())
+         self._write(type="result", id=msg.get("id"), **result)
++        if msg.get("tool") == "run_python":
++            for name in changed:
++                self.did.emit({"doc": name, "words": (msg.get("args") or {}).get("description") or ""})
+         self._set(status=tr("Thinking…"))
+ 
+     def _on_session_message(self, msg):
+@@ -432,6 +547,7 @@ class Session(QtCore.QObject):
+             AIRuntime.history.rename(old, self.session_id)
+ 
+     def _on_done_message(self, msg):
++        self._leave_design()  # (stopped while it was written)
+         self._close_open()
+         if self._undo:
+             self._add("undo", steps=self._undo, state="ready")
+@@ -487,6 +603,7 @@ class Session(QtCore.QObject):
+             old.closeWriteChannel()  # the end of its input ends it
+             self._stopping.append(old)
+             Later.later(3000, lambda: self._reap(old))
++        self._leave_design()
+         self._forget_question()
+         self._later.clear()
+         self._close_open()
+diff --git a/src/Mod/Unified/AITools.py b/src/Mod/Unified/AITools.py
+index d8c51aca9..c95bea8a2 100644
+--- a/src/Mod/Unified/AITools.py
++++ b/src/Mod/Unified/AITools.py
+@@ -482,39 +482,115 @@ def _state(doc):
+     return [o.Name for o in doc.Objects], list(doc.UndoNames), doc.UndoCount
+ 
+ 
+-def make_design(args):
+-    """設計ファイルの文字から作る。前に作ったものは、だれも手を加えていなければ作り直す"""
++class Interrupted(RuntimeError):
++    """利用者が文書に手を加えたので、続きを作れない"""
++
++
++class Making:
++    """設計の文から作っている途中のもの。1 文ずつ作るので、文がまだ書かれている間にも進められる（AISession）。
++    全体で「元に戻す」の 1 段。前に作ったものは、だれも手を加えていなければ作り直す"""
++
++    def __init__(self, desc):
++        import DesignFile
++
++        self.desc = (desc or "AI").strip()[:60]
++        self.said, self.todo, self.made = [], [], []
++        doc = App.ActiveDocument
++        again = doc is not None and doc.Name in _designs and _designs[doc.Name] == _state(doc)
++        self.own = doc is None or bool(doc.Objects and not again)  # この文書は、これを作るために開いた
++        if self.own:
++            if doc is not None and doc.Name in _designs:
++                self.said.append("（前に作った文書には手が加わっているので、残して新しい文書に作った）")
++            doc = App.newDocument("Design")
++        self.doc, self.name = doc, doc.Name
++        doc.UndoMode = 1
++        doc.openTransaction("AI: " + self.desc)
++        self.transaction = doc.getBookedTransactionID()
++        for name in [o.Name for o in reversed(doc.Objects)]:
++            if doc.getObject(name) is not None:
++                doc.removeObject(name)
++        self.builder = DesignFile.Builder(doc)
++
++    def write(self, text, whole):
++        """ここまでに書かれた文。もう作ったところが変わっていたら False"""
++        import DesignFile
++
++        found = DesignFile.statements(text) if whole else DesignFile.settled(text)
++        if found[: len(self.made)] != self.made:
++            return False
++        self.todo = found[len(self.made):]
++        return True
++
++    def _ours(self):
++        return self.name in App.listDocuments() \
++            and self.doc.getBookedTransactionID() == self.transaction
++
++    def step(self):
++        """次の 1 文を作って、その結果の行を返す。残りが無ければ None"""
++        if not self._ours():
++            raise Interrupted("利用者が文書に手を加えたので、途中で止めた。もう一度作ると、新しい文書にできる")
++        if not self.todo:
++            return None
++        before = App.ActiveDocument
++        App.setActiveDocument(self.name)
++        try:
++            self.made.append(self.todo.pop(0))
++            return self.builder.step(*self.made[-1])
++        finally:
++            if before is not None and before.Name != self.name:
++                App.setActiveDocument(before.Name)
++
++    def finish(self):
++        """作り終えて、AI に返す答えにする"""
++        _log_run(self.desc, "\n".join(s for _line, s, _why in self.made), "（最後の計算）", False)
++        try:
++            if not self._ours():
++                raise Interrupted("利用者が文書に手を加えた")
++            App.setActiveDocument(self.name)
++            report = self.builder.finish()
++            said = self.said + report.lines() + report.results(self.doc)
++        except Exception as e:  # noqa: BLE001 - AI に理由を返す
++            self.abort()
++            return _text("作れなかった。変更は取り消した: %s: %s" % (type(e).__name__, e), True)
++        self.doc.commitTransaction()
++        _designs[self.name] = _state(self.doc)
++        if _gui() is not None:
++            _activate(self.name)
++        said.append("（文書 %s。%s）" % (self.name, "全部の手順ができた" if report.ok else
++                                     "できなかった手順がある。直して、全文をもう一度渡す"))
++        return {**_text("\n".join(said), not report.ok), "changed": [self.name]}
++
++    def abort(self):
++        """作りかけを消して、前の様子に戻す"""
++        if not self._ours():
++            return
++        self.doc.abortTransaction()
++        if self.own and not self.doc.Objects:
++            App.closeDocument(self.name)
++
++
++def design_help():
+     import DesignFile
+ 
++    with open(os.path.join(os.path.dirname(os.path.abspath(DesignFile.__file__)), "design-file.md"), encoding="utf-8") as f:
++        return _text(f.read())
++
++
++def make_design(args):
++    """設計の文から、一度に作る（画面で 1 文ずつ見せるのは AISession）"""
+     text = args.get("design", "")
+     if not text.strip():
+-        with open(os.path.join(os.path.dirname(os.path.abspath(DesignFile.__file__)), "design-file.md"), encoding="utf-8") as f:
+-            return _text(f.read())
+-    desc = (args.get("description") or "AI").strip()[:60]
+-    doc, said = App.ActiveDocument, []
+-    again = doc is not None and doc.Name in _designs and _designs[doc.Name] == _state(doc)
+-    if doc is None or (doc.Objects and not again):
+-        if doc is not None and doc.Name in _designs:
+-            said.append("（前に作った文書には手が加わっているので、残して新しい文書に作った）")
+-        doc = App.newDocument("Design")
+-    _log_run(desc, text, "（実行中）", False)
+-    doc.UndoMode = 1
+-    doc.openTransaction("AI: " + desc)
++        return design_help()
++    making = Making(args.get("description"))
++    _log_run(making.desc, text, "（実行中）", False)
+     try:
+-        for name in [o.Name for o in reversed(doc.Objects)]:
+-            if doc.getObject(name) is not None:
+-                doc.removeObject(name)
+-        report = DesignFile.build(text, doc)
+-        said += report.lines() + report.results(doc)
++        making.write(text, True)
++        while making.step() is not None:
++            pass
+     except Exception as e:  # noqa: BLE001 - AI に理由を返す
+-        doc.abortTransaction()
++        making.abort()
+         return _text("作れなかった。変更は取り消した: %s: %s" % (type(e).__name__, e), True)
+-    doc.commitTransaction()
+-    _designs[doc.Name] = _state(doc)
+-    if _gui() is not None:
+-        _activate(doc.Name)
+-    said.append("（文書 %s。%s）" % (doc.Name, "全部の手順ができた" if report.ok else "できなかった手順がある。直して、全文をもう一度渡す"))
+-    return {**_text("\n".join(said), not report.ok), "changed": [doc.Name]}
++    return making.finish()
+ 
+ 
+ TOOLS = {"get_document": get_document, "make_design": make_design, "run_python": run_python, "screenshot": screenshot,
+diff --git a/src/Mod/Unified/AIWatchGui.py b/src/Mod/Unified/AIWatchGui.py
+new file mode 100644
+index 000000000..7a893f905
+--- /dev/null
++++ b/src/Mod/Unified/AIWatchGui.py
+@@ -0,0 +1,447 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The AI at work, seen in the 3D view: while it changes a model, what is new lights up and settles,
++a pointer with a few words says what was just done and where, the camera keeps the whole in sight
++(until the user turns the view), and a soft frame says that the AI is at it.
++
++Nothing of it belongs to the document, and nothing waits for it."""
++
++import math
++import time
++
++import FreeCAD as App
++import FreeCADGui as Gui
++import Part
++from PySide import QtCore, QtGui, QtWidgets
++
++import FootBarGui
++import Later
++import MeasureMath
++from AISession import session
++from AIViews import colors
++
++GLOW = 1.1  # seconds until what is new looks like the rest
++GLIDE = 0.45  # of the camera
++FRAME_MS = 33
++MOST_FACES = 1500  # above that a shape is shown as a whole, not face by face
++
++
++# ------------------------------------------------------------------ what is new in a shape
++
++
++def _rounded(*values):
++    return tuple(round(v, 4) + 0.0 for v in values)
++
++
++def _line(point, way):
++    """A line in space, the same whichever way and from wherever it is given"""
++    way = App.Vector(way)
++    if (way.x, way.y, way.z) < (-way.x, -way.y, -way.z):
++        way = way * -1
++    return _rounded(*way, *(point - way * point.dot(way)))
++
++
++def surface(face):
++    """The surface a face lies on: the same for what is left of a face that was cut"""
++    s = face.Surface
++    kind = type(s).__name__
++    if kind == "Plane":
++        way = App.Vector(s.Axis)
++        if (way.x, way.y, way.z) < (-way.x, -way.y, -way.z):
++            way = way * -1
++        return (kind, *_rounded(*way, way.dot(s.Position)))
++    if kind == "Cylinder":
++        return (kind, *_line(s.Center, s.Axis), *_rounded(s.Radius))
++    if kind == "Cone":
++        return (kind, *_rounded(*s.Apex, *s.Axis, s.SemiAngle))
++    if kind == "Sphere":
++        return (kind, *_rounded(*s.Center, s.Radius))
++    if kind == "Toroid":
++        return (kind, *_rounded(*s.Center, s.MajorRadius, s.MinorRadius))
++    return (kind, *_rounded(*face.CenterOfMass, face.Area))
++
++
++def new_faces(old, new):
++    """The faces of a shape that lie on no surface it had before"""
++    if old is None or old.isNull() or len(new.Faces) > MOST_FACES or len(old.Faces) > MOST_FACES:
++        return new.Faces
++    had = {surface(f) for f in old.Faces}
++    return [f for f in new.Faces if surface(f) not in had]
++
++
++def shown_shapes(doc):
++    """{name: shape in the document's space} of what one sees as parts"""
++    out = {}
++    for obj in doc.Objects:
++        body = obj.isDerivedFrom("PartDesign::Body")
++        if not body and not obj.isDerivedFrom("Part::Feature"):
++            continue
++        if obj.isDerivedFrom("Part::Part2DObject") or not obj.ViewObject.Visibility:
++            continue
++        around = obj.getParentGeoFeatureGroup()
++        if not body and around is not None and around.isDerivedFrom("PartDesign::Body"):
++            continue
++        shape = Part.getShape(obj)
++        if shape.isNull():
++            continue
++        if around is not None:
++            shape = shape.copy(False)
++            shape.Placement = around.getGlobalPlacement() * shape.Placement
++        out[obj.Name] = shape
++    return out
++
++
++def view_of(doc_name):
++    try:
++        views = Gui.getDocument(doc_name).mdiViewsOfType("Gui::View3DInventor")
++    except (NameError, AttributeError, RuntimeError):
++        return None
++    return views[0] if views else None
++
++
++# ------------------------------------------------------------------ in the view
++
++
++class Glow:
++    """Faces that shine and fade, over the model"""
++
++    def __init__(self, view, faces):
++        from pivy import coin
++
++        self.scene = view.getSceneGraph()
++        self.begun = time.monotonic()
++        accent = colors()["accent"]
++        color = (accent.redF(), accent.greenF(), accent.blueF())
++        self.root = coin.SoSeparator()
++        pick, light, offset = coin.SoPickStyle(), coin.SoLightModel(), coin.SoPolygonOffset()
++        pick.style = coin.SoPickStyle.UNPICKABLE
++        light.model = coin.SoLightModel.BASE_COLOR
++        offset.factor = offset.units = -2.0
++        self.fill, self.ink = coin.SoMaterial(), coin.SoMaterial()
++        for node in (pick, light, offset):
++            self.root.addChild(node)
++        for material in (self.fill, self.ink):
++            material.diffuseColor = color
++        self.fade(0.0)
++        points, triangles = [], []
++        size = max(1e-3, Part.Compound(faces).BoundBox.DiagonalLength)
++        for face in faces:
++            some, tri = face.tessellate(size * 0.004)
++            first = len(points)
++            points += [tuple(p) for p in some]
++            for a, b, c in tri:
++                triangles += [first + a, first + b, first + c, -1]
++        if triangles:
++            self.root.addChild(self.fill)
++            at, mesh = coin.SoCoordinate3(), coin.SoIndexedFaceSet()
++            at.point.setValues(0, len(points), points)
++            mesh.coordIndex.setValues(0, len(triangles), triangles)
++            self.root.addChild(at)
++            self.root.addChild(mesh)
++        lines, counts = [], []
++        for edge in {e.hashCode(): e for f in faces for e in f.Edges}.values():
++            some = edge.discretize(Deflection=size * 0.004) if edge.Length > 1e-6 and not edge.Degenerated else []
++            if len(some) > 1:
++                lines += [tuple(p) for p in some]
++                counts.append(len(some))
++        if counts:
++            wide, at, ink = coin.SoDrawStyle(), coin.SoCoordinate3(), coin.SoLineSet()
++            wide.lineWidth = 3.0
++            at.point.setValues(0, len(lines), lines)
++            ink.numVertices.setValues(0, len(counts), counts)
++            for node in (self.ink, wide, at, ink):
++                self.root.addChild(node)
++        self.scene.addChild(self.root)
++
++    def fade(self, part):
++        """part: 0 just made … 1 like the rest"""
++        left = (1.0 - part) ** 1.6
++        self.fill.transparency = 1.0 - 0.72 * left
++        self.ink.transparency = 1.0 - left
++
++    def tick(self):
++        """False when it is over"""
++        part = (time.monotonic() - self.begun) / GLOW
++        if part >= 1:
++            self.end()
++            return False
++        self.fade(part)
++        return True
++
++    def end(self):
++        k = self.scene.findChild(self.root)
++        if k >= 0:
++            self.scene.removeChild(k)
++
++
++class Glide:
++    """The camera, on its way to where all of the model is in sight"""
++
++    FIELDS = ("height", "heightAngle", "focalDistance", "nearDistance", "farDistance")
++
++    def __init__(self, view, box, turn=None):
++        from pivy import coin
++
++        self.coin = coin
++        self.camera = view.getCameraNode()
++        port = view.graphicsView().viewport()
++        aim = self.camera.copy()
++        if turn is not None:
++            aim.orientation.setValue(coin.SbRotation(*turn.Q))
++        aim.viewBoundingBox(coin.SbBox3f(box.XMin, box.YMin, box.ZMin, box.XMax, box.YMax, box.ZMax),
++                            port.width() / max(1, port.height()), 1.0)
++        # in the middle of what the field and the card of the AI leave free, with some room around it
++        taken = foot(port)
++        wider = 1.1 / (1 - taken)
++        turned, far = aim.orientation.getValue(), aim.focalDistance.getValue()
++        up, back = turned.multVec(coin.SbVec3f(0, 1, 0)), turned.multVec(coin.SbVec3f(0, 0, 1))
++        if hasattr(aim, "height"):
++            aim.height = span = aim.height.getValue() * wider
++        else:
++            aim.position.setValue(aim.position.getValue() + back * (far * (wider - 1)))
++            aim.focalDistance = far * wider
++            span = 2 * far * wider * math.tan(aim.heightAngle.getValue() / 2)
++        aim.position.setValue(aim.position.getValue() - up * (span * taken / 2))
++        self.begun = time.monotonic()
++        self.ends = [self._state(self.camera), self._state(aim)]
++        self.last = None
++
++    def _state(self, camera):
++        return (camera.position.getValue(), camera.orientation.getValue(),
++                {f: getattr(camera, f).getValue() for f in self.FIELDS if hasattr(camera, f)})
++
++    def tick(self):
++        if self.last is not None and not same_look(self.camera, self.last):
++            return False  # the user took hold of the view
++        part = min(1.0, (time.monotonic() - self.begun) / GLIDE)
++        way = part * part * (3 - 2 * part)
++        (p, r, f), (q, s, g) = self.ends
++        self.camera.position.setValue(p + (q - p) * way)
++        self.camera.orientation.setValue(self.coin.SbRotation.slerp(r, s, way))
++        for name in f:
++            getattr(self.camera, name).setValue(f[name] + (g[name] - f[name]) * way)
++        self.last = look(self.camera)
++        return part < 1
++
++    def end(self):
++        pass
++
++
++def foot(viewport):
++    """The part of the view, from below, that the field and the card of the AI cover"""
++    high = sum(one.room(viewport) for one in FootBarGui.standing)
++    return min(0.6, high / max(1, viewport.height()))
++
++
++def look(camera):
++    """Where a camera is and how it looks"""
++    size = camera.height if hasattr(camera, "height") else camera.heightAngle
++    return (*camera.position.getValue().getValue(), *camera.orientation.getValue().getValue(), size.getValue())
++
++
++def same_look(camera, was):
++    return all(abs(a - b) <= 1e-4 * max(1.0, abs(a), abs(b)) for a, b in zip(look(camera), was))
++
++
++class Frame(QtWidgets.QWidget):
++    """A soft edge of light around the view"""
++
++    WIDE = 14
++
++    def __init__(self, viewport):
++        super().__init__(viewport)
++        self.setObjectName("AIWorkFrame")
++        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
++        viewport.installEventFilter(self)
++        self.fit()
++        self.show()
++
++    def fit(self):
++        rect = self.parentWidget().rect()
++        self.setGeometry(rect)
++        inner = rect.adjusted(self.WIDE, self.WIDE, -self.WIDE, -self.WIDE)
++        self.setMask(QtGui.QRegion(rect).subtracted(QtGui.QRegion(inner)))
++
++    def eventFilter(self, _obj, event):
++        if event.type() == QtCore.QEvent.Resize:
++            self.fit()
++        return False
++
++    def paintEvent(self, _event):
++        p = QtGui.QPainter(self)
++        color = QtGui.QColor(colors()["accent"])
++        for k in range(self.WIDE):
++            color.setAlphaF(0.55 * (1 - k / self.WIDE) ** 2.2)
++            p.setPen(color)
++            p.drawRect(self.rect().adjusted(k, k, -k - 1, -k - 1))
++
++
++class Watch(QtCore.QObject):
++    """Follows the session and shows its work in the view of the document it is about"""
++
++    def __init__(self):
++        super().__init__()
++        self.running = []  # what moves: Glow, Glide
++        self.frame = self.marks = None
++        self.view_name = None  # the document whose view it is
++        self.had = {}  # document: {name: shape} as they were last seen
++        self.touched = {}  # document: names of the objects that changed since
++        self.watching = False
++        self.follows = True
++        self.placed = None  # how the camera was left
++        self.clock = QtCore.QTimer(self)
++        self.clock.setInterval(FRAME_MS)
++        self.clock.timeout.connect(self.tick)
++        self.leaving = QtCore.QTimer(self)
++        self.leaving.setSingleShot(True)
++        self.leaving.setInterval(2000)
++        self.leaving.timeout.connect(self.put_away)
++        session.state_changed.connect(self.look_after)
++        session.did.connect(self.show_work)
++
++    # ---- when
++    def look_after(self):
++        if session.busy == self.watching:
++            return
++        self.watching = session.busy
++        if session.busy:
++            self.leaving.stop()
++            self.follows, self.placed = True, None
++            self.had = {name: shown_shapes(doc) for name, doc in App.listDocuments().items() if view_of(name) is not None}
++            App.addDocumentObserver(self)
++            if App.ActiveDocument is not None:
++                self.enter(App.ActiveDocument.Name)
++        else:
++            App.removeDocumentObserver(self)
++            Later.later(300, self.see_the_result)  # (the card with the answer has its size then)
++            self.leaving.start()  # (the last words can be read)
++
++    def see_the_result(self):
++        """The answer does not stand over what was made"""
++        shapes = self.had.get(self.view_name)
++        if shapes and self.placed is not None and not self.watching:
++            view = view_of(self.view_name)
++            if view is not None:
++                self.keep_in_sight(view, shapes, False)
++                self.clock.start()
++        if not self.watching:
++            self.had, self.touched = {}, {}
++
++    def slotChangedObject(self, obj, prop):
++        if prop in ("Shape", "Placement", "Visibility", "Tip", "_GroupTouched"):
++            self.touched.setdefault(obj.Document.Name, set()).add(obj.Name)
++
++    def slotDeletedDocument(self, doc):
++        self.had.pop(doc.Name, None)
++        if doc.Name == self.view_name:
++            self.put_away()
++
++    # ---- where
++    def enter(self, doc_name):
++        view = view_of(doc_name)
++        if view is None or doc_name == self.view_name:
++            return view
++        self.put_away()
++        self.view_name = doc_name
++        self.frame = Frame(view.graphicsView().viewport())
++        self.marks = FootBarGui.Marks(view)
++        return view
++
++    def put_away(self):
++        """The view is as it was"""
++        self.clock.stop()
++        for one in [*self.running, self.marks, self.frame]:
++            try:
++                if isinstance(one, Frame):
++                    one.parentWidget().removeEventFilter(one)
++                    one.hide()
++                    one.deleteLater()
++                elif isinstance(one, FootBarGui.Marks):
++                    one.close()
++                elif one is not None:
++                    one.end()
++            except (RuntimeError, ReferenceError):
++                pass  # the view is gone
++        self.running, self.frame, self.marks, self.view_name = [], None, None, None
++
++    # ---- what
++    def show_work(self, what):
++        name = what["doc"]
++        doc = App.listDocuments().get(name)
++        changed = self.touched.pop(name, set())
++        if doc is None or not self.watching:
++            return
++        view = self.enter(name)
++        if view is None:
++            return
++        had, now = self.had.get(name, {}), shown_shapes(doc)
++        self.had[name] = now
++        faces = []
++        for one, shape in now.items():
++            if one not in had or (changed and not shape.isPartner(had[one])) or not shape.Placement.isSame(had[one].Placement, 1e-7):
++                faces += new_faces(had.get(one), shape)
++        if now:
++            self.keep_in_sight(view, now, first=not had)
++        if faces:
++            self.running.append(Glow(view, faces))
++            if what["words"]:
++                self.marks.show([MeasureMath.Mark([_middle(faces[0])], what["words"])])
++        if self.running:
++            self.clock.start()
++
++    def keep_in_sight(self, view, shapes, first):
++        """The camera moves only when something is out of sight, or all of it is small"""
++        camera = view.getCameraNode()
++        gliding = [r for r in self.running if isinstance(r, Glide)]
++        if not gliding and self.placed is not None and not same_look(camera, self.placed):
++            self.follows = False  # the user looks at something
++        if not self.follows:
++            return
++        box = App.BoundBox()
++        for shape in shapes.values():
++            box.add(shape.BoundBox)
++        if not first and self._in_sight(view, box):
++            self.placed = self.placed or look(camera)
++            return
++        turn = App.Rotation(App.Vector(0, 0, 1), 45) * App.Rotation(App.Vector(1, 0, 0), 54.7356)
++        self.running = [r for r in self.running if r not in gliding]
++        self.running.append(Glide(view, box, turn if first else None))
++
++    @staticmethod
++    def _in_sight(view, box):
++        port = view.graphicsView().viewport()
++        ratio = port.devicePixelRatioF()
++        wide, high = port.width() * ratio, port.height() * ratio
++        at = [view.getPointOnViewport(box.getPoint(k)) for k in range(8)]
++        xs, ys = [x / wide for x, _y in at], [y / high for _x, y in at]
++        inside = min(xs) > 0.03 and max(xs) < 0.97 and min(ys) > foot(port) and max(ys) < 0.97
++        return inside and max(max(xs) - min(xs), max(ys) - min(ys)) > 0.3
++
++    def tick(self):
++        going = []
++        for one in self.running:
++            try:
++                if one.tick():
++                    going.append(one)
++                elif isinstance(one, Glide):
++                    self.placed = one.last
++            except (RuntimeError, ReferenceError):
++                pass  # the view is gone
++        self.running = going
++        if not going:
++            self.clock.stop()
++
++
++def _middle(face):
++    """A point on the face, near its middle"""
++    a, b, c, d = face.ParameterRange
++    at = face.valueAt((a + b) / 2, (c + d) / 2)
++    return at if face.isInside(at, 1e-3, True) else face.Edges[0].valueAt(face.Edges[0].FirstParameter)
++
++
++watch = None
++
++
++def install():
++    global watch
++    if watch is None:
++        watch = Watch()
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 8dfffc4b1..6b7e8f2ea 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -78,7 +78,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/base.txt)
+ endif()
+ 
+ if(BUILD_GUI)
+-    list(APPEND Unified_Scripts InitGui.py UnifiedCommands.py DesignCheckGui.py ViewOnOpen.py ScreenCheck.py CheckOnSave.py AIChatGui.py AIViews.py UnifiedPreferences.py AIChat.svg LooseOutline.py
++    list(APPEND Unified_Scripts InitGui.py UnifiedCommands.py DesignCheckGui.py ViewOnOpen.py ScreenCheck.py CheckOnSave.py AIChatGui.py AIViews.py AIWatchGui.py UnifiedPreferences.py AIChat.svg LooseOutline.py
+         CommandAliases.py CommandSearchGui.py CommandCatalogGen.py
+         UnifiedChrome.py OtherTools.svg UnifiedSettings.py Search.svg DwgPlanGui.py)
+ endif(BUILD_GUI)
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index 319e46c87..a53a1a19b 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -271,6 +271,15 @@ def statements(text):
+     return out
+ 
+ 
++def settled(text):
++    """The statements of a text that is still being written which nothing to come can change"""
++    lines = text[: text.rfind("\n") + 1]
++    found = statements(lines)
++    if found and found[-1][1].count("(") > found[-1][1].count(")"):
++        found.pop()  # (it goes on in the next line)
++    return found
++
++
+ class Args:
+     """The words after the verb: those in order, and key=value"""
+ 
+@@ -748,28 +757,37 @@ class Builder:
+ 
+     # -- the lines
+     def run(self, text):
+-        for line, statement, why in statements(text):
+-            row = {"line": line, "step": statement if len(statement) < 60 else statement[:57] + "...", "result": "ok"}
+-            if self.body is not None:
+-                row["part"] = self.body.Label
+-            self.report.rows.append(row)
+-            self.row = row
+-            before = {o.Name for o in self.doc.Objects}
+-            name = None
+-            try:
+-                with Quiet(("Err",)):  # (why a step cannot be made is in the report)
+-                    name = self.statement(statement, why)
+-            except DesignError as e:
+-                row.update(result="skipped" if isinstance(e, Skipped) else "failed", why=str(e))
+-            except Exception as e:  # noqa: BLE001 - what went wrong is said, the rest goes on
+-                # (said in Japanese by another module, it is for the user)
+-                row.update(result="failed", why=str(e) if not str(e).isascii() else "%s: %s" % (type(e).__name__, e))
+-            if row["result"] != "ok":
+-                self._lose(statement, line)
+-                self._take_away(before)
+-            elif name:
+-                row["name"] = name
+-                self.lost.pop(name, None)  # (written again below the line that failed)
++        for one in statements(text):
++            self.step(*one)
++        return self.finish()
++
++    def step(self, line, statement, why):
++        """Make one statement; its row of the report"""
++        row = {"line": line, "step": statement if len(statement) < 60 else statement[:57] + "...", "result": "ok"}
++        if self.body is not None:
++            row["part"] = self.body.Label
++        self.report.rows.append(row)
++        self.row = row
++        before = {o.Name for o in self.doc.Objects}
++        name = None
++        try:
++            with Quiet(("Err",)):  # (why a step cannot be made is in the report)
++                name = self.statement(statement, why)
++        except DesignError as e:
++            row.update(result="skipped" if isinstance(e, Skipped) else "failed", why=str(e))
++        except Exception as e:  # noqa: BLE001 - what went wrong is said, the rest goes on
++            # (said in Japanese by another module, it is for the user)
++            row.update(result="failed", why=str(e) if not str(e).isascii() else "%s: %s" % (type(e).__name__, e))
++        if row["result"] != "ok":
++            self._lose(statement, line)
++            self._take_away(before)
++        elif name:
++            row["name"] = name
++            self.lost.pop(name, None)  # (written again below the line that failed)
++        return row
++
++    def finish(self):
++        """After the last statement: the joints hold, the conditions are written down"""
+         import Requirements
+ 
+         if self.assembly is not None:
+diff --git a/src/Mod/Unified/TestAISession.py b/src/Mod/Unified/TestAISession.py
+index 9670fae39..de207cd65 100644
+--- a/src/Mod/Unified/TestAISession.py
++++ b/src/Mod/Unified/TestAISession.py
+@@ -42,7 +42,7 @@ class TalkTest(unittest.TestCase):
+         for name in list(App.listDocuments()):
+             App.closeDocument(name)
+ 
+-    def until(self, ready, seconds=30):
++    def until(self, ready, seconds=12):
+         end = time.time() + seconds
+         while not ready():
+             self.assertLess(time.time(), end, "waited in vain; entries: %s" % self.s.entries)
+@@ -74,6 +74,51 @@ class TalkTest(unittest.TestCase):
+         self.assertEqual(undo["state"], "taken")
+         self.assertEqual(doc.Objects, [])
+ 
++    def test_the_shape_grows_while_it_is_written(self):
++        """Each line that is written is made, before the AI asks for the whole"""
++        seen = []
++        self.s.did.connect(lambda what: seen.append((what["words"], self.s._making_call is not None)))
++        self.turn("make it slowly")
++        self.assertEqual([w for w, _ in seen], ["幅", "取付板", "板", "台", "軸穴", "穴", "丸め", ""])
++        self.assertFalse(any(called for _w, called in seen[:5]), seen)
++        doc = App.ActiveDocument
++        self.assertEqual(doc.UndoNames, ["AI: 取付板 80×60"])
++        body = [o for o in doc.Objects if o.isDerivedFrom("PartDesign::Body")][0]
++        self.assertAlmostEqual(body.Shape.BoundBox.XLength, 80)
++        self.assertEqual(self.s.entries[1]["steps"][1]["state"], "done")
++        self.turn("make it again")  # nobody touched it: made anew in the same document
++        self.assertEqual(len(App.listDocuments()), 1)
++
++    def test_what_was_written_can_change(self):
++        self.turn("make it changed")
++        self.assertEqual(len(App.listDocuments()), 1)
++        body = [o for o in App.ActiveDocument.Objects if o.isDerivedFrom("PartDesign::Body")][0]
++        self.assertAlmostEqual(body.Shape.BoundBox.XLength, 90)
++
++    def growing(self):
++        self.s.send("make it slowly")
++        self.until(lambda: self.s._making is not None and len(self.s._making.made) >= 3)
++        return self.s._making.doc
++
++    def test_stopped_while_it_grows(self):
++        self.growing()
++        self.s.stop()
++        self.assertEqual(App.listDocuments(), {})  # (it was opened for this)
++        self.until(lambda: not self.s.busy)
++        self.assertEqual(App.listDocuments(), {})
++        self.assertNotIn("undo", self.roles())
++
++    def test_the_user_works_in_it_while_it_grows(self):
++        """What the user does is never taken back: the AI goes on in another document"""
++        doc = self.growing()
++        doc.openTransaction("mine")
++        doc.addObject("App::FeaturePython", "Mine")
++        doc.commitTransaction()
++        self.until(lambda: not self.s.busy and not self.s._queue)
++        self.assertIsNotNone(doc.getObject("Mine"))
++        self.assertEqual(doc.UndoNames[0], "mine")
++        self.assertEqual(len(App.listDocuments()), 2)
++
+     def test_not_taken_back_over_the_users_work(self):
+         self.turn("make a plate")
+         doc = App.ActiveDocument
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 76c1a87bc..77fd90e26 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -2098,7 +2098,10 @@ def install_left():
+ def install_ai():
+     import AIChatGui
+ 
++    import AIWatchGui
++
+     AIChatGui.chat.install()
++    AIWatchGui.install()
+ 
+ 
+ def install():
+-- 
+2.43.0
+

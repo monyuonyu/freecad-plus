@@ -1,0 +1,1016 @@
+From 6b558183b20dfcbef6c12711573299ce63bef8d8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 23 Dec 2026 06:25:26 +0900
+Subject: [PATCH 1342/1342] Unified: what it draws itself has the colours of
+ the theme, bars stay with their view
+
+What is cut away in a section throws no shadow.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Gui/StudioLook.cpp               |  41 ++++++-
+ src/Gui/StudioLook.h                 |  11 +-
+ src/Gui/View3DInventorViewer.cpp     |   5 +-
+ src/Mod/Unified/AIChatGui.py         |  12 +-
+ src/Mod/Unified/AIViews.py           | 170 +++++++++++++--------------
+ src/Mod/Unified/AIWatchGui.py        |  33 ++++--
+ src/Mod/Unified/CMakeLists.txt       |   2 +-
+ src/Mod/Unified/CommandSearchGui.py  |  21 ++--
+ src/Mod/Unified/DesignTextGui.py     |   3 +-
+ src/Mod/Unified/FootBarGui.py        |  20 +++-
+ src/Mod/Unified/TestAIGui.py         |  44 +++++++
+ src/Mod/Unified/TestLookInsideGui.py |  12 ++
+ src/Mod/Unified/TestStudioLookGui.py |  13 ++
+ src/Mod/Unified/ThemeColors.py       | 129 ++++++++++++++++++++
+ src/Mod/Unified/UnifiedChrome.py     |   3 +-
+ src/Mod/Unified/UnifiedSettings.py   |   4 +-
+ 16 files changed, 398 insertions(+), 125 deletions(-)
+ create mode 100644 src/Mod/Unified/ThemeColors.py
+
+diff --git a/src/Gui/StudioLook.cpp b/src/Gui/StudioLook.cpp
+index 8590c9bac..9617d2178 100644
+--- a/src/Gui/StudioLook.cpp
++++ b/src/Gui/StudioLook.cpp
+@@ -16,6 +16,7 @@
+ #include <Inventor/elements/SoCacheElement.h>
+ #include <Inventor/elements/SoViewVolumeElement.h>
+ #include <Inventor/elements/SoViewingMatrixElement.h>
++#include <Inventor/nodes/SoClipPlane.h>
+ #include <Inventor/nodes/SoCoordinate3.h>
+ #include <Inventor/nodes/SoDepthBuffer.h>
+ #include <Inventor/nodes/SoFaceSet.h>
+@@ -454,9 +455,11 @@ void SoStudioFloor::GLRender(SoGLRenderAction* action)
+ 
+ // ------------------------------------------------------------------ the whole
+ 
+-StudioLook::StudioLook(SoGroup* objects)
++StudioLook::StudioLook(SoGroup* objects, std::vector<SoGroup*> around)
+     : scene(std::make_shared<StudioScene>())
+     , objects(objects)
++    , around(std::move(around))  // (not held: they hold the objects)
++    , cutters(new SoGroup)
+     , light(new SoStudioLight(scene))
+     , floor(new SoStudioFloor(scene))
+     , fromSun(new SoSeparator)
+@@ -471,6 +474,7 @@ StudioLook::StudioLook(SoGroup* objects)
+     fromSun->renderCaching = SoSeparator::OFF;
+     sunEye->viewportMapping = SoCamera::LEAVE_ALONE;
+     fromSun->addChild(sunEye);
++    fromSun->addChild(cutters);
+     fromSun->addChild(objects);
+     watcher->setPriority(0);  // (only then it can say what changed)
+     watcher->attach(objects);
+@@ -555,9 +559,42 @@ void StudioLook::rested(void* self, SoSensor* /*sensor*/)
+     look->floor->touch();   // and the view with it
+ }
+ 
++/// What a section cuts away throws no shadow
++std::vector<SbPlane> StudioLook::sections() const
++{
++    std::vector<SbPlane> planes;
++    for (const SoGroup* group : around) {
++        for (int i = 0; i < group->getNumChildren(); ++i) {
++            const SoNode* node = group->getChild(i);
++            if (!node->isOfType(SoClipPlane::getClassTypeId())) {
++                continue;
++            }
++            const auto plane = static_cast<const SoClipPlane*>(node);
++            if (plane->on.getValue()) {
++                planes.push_back(plane->plane.getValue());
++            }
++        }
++    }
++    return planes;
++}
++
+ void StudioLook::prepare(SoGLRenderAction* action, bool now)
+ {
+-    if (!scene->on || !stale) {
++    if (!scene->on) {
++        return;
++    }
++    if (auto planes = sections(); planes != cuts) {
++        cuts = std::move(planes);
++        cutters->removeAllChildren();
++        for (const auto& plane : cuts) {
++            auto cutter = new SoClipPlane;
++            cutter->plane = plane;
++            cutters->addChild(cutter);
++        }
++        stale = true;
++        lastChange = SbTime::getTimeOfDay();
++    }
++    if (!stale) {
+         return;
+     }
+     // while a part of a large model is dragged, its shadow comes after it: the parts first
+diff --git a/src/Gui/StudioLook.h b/src/Gui/StudioLook.h
+index 738d0bc27..0271c5268 100644
+--- a/src/Gui/StudioLook.h
++++ b/src/Gui/StudioLook.h
+@@ -3,10 +3,12 @@
+ #pragma once
+ 
+ #include <memory>
++#include <vector>
+ 
+ #include <Inventor/nodes/SoSubNode.h>
+ #include <Inventor/SbColor.h>
+ #include <Inventor/SbMatrix.h>
++#include <Inventor/SbPlane.h>
+ #include <Inventor/SbTime.h>
+ #include <Inventor/SbVec3f.h>
+ 
+@@ -100,8 +102,9 @@ public:
+         Always
+     };
+ 
+-    /// objects: the group that holds what stands in the view
+-    explicit StudioLook(SoGroup* objects);
++    /// objects: the group that holds what stands in the view. around: the groups it is in; the planes
++    /// that cut the view (a section) are children of these
++    StudioLook(SoGroup* objects, std::vector<SoGroup*> around);
+     ~StudioLook();
+     StudioLook(const StudioLook&) = delete;
+     StudioLook(StudioLook&&) = delete;
+@@ -124,9 +127,13 @@ private:
+     static void changed(void* self, SoSensor* sensor);
+     static void rested(void* self, SoSensor* sensor);
+     void measure(SoGLRenderAction* action);
++    std::vector<SbPlane> sections() const;
+ 
+     std::shared_ptr<StudioScene> scene;
+     SoGroup* objects;
++    std::vector<SoGroup*> around;
++    std::vector<SbPlane> cuts;  ///< of the last picture from the sun
++    SoGroup* cutters;           ///< the same as nodes
+     SoStudioLight* light;
+     SoStudioFloor* floor;
+     SoSeparator* fromSun;
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index 14ff8c3e6..b7406938d 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -1425,7 +1425,10 @@ void View3DInventorViewer::init()
+     objectGroup->ref();
+     objectGroup->setName("ObjectGroup");
+     pcViewProviderRoot->addChild(objectGroup);
+-    studioLook = std::make_unique<StudioLook>(objectGroup);
++    studioLook = std::make_unique<StudioLook>(
++        objectGroup,
++        std::vector<SoGroup*> {viewerSceneRoot, pcViewProviderRoot}
++    );
+     viewerSceneRoot->addChild(studioLook->floorNode());
+ 
+     // Set our own render action which show a bounding box if
+diff --git a/src/Mod/Unified/AIChatGui.py b/src/Mod/Unified/AIChatGui.py
+index 2cf1f7df6..11c682fcf 100644
+--- a/src/Mod/Unified/AIChatGui.py
++++ b/src/Mod/Unified/AIChatGui.py
+@@ -16,7 +16,8 @@ import AIViews
+ import FootBarGui
+ import Later
+ from AISession import session
+-from AIViews import colors, icon_button, quiet_label, sheet, tr
++from AIViews import icon_button, quiet_label, tr
++from ThemeColors import dress, dress_icon
+ 
+ QT_TRANSLATE_NOOP = App.Qt.QT_TRANSLATE_NOOP
+ HERE = os.path.dirname(os.path.abspath(__file__))
+@@ -44,13 +45,12 @@ class ChatPanel(QtWidgets.QWidget):
+         top = QtWidgets.QHBoxLayout()
+         self.history_btn = QtWidgets.QToolButton()
+         self.history_btn.setText(tr("Conversations"))
+-        self.history_btn.setIcon(AIViews.icon("down", colors()["quiet"]))
++        dress_icon(self.history_btn, "down")
+         self.history_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+         self.history_btn.setToolTip(tr("Go back to an earlier conversation and go on with it"))
+         self.history_btn.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+-        self.history_btn.setStyleSheet(sheet(
+-            "QToolButton { border: none; background: transparent; color: {quiet}; padding: 4px 6px; border-radius: 6px; }"
+-            "QToolButton:hover { background: {soft}; } QToolButton::menu-indicator { image: none; }"))
++        dress(self.history_btn, "QToolButton { border: none; background: transparent; color: {quiet}; padding: 4px 6px; border-radius: 6px; }"
++            "QToolButton:hover { background: {soft}; } QToolButton::menu-indicator { image: none; }")
+         self.history_menu = QtWidgets.QMenu(self.history_btn)
+         self.history_menu.aboutToShow.connect(self.fill_history)
+         self.history_btn.setMenu(self.history_menu)
+@@ -120,7 +120,7 @@ class RequestBar(QtWidgets.QWidget):
+         lay.setSpacing(6)
+         self.card = QtWidgets.QFrame()
+         self.card.setObjectName("AITurnCard")
+-        self.card.setStyleSheet(sheet("#AITurnCard { background: {card}; border: 1px solid {line}; border-radius: 14px; }"))
++        dress(self.card, "#AITurnCard { background: {card}; border: 1px solid {line}; border-radius: 14px; }")
+         inside = QtWidgets.QVBoxLayout(self.card)
+         inside.setContentsMargins(0, 4, 0, 0)
+         inside.setSpacing(0)
+diff --git a/src/Mod/Unified/AIViews.py b/src/Mod/Unified/AIViews.py
+index bcb82c3b7..fb2376bb7 100644
+--- a/src/Mod/Unified/AIViews.py
++++ b/src/Mod/Unified/AIViews.py
+@@ -11,6 +11,7 @@ from PySide import QtCore, QtGui, QtWidgets
+ 
+ import AIRuntime
+ import SelectionWords
++from ThemeColors import dress, dress_icon
+ 
+ translate = App.Qt.translate
+ Qt = QtCore.Qt
+@@ -20,74 +21,15 @@ def tr(text):
+     return translate("AIChat", text)
+ 
+ 
+-# --------------------------------------------------------------------------- colours and icons
+-def colors():
+-    """From the palette of the theme: the accent, quiet text, the ground of a card, of a bubble, a line"""
+-    pal = QtWidgets.QApplication.palette()
+-    ground, ink = pal.color(QtGui.QPalette.Window), pal.color(QtGui.QPalette.WindowText)
+-    dark = ground.lightness() < 128
+-    accent = QtGui.QColor("#6ea0ff" if dark else "#1f5fe0")
+-
+-    def mix(a, b, part):
+-        return QtGui.QColor(*(round(x * (1 - part) + y * part) for x, y in
+-                              zip((a.red(), a.green(), a.blue()), (b.red(), b.green(), b.blue()))))  # fmt: skip
+-
+-    card = mix(ground, QtGui.QColor("#ffffff"), 0.06 if dark else 0.85)
+-    return {"accent": accent, "on_accent": QtGui.QColor("#10203f" if dark else "#ffffff"), "ink": ink,
+-            "quiet": mix(ink, ground, 0.4), "card": card,
+-            "line": mix(ground, ink, 0.18), "bubble": mix(ground, accent, 0.22 if dark else 0.13),
+-            "soft": mix(card, ink, 0.06), "bad": QtGui.QColor("#ff8a80" if dark else "#b3261e")}  # fmt: skip
+-
+-
+-def sheet(text):
+-    """A style sheet with the colours by name: {accent}, {line}, ..."""
+-    for name, color in colors().items():
+-        text = text.replace("{%s}" % name, color.name())
+-    return text
+-
+-
+-# Strokes on a square of 24
+-STROKES = {
+-    "send": [[(12, 19), (12, 5)], [(6, 11), (12, 5), (18, 11)]],
+-    "stop": [[(8, 8), (16, 8), (16, 16), (8, 16), (8, 8)]],
+-    "picture": [[(4, 5), (20, 5), (20, 19), (4, 19), (4, 5)], [(4, 16), (9, 11), (13, 15), (16, 12), (20, 16)]],
+-    "new": [[(12, 5), (12, 19)], [(5, 12), (19, 12)]],
+-    "close": [[(7, 7), (17, 17)], [(17, 7), (7, 17)]],
+-    "panel": [[(4, 5), (20, 5), (20, 19), (4, 19), (4, 5)], [(14, 5), (14, 19)]],
+-    "down": [[(7, 10), (12, 15), (17, 10)]],
+-}
+-
+-
+-def icon(name, color):
+-    result = QtGui.QIcon()
+-    for size in (16, 24, 32, 48):
+-        pix = QtGui.QPixmap(size, size)
+-        pix.fill(Qt.transparent)
+-        p = QtGui.QPainter(pix)
+-        p.setRenderHint(QtGui.QPainter.Antialiasing)
+-        p.scale(size / 24, size / 24)
+-        p.setPen(QtGui.QPen(color, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+-        for line in STROKES[name]:
+-            shape = QtGui.QPolygonF([QtCore.QPointF(*at) for at in line])
+-            if name == "stop":
+-                p.setBrush(color)
+-                p.drawPolygon(shape)
+-            else:
+-                p.drawPolyline(shape)
+-        p.end()
+-        result.addPixmap(pix)
+-    return result
+-
+-
+ def icon_button(name, tip, slot, parent=None):
+     b = QtWidgets.QToolButton(parent)
+-    b.setIcon(icon(name, colors()["quiet"]))
++    dress_icon(b, name)
+     b.setIconSize(QtCore.QSize(18, 18))
+     b.setToolTip(tip)
+     b.setAccessibleName(tip)
+-    b.setStyleSheet(sheet("QToolButton { border: none; border-radius: 6px; padding: 4px; background: transparent; }"
++    dress(b, "QToolButton { border: none; border-radius: 6px; padding: 4px; background: transparent; }"
+                           "QToolButton:hover { background: {soft}; }"
+-                          "QToolButton::menu-indicator { image: none; }"))
++                          "QToolButton::menu-indicator { image: none; }")
+     b.setFocusPolicy(Qt.TabFocus)
+     b.clicked.connect(slot)
+     return b
+@@ -97,12 +39,11 @@ def text_button(text, slot, main=False, parent=None):
+     b = QtWidgets.QPushButton(text, parent)
+     b.setAutoDefault(False)
+     b.setFocusPolicy(Qt.TabFocus)
+-    b.setStyleSheet(sheet(
+-        "QPushButton { border-radius: 8px; padding: 5px 12px; min-width: 0; "
++    dress(b, "QPushButton { border-radius: 8px; padding: 5px 12px; min-width: 0; "
+         + ("background: {accent}; color: {on_accent}; border: 1px solid {accent}; font-weight: bold; }" if main else
+            "background: {card}; color: {ink}; border: 1px solid {line}; }"
+            "QPushButton:hover { background: {soft}; }")
+-        + "QPushButton:disabled { color: {quiet}; }"))
++        + "QPushButton:disabled { color: {quiet}; }")
+     b.clicked.connect(lambda _=False: slot())
+     return b
+ 
+@@ -120,7 +61,7 @@ def quiet_label(text, bad=False):
+     label.setTextFormat(Qt.PlainText)
+     label.setWordWrap(True)
+     label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+-    label.setStyleSheet(sheet("color: {bad};" if bad else "color: {quiet};") + " background: transparent;")
++    dress(label, ("color: {bad};" if bad else "color: {quiet};") + " background: transparent;")
+     return label
+ 
+ 
+@@ -133,7 +74,7 @@ class RichText(QtWidgets.QTextBrowser):
+         self.setFrameShape(QtWidgets.QFrame.NoFrame)
+         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+-        self.setStyleSheet("QTextBrowser { background: transparent; border: none; padding: 0; }")
++        dress(self, "QTextBrowser { background: transparent; border: none; padding: 0; color: {ink}; }")
+         self.setOpenLinks(False)
+         self.anchorClicked.connect(self._follow)
+         doc = self.document()
+@@ -168,8 +109,8 @@ class Code(QtWidgets.QPlainTextEdit):
+         self.setReadOnly(True)
+         self.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+         self.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont))
+-        self.setStyleSheet(sheet("QPlainTextEdit { background: {soft}; color: {ink}; border: 1px solid {line};"
+-                                 " border-radius: 6px; }"))
++        dress(self, "QPlainTextEdit { background: {soft}; color: {ink}; border: 1px solid {line};"
++                                 " border-radius: 6px; }")
+         lines = min(text.count("\n") + 1, 30)
+         self.setFixedHeight(min(high, lines * self.fontMetrics().lineSpacing() + 26))
+ 
+@@ -200,8 +141,8 @@ class UserEntry(Entry):
+         self.bubble.setTextFormat(Qt.PlainText)
+         self.bubble.setWordWrap(True)
+         self.bubble.setTextInteractionFlags(Qt.TextSelectableByMouse)
+-        self.bubble.setStyleSheet(sheet("QLabel { background: {bubble}; color: {ink}; border-radius: 12px;"
+-                                        " padding: 7px 12px; }"))
++        dress(self.bubble, "QLabel { background: {bubble}; color: {ink}; border-radius: 12px;"
++                                        " padding: 7px 12px; }")
+         self.lay.addWidget(self.bubble, 0, Qt.AlignRight)
+         extra = [e["about"]] if e.get("about") else []
+         if e.get("pictures"):
+@@ -245,10 +186,10 @@ class WorkEntry(Entry):
+         self.head = QtWidgets.QToolButton()
+         self.head.setCheckable(True)
+         self.head.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+-        self.head.setIcon(icon("down", colors()["quiet"]))
+-        self.head.setStyleSheet(sheet("QToolButton { border: none; background: transparent; color: {quiet};"
++        dress_icon(self.head, "down")
++        dress(self.head, "QToolButton { border: none; background: transparent; color: {quiet};"
+                                       " padding: 2px 4px; border-radius: 6px; }"
+-                                      "QToolButton:hover { background: {soft}; }"))
++                                      "QToolButton:hover { background: {soft}; }")
+         self.head.toggled.connect(lambda _on: self.refresh())
+         self.lay.addWidget(self.head, 0, Qt.AlignLeft)
+         self.rows = QtWidgets.QWidget()
+@@ -285,8 +226,8 @@ class WorkEntry(Entry):
+         show = QtWidgets.QToolButton()
+         show.setText(tr("What was run") if step["tool"] == "run_python" else tr("The design"))
+         show.setCheckable(True)
+-        show.setStyleSheet(sheet("QToolButton { border: none; background: transparent; color: {accent}; }"
+-                                 "QToolButton:hover { text-decoration: underline; }"))
++        dress(show, "QToolButton { border: none; background: transparent; color: {accent}; }"
++                                 "QToolButton:hover { text-decoration: underline; }")
+         row.addWidget(show)
+         self.rows_lay.addLayout(row)
+         code = Code(step["code"])
+@@ -295,6 +236,61 @@ class WorkEntry(Entry):
+         self.rows_lay.addWidget(code)
+ 
+ 
++class Flow(QtWidgets.QLayout):
++    """Side by side; what there is no room for goes to the next line, so that no word is cut"""
++
++    def __init__(self, gap=6):
++        super().__init__()
++        self.items, self.gap = [], gap
++        self.setContentsMargins(0, 0, 0, 0)
++
++    def addItem(self, item):
++        self.items.append(item)
++
++    def count(self):
++        return len(self.items)
++
++    def itemAt(self, i):
++        return self.items[i] if 0 <= i < len(self.items) else None
++
++    def takeAt(self, i):
++        return self.items.pop(i) if 0 <= i < len(self.items) else None
++
++    def expandingDirections(self):
++        return Qt.Orientations()
++
++    def hasHeightForWidth(self):
++        return True
++
++    def heightForWidth(self, wide):
++        return self._put(QtCore.QRect(0, 0, wide, 0), False)
++
++    def minimumSize(self):
++        size = QtCore.QSize()
++        for item in self.items:
++            size = size.expandedTo(item.minimumSize())
++        return size
++
++    def sizeHint(self):
++        hints = [item.sizeHint() for item in self.items]
++        return QtCore.QSize(sum(h.width() + self.gap for h in hints), max([h.height() for h in hints], default=0))
++
++    def setGeometry(self, rect):
++        super().setGeometry(rect)
++        self._put(rect, True)
++
++    def _put(self, rect, move):
++        x, y, high = rect.x(), rect.y(), 0
++        for item in self.items:
++            size = item.sizeHint()
++            if x > rect.x() and x + size.width() > rect.x() + rect.width():
++                x, y, high = rect.x(), y + high + self.gap, 0
++            if move:
++                item.setGeometry(QtCore.QRect(QtCore.QPoint(x, y), size))
++            x, high = x + size.width() + self.gap, max(high, size.height())
++        return y + high - rect.y()
++
++
+ class Card(Entry):
+     """An entry that asks the user for something"""
+ 
+@@ -302,7 +298,7 @@ class Card(Entry):
+         super().__init__(session, entry, parent)
+         self.setObjectName("AICard")
+         self.setAttribute(Qt.WA_StyledBackground)
+-        self.setStyleSheet(sheet("#AICard { background: {soft}; border: 1px solid {line}; border-radius: 10px; }"))
++        dress(self, "#AICard { background: {soft}; border: 1px solid {line}; border-radius: 10px; }")
+         self.lay.setContentsMargins(12, 10, 12, 10)
+         self.lay.setSpacing(8)
+ 
+@@ -310,14 +306,13 @@ class Card(Entry):
+         label = QtWidgets.QLabel(text)
+         label.setTextFormat(Qt.PlainText)
+         label.setWordWrap(True)
+-        label.setStyleSheet("font-weight: bold; background: transparent;")
++        dress(label, "font-weight: bold; background: transparent; color: {ink};")
+         self.lay.addWidget(label)
+ 
+     def buttons(self, *buttons):
+-        row = QtWidgets.QHBoxLayout()
++        row = Flow()
+         for b in buttons:
+             row.addWidget(b)
+-        row.addStretch(1)
+         self.lay.addLayout(row)
+ 
+ 
+@@ -587,7 +582,7 @@ class Field(QtWidgets.QPlainTextEdit):
+         self.setFrameShape(QtWidgets.QFrame.NoFrame)
+         self.setTabChangesFocus(True)
+         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+-        self.setStyleSheet(sheet("QPlainTextEdit { background: transparent; border: none; color: {ink}; }"))
++        dress(self, "QPlainTextEdit { background: transparent; border: none; color: {ink}; }")
+         self.document().setDocumentMargin(3)
+         self.document().documentLayout().documentSizeChanged.connect(lambda _s: self.fit())
+         self.fit()
+@@ -695,19 +690,18 @@ class Composer(QtWidgets.QFrame):
+ 
+     def dress(self):
+         edge = "{accent}" if self.field.hasFocus() else "{line}"
+-        self.setStyleSheet(sheet("#AIComposer { background: {card}; border: 1px solid %s; border-radius: 14px; }" % edge))
++        dress(self, "#AIComposer { background: {card}; border: 1px solid %s; border-radius: 14px; }" % edge)
+ 
+     def refresh(self):
+-        c = colors()
+         stops = self.session.busy and not self.field.toPlainText().strip()
+         self.stops = stops
+-        self.go.setIcon(icon("stop" if stops else "send", c["on_accent"]))
++        dress_icon(self.go, "stop" if stops else "send", "on_accent")
+         self.go.setToolTip(tr("Stop") if stops else tr("Send (Enter; Shift+Enter starts a line)"))
+         self.go.setAccessibleName(tr("Stop") if stops else tr("Send"))
+         ready = stops or bool(self.field.toPlainText().strip() or self.images)
+         self.go.setEnabled(ready)
+-        self.go.setStyleSheet(sheet("QToolButton { border: none; border-radius: 15px; background: %s; }"
+-                                    % ("{accent}" if ready else "{line}")))
++        dress(self.go, "QToolButton { border: none; border-radius: 15px; background: %s; }"
++                                    % ("{accent}" if ready else "{line}"))
+         if self.placeholder:
+             text = self.placeholder
+         elif self.session.busy:
+@@ -724,8 +718,8 @@ class Composer(QtWidgets.QFrame):
+     def _chip(self, text, tip, drop):
+         chip = QtWidgets.QFrame()
+         chip.setObjectName("AIChip")
+-        chip.setStyleSheet(sheet("#AIChip { background: {bubble}; border-radius: 9px; }"
+-                                 "QLabel { background: transparent; color: {ink}; }"))
++        dress(chip, "#AIChip { background: {bubble}; border-radius: 9px; }"
++                                 "QLabel { background: transparent; color: {ink}; }")
+         lay = QtWidgets.QHBoxLayout(chip)
+         lay.setContentsMargins(8, 1, 2, 1)
+         lay.setSpacing(2)
+diff --git a/src/Mod/Unified/AIWatchGui.py b/src/Mod/Unified/AIWatchGui.py
+index 4b787db61..c9151cc10 100644
+--- a/src/Mod/Unified/AIWatchGui.py
++++ b/src/Mod/Unified/AIWatchGui.py
+@@ -17,7 +17,7 @@ import FootBarGui
+ import Later
+ import MeasureMath
+ from AISession import session
+-from AIViews import colors
++from ThemeColors import colors
+ 
+ GLOW = 1.1  # seconds until what is new looks like the rest
+ GLIDE = 0.45  # of the camera
+@@ -191,19 +191,30 @@ class Glide:
+                             port.width() / max(1, port.height()), 1.0)
+         # in the middle of what the field and the card of the AI leave free, with some room around it
+         taken = foot(port)
+-        wider = 1.1 / (1 - taken)
+-        turned, far = aim.orientation.getValue(), aim.focalDistance.getValue()
+-        up, back = turned.multVec(coin.SbVec3f(0, 1, 0)), turned.multVec(coin.SbVec3f(0, 0, 1))
+-        if hasattr(aim, "height"):
+-            aim.height = span = aim.height.getValue() * wider
+-        else:
+-            aim.position.setValue(aim.position.getValue() + back * (far * (wider - 1)))
+-            aim.focalDistance = far * wider
+-            span = 2 * far * wider * math.tan(aim.heightAngle.getValue() / 2)
++        span = self._step_back(aim, 1.1 / (1 - taken))
++        up = aim.orientation.getValue().multVec(coin.SbVec3f(0, 1, 0))
+         aim.position.setValue(aim.position.getValue() - up * (span * taken / 2))
++        begin = self.camera
++        if turn is not None:
++            # Nothing was there to look at: from a little farther off, not from where the empty view
++            # stood (that can be inside the first part, which then fills the view)
++            begin = aim.copy()
++            self._step_back(begin, 1.4)
+         self.begun = time.monotonic()
+-        self.ends = [self._state(self.camera), self._state(aim)]
++        self.ends = [self._state(begin), self._state(aim)]
+         self.last = None
++        self.tick()
++
++    def _step_back(self, camera, times):
++        """So many times as much is seen; how high that is"""
++        if hasattr(camera, "height"):
++            camera.height = camera.height.getValue() * times
++            return camera.height.getValue()
++        far = camera.focalDistance.getValue()
++        back = camera.orientation.getValue().multVec(self.coin.SbVec3f(0, 0, 1))
++        camera.position.setValue(camera.position.getValue() + back * (far * (times - 1)))
++        camera.focalDistance = far * times
++        return 2 * far * times * math.tan(camera.heightAngle.getValue() / 2)
+ 
+     def _state(self, camera):
+         return (camera.position.getValue(), camera.orientation.getValue(),
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 011c2ce2e..0d47fe2d3 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -78,7 +78,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/base.txt)
+ endif()
+ 
+ if(BUILD_GUI)
+-    list(APPEND Unified_Scripts InitGui.py UnifiedCommands.py DesignCheckGui.py ViewOnOpen.py ScreenCheck.py CheckOnSave.py AIChatGui.py AIViews.py AIWatchGui.py TestAIGui.py TestStudioLookGui.py UnifiedPreferences.py AIChat.svg LooseOutline.py
++    list(APPEND Unified_Scripts InitGui.py UnifiedCommands.py DesignCheckGui.py ViewOnOpen.py ScreenCheck.py CheckOnSave.py AIChatGui.py AIViews.py ThemeColors.py AIWatchGui.py TestAIGui.py TestStudioLookGui.py UnifiedPreferences.py AIChat.svg LooseOutline.py
+         CommandAliases.py CommandSearchGui.py CommandCatalogGen.py
+         UnifiedChrome.py OtherTools.svg UnifiedSettings.py Search.svg DwgPlanGui.py)
+ endif(BUILD_GUI)
+diff --git a/src/Mod/Unified/CommandSearchGui.py b/src/Mod/Unified/CommandSearchGui.py
+index ff3215ce2..b85efa75e 100644
+--- a/src/Mod/Unified/CommandSearchGui.py
++++ b/src/Mod/Unified/CommandSearchGui.py
+@@ -16,6 +16,7 @@ from PySide import QtCore, QtGui, QtWidgets
+ 
+ import CommandAliases
+ import CommandSearchCore as core
++from ThemeColors import dress
+ 
+ from CliWords import translate  # (the words of the user on the command line too)
+ 
+@@ -181,10 +182,7 @@ class SearchPopup(QtWidgets.QFrame):
+         self.setObjectName("UnifiedCommandSearch")
+         self.setFrameShape(QtWidgets.QFrame.StyledPanel)
+         self.setAutoFillBackground(True)
+-        self.setStyleSheet(
+-            "#UnifiedCommandSearch { background: palette(base); border: 1px solid palette(mid);"
+-            " border-radius: 8px; }"
+-        )
++        dress(self, "#UnifiedCommandSearch { background: {card}; border: 1px solid {line}; border-radius: 8px; }")
+         effect = QtWidgets.QGraphicsDropShadowEffect(self)
+         effect.setBlurRadius(24)
+         effect.setOffset(0, 4)
+@@ -211,7 +209,7 @@ class SearchPopup(QtWidgets.QFrame):
+         layout.addWidget(self.list)
+         self.hint = QtWidgets.QLabel(self)
+         self.hint.setText(translate("CommandSearch", "↑↓ choose · Enter run · Esc close"))
+-        self.hint.setStyleSheet("color: palette(mid);")
++        dress(self.hint, "color: {quiet};")
+         layout.addWidget(self.hint)
+         self.edit.textChanged.connect(self.update_list)
+         self.edit.installEventFilter(self)
+@@ -226,8 +224,7 @@ class SearchPopup(QtWidgets.QFrame):
+     def open(self, text=""):
+         mw = self.parentWidget()
+         width = min(720, max(480, mw.width() // 2))
+-        height = min(520, mw.height() - 80)
+-        self.setGeometry((mw.width() - width) // 2, 44, width, height)
++        self.setGeometry((mw.width() - width) // 2, 44, width, 60)
+         self.places = where_shown()
+         entries()
+         # the document's window it was opened over: hiding moves the focus to the next widget,
+@@ -251,6 +248,7 @@ class SearchPopup(QtWidgets.QFrame):
+         shown.sort(key=lambda e: (-core.MODULE_RANK.get(e.get("module_wb") or e.get("wb") or "", 0),
+                                   e.get("ja") or e.get("en") or e["name"]))
+         self.list.clear()
++        self.show_list(True)
+         for e in shown[:60]:
+             refresh_texts(e)
+             self.list.addItem(self.make_item(e, True))
+@@ -267,11 +265,18 @@ class SearchPopup(QtWidgets.QFrame):
+             sub.widget().setFocus()
+ 
+     # -- the list
++    def show_list(self, on):
++        """Only the field until something is typed, not an empty box below it"""
++        self.list.setVisible(on)
++        self.layout().activate()
++        self.resize(self.width(), min(520, self.parentWidget().height() - 80) if on else self.sizeHint().height())
++
+     def update_list(self):
+         text = self.edit.text().strip()
++        self.list.clear()
++        self.show_list(bool(text))
+         if not text:
+             return
+-        self.list.clear()
+         found = core.search(text, entries(), placed=self.places.keys(), limit=80)
+         ok = usable([e["name"] for e in found])
+         found = core.search(text, found, usable=ok, placed=self.places.keys(), limit=40)
+diff --git a/src/Mod/Unified/DesignTextGui.py b/src/Mod/Unified/DesignTextGui.py
+index 502dc1993..61fc652a5 100644
+--- a/src/Mod/Unified/DesignTextGui.py
++++ b/src/Mod/Unified/DesignTextGui.py
+@@ -20,6 +20,7 @@ import FreeCADGui as Gui
+ from PySide import QtCore, QtGui, QtWidgets
+ 
+ import DesignFile
++import ThemeColors
+ from CliWords import translate
+ 
+ CONTEXT = "DesignText"
+@@ -54,7 +55,7 @@ class Colours(QtGui.QSyntaxHighlighter):
+ 
+     def __init__(self, document):
+         super().__init__(document)
+-        dark = QtWidgets.QApplication.palette().color(QtGui.QPalette.Base).lightness() < 128
++        dark = ThemeColors.is_dark()
+ 
+         def form(color, bold=False):
+             f = QtGui.QTextCharFormat()
+diff --git a/src/Mod/Unified/FootBarGui.py b/src/Mod/Unified/FootBarGui.py
+index fe02dfdc2..6a37423f6 100644
+--- a/src/Mod/Unified/FootBarGui.py
++++ b/src/Mod/Unified/FootBarGui.py
+@@ -7,6 +7,7 @@ Esc. Several stand one above the other. Marks draws lines and numbers on the mod
+ import FreeCAD as App
+ import FreeCADGui as Gui
+ from PySide import QtCore, QtGui, QtWidgets
++from ThemeColors import dress
+ 
+ _open = []  # the bars, the lowest first
+ standing = []  # what is always at the foot (the field of the AI): room(viewport) is the height it takes
+@@ -29,8 +30,7 @@ class FootBar(QtWidgets.QFrame):
+     def __init__(self, name, doc, view):
+         super().__init__(Gui.getMainWindow())
+         self.setObjectName(name)
+-        self.setStyleSheet("QFrame#%s { background: palette(window); border: 1px solid palette(mid);"
+-                           " border-radius: 10px; }" % name)  # fmt: skip
++        dress(self, "QFrame#%s { background: {card}; border: 1px solid {line}; border-radius: 10px; }" % name)  # fmt: skip
+         self.setAutoFillBackground(False)
+         self.doc = doc
+         self.view = view
+@@ -54,15 +54,27 @@ class FootBar(QtWidgets.QFrame):
+         for w in (self.viewport, view_widget(self.view)):
+             w.installEventFilter(self)
+         App.addDocumentObserver(self)
++        self.windows = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
++        if self.windows is not None:
++            self.windows.subWindowActivated.connect(self.turned_to)
+         _open.append(self)
+         self.settle()
+         self.show()
+         self.raise_()
+ 
++    def turned_to(self, window):
++        """Another window came to the front. The view behind it is covered, not hidden"""
++        if self.closed or window is None:
++            return
++        covered = window.isMaximized() and not window.isAncestorOf(self.viewport)
++        self.setVisible(not covered)
++        if not covered:
++            QtCore.QTimer.singleShot(0, self.settle)
++
+     def add_line(self):
+         line = QtWidgets.QFrame()
+         line.setFrameShape(QtWidgets.QFrame.VLine)
+-        line.setStyleSheet("color: palette(mid);")
++        dress(line, "color: {line};")
+         self.row.addWidget(line)
+ 
+     def escape(self):
+@@ -117,6 +129,8 @@ class FootBar(QtWidgets.QFrame):
+         if self in _open:
+             _open.remove(self)
+         try:
++            if self.windows is not None:
++                self.windows.subWindowActivated.disconnect(self.turned_to)
+             for w in (self.viewport, view_widget(self.view)):
+                 w.removeEventFilter(self)
+         except (RuntimeError, ReferenceError):
+diff --git a/src/Mod/Unified/TestAIGui.py b/src/Mod/Unified/TestAIGui.py
+index b8d1e3a15..846c4f48e 100644
+--- a/src/Mod/Unified/TestAIGui.py
++++ b/src/Mod/Unified/TestAIGui.py
+@@ -54,6 +54,24 @@ class NewFacesTest(unittest.TestCase):
+         self.assertEqual(self.kinds(Part.makeBox(4, 3, 10), Part.makeBox(4, 3, 12)), ["Plane"])
+ 
+ 
++class GlideTest(unittest.TestCase):
++    def test_the_first_part_does_not_fill_the_view(self):
++        """At once from outside, in both kinds of view: from the empty view it was seen from within"""
++        doc = App.newDocument("First")
++        try:
++            view = Gui.getDocument(doc.Name).ActiveView
++            for kind in ("Orthographic", "Perspective"):
++                view.setCameraType(kind)
++                box = App.BoundBox(-40, -30, 0, 40, 30, 6)
++                AIWatchGui.Glide(view, box, App.Rotation(App.Vector(0, 0, 1), 45))
++                at = view.getPointOnViewport(App.Vector(40, 30, 6)), view.getPointOnViewport(App.Vector(-40, -30, 0))
++                port = view.graphicsView().viewport()
++                for x, y in at:
++                    self.assertTrue(0 < x < port.width() and 0 < y < port.height(), kind)
++        finally:
++            App.closeDocument(doc.Name)
++
++
+ class InTheWindowTest(unittest.TestCase):
+     def setUp(self):
+         if not python():
+@@ -164,6 +182,32 @@ class InTheWindowTest(unittest.TestCase):
+             AIChatGui.chat.toggle()
+         self.assertTrue(wait(self.bar.isVisible, 2))
+ 
++    def test_colours_follow_the_theme(self):
++        """What is dressed here can be read in a dark theme, and changes with it while it is open"""
++        import ThemeColors
++
++        window = App.ParamGet("User parameter:BaseApp/Preferences/MainWindow")
++        before = window.GetString("Theme"), window.GetString("StyleSheet")
++        field = AIChatGui.chat.bar.composer.field
++
++        def shown():
++            c = ThemeColors.colors()
++            return c["card"].lightness(), c["ink"].lightness(), c["ink"].name() in field.styleSheet()
++
++        try:
++            for theme, dark in (("FreeCAD Dark", True), ("FreeCAD Light", False)):
++                window.SetString("StyleSheet", "FreeCAD.qss")
++                window.SetString("Theme", theme)
++                self.assertTrue(wait(lambda: ThemeColors.is_dark() == dark, 8))
++                wait(lambda: shown()[2], 2)
++                card, ink, follows = shown()
++                self.assertEqual(ink > card, dark)
++                self.assertGreater(abs(ink - card), 120)
++                self.assertTrue(follows, theme)
++        finally:
++            window.SetString("StyleSheet", before[1])
++            window.SetString("Theme", before[0])
++            wait()
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/Mod/Unified/TestLookInsideGui.py b/src/Mod/Unified/TestLookInsideGui.py
+index 12e5f298e..498b6eac7 100644
+--- a/src/Mod/Unified/TestLookInsideGui.py
++++ b/src/Mod/Unified/TestLookInsideGui.py
+@@ -91,6 +91,18 @@ class LookInsideTest(unittest.TestCase):
+         self.assertEqual(self.view.getSceneGraph().getNumChildren(), self.children)
+         self.assertFalse(self.doc.UndoCount)
+ 
++    def test_the_bar_stays_with_its_view(self):
++        """It is not left over the view of another document"""
++        self.assertTrue(self.bar.isVisible())
++        other = App.newDocument("Other")
++        try:
++            wait()
++            self.assertFalse(self.bar.isVisible())
++        finally:
++            App.closeDocument(other.Name)
++        wait()
++        self.assertTrue(self.bar.isVisible())
++
+     def test_the_document_closed_under_it(self):
+         self.bar.axes.button(2).click()
+         App.closeDocument(self.doc.Name)
+diff --git a/src/Mod/Unified/TestStudioLookGui.py b/src/Mod/Unified/TestStudioLookGui.py
+index f2e013126..cf970f9d1 100644
+--- a/src/Mod/Unified/TestStudioLookGui.py
++++ b/src/Mod/Unified/TestStudioLookGui.py
+@@ -95,6 +95,19 @@ class StudioLookTest(unittest.TestCase):
+         image = self.picture()
+         self.assertAlmostEqual(self.light(image, *self.shadow_at()), self.light(image, -35, 35), delta=2)
+ 
++    def test_what_is_cut_away_throws_none(self):
++        from pivy import coin
++
++        plain = self.light(self.picture(), -35, 35)
++        cut = coin.SoClipPlane()
++        cut.plane = coin.SbPlane(coin.SbVec3f(0, 0, -1), -20)  # what is higher than 20 goes: the ball
++        scene = self.view.getSceneGraph()
++        scene.insertChild(cut, 0)
++        self.assertGreater(self.light(self.picture(), *self.shadow_at()), plain - 5)
++        cut.on = False
++        self.assertLess(self.light(self.picture(), *self.shadow_at()), plain - 20)
++        scene.removeChild(cut)
++
+     def test_the_floor(self):
+         """Beside the slab: there on the ground of the window, not in a picture on white"""
+         image, white = self.picture(), self.picture("White")
+diff --git a/src/Mod/Unified/ThemeColors.py b/src/Mod/Unified/ThemeColors.py
+new file mode 100644
+index 000000000..5352c7795
+--- /dev/null
++++ b/src/Mod/Unified/ThemeColors.py
+@@ -0,0 +1,129 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The colours of what this module draws itself, from the theme that is on: dark in a dark theme.
++
++A theme colours the window by its style sheet, and the palette of the application stays as it was.
++The main window has the colours that are seen. What is dressed here changes with the theme: the
++recipe is kept in a property of the widget.
++"""
++
++import FreeCADGui as Gui
++from PySide import QtCore, QtGui, QtWidgets
++
++SHEET, ICON = "themeSheet", "themeIcon"
++_watch = None
++
++
++def _seen():
++    window = Gui.getMainWindow()
++    pal = window.palette() if window is not None else QtWidgets.QApplication.palette()
++    return pal.color(QtGui.QPalette.Window), pal.color(QtGui.QPalette.WindowText)
++
++
++def is_dark():
++    return _seen()[0].lightness() < 128
++
++
++def _mix(a, b, part):
++    return QtGui.QColor(*(round(x * (1 - part) + y * part) for x, y in
++                          zip((a.red(), a.green(), a.blue()), (b.red(), b.green(), b.blue()))))  # fmt: skip
++
++
++def colors():
++    """The accent, quiet text, the ground of a card and of a bubble, a line, ... by name"""
++    ground, ink = _seen()
++    dark = ground.lightness() < 128
++    accent = QtGui.QColor("#6ea0ff" if dark else "#1f5fe0")
++    card = _mix(ground, QtGui.QColor("#ffffff"), 0.06 if dark else 0.85)
++    return {"accent": accent, "on_accent": QtGui.QColor("#10203f" if dark else "#ffffff"), "ink": ink,
++            "quiet": _mix(ink, ground, 0.35 if dark else 0.4), "card": card,
++            "line": _mix(ground, ink, 0.18), "bubble": _mix(ground, accent, 0.22 if dark else 0.13),
++            "soft": _mix(card, ink, 0.06), "bad": QtGui.QColor("#ff8a80" if dark else "#b3261e")}  # fmt: skip
++
++
++def sheet(text):
++    """A style sheet with the colours by name: {accent}, {line}, ..."""
++    for name, color in colors().items():
++        text = text.replace("{%s}" % name, color.name())
++    return text
++
++
++# Strokes on a square of 24
++STROKES = {
++    "send": [[(12, 19), (12, 5)], [(6, 11), (12, 5), (18, 11)]],
++    "stop": [[(8, 8), (16, 8), (16, 16), (8, 16), (8, 8)]],
++    "picture": [[(4, 5), (20, 5), (20, 19), (4, 19), (4, 5)], [(4, 16), (9, 11), (13, 15), (16, 12), (20, 16)]],
++    "new": [[(12, 5), (12, 19)], [(5, 12), (19, 12)]],
++    "close": [[(7, 7), (17, 17)], [(17, 7), (7, 17)]],
++    "panel": [[(4, 5), (20, 5), (20, 19), (4, 19), (4, 5)], [(14, 5), (14, 19)]],
++    "down": [[(7, 10), (12, 15), (17, 10)]],
++}
++
++
++def icon(name, color):
++    result = QtGui.QIcon()
++    for size in (16, 24, 32, 48):
++        pix = QtGui.QPixmap(size, size)
++        pix.fill(QtCore.Qt.transparent)
++        p = QtGui.QPainter(pix)
++        p.setRenderHint(QtGui.QPainter.Antialiasing)
++        p.scale(size / 24, size / 24)
++        p.setPen(QtGui.QPen(color, 2, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
++        for line in STROKES[name]:
++            shape = QtGui.QPolygonF([QtCore.QPointF(*at) for at in line])
++            if name == "stop":
++                p.setBrush(color)
++                p.drawPolygon(shape)
++            else:
++                p.drawPolyline(shape)
++        p.end()
++        result.addPixmap(pix)
++    return result
++
++
++# --------------------------------------------------------------------------- what follows the theme
++def dress(widget, text):
++    """The style sheet of a widget, with the colours by name; it changes with the theme"""
++    _follow()
++    widget.setProperty(SHEET, text)
++    widget.setStyleSheet(sheet(text))
++
++
++def dress_icon(button, name, color="quiet"):
++    _follow()
++    button.setProperty(ICON, [name, color])
++    button.setIcon(icon(name, colors()[color]))
++
++
++def dress_again():
++    for w in QtWidgets.QApplication.allWidgets():
++        text, drawn = w.property(SHEET), w.property(ICON)
++        if text:
++            w.setStyleSheet(sheet(text))
++        if drawn:
++            w.setIcon(icon(drawn[0], colors()[drawn[1]]))
++
++
++class _Watch(QtCore.QObject):
++    def __init__(self, window):
++        super().__init__(window)
++        self.seen = _seen()
++        self.wait = QtCore.QTimer(self)  # once, after the whole window has its new sheet
++        self.wait.setSingleShot(True)
++        self.wait.timeout.connect(self.look)
++        window.installEventFilter(self)
++
++    def eventFilter(self, _obj, event):
++        if event.type() in (QtCore.QEvent.StyleChange, QtCore.QEvent.PaletteChange):
++            self.wait.start(0)
++        return False
++
++    def look(self):
++        if _seen() != self.seen:
++            self.seen = _seen()
++            dress_again()
++
++
++def _follow():
++    global _watch
++    if _watch is None and Gui.getMainWindow() is not None:
++        _watch = _Watch(Gui.getMainWindow())
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 77fd90e26..ecc119260 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -23,6 +23,7 @@ from PySide import QtCore, QtGui, QtWidgets
+ import CommandSearchCore as core
+ import FollowGui
+ import UnifiedFiles
++from ThemeColors import dress
+ 
+ from CliWords import translate  # (the words of the user on the command line too)
+ HERE = os.path.dirname(os.path.abspath(__file__))
+@@ -1828,7 +1829,7 @@ class StepBand(QtWidgets.QToolBar):
+ 
+             hint = QtWidgets.QLabel(self)
+             hint.setObjectName("UnifiedStepHint")
+-            hint.setStyleSheet("QLabel { color: palette(dark); padding-left: 12px; }")
++            dress(hint, "QLabel { color: {quiet}; padding-left: 12px; }")
+             hint_action = self.addWidget(hint)
+             hint_action.setVisible(False)
+ 
+diff --git a/src/Mod/Unified/UnifiedSettings.py b/src/Mod/Unified/UnifiedSettings.py
+index 8245a180b..da6c7fc53 100644
+--- a/src/Mod/Unified/UnifiedSettings.py
++++ b/src/Mod/Unified/UnifiedSettings.py
+@@ -11,6 +11,8 @@ import FreeCAD as App
+ import FreeCADGui as Gui
+ from PySide import QtCore, QtGui, QtWidgets
+ 
++from ThemeColors import dress
++
+ translate = App.Qt.translate
+ 
+ 
+@@ -58,7 +60,7 @@ class Page(QtWidgets.QWidget):
+     def note(self, text):
+         label = QtWidgets.QLabel(translate("UnifiedSettings", text), self)
+         label.setWordWrap(True)
+-        label.setStyleSheet("color: palette(mid);")
++        dress(label, "color: {quiet};")
+         self.form.addRow(label)
+         self.words.append(label.text())
+ 
+-- 
+2.43.0
+

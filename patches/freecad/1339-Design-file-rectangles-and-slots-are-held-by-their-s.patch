@@ -1,0 +1,222 @@
+From 23d50d3fe22a039bff1bf67d4ea3a7daf92d731e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 23 Dec 2026 05:35:05 +0900
+Subject: [PATCH 1339/1342] Design file: rectangles and slots are held by their
+ sizes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignFile.py     | 124 ++++++++++++++++++++++++------
+ src/Mod/Unified/TestDesignFile.py |  23 ++++++
+ 2 files changed, 122 insertions(+), 25 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index c145ef309..319e46c87 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -334,8 +334,66 @@ class Outline:
+             self.sketch.setExpression("Constraints[%d]" % k, "%s * 1 mm" % value.text)
+ 
+     def _point(self, geo, pos, p):
+-        self._hold("DistanceX", -1, 1, geo, pos, p[0])
+-        self._hold("DistanceY", -1, 1, geo, pos, p[1])
++        self._across(geo, pos, 0, p[0])
++        self._across(geo, pos, 1, p[1])
++
++    def _across(self, geo, pos, way, value):
++        """One coordinate of a point (way 0: x, 1: y): on the axis if it is nothing, not a dimension of 0"""
++        import Sketcher
++
++        if value.text is None and abs(value.value) < 1e-12:
++            self.sketch.addConstraint(Sketcher.Constraint("PointOnObject", geo, pos, -2 if way == 0 else -1))
++        else:
++            self._hold("DistanceX" if way == 0 else "DistanceY", -1, 1, geo, pos, value)
++
++    def sized(self, points, w, h, r, middle=None, corner=None, slot=False):
++        """A rectangle with its corners round or not, or a slot, held by its sizes as one would dimension it,
++        not by where each of its points is. The outline starts at the left of its lower side"""
++        import Sketcher
++
++        first, at = self._lines(points, True)
++        n = len(points)
++        add = lambda *c: self.sketch.addConstraint(Sketcher.Constraint(*c))  # noqa: E731
++        for k in range(n):
++            g, before = first + k, first + (k - 1) % n
++            joint = "Tangent" if len(points[k]) > 2 or len(points[k - 1]) > 2 else "Coincident"
++            add(joint, before, self._ends(before, at[k]), g, self._ends(g, at[k]))
++        lines = [first + k for k in range(n) if len(points[k]) < 3]
++        arcs = [first + k for k in range(n) if len(points[k]) > 2]
++        for g in lines[: 1 if slot else 4]:
++            add("Vertical" if self._upright(g) else "Horizontal", g)
++        for g in arcs[1:]:
++            add("Equal", arcs[0], g)
++        if slot:
++            self._between(arcs[1], 3, arcs[0], 3, self._upright(lines[0]), w)
++        else:
++            low, right, top, left = lines
++            self._between(right, 2, left, 1, self._upright(low), w)
++            self._between(low, 2, top, 1, self._upright(right), h)
++        if arcs:
++            self._hold("Diameter" if slot else "Radius", arcs[0], r)
++        if corner is not None:
++            c = self.local(corner)
++            for g in (lines[0], lines[3]):
++                way = 0 if self._upright(g) else 1
++                self._across(g, 1, way, c[way])
++            return
++        c = self.local(middle)
++        centre = (-1, 1)
++        if any(v.text is not None or abs(v.value) >= 1e-12 for v in c):
++            k = self.sketch.addGeometry(Part.Point(_v(c)), True)
++            self._point(k, 1, c)
++            centre = (k, 1)
++        add("Symmetric", lines[0], 1, lines[len(lines) // 2], 1, *centre)
++
++    def _upright(self, line):
++        g = self.sketch.Geometry[line]
++        return abs(g.StartPoint.x - g.EndPoint.x) < abs(g.StartPoint.y - g.EndPoint.y)
++
++    def _between(self, one, end, other, other_end, upright, value):
++        a, b = (self.sketch.getPoint(*p) for p in ((one, end), (other, other_end)))
++        pair = (one, end, other, other_end) if (b.y > a.y if upright else b.x > a.x) else (other, other_end, one, end)
++        self._hold("DistanceY" if upright else "DistanceX", *pair, value)
+ 
+     def circle(self, centre, d):
+         if not _drawable(d):
+@@ -375,6 +433,28 @@ class Outline:
+         arc about centre goes on from here"""
+         import Sketcher
+ 
++        first, at = self._lines(points, closed)
++        n = len(points)
++        for k in range(n):
++            g, before = first + k, first + (k - 1) % n
++            if not closed and k == n - 1:
++                self._point(before, self._ends(before, at[k]), at[k])
++                break
++            start = self._ends(g, at[k])
++            if closed or k:
++                end = self._ends(before, at[k])
++                self.sketch.addConstraint(Sketcher.Constraint("Coincident", before, end, g, start))
++            self._point(g, start, at[k])
++            if len(points[k]) > 2:
++                # with its ends held, the middle of an arc can only go square to the line between them
++                c, chord = self.local(points[k][2]), _v(at[(k + 1) % n]) - _v(at[k])
++                if abs(chord.y) >= abs(chord.x):
++                    self._hold("DistanceX", -1, 1, g, 3, c[0])
++                else:
++                    self._hold("DistanceY", -1, 1, g, 3, c[1])
++
++    def _lines(self, points, closed):
++        """(the first of the lines and arcs drawn, the points in the sketch)"""
+         n = len(points)
+         mirrored = self.way[0][0] * self.way[1][1] - self.way[0][1] * self.way[1][0] < 0
+         if closed and (n < 2 or (n == 2 and len(points[0]) + len(points[1]) < 6)):
+@@ -407,23 +487,7 @@ class Outline:
+             else:
+                 g = self.sketch.addGeometry(Part.LineSegment(a, b), False)
+             first = g if first is None else first
+-        for k in range(n):
+-            g, before = first + k, first + (k - 1) % n
+-            if not closed and k == n - 1:
+-                self._point(before, self._ends(before, at[k]), at[k])
+-                break
+-            start = self._ends(g, at[k])
+-            if closed or k:
+-                end = self._ends(before, at[k])
+-                self.sketch.addConstraint(Sketcher.Constraint("Coincident", before, end, g, start))
+-            self._point(g, start, at[k])
+-            if len(points[k]) > 2:
+-                # with its ends held, the middle of an arc can only go square to the line between them
+-                c, chord = self.local(points[k][2]), _v(at[(k + 1) % n]) - _v(at[k])
+-                if abs(chord.y) >= abs(chord.x):
+-                    self._hold("DistanceX", -1, 1, g, 3, c[0])
+-                else:
+-                    self._hold("DistanceY", -1, 1, g, 3, c[1])
++        return first, at
+ 
+     def _ends(self, geo, p):
+         """Which end of the line or arc (1 or 2; an arc always runs to the left) is at p"""
+@@ -485,6 +549,8 @@ def draw(outline, name, args, keys, at, turn):
+             x, y = x * c - y * s, x * s + y * c
+         return (at[0] + x, at[1] + y)
+ 
++    straight = turn.text is None and not turn.value
++
+     def need(n, how):
+         if len(args) != n:
+             raise DesignError(T("{} is written {}", name, how))
+@@ -506,22 +572,30 @@ def draw(outline, name, args, keys, at, turn):
+         x0, y0, x1, y1 = (Num(0), Num(0), w, h) if name == "corner" else (-w / 2, -h / 2, w / 2, h / 2)
+         r = keys.get("r")
+         if r is None or r.value == 0:
+-            outline.chain([put(x0, y0), put(x1, y0), put(x1, y1), put(x0, y1)])
++            points = [put(x0, y0), put(x1, y0), put(x1, y1), put(x0, y1)]
+         else:
+             if 2 * r.value >= min(w.value, h.value) - 1e-6:
+                 raise DesignError(T("corners of R{} do not fit {} × {} mm (slot(length, d) has round ends)",
+                                     "%g" % r.value, "%g" % w.value, "%g" % h.value))  # fmt: skip
+-            outline.chain([put(x0 + r, y0), (*put(x1 - r, y0), put(x1 - r, y0 + r)),
+-                           put(x1, y0 + r), (*put(x1, y1 - r), put(x1 - r, y1 - r)),
+-                           put(x1 - r, y1), (*put(x0 + r, y1), put(x0 + r, y1 - r)),
+-                           put(x0, y1 - r), (*put(x0, y0 + r), put(x0 + r, y0 + r))])  # fmt: skip
++            points = [put(x0 + r, y0), (*put(x1 - r, y0), put(x1 - r, y0 + r)),
++                      put(x1, y0 + r), (*put(x1, y1 - r), put(x1 - r, y1 - r)),
++                      put(x1 - r, y1), (*put(x0 + r, y1), put(x0 + r, y1 - r)),
++                      put(x0, y1 - r), (*put(x0, y0 + r), put(x0 + r, y0 + r))]  # fmt: skip
++        if straight:
++            outline.sized(points, w, h, r, **{"corner" if name == "corner" else "middle": at})
++        else:
++            outline.chain(points)
+     elif name == "slot":
+         need(2, "slot(length, d)")
+         length, d = args
+         half, r = (length - d) / 2, d / 2
+         if half.value <= 0 or r.value <= 0:
+             raise DesignError(T("a slot {} long and {} wide", "%g" % length.value, "%g" % d.value))
+-        outline.chain([put(-half, -r), (*put(half, -r), put(half, 0)), put(half, r), (*put(-half, r), put(-half, 0))])
++        points = [put(-half, -r), (*put(half, -r), put(half, 0)), put(half, r), (*put(-half, r), put(-half, 0))]
++        if straight:
++            outline.sized(points, half * 2, None, d, middle=at, slot=True)
++        else:
++            outline.chain(points)
+     elif name == "ellipse":
+         need(2, "ellipse(w, h)")
+         outline.ellipse(at, *args, turn)
+diff --git a/src/Mod/Unified/TestDesignFile.py b/src/Mod/Unified/TestDesignFile.py
+index 4fb24c088..b1e3e1eed 100644
+--- a/src/Mod/Unified/TestDesignFile.py
++++ b/src/Mod/Unified/TestDesignFile.py
+@@ -72,6 +72,29 @@ class DesignFileTest(unittest.TestCase):
+         App.closeDocument(doc.Name)
+         return [round(v, 3) + 0.0 for v in (box.XMin, box.YMin, box.ZMin, box.XMax, box.YMax, box.ZMax)]
+ 
++    def test_a_rectangle_is_held_by_its_sizes(self):
++        """Its width, height and corners are its dimensions (what is shown on the model when a face is
++        picked), not where each of its points is"""
++        for shape, numbers, area in (("rect(80, 60)", [60, 80], 4800),
++                                     ("rect(80, 60, r=4)", [4, 60, 80], 4800 - (4 - math.pi) * 16),
++                                     ("corner(80, 60)", [60, 80], 4800),
++                                     ("slot(50, 10)", [10, 40], 400 + math.pi * 25)):  # fmt: skip
++            for on, more in (("", []), (" at=(7, -3)", [-3, 7])):
++                self.doc = App.newDocument("Sized", hidden=True)
++                report = self.build("part P\n  a: extrude %s 5%s\n" % (shape, on))
++                self.assertTrue(report.ok, report.lines())
++                sketch = next(o for o in self.doc.Objects if o.isDerivedFrom("Sketcher::SketchObject"))
++                held = sorted(round(c.Value, 6) for c in sketch.Constraints
++                              if c.Type in ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter"))  # fmt: skip
++                self.assertEqual(held, sorted(numbers + more), shape + on)
++                self.assertEqual(sketch.solve(), 0)
++                self.assertTrue(sketch.FullyConstrained, shape + on)
++                self.assertEqual(list(sketch.RedundantConstraints), [], shape + on)
++                shape_ = report.parts["P"].Shape
++                self.assertAlmostEqual(shape_.Volume, area * 5, 4)
++                x = 40 if shape.startswith("corner") else 0
++                self.assertAlmostEqual(shape_.CenterOfMass.x, x + (7 if on else 0), 6)
++
+     def test_a_box_and_its_lid(self):
+         report = self.build(BOX)
+         self.assertEqual(report.lines(), [])
+-- 
+2.43.0
+

@@ -1,0 +1,1581 @@
+From 734cd91cf367b07fc51967be9d2340f98c9194e9 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 23 Dec 2026 05:48:25 +0900
+Subject: [PATCH 1341/1342] Gui: light, shadow and a floor in the 3D view
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Gui/CMakeLists.txt                        |   2 +
+ src/Gui/Language/fallback_ja.tsv              |   3 +
+ src/Gui/SoFCDB.cpp                            |   5 +
+ src/Gui/SoFCOffscreenRenderer.cpp             |   2 +
+ src/Gui/StudioLook.cpp                        | 667 ++++++++++++++++++
+ src/Gui/StudioLook.h                          | 145 ++++
+ src/Gui/View3DInventorViewer.cpp              |  33 +-
+ src/Gui/View3DInventorViewer.h                |   5 +
+ src/Gui/View3DSettings.cpp                    |   6 +
+ src/Mod/Unified/AIWatchGui.py                 |   5 +-
+ src/Mod/Unified/CMakeLists.txt                |   4 +-
+ .../translations/UnifiedWording_ja.ts         |  16 +
+ src/Mod/Unified/HelpPages.py                  |   1 +
+ src/Mod/Unified/TestAIGui.py                  | 169 +++++
+ src/Mod/Unified/TestStudioLookGui.py          | 124 ++++
+ src/Mod/Unified/UnifiedSettings.py            |   3 +
+ src/Mod/Unified/ai.md                         |  52 ++
+ src/Mod/Unified/help-index.md                 |   6 +
+ 18 files changed, 1242 insertions(+), 6 deletions(-)
+ create mode 100644 src/Gui/StudioLook.cpp
+ create mode 100644 src/Gui/StudioLook.h
+ create mode 100644 src/Mod/Unified/TestAIGui.py
+ create mode 100644 src/Mod/Unified/TestStudioLookGui.py
+ create mode 100644 src/Mod/Unified/ai.md
+
+diff --git a/src/Gui/CMakeLists.txt b/src/Gui/CMakeLists.txt
+index 3b0ae3c03..24cea96cf 100644
+--- a/src/Gui/CMakeLists.txt
++++ b/src/Gui/CMakeLists.txt
+@@ -865,6 +865,7 @@ SET(View3D_CPP_SRCS
+     GLPainter.cpp
+     RubberbandOverlay.cpp
+     Multisample.cpp
++    StudioLook.cpp
+     MouseSelection.cpp
+     SplitView3DInventor.cpp
+     View.cpp
+@@ -884,6 +885,7 @@ SET(View3D_SRCS
+     RubberbandOverlay.h
+     GLPainter.h
+     Multisample.h
++    StudioLook.h
+     MouseSelection.h
+     SplitView3DInventor.h
+     View.h
+diff --git a/src/Gui/Language/fallback_ja.tsv b/src/Gui/Language/fallback_ja.tsv
+index 4af362331..5aa48679d 100644
+--- a/src/Gui/Language/fallback_ja.tsv
++++ b/src/Gui/Language/fallback_ja.tsv
+@@ -1515,6 +1515,7 @@ Always create a compound	常にコンパウンドを作成
+ Always export mesh as model type in 3MF format even if not a solid	ソリッドでない場合でも常にモデルタイプとして3MF形式でメッシュをエクスポート
+ Always keep original object when converting to type	タイプに変換するときに常に元のオブジェクトを残す
+ Always lock new documents	新しいドキュメントを常にロック
++Always on	いつもオン
+ Always open attachment dialog for new sketches	新しいスケッチでアタッチメント・ダイアログを常に開く
+ Always open the attachment dialog when creating a new sketch in Part Design, regardless of selection or holding the Shift key. Without this, only a single face or datum plane selection skips the dialog.	Part Design で新しいスケッチを作るとき、選択や Shift キーによらず、いつもアタッチメントのダイアログを開きます。これが無い場合は、面か基準平面を 1 つだけ選んだときにダイアログを飛ばします。
+ Always show the grid	常にグリッドを表示
+@@ -8267,6 +8268,7 @@ Lift distance for rapid moves	高速移動時の持ち上げ距離
+ Light Sources	光源
+ Light gray	明るい灰色
+ Light on dark	暗色上には明色
++Light, shadow and floor in the 3D view	3D 画面の光・影・床
+ Lighting	照明
+ Lights (requires Render)	照明（Render が必要）
+ Like Blender	Blender と同じ
+@@ -10018,6 +10020,7 @@ Old Format Material	古い形式のマテリアル
+ Old style	旧方式
+ Old style creates incorrect and new style create correct helices	旧方式は正しくないらせん、新方式は正しいらせんを作ります
+ On	オン
++On (off where the PC draws without a graphics chip)	オン（GPU の無い PC では自動でオフ）
+ On Top When Selected	選択時に手前に表示
+ On both sides	両側
+ On edge	エッジ上
+diff --git a/src/Gui/SoFCDB.cpp b/src/Gui/SoFCDB.cpp
+index 63ab5f4da..e84f5d4d9 100644
+--- a/src/Gui/SoFCDB.cpp
++++ b/src/Gui/SoFCDB.cpp
+@@ -63,6 +63,7 @@
+ #include "SoDevicePixelRatioElement.h"
+ #include "SoFCColorBar.h"
+ #include "SoFCInteractiveElement.h"
++#include "StudioLook.h"
+ #include "SoFCSelection.h"
+ #include "SoFCSelectionAction.h"
+ #include "SoFCUnifiedSelection.h"
+@@ -113,6 +114,8 @@ void Gui::SoFCDB::init()
+     SoFCColorBar::initClass();
+     SoFCScreenSpaceGroup::initClass();
+     SoFCBackgroundGradient::initClass();
++    SoStudioLight::initClass();
++    SoStudioFloor::initClass();
+     SoFCBoundingBox::initClass();
+     SoFCSelection::initClass();
+     SoFCUnifiedSelection::initClass();
+@@ -249,6 +252,8 @@ void Gui::SoFCDB::finish()
+     // to invoke the private member function 'atexit_cleanup()'.
+     SoFCColorBar::finish();
+     SoFCBackgroundGradient::finish();
++    SoStudioLight::finish();
++    SoStudioFloor::finish();
+     SoFCBoundingBox::finish();
+     SoFCSelection::finish();
+     SoFCPreselectionAction::finish();
+diff --git a/src/Gui/SoFCOffscreenRenderer.cpp b/src/Gui/SoFCOffscreenRenderer.cpp
+index b4eaf4a48..f76cacd4f 100644
+--- a/src/Gui/SoFCOffscreenRenderer.cpp
++++ b/src/Gui/SoFCOffscreenRenderer.cpp
+@@ -647,6 +647,8 @@ SbBool SoQtOffscreenRenderer::renderFromBase(SoBase* base)
+     format.setSamples(PRIVATE(this)->numSamples);
+     QOpenGLContext context;
+     context.setFormat(format);
++    // (the shadow of the view was drawn in the context of its window)
++    context.setShareContext(QOpenGLContext::globalShareContext());
+     if (!context.create()) {
+         return false;
+     }
+diff --git a/src/Gui/StudioLook.cpp b/src/Gui/StudioLook.cpp
+new file mode 100644
+index 000000000..8590c9bac
+--- /dev/null
++++ b/src/Gui/StudioLook.cpp
+@@ -0,0 +1,667 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstring>
++
++#include <QOpenGLContext>
++#include <QOpenGLExtraFunctions>
++
++#include <Inventor/SbViewVolume.h>
++#include <Inventor/actions/SoGLRenderAction.h>
++#include <Inventor/actions/SoGetBoundingBoxAction.h>
++#include <Inventor/elements/SoGLCacheContextElement.h>
++#include <Inventor/elements/SoGLShaderProgramElement.h>
++#include <Inventor/elements/SoCacheElement.h>
++#include <Inventor/elements/SoViewVolumeElement.h>
++#include <Inventor/elements/SoViewingMatrixElement.h>
++#include <Inventor/nodes/SoCoordinate3.h>
++#include <Inventor/nodes/SoDepthBuffer.h>
++#include <Inventor/nodes/SoFaceSet.h>
++#include <Inventor/nodes/SoFragmentShader.h>
++#include <Inventor/nodes/SoLightModel.h>
++#include <Inventor/nodes/SoMaterial.h>
++#include <Inventor/nodes/SoOrthographicCamera.h>
++#include <Inventor/nodes/SoSeparator.h>
++#include <Inventor/nodes/SoShaderParameter.h>
++#include <Inventor/nodes/SoShaderProgram.h>
++#include <Inventor/nodes/SoShapeHints.h>
++#include <Inventor/nodes/SoVertexShader.h>
++#include <Inventor/sensors/SoNodeSensor.h>
++#include <Inventor/sensors/SoTimerSensor.h>
++
++#include "SoDevicePixelRatioElement.h"
++#include "Multisample.h"
++#include "SoFCInteractiveElement.h"
++#include "StudioLook.h"
++
++using namespace Gui;
++
++namespace
++{
++
++constexpr int SunPixels = 2048;
++constexpr int ShadowUnit = 7;  // a texture unit that no node of the scene uses
++constexpr double Quick = 0.004;  // seconds: a picture from the sun that is drawn along with each change
++constexpr double Rest = 0.15;  // seconds without a change, before a slower one is drawn
++
++SbVec3f towardsSun()
++{
++    SbVec3f sun(-0.45F, -0.62F, 1.05F);
++    sun.normalize();
++    return sun;
++}
++
++// How much of the sun reaches a point: twelve looks at the picture from the sun, on a spiral that is
++// turned differently at each pixel, so that the edge of a shadow is soft without steps
++const char* const ShadowCode = R"(
++uniform sampler2DShadow sunPicture;
++uniform mat4 toSun;
++uniform float hasShadow;
++float sunlit(vec3 p, float bias) {
++    if (hasShadow < 0.5) return 1.0;
++    vec4 q = toSun * vec4(p, 1.0);
++    if (q.x <= 0.0 || q.x >= 1.0 || q.y <= 0.0 || q.y >= 1.0 || q.z >= 1.0) return 1.0;
++    float turn = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
++    float sum = 0.0;
++    for (int i = 0; i < 12; i++) {
++        float k = float(i), r = sqrt((k + 0.5) / 12.0) * 2.6 / 2048.0, a = turn + k * 2.3999632;
++        sum += shadow2D(sunPicture, vec3(q.xy + r * vec2(cos(a), sin(a)), q.z - bias)).r;
++    }
++    return sum / 12.0;
++}
++)";
++
++const char* const LightVertex = R"(#version 120
++varying vec3 eyePoint;
++varying vec3 eyeNormal;
++void main() {
++    vec4 e = gl_ModelViewMatrix * gl_Vertex;
++    eyePoint = e.xyz / e.w;
++    eyeNormal = gl_NormalMatrix * gl_Normal;
++    gl_FrontColor = gl_Color;
++    gl_BackColor = gl_Color;
++    gl_TexCoord[0] = gl_TextureMatrix[0] * gl_MultiTexCoord0;
++    gl_ClipVertex = e;
++    gl_Position = ftransform();
++}
++)";
++
++// The mirrored horizon, the approximation of what a rough surface mirrors and the shine are those of
++// the engine of jsim-web (purin-view, app/src/purin/engine.js), by the same author
++const char* const LightFragment = R"(
++varying vec3 eyePoint;
++varying vec3 eyeNormal;
++uniform int coin_light_model;
++uniform int coin_texunit0_model;
++uniform sampler2D picture;
++uniform vec3 sun;
++uniform vec3 up;
++uniform float grain;
++uniform float dark;
++vec3 surroundings(vec3 d, float rough) {
++    float h = dot(d, up);
++    vec3 c = mix(vec3(0.62, 0.64, 0.67), vec3(0.98, 0.99, 1.0), pow(clamp(h, 0.0, 1.0), 0.55));
++    return mix(c, vec3(0.34, 0.33, 0.32), smoothstep(0.02 + rough * 0.6, -0.05 - rough * 0.6, h));
++}
++void main() {
++    vec4 color = gl_Color;
++    if (coin_texunit0_model != 0) {
++        vec4 t = texture2D(picture, gl_TexCoord[0].st);
++        color = coin_texunit0_model == 0x1E01 ? t : color * t;
++    }
++    float size = dot(eyeNormal, eyeNormal);
++    if (coin_light_model == 0 || size < 1e-12) {
++        gl_FragColor = color;
++        return;
++    }
++    vec3 n = eyeNormal / sqrt(size);
++    vec3 v = gl_ProjectionMatrix[3][3] > 0.5 ? vec3(0.0, 0.0, 1.0) : normalize(-eyePoint);
++    if (dot(n, v) < 0.0) n = -n;
++    vec3 base = pow(clamp(color.rgb, 0.0, 1.0), vec3(2.2));
++    float facing = max(dot(n, v), 0.02), toSunlight = max(dot(n, sun), 0.0);
++    float lit = toSunlight > 0.0 ? sunlit(eyePoint + n * grain * 2.0, 0.0006) : 0.0;
++    float rough = mix(0.62, 0.30, clamp(gl_FrontMaterial.shininess / 128.0, 0.0, 1.0));
++
++    // from the sky, from the floor, back from the walls, from the sun
++    float high = 0.5 + 0.5 * dot(n, up);
++    vec3 sky = mix(vec3(0.38, 0.375, 0.37), vec3(0.56, 0.575, 0.60), high) * mix(1.0, 0.9, dark);
++    vec3 level = sun - up * dot(sun, up);
++    float back = 0.16 * max(dot(n, normalize(up * 0.35 - level)), 0.0);
++    vec3 light = sky + back + vec3(1.0, 0.98, 0.95) * 0.68 * toSunlight * lit;
++
++    // what the surface mirrors
++    vec4 k = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
++    float a = min(k.x * k.x, exp2(-9.28 * facing)) * k.x + k.y;
++    vec2 part = vec2(-1.04, 1.04) * a + k.zw;
++    vec3 mirrored = surroundings(reflect(-v, n), rough) * (0.04 * part.x + part.y) * mix(0.8, 0.5, dark);
++    vec3 half_ = normalize(v + sun);
++    float nh = max(dot(n, half_), 0.0), r = max(rough * rough, 0.01), w = nh * nh * (r * r - 1.0) + 1.0;
++    float shine = 0.05 * r * r / (3.14 * w * w) / (4.0 * max(toSunlight, 0.15) * max(facing, 0.15));
++    vec3 c = base * light + mirrored + vec3(min(shine * toSunlight * lit * 2.6, 1.5));
++    c = c / (1.0 + 0.12 * c);
++    // (what is picked or pointed at glows in its own colour)
++    gl_FragColor = vec4(min(pow(c, vec3(1.0 / 2.2)) + gl_FrontMaterial.emission.rgb, 1.0), color.a);
++}
++)";
++
++// From the sun only what stands in its light counts: no edges, no texts, nothing one can see through
++const char* const DepthFragment = R"(#version 120
++uniform int coin_light_model;
++void main() {
++    if (coin_light_model == 0 || gl_Color.a < 0.98) discard;
++    gl_FragColor = vec4(1.0);
++}
++)";
++
++const char* const FloorVertex = R"(#version 120
++varying vec3 world;
++varying vec3 eyePoint;
++void main() {
++    vec4 e = gl_ModelViewMatrix * gl_Vertex;
++    world = gl_Vertex.xyz;
++    eyePoint = e.xyz / e.w;
++    gl_Position = ftransform();
++}
++)";
++
++const char* const FloorFragment = R"(
++varying vec3 world;
++varying vec3 eyePoint;
++uniform vec3 up;
++uniform vec3 middle;
++uniform float reach;
++uniform float grid;
++uniform float dark;
++float lines(vec2 p, float g) {
++    vec2 q = p / g, w = fwidth(q), d = abs(fract(q - 0.5) - 0.5) / max(w, vec2(1e-6));
++    return (1.0 - min(min(d.x, d.y), 1.0)) * clamp(1.0 - max(w.x, w.y) * 2.5, 0.0, 1.0);
++}
++void main() {
++    vec3 v = gl_ProjectionMatrix[3][3] > 0.5 ? vec3(0.0, 0.0, 1.0) : normalize(-eyePoint);
++    float seen = smoothstep(0.0, 0.10, dot(v, up));
++    vec2 p = world.xy - middle.xy;
++    float near_ = 1.0 - smoothstep(0.30, 1.0, length(p) / reach);
++    if (seen * near_ <= 0.0) discard;
++    float g = (lines(world.xy, grid) * 0.30 + lines(world.xy, grid * 5.0) * 0.45) * near_;
++    float shade = (1.0 - sunlit(eyePoint, 0.0004)) * mix(0.20, 0.50, dark) * near_;
++    float a = shade + g * (1.0 - shade);
++    gl_FragColor = vec4(mix(vec3(0.42, 0.46, 0.52), vec3(0.62, 0.68, 0.78), dark) * g * (1.0 - shade) / max(a, 1e-4), a * seen);
++}
++)";
++
++template<class Shader>
++Shader* shader(const std::string& code)
++{
++    auto node = new Shader;
++    node->sourceType = SoShaderObject::GLSL_PROGRAM;
++    node->sourceProgram = code.c_str();
++    return node;
++}
++
++template<class Parameter>
++Parameter* parameter(SoShaderObject* shader, const char* name)
++{
++    auto node = new Parameter;
++    node->name = name;
++    shader->parameter.set1Value(shader->parameter.getNum(), node);
++    return node;
++}
++
++/// The part of the parameters that the light and the floor share
++struct SunParameters
++{
++    SoShaderParameterMatrix* toSun = nullptr;
++    SoShaderParameter1f* hasShadow = nullptr;
++    SoShaderParameter3f* up = nullptr;
++    SoShaderParameter1f* dark = nullptr;
++
++    void add(SoShaderObject* shader)
++    {
++        parameter<SoShaderParameter1i>(shader, "sunPicture")->value = ShadowUnit;
++        toSun = parameter<SoShaderParameterMatrix>(shader, "toSun");
++        hasShadow = parameter<SoShaderParameter1f>(shader, "hasShadow");
++        up = parameter<SoShaderParameter3f>(shader, "up");
++        dark = parameter<SoShaderParameter1f>(shader, "dark");
++    }
++
++    void set(const StudioScene& scene, const SbMatrix& viewing) const
++    {
++        // the picture from the sun can only be read in a context that shares its textures
++        auto context = QOpenGLContext::currentContext();
++        auto gl = context ? context->functions() : nullptr;
++        const bool shadow = gl && scene.shadow && gl->glIsTexture(scene.depthTexture);
++        if (shadow) {
++            gl->glActiveTexture(GL_TEXTURE0 + ShadowUnit);
++            gl->glBindTexture(GL_TEXTURE_2D, scene.depthTexture);
++            gl->glActiveTexture(GL_TEXTURE0);
++        }
++        SbMatrix fromEye = viewing.inverse();
++        fromEye.multRight(scene.toSun);
++        toSun->value = fromEye;
++        hasShadow->value = shadow ? 1.F : 0.F;
++        up->value = turned(viewing, SbVec3f(0, 0, 1));
++        dark->value = scene.dark ? 1.F : 0.F;
++    }
++
++    static SbVec3f turned(const SbMatrix& viewing, const SbVec3f& way)
++    {
++        SbVec3f out;
++        viewing.multDirMatrix(way, out);
++        out.normalize();
++        return out;
++    }
++};
++
++}  // namespace
++
++// ------------------------------------------------------------------ the light
++
++struct SoStudioLight::Programs
++{
++    SoShaderProgram* light = new SoShaderProgram;
++    SoShaderProgram* depth = new SoShaderProgram;
++    SunParameters shared;
++    SoShaderParameter3f* sun;
++    SoShaderParameter1f* grain;
++
++    Programs()
++    {
++        light->ref();
++        depth->ref();
++        auto fragment = shader<SoFragmentShader>(std::string("#version 120\n") + ShadowCode + LightFragment);
++        parameter<SoShaderParameter1i>(fragment, "coin_light_model")->value = 1;
++        parameter<SoShaderParameter1i>(fragment, "coin_texunit0_model")->value = 0;
++        parameter<SoShaderParameter1i>(fragment, "picture")->value = 0;
++        shared.add(fragment);
++        sun = parameter<SoShaderParameter3f>(fragment, "sun");
++        grain = parameter<SoShaderParameter1f>(fragment, "grain");
++        light->shaderObject.set1Value(0, shader<SoVertexShader>(LightVertex));
++        light->shaderObject.set1Value(1, fragment);
++
++        auto discard = shader<SoFragmentShader>(DepthFragment);
++        parameter<SoShaderParameter1i>(discard, "coin_light_model")->value = 1;
++        depth->shaderObject.set1Value(0, shader<SoVertexShader>(LightVertex));
++        depth->shaderObject.set1Value(1, discard);
++    }
++
++    ~Programs()
++    {
++        light->unref();
++        depth->unref();
++    }
++    Programs(const Programs&) = delete;
++    Programs(Programs&&) = delete;
++    Programs& operator=(const Programs&) = delete;
++    Programs& operator=(Programs&&) = delete;
++};
++
++SO_NODE_SOURCE(SoStudioLight)
++
++void SoStudioLight::initClass()
++{
++    SO_NODE_INIT_CLASS(SoStudioLight, SoNode, "Node");
++    SO_ENABLE(SoGLRenderAction, SoGLShaderProgramElement);
++}
++
++void SoStudioLight::finish()
++{
++    atexit_cleanup();
++}
++
++SoStudioLight::SoStudioLight()
++    : SoStudioLight(std::make_shared<StudioScene>())
++{}
++
++SoStudioLight::SoStudioLight(std::shared_ptr<StudioScene> scene)
++    : scene(std::move(scene))
++    , programs(std::make_unique<Programs>())
++{
++    SO_NODE_CONSTRUCTOR(SoStudioLight);
++}
++
++SoStudioLight::~SoStudioLight() = default;
++
++void SoStudioLight::GLRender(SoGLRenderAction* action)
++{
++    if (!scene->on) {
++        return;
++    }
++    SoState* state = action->getState();
++    // (the view is part of what is set here: no cache may keep it)
++    SoCacheElement::invalidate(state);
++    if (scene->measuring) {
++        programs->depth->GLRender(action);
++        return;
++    }
++    const SbMatrix& viewing = SoViewingMatrixElement::get(state);
++    programs->shared.set(*scene, viewing);
++    programs->sun->value = SunParameters::turned(viewing, towardsSun());
++    programs->grain->value = scene->grain;
++    programs->light->GLRender(action);
++}
++
++// ------------------------------------------------------------------ the floor
++
++struct SoStudioFloor::Parts
++{
++    SoSeparator* root = new SoSeparator;
++    SoCoordinate3* corners = new SoCoordinate3;
++    SunParameters shared;
++    SoShaderParameter3f* middle;
++    SoShaderParameter1f* reach;
++    SoShaderParameter1f* grid;
++
++    Parts()
++    {
++        root->ref();
++        root->renderCaching = SoSeparator::OFF;
++        auto model = new SoLightModel;
++        model->model = SoLightModel::BASE_COLOR;
++        auto hints = new SoShapeHints;
++        hints->vertexOrdering = SoShapeHints::UNKNOWN_ORDERING;
++        auto depth = new SoDepthBuffer;
++        depth->write = FALSE;
++        auto fragment = shader<SoFragmentShader>(std::string("#version 120\n") + ShadowCode + FloorFragment);
++        shared.add(fragment);
++        middle = parameter<SoShaderParameter3f>(fragment, "middle");
++        reach = parameter<SoShaderParameter1f>(fragment, "reach");
++        grid = parameter<SoShaderParameter1f>(fragment, "grid");
++        auto program = new SoShaderProgram;
++        program->shaderObject.set1Value(0, shader<SoVertexShader>(FloorVertex));
++        program->shaderObject.set1Value(1, fragment);
++        for (SoNode* node : std::initializer_list<SoNode*> {
++                 model, hints, depth, new SoMaterial, program, corners, new SoFaceSet}) {
++            root->addChild(node);
++        }
++    }
++
++    ~Parts()
++    {
++        root->unref();
++    }
++    Parts(const Parts&) = delete;
++    Parts(Parts&&) = delete;
++    Parts& operator=(const Parts&) = delete;
++    Parts& operator=(Parts&&) = delete;
++};
++
++SO_NODE_SOURCE(SoStudioFloor)
++
++void SoStudioFloor::initClass()
++{
++    SO_NODE_INIT_CLASS(SoStudioFloor, SoNode, "Node");
++}
++
++void SoStudioFloor::finish()
++{
++    atexit_cleanup();
++}
++
++SoStudioFloor::SoStudioFloor()
++    : SoStudioFloor(std::make_shared<StudioScene>())
++{}
++
++SoStudioFloor::SoStudioFloor(std::shared_ptr<StudioScene> scene)
++    : scene(std::move(scene))
++    , parts(std::make_unique<Parts>())
++{
++    SO_NODE_CONSTRUCTOR(SoStudioFloor);
++}
++
++SoStudioFloor::~SoStudioFloor() = default;
++
++void SoStudioFloor::GLRender(SoGLRenderAction* action)
++{
++    if (!scene->on || !scene->floor || scene->measuring || scene->reach <= 0.F) {
++        return;
++    }
++    SoState* state = action->getState();
++    SoCacheElement::invalidate(state);
++    const SbMatrix& viewing = SoViewingMatrixElement::get(state);
++    if (SoViewVolumeElement::get(state).getProjectionDirection()[2] >= 0.F
++        && SoViewVolumeElement::get(state).getProjectionType() == SbViewVolume::ORTHOGRAPHIC) {
++        return;  // seen from below
++    }
++    // squares of 1, 10, 100, ... mm, of which some ten lie below the model
++    const float wide = scene->reach;
++    const float square = std::pow(10.F, std::floor(std::log10(std::max(wide / 4.F, 1e-6F))));
++    // a little below the model, so that a flat bottom does not flicker through
++    const float z = scene->ground - wide * 2e-4F;
++    const auto [x, y, unused] = std::array<float, 3> {scene->middle[0], scene->middle[1], 0.F};
++    const std::array<SbVec3f, 4> square4 {
++        SbVec3f(x - wide, y - wide, z),
++        SbVec3f(x + wide, y - wide, z),
++        SbVec3f(x + wide, y + wide, z),
++        SbVec3f(x - wide, y + wide, z)
++    };
++    parts->corners->point.setValues(0, 4, square4.data());
++    parts->shared.set(*scene, viewing);
++    parts->middle->value = scene->middle;
++    parts->reach->value = wide;
++    parts->grid->value = square;
++
++    glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT);
++    for (GLenum plane = 0; plane < 6; ++plane) {
++        glDisable(GL_CLIP_PLANE0 + plane);  // (a section cuts the model, not what it stands on)
++    }
++    glEnable(GL_BLEND);
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    parts->root->GLRender(action);
++    glPopAttrib();
++}
++
++// ------------------------------------------------------------------ the whole
++
++StudioLook::StudioLook(SoGroup* objects)
++    : scene(std::make_shared<StudioScene>())
++    , objects(objects)
++    , light(new SoStudioLight(scene))
++    , floor(new SoStudioFloor(scene))
++    , fromSun(new SoSeparator)
++    , sunEye(new SoOrthographicCamera)
++    , watcher(std::make_unique<SoNodeSensor>(changed, this))
++    , rest(std::make_unique<SoTimerSensor>(rested, this))
++{
++    objects->ref();
++    objects->insertChild(light, 0);
++    floor->ref();
++    fromSun->ref();
++    fromSun->renderCaching = SoSeparator::OFF;
++    sunEye->viewportMapping = SoCamera::LEAVE_ALONE;
++    fromSun->addChild(sunEye);
++    fromSun->addChild(objects);
++    watcher->setPriority(0);  // (only then it can say what changed)
++    watcher->attach(objects);
++    rest->setInterval(SbTime(Rest / 2));
++}
++
++StudioLook::~StudioLook()
++{
++    watcher->detach();
++    rest->unschedule();
++    // (the texture and the framebuffer go with the context of the view)
++    fromSun->unref();
++    floor->unref();
++    objects->unref();
++}
++
++void StudioLook::setMode(Mode mode)
++{
++    const bool on = mode == Mode::Always || (mode == Mode::Auto && !Multisample::isSoftwareRenderer());
++    if (on != scene->on) {
++        scene->on = on;
++        stale = true;
++        light->touch();
++    }
++}
++
++bool StudioLook::isOn() const
++{
++    return scene->on;
++}
++
++void StudioLook::setFloor(bool on)
++{
++    scene->floor = on;
++}
++
++void StudioLook::setBackground(const SbColor& color)
++{
++    scene->dark = 0.3F * color[0] + 0.59F * color[1] + 0.11F * color[2] < 0.4F;
++}
++
++SoNode* StudioLook::floorNode() const
++{
++    return floor;
++}
++
++void StudioLook::changed(void* self, SoSensor* sensor)
++{
++    auto look = static_cast<StudioLook*>(self);
++    if (!look->scene->on) {
++        return;
++    }
++    auto source = static_cast<SoNodeSensor*>(sensor);
++    SoNode* node = source->getTriggerNode();
++    SoField* field = source->getTriggerField();
++    if (node && field) {
++        // colours, and what is lit up because it is pointed at or picked, throw no shadow
++        SbName name;
++        node->getFieldName(field, name);
++        const char* type = node->getTypeId().getName().getString();
++        const char* what = name.getString();
++        const bool shows = std::strstr(what, "olor") || std::strstr(what, "ighlight")
++            || std::strstr(what, "elect") || std::strstr(what, "tyle") || std::strstr(what, "ineWidth")
++            || std::strcmp(what, "rgb") == 0;
++        const bool looks = std::strstr(type, "Material") && std::strcmp(what, "transparency") != 0;
++        if (shows || looks) {
++            return;
++        }
++    }
++    look->stale = true;
++    look->lastChange = SbTime::getTimeOfDay();
++}
++
++void StudioLook::rested(void* self, SoSensor* /*sensor*/)
++{
++    auto look = static_cast<StudioLook*>(self);
++    if ((SbTime::getTimeOfDay() - look->lastChange).getValue() < Rest) {
++        return;
++    }
++    look->rest->unschedule();
++    look->waiting = true;   // now it is drawn
++    look->floor->touch();   // and the view with it
++}
++
++void StudioLook::prepare(SoGLRenderAction* action, bool now)
++{
++    if (!scene->on || !stale) {
++        return;
++    }
++    // while a part of a large model is dragged, its shadow comes after it: the parts first
++    if (lastTook > Quick && scene->shadow && !waiting && !now) {
++        if (!rest->isScheduled()) {
++            rest->schedule();
++        }
++        return;
++    }
++    waiting = false;
++    stale = false;
++    const SbTime begun = SbTime::getTimeOfDay();
++    measure(action);
++    lastTook = (SbTime::getTimeOfDay() - begun).getValue();
++}
++
++void StudioLook::measure(SoGLRenderAction* action)
++{
++    SoGetBoundingBoxAction size(action->getViewportRegion());
++    size.apply(objects);
++    const SbBox3f box = size.getBoundingBox();
++    if (box.isEmpty()) {
++        scene->shadow = false;
++        scene->reach = 0.F;
++        return;
++    }
++    const float radius = std::max(0.5F * (box.getMax() - box.getMin()).length(), 1e-4F);
++    scene->middle = box.getCenter();
++    scene->ground = box.getMin()[2];
++    scene->reach = radius * 3.2F;
++
++    auto context = QOpenGLContext::currentContext();
++    if (!context) {
++        return;
++    }
++    auto gl = context->extraFunctions();
++    GLint framebufferBefore = 0;
++    std::array<GLint, 4> viewportBefore {};
++    gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebufferBefore);
++    gl->glGetIntegerv(GL_VIEWPORT, viewportBefore.data());
++
++    const unsigned int contextNow = action->getCacheContext();
++    if (!framebuffer || sunContext != contextNow || !gl->glIsTexture(scene->depthTexture)) {
++        sunContext = contextNow;
++        gl->glGenTextures(1, &scene->depthTexture);
++        gl->glBindTexture(GL_TEXTURE_2D, scene->depthTexture);
++        gl->glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, SunPixels, SunPixels, 0,
++                         GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);  // NOLINT
++        for (const auto& [name, value] : std::initializer_list<std::pair<GLenum, GLint>> {
++                 {GL_TEXTURE_MIN_FILTER, GL_LINEAR},
++                 {GL_TEXTURE_MAG_FILTER, GL_LINEAR},
++                 {GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE},
++                 {GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE},
++                 {GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE},
++                 {GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL}}) {
++            gl->glTexParameteri(GL_TEXTURE_2D, name, value);
++        }
++        gl->glBindTexture(GL_TEXTURE_2D, 0);
++        gl->glGenFramebuffers(1, &framebuffer);
++        gl->glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++        gl->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, scene->depthTexture, 0);
++        const GLenum none = GL_NONE;
++        gl->glDrawBuffers(1, &none);
++        gl->glReadBuffer(GL_NONE);
++        sunAction = std::make_unique<SoGLRenderAction>(SbViewportRegion(SunPixels, SunPixels));
++        sunAction->setCacheContext(contextNow);
++        sunAction->setTransparencyType(SoGLRenderAction::NONE);
++    }
++    gl->glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++    scene->shadow = gl->glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++    if (scene->shadow) {
++        const float around = radius * 1.02F;
++        const SbVec3f sun = towardsSun();
++        sunEye->orientation = SbRotation(SbVec3f(0, 0, 1), sun);
++        sunEye->position = scene->middle + sun * (2.F * around);
++        sunEye->height = 2.F * around;
++        sunEye->aspectRatio = 1.F;
++        sunEye->nearDistance = around;
++        sunEye->farDistance = 3.F * around;
++        scene->grain = 2.F * around / SunPixels;
++
++        SbMatrix viewing;
++        SbMatrix projection;
++        sunEye->getViewVolume(1.F).getMatrices(viewing, projection);
++        SbMatrix half;
++        half.setTransform(SbVec3f(0.5F, 0.5F, 0.5F), SbRotation::identity(), SbVec3f(0.5F, 0.5F, 0.5F));
++        scene->toSun = viewing;
++        scene->toSun.multRight(projection);
++        scene->toSun.multRight(half);
++
++        gl->glViewport(0, 0, SunPixels, SunPixels);
++        gl->glClearDepthf(1.F);
++        gl->glEnable(GL_DEPTH_TEST);
++        gl->glDepthMask(GL_TRUE);
++        gl->glClear(GL_DEPTH_BUFFER_BIT);
++        SoState* state = action->getState();
++        SoState* own = sunAction->getState();
++        SoDevicePixelRatioElement::set(own, SoDevicePixelRatioElement::get(state));
++        SoGLRenderActionElement::set(own, sunAction.get());
++        SoGLVBOActivatedElement::set(own, true);
++        scene->measuring = true;
++        sunAction->apply(fromSun);
++        scene->measuring = false;
++    }
++    gl->glBindFramebuffer(GL_FRAMEBUFFER, GLuint(framebufferBefore));
++    gl->glViewport(viewportBefore[0], viewportBefore[1], viewportBefore[2], viewportBefore[3]);
++}
+diff --git a/src/Gui/StudioLook.h b/src/Gui/StudioLook.h
+new file mode 100644
+index 000000000..738d0bc27
+--- /dev/null
++++ b/src/Gui/StudioLook.h
+@@ -0,0 +1,145 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <memory>
++
++#include <Inventor/nodes/SoSubNode.h>
++#include <Inventor/SbColor.h>
++#include <Inventor/SbMatrix.h>
++#include <Inventor/SbTime.h>
++#include <Inventor/SbVec3f.h>
++
++#include <FCGlobal.h>
++
++class QOpenGLContext;
++class SoGLRenderAction;
++class SoGroup;
++class SoNodeSensor;
++class SoOrthographicCamera;
++class SoSensor;
++class SoSeparator;
++class SoTimerSensor;
++
++namespace Gui
++{
++
++/// What the light, the shadow and the floor of a view have in common
++struct StudioScene
++{
++    bool on = false;               ///< the look is wanted
++    bool floor = true;             ///< a floor below the model
++    bool measuring = false;        ///< the view from the sun is being drawn
++    bool shadow = false;           ///< the picture from the sun is there
++    unsigned int depthTexture = 0; ///< depths as seen from the sun
++    SbMatrix toSun;                ///< from the world to that picture, 0…1
++    float grain = 1.F;             ///< size of one of its pixels in the world
++    SbVec3f middle {0, 0, 0};      ///< of the model
++    float ground = 0.F;            ///< its lowest height
++    float reach = 0.F;             ///< how far the floor goes; 0: there is nothing on it
++    bool dark = false;             ///< the background is a dark one
++};
++
++/** Goes before the objects of a view: they are lit by the sun and the sky of a studio, a sharp shine
++    and a mirrored horizon included, and stand in each other's shadow. What is drawn without light
++    (edges, points, texts) keeps its colour. */
++class SoStudioLight: public SoNode
++{
++    using inherited = SoNode;
++    SO_NODE_HEADER(Gui::SoStudioLight);
++
++public:
++    static void initClass();
++    static void finish();
++    SoStudioLight();
++    explicit SoStudioLight(std::shared_ptr<StudioScene> scene);
++    void GLRender(SoGLRenderAction* action) override;
++
++protected:
++    ~SoStudioLight() override;
++
++private:
++    struct Programs;
++    std::shared_ptr<StudioScene> scene;
++    std::unique_ptr<Programs> programs;
++};
++
++/** Goes after the objects of a view: the floor with its fading grid and the shadow of the model. It
++    cannot be picked and does not count for the size of the scene. */
++class SoStudioFloor: public SoNode
++{
++    using inherited = SoNode;
++    SO_NODE_HEADER(Gui::SoStudioFloor);
++
++public:
++    static void initClass();
++    static void finish();
++    SoStudioFloor();
++    explicit SoStudioFloor(std::shared_ptr<StudioScene> scene);
++    void GLRender(SoGLRenderAction* action) override;
++
++protected:
++    ~SoStudioFloor() override;
++
++private:
++    struct Parts;
++    std::shared_ptr<StudioScene> scene;
++    std::unique_ptr<Parts> parts;
++};
++
++/** The look of a 3D view: light, shadow and floor. The picture from the sun is drawn anew only after a
++    shape, a place or a visibility changed, not when something is pointed at or picked. */
++class StudioLook
++{
++public:
++    /// How it is switched: never, unless the CPU has to draw, always
++    enum class Mode
++    {
++        Off,
++        Auto,
++        Always
++    };
++
++    /// objects: the group that holds what stands in the view
++    explicit StudioLook(SoGroup* objects);
++    ~StudioLook();
++    StudioLook(const StudioLook&) = delete;
++    StudioLook(StudioLook&&) = delete;
++    StudioLook& operator=(const StudioLook&) = delete;
++    StudioLook& operator=(StudioLook&&) = delete;
++
++    void setMode(Mode mode);
++    bool isOn() const;
++    void setFloor(bool on);
++    void setBackground(const SbColor& color);
++
++    /// Before a picture of the view is drawn, with its context current: brings the shadow up to
++    /// date. now: also when it is slow and changes still follow one another
++    void prepare(SoGLRenderAction* action, bool now = false);
++
++    /// To put after the objects
++    SoNode* floorNode() const;
++
++private:
++    static void changed(void* self, SoSensor* sensor);
++    static void rested(void* self, SoSensor* sensor);
++    void measure(SoGLRenderAction* action);
++
++    std::shared_ptr<StudioScene> scene;
++    SoGroup* objects;
++    SoStudioLight* light;
++    SoStudioFloor* floor;
++    SoSeparator* fromSun;
++    SoOrthographicCamera* sunEye;
++    std::unique_ptr<SoNodeSensor> watcher;
++    std::unique_ptr<SoTimerSensor> rest;
++    std::unique_ptr<SoGLRenderAction> sunAction;
++    unsigned int framebuffer = 0;
++    unsigned int sunContext = 0;
++    bool stale = true;
++    bool waiting = false;      ///< until the changes that follow one another come to an end
++    double lastTook = 0.0;     ///< seconds, of the last picture from the sun
++    SbTime lastChange;
++};
++
++}  // namespace Gui
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index d1c03e5bd..14ff8c3e6 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -135,6 +135,7 @@
+ #include "Document.h"
+ #include "GLPainter.h"
+ #include "RubberbandOverlay.h"
++#include "StudioLook.h"
+ #include "Inventor/SoAxisCrossKit.h"
+ #include "Inventor/SoFCBackgroundGradient.h"
+ #include "Inventor/SoFCBoundingBox.h"
+@@ -1414,10 +1415,18 @@ void View3DInventorViewer::init()
+     pcViewProviderRoot->addChild(pcEditingRoot);
+ 
+     // Create group for the physical object
+-    objectGroup = new SoGroup();
++    // (a separator: the light of the studio is for the objects, not for what comes after them)
++    auto objectSeparator = new SoSeparator();
++    objectSeparator->renderCaching = SoSeparator::OFF;
++    objectSeparator->renderCulling = SoSeparator::OFF;
++    objectSeparator->pickCulling = SoSeparator::OFF;
++    objectSeparator->boundingBoxCaching = SoSeparator::OFF;
++    objectGroup = objectSeparator;
+     objectGroup->ref();
+     objectGroup->setName("ObjectGroup");
+     pcViewProviderRoot->addChild(objectGroup);
++    studioLook = std::make_unique<StudioLook>(objectGroup);
++    viewerSceneRoot->addChild(studioLook->floorNode());
+ 
+     // Set our own render action which show a bounding box if
+     // the SoFCSelection::BOX style is set
+@@ -1551,6 +1560,7 @@ View3DInventorViewer::~View3DInventorViewer()
+     // the root node but isn't destroyed when closing this viewer so
+     // that it prevents all children from being deleted. To reduce this
+     // likelihood we explicitly remove all child nodes now.
++    this->studioLook.reset();
+     coinRemoveAllChildren(this->pcViewProviderRoot);
+     this->pcViewProviderRoot->unref();
+     this->pcViewProviderRoot = nullptr;
+@@ -2282,6 +2292,12 @@ bool View3DInventorViewer::isEnabledVBO() const
+     return vboEnabled;
+ }
+ 
++void View3DInventorViewer::setStudioLook(int mode)
++{
++    studioLook->setMode(static_cast<StudioLook::Mode>(std::clamp(mode, 0, 2)));
++    getSoRenderManager()->scheduleRedraw();
++}
++
+ void View3DInventorViewer::setRenderCache(int mode)
+ {
+     static int canAutoCache = -1;
+@@ -2670,6 +2686,11 @@ void View3DInventorViewer::savePicture(
+ 
+     ScopedRenderIntent scopedIntent(*self, intent);
+ 
++    if (studioLook->isOn()) {
++        static_cast<QOpenGLWidget*>(self->viewport())->makeCurrent();  // NOLINT
++        studioLook->prepare(getSoRenderManager()->getGLRenderAction(), true);
++    }
++
+     // if no valid color use the current background
+     bool useBackground = false;
+     SbViewportRegion vp(getSoRenderManager()->getViewportRegion());
+@@ -2731,6 +2752,9 @@ void View3DInventorViewer::savePicture(
+     gl->setCallback(setGLWidgetCB, this->getGLWidget());
+     root->addChild(gl);
+     root->addChild(pcViewProviderRoot);
++    if (useBackground) {  // (a picture on a plain ground is of the model alone)
++        root->addChild(studioLook->floorNode());
++    }
+     root->addChild(foregroundroot);
+     if (shouldRenderDecorations(intent)) {
+         root->addChild(decorationroot);
+@@ -3593,6 +3617,13 @@ void View3DInventorViewer::renderGLActionScene(const QColor& backgroundColor, So
+     }
+ 
+     try {
++        studioLook->setFloor(!isEditing());
++        SbColor ground(float(backgroundColor.redF()), float(backgroundColor.greenF()), float(backgroundColor.blueF()));
++        if (backgroundroot->findChild(pcBackGround) != -1) {
++            ground = (pcBackGround->fromColor.getValue() + pcBackGround->toColor.getValue()) * 0.5F;
++        }
++        studioLook->setBackground(ground);
++        studioLook->prepare(glra);
+         // Render normal scenegraph.
+         inherited::actualRedraw();
+         renderDelayedAnnotations(glra);
+diff --git a/src/Gui/View3DInventorViewer.h b/src/Gui/View3DInventorViewer.h
+index e8475c2bf..ab466313d 100644
+--- a/src/Gui/View3DInventorViewer.h
++++ b/src/Gui/View3DInventorViewer.h
+@@ -107,6 +107,7 @@ class SoFCUnifiedSelection;
+ class Document;
+ class GLGraphicsItem;
+ class RubberbandOverlay;
++class StudioLook;
+ class SoShapeScale;
+ class ViewerEventFilter;
+ 
+@@ -394,6 +395,9 @@ public:
+     /** @name Edit methods */
+     //@{
+     void setEditing(bool edit);
++    /// Light, shadow and floor: 0 never, 1 unless the CPU has to draw, 2 always
++    void setStudioLook(int mode);
++
+     bool isEditing() const
+     {
+         return this->editing;
+@@ -696,6 +700,7 @@ private:
+     std::map<SoSeparator*, ViewProvider*> _ViewProviderMap;
+     std::list<GLGraphicsItem*> graphicsItems;
+     std::unique_ptr<RubberbandOverlay> rubberbandOverlayRenderer;
++    std::unique_ptr<StudioLook> studioLook;
+     ViewProvider* editViewProvider;
+     SoFCBackgroundGradient* pcBackGround;
+     SoSeparator* backgroundroot;
+diff --git a/src/Gui/View3DSettings.cpp b/src/Gui/View3DSettings.cpp
+index 2add65079..ddeff970b 100644
+--- a/src/Gui/View3DSettings.cpp
++++ b/src/Gui/View3DSettings.cpp
+@@ -98,6 +98,7 @@ void View3DSettings::applySettings()
+     OnChange(*hGrp, "AxisZColor");
+     OnChange(*hGrp, "UseVBO");
+     OnChange(*hGrp, "RenderCache");
++    OnChange(*hGrp, "StudioLook");
+     OnChange(*hGrp, "MaxFrameRate");
+     // The integrated environment looks with perspective unless chosen otherwise: its mouse moves
+     // the eye towards what is looked at (NavigationStyle::followsLook), which only a
+@@ -450,6 +451,11 @@ void View3DSettings::OnChange(ParameterGrp::SubjectType& rCaller, ParameterGrp::
+             }
+         }
+     }
++    else if (strcmp(Reason, "StudioLook") == 0) {
++        for (auto _viewer : _viewers) {
++            _viewer->setStudioLook(static_cast<int>(rGrp.GetInt("StudioLook", 1)));
++        }
++    }
+     else if (strcmp(Reason, "MaxFrameRate") == 0) {
+         for (auto _viewer : _viewers) {
+             _viewer->setMaxFrameRate(static_cast<int>(rGrp.GetInt("MaxFrameRate", -1)));
+diff --git a/src/Mod/Unified/AIWatchGui.py b/src/Mod/Unified/AIWatchGui.py
+index 7a893f905..4b787db61 100644
+--- a/src/Mod/Unified/AIWatchGui.py
++++ b/src/Mod/Unified/AIWatchGui.py
+@@ -297,6 +297,7 @@ class Watch(QtCore.QObject):
+         self.leaving.timeout.connect(self.put_away)
+         session.state_changed.connect(self.look_after)
+         session.did.connect(self.show_work)
++        App.addDocumentObserver(self)
+ 
+     # ---- when
+     def look_after(self):
+@@ -307,11 +308,9 @@ class Watch(QtCore.QObject):
+             self.leaving.stop()
+             self.follows, self.placed = True, None
+             self.had = {name: shown_shapes(doc) for name, doc in App.listDocuments().items() if view_of(name) is not None}
+-            App.addDocumentObserver(self)
+             if App.ActiveDocument is not None:
+                 self.enter(App.ActiveDocument.Name)
+         else:
+-            App.removeDocumentObserver(self)
+             Later.later(300, self.see_the_result)  # (the card with the answer has its size then)
+             self.leaving.start()  # (the last words can be read)
+ 
+@@ -327,7 +326,7 @@ class Watch(QtCore.QObject):
+             self.had, self.touched = {}, {}
+ 
+     def slotChangedObject(self, obj, prop):
+-        if prop in ("Shape", "Placement", "Visibility", "Tip", "_GroupTouched"):
++        if self.watching and prop in ("Shape", "Placement", "Visibility", "Tip", "_GroupTouched"):
+             self.touched.setdefault(obj.Document.Name, set()).add(obj.Name)
+ 
+     def slotDeletedDocument(self, doc):
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 6b7e8f2ea..011c2ce2e 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -78,7 +78,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/base.txt)
+ endif()
+ 
+ if(BUILD_GUI)
+-    list(APPEND Unified_Scripts InitGui.py UnifiedCommands.py DesignCheckGui.py ViewOnOpen.py ScreenCheck.py CheckOnSave.py AIChatGui.py AIViews.py AIWatchGui.py UnifiedPreferences.py AIChat.svg LooseOutline.py
++    list(APPEND Unified_Scripts InitGui.py UnifiedCommands.py DesignCheckGui.py ViewOnOpen.py ScreenCheck.py CheckOnSave.py AIChatGui.py AIViews.py AIWatchGui.py TestAIGui.py TestStudioLookGui.py UnifiedPreferences.py AIChat.svg LooseOutline.py
+         CommandAliases.py CommandSearchGui.py CommandCatalogGen.py
+         UnifiedChrome.py OtherTools.svg UnifiedSettings.py Search.svg DwgPlanGui.py)
+ endif(BUILD_GUI)
+@@ -190,7 +190,7 @@ list(APPEND Unified_Scripts EstimateTools.py ThermalEstimate.py QuickStrength.py
+ # "FreeCADCmd -t TestHelp"
+ # a long work stopped before the machine swaps: "FreeCADCmd -t TestLowMemory"
+ list(APPEND Unified_Scripts TestLowMemory.py)
+-list(APPEND Unified_Scripts HelpPages.py TestHelp.py help-index.md board.md mass.md fasteners.md
++list(APPEND Unified_Scripts HelpPages.py TestHelp.py help-index.md ai.md board.md mass.md fasteners.md
+     parts-shelf.md step-place-fit.md conversion.md update.md rebuild-watch.md)
+ 
+ # What the design check measured, kept for the next run: "FreeCADCmd -t TestCheckMemory"
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index fac4790ec..443f4557b 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13079,6 +13079,22 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>Show FreeCAD's menus and toolbars instead of ☰ and the tool strip (next start)</source>
+         <translation>☰ と道具の列の代わりに本家のメニューとツールバーを出す（次の起動から）</translation>
+     </message>
++    <message>
++        <source>Light, shadow and floor in the 3D view</source>
++        <translation>3D 画面の光・影・床</translation>
++    </message>
++    <message>
++        <source>On (off where the PC draws without a graphics chip)</source>
++        <translation>オン（GPU の無い PC では自動でオフ）</translation>
++    </message>
++    <message>
++        <source>Always on</source>
++        <translation>いつもオン</translation>
++    </message>
++    <message>
++        <source>Off</source>
++        <translation>オフ</translation>
++    </message>
+     <message>
+         <source>Language and theme: in “All preferences…” › General (they need a restart).</source>
+         <translation>言語と見た目は「詳しい設定」→ 標準 で（起動し直すと変わります）。</translation>
+diff --git a/src/Mod/Unified/HelpPages.py b/src/Mod/Unified/HelpPages.py
+index 523e2e6c4..6513bacc2 100644
+--- a/src/Mod/Unified/HelpPages.py
++++ b/src/Mod/Unified/HelpPages.py
+@@ -21,6 +21,7 @@ URL = "https://github.com/monyuonyu/freecad-plus/blob/main/docs/"
+ # Every page, the index first (TestHelp checks that each is installed and linked from the index)
+ PAGES = [
+     INDEX,
++    "ai.md",
+     "design-check.md",
+     "design-file.md",
+     "requirements.md",
+diff --git a/src/Mod/Unified/TestAIGui.py b/src/Mod/Unified/TestAIGui.py
+new file mode 100644
+index 000000000..b8d1e3a15
+--- /dev/null
++++ b/src/Mod/Unified/TestAIGui.py
+@@ -0,0 +1,169 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The AI in the window (AIChatGui.py, AIWatchGui.py), with an AI that gives set answers (AIPretend.py):
++#   FreeCAD -t TestAIGui
++
++import os
++import shutil
++import tempfile
++import time
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++import Part
++from PySide import QtCore, QtWidgets
++
++import AIChatGui
++import AIRuntime
++import AISession
++import AIWatchGui
++import FootBarGui
++from TestAISession import python
++
++session = AISession.session
++
++
++def wait(ready=lambda: False, seconds=0.2):
++    """Until it is ready, or the time is over; True if it is"""
++    end = time.time() + seconds
++    while time.time() < end:
++        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
++        if ready():
++            return True
++        time.sleep(0.002)
++    return ready()
++
++
++class NewFacesTest(unittest.TestCase):
++    """What lights up: only what a step brought"""
++
++    def kinds(self, old, new):
++        return sorted(type(f.Surface).__name__ for f in AIWatchGui.new_faces(old, new))
++
++    def test_only_what_is_new(self):
++        box = Part.makeBox(40, 30, 10)
++        self.assertEqual(len(AIWatchGui.new_faces(None, box)), 6)
++        hole = box.cut(Part.makeCylinder(3, 20, App.Vector(10, 10, -5)))
++        self.assertEqual(self.kinds(box, hole), ["Cylinder"])  # not the top, which has a hole now
++        boss = hole.fuse(Part.makeCylinder(5, 8, App.Vector(28, 15, 10)))
++        self.assertEqual(self.kinds(hole, boss), ["Cylinder", "Plane"])
++        self.assertEqual(self.kinds(box, box.makeFillet(2, box.Edges[:1])), ["Cylinder"])
++        self.assertEqual(self.kinds(hole, hole.copy()), [])
++
++    def test_a_taller_box(self):
++        self.assertEqual(self.kinds(Part.makeBox(4, 3, 10), Part.makeBox(4, 3, 12)), ["Plane"])
++
++
++class InTheWindowTest(unittest.TestCase):
++    def setUp(self):
++        if not python():
++            self.skipTest("no Python to run the pretended AI")
++        self.dir = tempfile.mkdtemp()
++        self.datadir, AIRuntime.datadir = AIRuntime.datadir, lambda: self.dir
++        self.command, session.command = session.command, [python(), [os.path.join(AISession.HERE, "AIPretend.py")]]
++        session.restart()
++        session.new()
++        AIChatGui.chat.install()
++        AIWatchGui.install()
++        self.watch = AIWatchGui.watch
++        if AIChatGui.chat.panel_open():
++            AIChatGui.chat.toggle()
++        self.doc = App.newDocument("Asked")
++        wait()
++        self.bar = AIChatGui.chat.bar
++        self.view = Gui.getDocument(self.doc.Name).ActiveView
++
++    def tearDown(self):
++        session.stop()
++        session.set_auto(False)
++        wait(lambda: not session.busy, 5)
++        session.new()
++        session.shutdown()
++        session.command, AIRuntime.datadir = self.command, self.datadir
++        for name in list(App.listDocuments()):
++            App.closeDocument(name)
++        wait()
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def ask(self, text):
++        self.bar.composer.field.setPlainText(text)
++        self.bar.composer.send()
++
++    def test_the_field_is_at_the_foot_of_the_view(self):
++        self.assertTrue(wait(self.bar.isVisible, 2))
++        port = self.view.graphicsView().viewport()
++        foot = port.mapTo(self.bar.parentWidget(), QtCore.QPoint(0, port.height())).y()
++        self.assertLess(0, foot - self.bar.geometry().bottom())
++        self.assertLess(foot - self.bar.geometry().bottom(), 20)
++        Gui.runCommand("Unified_Ruler")  # a bar of a tool stands above it
++        wait()
++        ruler = FootBarGui._open[-1]
++        self.assertLess(ruler.geometry().bottom(), self.bar.geometry().top())
++        ruler.end()
++        AIChatGui.set_bar_wanted(False)
++        try:
++            self.assertFalse(self.bar.isVisible())
++        finally:
++            AIChatGui.set_bar_wanted(True)
++        self.assertTrue(wait(self.bar.isVisible, 2))
++
++    def test_the_work_is_seen_as_it_goes(self):
++        children = self.view.getSceneGraph().getNumChildren()
++        shone, named = [], []
++
++        def look(_what):
++            shone.append(sum(isinstance(r, AIWatchGui.Glow) for r in self.watch.running))
++            named.append([m.text for m in self.watch.marks.marks] if self.watch.marks else [])
++
++        session.did.connect(look)
++        try:
++            self.ask("make it slowly")
++            self.assertTrue(wait(lambda: self.watch.frame is not None and self.watch.frame.isVisible(), 5))
++            self.assertTrue(wait(lambda: any(n == ["軸穴"] for n in named), 20), named)
++            self.assertGreater(max(shone), 0)
++            self.assertTrue(wait(lambda: not session.busy, 20))
++        finally:
++            session.did.disconnect(look)
++        body = [o for o in self.doc.Objects if o.isDerivedFrom("PartDesign::Body")][0]
++        self.assertTrue(wait(lambda: self.watch.frame is None and not self.watch.running, 6))
++        self.assertEqual(self.view.getSceneGraph().getNumChildren(), children)  # nothing is left in the view
++        # all of it is in sight, above the card with the answer
++        self.assertTrue(self.bar.card.isVisible())
++        port = self.view.graphicsView().viewport()
++        high = port.height() * port.devicePixelRatioF()
++        lowest = min(self.view.getPointOnViewport(body.Shape.BoundBox.getPoint(k))[1] for k in range(8))
++        self.assertGreater(lowest / high, AIWatchGui.foot(port) - 0.02)
++
++    def test_the_view_the_user_turned_stays(self):
++        self.ask("make it slowly")
++        self.assertTrue(wait(lambda: self.watch.placed is not None and not self.watch.running, 15))
++        self.view.viewTop()
++        self.assertTrue(wait(lambda: not session.busy, 20))
++        wait(seconds=1.5)
++        way = self.view.getViewDirection()
++        self.assertTrue(way.isEqual(App.Vector(0, 0, -1), 1e-4), way)
++
++    def test_code_is_shown_before_it_runs(self):
++        box = self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++        self.ask("run code")
++        self.assertTrue(wait(lambda: any(e["role"] == "ask" for e in session.entries), 10))
++        wait()
++        self.assertTrue(self.bar.card.isVisible())
++        self.assertEqual(box.Height.Value, 10)
++        session.answer(True)
++        self.assertTrue(wait(lambda: not session.busy, 10))
++        self.assertEqual(box.Height.Value, 20)
++
++    def test_the_panel_takes_the_place_of_the_field(self):
++        AIChatGui.chat.show()
++        try:
++            self.assertTrue(wait(lambda: not self.bar.isVisible(), 2))
++            self.assertTrue(AIChatGui.chat.panel.composer.isVisible())
++        finally:
++            AIChatGui.chat.toggle()
++        self.assertTrue(wait(self.bar.isVisible, 2))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/TestStudioLookGui.py b/src/Mod/Unified/TestStudioLookGui.py
+new file mode 100644
+index 000000000..f2e013126
+--- /dev/null
++++ b/src/Mod/Unified/TestStudioLookGui.py
+@@ -0,0 +1,124 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# Light, shadow and floor of the 3D view (src/Gui/StudioLook.cpp), looked at in saved pictures:
++#   FreeCAD -t TestStudioLookGui
++
++import os
++import tempfile
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtGui, QtWidgets
++
++VIEW = App.ParamGet("User parameter:BaseApp/Preferences/View")
++SIZE = 400
++
++
++def wait(ms=60):
++    timer = QtCore.QElapsedTimer()
++    timer.start()
++    while timer.elapsed() < ms:
++        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
++
++
++class StudioLookTest(unittest.TestCase):
++    """A slab with a small ball above it, seen from above: the ball's shadow lies beside the ball, to
++    the upper right (the sun is at the lower left)"""
++
++    def setUp(self):
++        self.mode = VIEW.GetInt("StudioLook", 1)
++        VIEW.SetInt("StudioLook", 2)
++        self.doc = App.newDocument("Studio")
++        slab = self.doc.addObject("Part::Box", "Slab")
++        slab.Length = slab.Width = 100
++        slab.Height = 5
++        slab.Placement.Base = App.Vector(-50, -50, -5)
++        self.ball = self.doc.addObject("Part::Sphere", "Ball")
++        self.ball.Radius = 8
++        self.ball.Placement.Base = App.Vector(-20, -20, 40)
++        self.doc.recompute()
++        for obj in (slab, self.ball):
++            obj.ViewObject.DisplayMode = "Shaded"
++            obj.ViewObject.ShapeColor = (0.7, 0.7, 0.7)
++        self.view = Gui.getDocument(self.doc.Name).ActiveView
++        self.view.setAnimationEnabled(False)
++        self.view.setCameraType("Orthographic")
++        self.view.viewTop()
++        self.view.getCameraNode().height = 160.0  # pixels: 2.5 a mm, the origin in the middle
++        self.view.getCameraNode().position = (0.0, 0.0, 200.0)
++        self.dir = tempfile.TemporaryDirectory()
++
++    def tearDown(self):
++        if self.mode == 1:
++            VIEW.RemInt("StudioLook")
++        else:
++            VIEW.SetInt("StudioLook", self.mode)
++        App.closeDocument(self.doc.Name)
++        self.dir.cleanup()
++        wait()
++
++    def picture(self, background="Current"):
++        wait()
++        path = os.path.join(self.dir.name, "p.png")
++        self.view.saveImage(path, SIZE, SIZE, background)
++        return QtGui.QImage(path)
++
++    @staticmethod
++    def light(image, x, y):
++        """How bright it is at a place of the plane, in mm"""
++        return image.pixelColor(round(SIZE / 2 + x * 2.5), round(SIZE / 2 - y * 2.5)).lightness()
++
++    def shadow_at(self, dx=0.0):
++        """Where the shadow of the ball falls on the slab"""
++        return -20 + dx + 40 * 0.45 / 1.05, -20 + 40 * 0.62 / 1.05
++
++    def test_the_shadow_goes_with_the_part(self):
++        image = self.picture()
++        there, plain = self.light(image, *self.shadow_at()), self.light(image, -35, 35)
++        self.assertLess(there, plain - 20)
++        self.ball.Placement.Base.x += 30
++        self.doc.recompute()
++        image = self.picture()
++        self.assertGreater(self.light(image, *self.shadow_at()), plain - 5)
++        self.assertLess(self.light(image, *self.shadow_at(30)), plain - 20)
++        self.ball.Visibility = False
++        image = self.picture()
++        self.assertGreater(self.light(image, *self.shadow_at(30)), plain - 5)
++
++    def test_what_one_sees_through_throws_none(self):
++        plain = self.light(self.picture(), -35, 35)
++        self.ball.ViewObject.Transparency = 70
++        self.assertGreater(self.light(self.picture(), *self.shadow_at()), plain - 5)
++
++    def test_off(self):
++        VIEW.SetInt("StudioLook", 0)
++        image = self.picture()
++        self.assertAlmostEqual(self.light(image, *self.shadow_at()), self.light(image, -35, 35), delta=2)
++
++    def test_the_floor(self):
++        """Beside the slab: there on the ground of the window, not in a picture on white"""
++        image, white = self.picture(), self.picture("White")
++        # the shadow of the slab itself, just beside its upper right corner
++        self.assertLess(self.light(image, 51, 30), self.light(image, 75, -60) - 10)
++        self.assertEqual(self.light(white, 51, 30), 255)
++
++    def test_the_floor_does_not_count_for_the_size(self):
++        self.view.fitAll()
++        wait()
++        self.assertLess(self.view.getCameraNode().height.getValue(), 250)
++
++    def test_a_picked_face_still_shows(self):
++        plain = self.picture().pixelColor(100, 100)
++        Gui.Selection.addSelection(self.doc.Name, "Slab", "Face6")
++        wait()
++        picked = self.view.graphicsView().viewport().grab().toImage()
++        Gui.Selection.clearSelection()
++        wait()
++        free = self.view.graphicsView().viewport().grab().toImage()
++        at = QtCore.QPoint(picked.width() // 2 + 60, picked.height() // 2 + 60)
++        self.assertNotEqual(picked.pixelColor(at), free.pixelColor(at))
++        self.assertEqual(self.picture().pixelColor(100, 100), plain)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/UnifiedSettings.py b/src/Mod/Unified/UnifiedSettings.py
+index 52bdeb72b..8245a180b 100644
+--- a/src/Mod/Unified/UnifiedSettings.py
++++ b/src/Mod/Unified/UnifiedSettings.py
+@@ -122,6 +122,9 @@ def basic_page():
+     page.check(T("Show the start page when FreeCAD starts"), "Mod/Start", "ShowOnStartup", True)
+     page.check(T("Show FreeCAD's menus and toolbars instead of ☰ and the tool strip (next start)"),
+                "Mod/Unified", "ClassicChrome", False)
++    page.choice(T("Light, shadow and floor in the 3D view"),
++                [(1, T("On (off where the PC draws without a graphics chip)")), (2, T("Always on")), (0, T("Off"))],
++                P("View").GetInt("StudioLook", 1), lambda v: P("View").SetInt("StudioLook", int(v)))
+     page.note(T("Language and theme: in “All preferences…” › General (they need a restart)."))
+     return page
+ 
+diff --git a/src/Mod/Unified/ai.md b/src/Mod/Unified/ai.md
+new file mode 100644
+index 000000000..024b44c82
+--- /dev/null
++++ b/src/Mod/Unified/ai.md
+@@ -0,0 +1,52 @@
++# AI に頼む
++
++## 何をするか
++
++作りたいものや直したいところを言葉で書くと、AI がモデルを見て、作り、直し、検査して答えます。
++AI が変えたところは、全部まとめて元に戻せます。使わないなら、AI の欄はしまえます（道具はどれも今までどおり使えます）。
++
++使うには Anthropic の API キーが要ります（使った分は、キーを作ったアカウントに請求されます）。
++キーは FreeCAD の設定ではなく、OS の鍵保管庫にしまいます。
++
++## 画面での使い方
++
++- **作る**: 「開始」のページか、3D 画面の下の欄に「M5 ねじ 4 本で留める 80×60 の取付板」のように書いて Enter。
++- **直す**: 面や辺をクリックしてから「ここを 2 mm 厚く」。何を選んでいるかは、欄の上に出て、いっしょに伝わります。
++- **絵を渡す**: 手描きの図や写真を欄に貼り付けるか、絵のボタンから足します。
++- **会話を続ける・さかのぼる**: 右上の「AI」で、会話の全部が横に開きます。前の会話の続きもできます。
++
++### 作業が目の前で進みます
++
++AI が設計を書いている途中から、1 行ごとに形が 3D 画面に現れます。
++
++- いま足した面が青く光り、何をしたか（「軸穴」「丸め」など、設計に付けた名前）が指し示されます。
++- 全体が見えるように、画面がゆっくり付いていきます。自分で向きを変えると、それからは動きません。
++- 画面のふちが光っているあいだは、AI が作業中です。■ で止めると、作りかけは消えて前の様子に戻ります。
++- 途中で自分がモデルに手を加えると、AI はそこには触らず、続きを新しい文書に作ります。
++
++### コードの実行は、先に確かめられます
++
++AI が Python のコードで直すときは、実行する前に中身を見せて「実行する」「やめる」を聞きます。
++設定の「AI」で、聞かずに実行するようにもできます（FreeCAD を閉じるまで）。
++
++## 答えの読み方
++
++- 「この変更を元に戻す」: その答えで AI が変えたことを、まとめて元に戻します。
++- 「○ つの作業をしました」を開くと、何を順にしたか、設計の文やコードが見られます。
++  設計の文の書き方は [設計ファイル](design-file.md) と同じです。
++
++## コマンドラインでの使い方
++
++AI の欄は画面だけのものです。AI が書いた設計の文をファイルに取っておくと、同じ形をコマンドで作れます。
++
++```
++FreeCADCmd 取付板.fcdesign -o 取付板.step
++```
++
++## できないこと
++
++- 頼まれないかぎり、ファイルの保存・上書き・削除はしません。
++- モデルの様子（形の名前や大きさ、画面の絵）は、答えるために Anthropic に送られます。
++  外に出せないモデルでは使わないでください。
++
++[freecad-plus の使い方（目次）](help-index.md)
+diff --git a/src/Mod/Unified/help-index.md b/src/Mod/Unified/help-index.md
+index 407a11d05..11568e66d 100644
+--- a/src/Mod/Unified/help-index.md
++++ b/src/Mod/Unified/help-index.md
+@@ -7,6 +7,12 @@ freecad-plus が FreeCAD に足した機能の説明です。どのページも
+ コマンドラインでは `FreeCADCmd --help` が短い一覧、`FreeCADCmd --help <話題>` が話題ごとの説明、
+ `FreeCADCmd --help all` がすべてです（話題の名前は下の表の右の列）。
+ 
++## 頼む
++
++| ページ | 何をするか | `--help` の話題 |
++|---|---|---|
++| [AI に頼む](ai.md) | 言葉や絵で頼むと、AI がモデルを作り、直し、確かめる。作業は 3D 画面で目の前で進む | — |
++
+ ## 調べる
+ 
+ | ページ | 何をするか | `--help` の話題 |
+-- 
+2.43.0
+

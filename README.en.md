@@ -179,13 +179,15 @@ Pick a part and press "図面を描く" (Make a drawing): you get a drawing with
 
 ### Ask AI
 
-Ask in the "AI" panel on the right, and the AI (Claude) looks at the model, makes the change, verifies it with the design check and the view, and reports back.
-If you select faces or edges and press "AI に頼む" (Ask AI), the selection is passed along too. The code the AI wants to run is shown every time,
-and it only runs when you press "実行する" (Run). Each run becomes one Undo step.
+Write in the field at the foot of the 3D view (or on the start screen), and the AI (Claude) looks at the model, makes the change, verifies it with the design check and the view, and reports back.
+The model grows in the view step by step while the AI writes: new faces light up and the view follows. Faces and edges you picked are passed along, and so are pictures.
+Code that changes the model is shown every time and only runs when you press "実行する" (Run). A request can be undone in one go.
+
+![Ask, and the part grows step by step (the screen is real, the AI's answer is a prepared sample)](docs/images/ai_live.gif)
 
 ![Approving the AI's code](docs/images/11_ai_approve.png)
 
-![The AI added a fillet and checked it](docs/images/12_ai_done.png)
+![The AI changed the height](docs/images/12_ai_done.png)
 
 ### Error messages in Japanese too
 
