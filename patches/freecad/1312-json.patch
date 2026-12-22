@@ -1,0 +1,231 @@
+From c242cf0a65879ca5448e46697555733dd9cdf00f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 16:00:39 +0900
+Subject: [PATCH 1312/1321] =?UTF-8?q?=E8=A8=AD=E8=A8=88=E3=83=95=E3=82=A1?=
+ =?UTF-8?q?=E3=82=A4=E3=83=AB:=20--json=20=E3=81=AE=E8=AA=AC=E6=98=8E?=
+ =?UTF-8?q?=E3=80=81=E6=9B=B8=E3=81=8D=E6=88=BB=E3=81=97=E3=81=AE=E7=A2=BA?=
+ =?UTF-8?q?=E3=81=8B=E3=82=81=E3=82=92=E8=BB=BD=E3=81=8F?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignWriter.py | 59 +++++++++++++++++++++------------
+ src/Mod/Unified/board.md        |  2 +-
+ src/Mod/Unified/conversion.md   |  4 +--
+ src/Mod/Unified/design-file.md  | 18 +++++++---
+ 4 files changed, 54 insertions(+), 29 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignWriter.py b/src/Mod/Unified/DesignWriter.py
+index 8c375c43b..d180a4025 100644
+--- a/src/Mod/Unified/DesignWriter.py
++++ b/src/Mod/Unified/DesignWriter.py
+@@ -934,7 +934,7 @@ def write(objects, folder="", stem="design"):
+     """(the text, the notes): what could not be written as steps, and why"""
+     import DesignSizes
+ 
+-    began, made = time.monotonic(), {}
++    began, made, measured = time.monotonic(), {}, {}
+     text, notes = _write(objects, folder, stem, made)
+     doc = objects[0].Document
+     if any(getattr(o, "ExpressionEngine", None) for o in doc.Objects):
+@@ -944,7 +944,7 @@ def write(objects, folder="", stem="design"):
+                 return _write(them, other, stem)[0]
+ 
+         lines, text, left = DesignSizes.follow(doc, objects, again, text, time.monotonic() - began,
+-                                               lambda named: not _others(named, folder, made))  # fmt: skip
++                                               lambda named: not _others(named, folder, made, measured))  # fmt: skip
+         if lines:
+             text = "\n".join([*lines, "", text])
+         if left:
+@@ -954,7 +954,7 @@ def write(objects, folder="", stem="design"):
+         if lines:  # (looked at already)
+             return text, notes + _left_out(objects)
+     notes += _left_out(objects)
+-    for name in _others(text, folder, made):
++    for name in _others(text, folder, made, measured):
+         notes.append(T("“{}” is made otherwise from this text than it is in the model: look at it", name))
+     return text, notes
+ 
+@@ -1003,34 +1003,47 @@ def _left_out(objects):
+ 
+ 
+ def _mass_of(shape):
+-    """What tells one shape in its place from another: how much, where, and how it is spread"""
++    """What tells one shape from another: how many solids, how much, where, and how it is spread"""
+     solids = shape.Solids
+-    middle = App.Vector()
+-    for s in solids:
+-        middle += s.CenterOfMass * (s.Volume / shape.Volume)
+-    spread = [sum(s.MatrixOfInertia.A[k] for s in solids) for k in (0, 1, 2, 5, 6, 10)]
+-    return len(solids), shape.Volume, shape.Area, middle, spread, shape.BoundBox.DiagonalLength
++    volumes = [s.Volume for s in solids]
++    # (not of one with a thousand faces: seconds, and it went through a STEP file, nothing of it was said in words)
++    each = [s.MatrixOfInertia.A for s in solids] if len(shape.Faces) < 300 else []
++    middle, spread = App.Vector(), App.Matrix()
++    for s, volume in zip(solids, volumes):
++        middle += s.CenterOfMass * (volume / sum(volumes))
++    spread.A = [sum(m[k] for m in each) if k % 4 < 3 and k < 12 else float(k == 15) for k in range(16)]
++    return len(solids), sum(volumes), shape.Area, middle, spread, shape.BoundBox.DiagonalLength
+ 
+ 
+-def _others(text, folder, made):
+-    """The parts that come out of the text otherwise than they are. made: {name: (the shape, where it stands)}"""
++def _put_there(mass, place):
++    """The same where the shape stands (a copy is not measured again: it takes seconds for a large one)"""
++    turn = place.Rotation.toMatrix()
++    return (*mass[:3], place.multVec(mass[3]), turn.multiply(mass[4]).multiply(turn.transposed()), mass[5])
++
++
++def _others(text, folder, made, measured):
++    """The parts that come out of the text otherwise than they are. made: {name: (the shape, where it stands, its key)};
++    measured: what was found of these before"""
+     scratch = App.newDocument("DesignWriter", hidden=True, temp=True)
+     out, masses = [], {}
+     try:
+         with Quiet(("Err", "Wrn")):
+             report = DesignFile.build(text, scratch, folder)
+-        for name, (shape, place) in made.items():
++        for name, (shape, place, key) in made.items():
+             obj = report.parts.get(name)
+-            new = Part.getShape(obj) if obj is not None else Part.Shape()
+-            if new.isNull() or not new.Solids:
++            source = obj.getLinkedObject() if obj is not None else None
++            if source is not None and source.Name not in masses:
++                new = _own_shape(source)
++                masses[source.Name] = _mass_of(new) if not new.isNull() and new.Solids else None
++            if source is None or masses[source.Name] is None:
+                 out.append(name)
+                 continue
+-            there = shape.copy()
+-            there.Placement = place
+-            a, b = _mass_of(there), _mass_of(new)
+-            most = max(abs(v) for v in a[4])
++            if key not in measured:
++                measured[key] = _mass_of(shape)
++            a, b = _put_there(measured[key], place), _put_there(masses[source.Name], obj.Placement)
++            most = max(abs(v) for v in a[4].A[:11])
+             if (a[0] != b[0] or abs(a[1] - b[1]) > 1e-4 * a[2] or abs(a[2] - b[2]) > 1e-4 * a[2] or (a[3] - b[3]).Length > 1e-4 * a[5]
+-                    or any(abs(x - y) > 1e-4 * most for x, y in zip(a[4], b[4]))):  # fmt: skip
++                    or any(abs(x - y) > 1e-4 * most for x, y in zip(a[4].A[:11], b[4].A[:11]))):  # fmt: skip
+                 out.append(name)
+         return out
+     finally:
+@@ -1040,7 +1053,7 @@ def _others(text, folder, made):
+ def _write(objects, folder, stem, made=None):
+     """The text with numbers only. made: gets each part, its name in the text: (its shape, where it stands)"""
+     lines, notes, taken, files = [], [], set(), set()
+-    written, shapes = {}, {}  # object: (its name, where its middle was); looks of a shape: the name
++    written, shapes, owns = {}, {}, {}  # object: (its name, where its middle was); looks of a shape: the name
+     said = {}  # name of an object: what it is called in the text
+     active = App.ActiveDocument
+     leaves = _pieces(_leaves(objects))
+@@ -1051,7 +1064,9 @@ def _write(objects, folder, stem, made=None):
+             bar.next(True)  # (Escape ends it here)
+             name = _free(_plain(_label(obj)), taken)
+             about = _material(source), *(_about(source, "it") if not only else ())
+-            own = _own_shape(source, only)
++            if (source, only) not in owns:
++                owns[source, only] = _own_shape(source, only)
++            own = owns[source, only]
+             twin, steps, why = written.get((source, only)), None, ""
+             with Quiet(("Err", "Wrn")):
+                 if twin is None and source.TypeId == "PartDesign::Body":
+@@ -1100,7 +1115,7 @@ def _write(objects, folder, stem, made=None):
+                 said[obj.Name] = name
+                 lines += _about(source, name) if not only else []
+             if made is not None:
+-                made[name] = own, place
++                made[name] = own, place, (source.Name, only)
+     finally:
+         bar.stop()
+         if active is not None and active.Name in App.listDocuments():
+diff --git a/src/Mod/Unified/board.md b/src/Mod/Unified/board.md
+index 9e5d8fede..7c37d416b 100644
+--- a/src/Mod/Unified/board.md
++++ b/src/Mod/Unified/board.md
+@@ -76,7 +76,7 @@ print(list(board.BoardMechSkipped))                 # 箱の無い部品（高
+ 設計の検査の 1 行目に穴の数が、そのあとに穴ごとの行が出ます（`--design-check-out` を付けないときは標準エラーに）:
+ 
+ ```
+-Wrote check.json (1 overlaps; board holes: 3 aligned, 1 off, 0 with nothing on the axis)
++書き出した: check.json (1 overlaps; board holes: 3 aligned, 1 off, 0 with nothing on the axis)
+ design-check:   C1 x Lid      1  200  x 50..60, y 20..30, z 25..27
+ design-check: board: H2 φ3.2: hole φ2.5 of Case, offset x 0, y 0.4 mm (0.4 mm), off
+ design-check: board: no box for 1 parts of unknown height: U3
+diff --git a/src/Mod/Unified/conversion.md b/src/Mod/Unified/conversion.md
+index 43b276718..3528a1093 100644
+--- a/src/Mod/Unified/conversion.md
++++ b/src/Mod/Unified/conversion.md
+@@ -112,8 +112,8 @@ FreeCADCmd model.FCStd --export-mjcf robot.xml
+   `a.step: the 3D solids only; 40 2D objects of the drawing ... left out, --with-2d writes them too`）。
+ - DWG は `DWG plan (2D, seen from the top; ...): written: shapes 3` と、画層ごとの数を出します。
+ - PDF・SVG は何を作ったかを 1 行で（`m.pdf: a drawing made for the model: front, top and right views at 1 : 2, ...`）。
+-- ほかの書き出しは `Wrote out/model.html`、`Wrote 1 plates to cut (plates.json)`、
+-  `Wrote robot.xml: 3 bodies, 0 joints` のように書いたファイルを出します。
++- ほかの書き出しは `書き出した: out/model.html`、`書き出した: cut/plates.json (板 1 枚)`、
++  `書き出した: robot.xml (物体 3 個、関節 0 個)` のように書いたファイルを出します（`--json` のときは標準エラーへ。標準出力は JSON だけになります）。
+ - 失敗は標準エラーに 1 行で、終了コード 1 です:
+   - `File format not supported: x.xyz`（書けない形式）
+   - `Export failed: x.stl: it was written without triangles: ...; the file was removed`
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index 5b84618fd..f525e61fc 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -46,15 +46,19 @@ FreeCADCmd 箱.FCStd -o 箱.fcdesign
+ 
+ 画面では ☰ の「読み込み・書き出し」から「設計ファイル（文）…」。書いたあと、文と形が横に並んで開きます。
+ 
+-- 部品の手順を 1 つずつ文にし、その文から作り直して、同じ形になったものだけを書きます。
++- 部品の手順を 1 つずつ文にし、その文から作り直して、同じ形になったものだけを書きます。最後に全体も作り直して、違う形や位置になる部品があれば名前を出します。
++- 同じ名前のファイルがもうあれば、前の文を `箱.fcdesign.bak` に残します。手で書いた理由やメモは、モデルからは書き戻せません。
+ - STEP から読んだような手順の無い形も、板・角材・段付きの台・丸棒や軸・穴（横穴も）・溝のように、押し出す・重ねる・回す・切り抜くで言えるものは文にします。同じ形の部品は `copy` の 1 行になります。
+ - 文にできない部品は、隣に STEP ファイルを書いて `part 名前 from="….step"` とし、どの手順がなぜ書けなかったかを出します。
+ - 関節（回る・滑る・玉・固定・歯車・ラック・ねじ）は、今の位置からの動く範囲で書きます。言葉の無い関節は名前を出します。
+-- 変数の表や表計算の寸法は、名前のまま書きます（`幅 = 60`、`rect(幅, 幅/2)`）。少し変えてみて一緒に変わる数を探すので、掛け合わせた寸法や大きなモデルは今の数になり、そう出ます。
++- 変数の表や表計算の寸法は、名前のまま書きます（`幅 = 60`、`rect(幅, 幅/2)`、`厚 = max(3, 幅/20)`、`m*歯数`）。少し変えてみて一緒に変わる数を探します。追えなかった寸法は数で書き、その名前を出します。大きなモデルでは時間がかかるので、すべて今の数になります。
+ 
+ ## 決まり
+ 
+ - 1 行に 1 つ。空白のあとの `#` から先は理由やメモです。かっこが開いているあいだは、次の行に続きます。
++- 名前に空白・かっこ・`#` があるときは引用符で囲みます: `part "大 板 #1"`、`need gap("大 板 #1", ふた) >= 1`。引用符の中の `#` はメモになりません。
++- 行の頭に `#` を付けると、その手順を休ませられます。
++- 画面のつまみの端は `幅 = 60 (30..90)` と決められます。外の値にすると、作るときに知らせます。
+ - まだ決まっていない寸法は `幅 = 60  # 仮: 基板が届いたら測る` のように、理由を「仮」で始めます。作るたびに「まだ仮の寸法」として出ます。
+ - 長さは mm、角度は度。数の所には式が書けます: `幅/2 - 8`、`sqrt(2)*幅`、`max(3, 肉)`。
+ - `名前: 手順` と書くと、その手順に名前が付きます。面は「手順/役」で呼びます: `底/top`、`底/side@+x`、`足穴/inner`（[面の名前](requirements.md)）。
+@@ -62,7 +66,7 @@ FreeCADCmd 箱.FCStd -o 箱.fcdesign
+ - 平面は `xy`（+z へ押し出す）・`xz`（+y へ）・`yz`（+x へ）。`xz+10` は y=10 の所です。`down` で逆へ、`both` は両側へ半分ずつ（高さは合計）。
+ - 何度も使う場所には名前を付けられます: `四隅 = (x1, y1)(-x1, y1)(-x1, -y1)(x1, -y1)` と書いて `at=四隅`、`at=四隅(0, 0)`。
+ - 手順の名前は部品の中だけのものです。別の部品で同じ名前を使えます。
+-- 手順の名前は日本語でも書けます: 部品・押し出す・切り抜く・回す・回して削る・穴・丸め・面取り・厚み・鏡に映す・並べる・円に並べる・置く・写す・条件・一言・買う・貫通。
++- 手順の名前は日本語でも書けます: 部品・押し出す・切り抜く・回す・回して削る・穴・丸め・面取り・厚み・鏡に映す・並べる・円に並べる・沿わせる・つなぐ・傾ける・置く・写す・条件・一言・買う・貫通。関節は、関節・回る・滑る・回って滑る・玉・固定・自由・歯車・ベルト・ラック・送りねじ。
+ 
+ ## 形
+ 
+@@ -134,7 +138,7 @@ FreeCADCmd 箱.FCStd -o 箱.fcdesign
+ |---|---|
+ | `丁番: joint turn ふた 箱 about=-x at=(0, 20, 20) from=0 to=110` | 「ふた」が「箱」の上で、点 `at` を通る軸のまわりを回る |
+ | `引出: joint slide 引出し 箱 along=y from=0 to=30` | まっすぐ滑る。`to=free` は、そちらに端が無い |
+-| `joint turnslide 軸 台 about=z` | 回りながら滑る（丸棒と穴） |
++| `joint turnslide 軸 台 about=z from=-30 to=30 travel=(0, 20)` | 回りながら滑る（丸棒と穴）。`from`・`to` は回る角度、`travel` は滑る長さ |
+ | `joint ball 首 台 at=(0, 0, 50)` | どの向きにも傾く |
+ | `joint fix 取っ手 ふた` | くっついて一緒に動く |
+ | `joint gear 大軸 小軸 teeth=(40, 20)` | 2 つの回る関節を、歯車でつなぐ（歯の数） |
+@@ -185,6 +189,12 @@ need sag(棚板, hold=棚板/side@-x, hold=棚板/side@+x, load=棚板/top, kg=2
+ 進行: 箱: 60 × 40 × 20 mm、x -30…30、y -20…20、z 0…20、12345.6 mm³
+ ```
+ 
++`--json` を付けると、同じ中身が標準出力に JSON で出ます（`design` に行ごとの結果と部品ごとの大きさ・体積、`requirements` に条件）。ほかの知らせは標準エラーに回るので、そのまま読み込めます。
++
++```sh
++FreeCADCmd 箱.fcdesign --json > 結果.json
++```
++
+ スクリプトからは `DesignFile.build(文字, 文書)`。戻り値の `.rows` に行ごとの結果、`.ok` に全部できたかが入ります。
+ 
+ [freecad-plus の使い方に戻る](help-index.md)
+-- 
+2.43.0
+

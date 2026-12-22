@@ -17,6 +17,7 @@
 | PDF | 図面のページ。図面が無い 3D モデルには正面・上面・右側面の図面を作ります |
 | SVG | 3D モデルは等角の隠れ線の図、2D の図面はそのまま |
 | FCStd | 読んだ文書をそのまま（STEP の色も残します） |
+| fcdesign | 部品・手順・条件を書いた文（[設計ファイル](design-file.md)）。手順の無い形も、押し出しと切り抜きで言えるものは文にします |
 | HTML | ブラウザで回せる 3D（`--export-web` の方が細かく決められます） |
 
 読めるもの: FCStd・STEP・IGES・BREP・メッシュ（STL・OBJ・3MF・PLY・OFF・glTF・DAE）・IFC・DXF・DWG・Jw_cad（.jww・.jws）・SVG など。
@@ -111,8 +112,8 @@ FreeCADCmd model.FCStd --export-mjcf robot.xml
   `a.step: the 3D solids only; 40 2D objects of the drawing ... left out, --with-2d writes them too`）。
 - DWG は `DWG plan (2D, seen from the top; ...): written: shapes 3` と、画層ごとの数を出します。
 - PDF・SVG は何を作ったかを 1 行で（`m.pdf: a drawing made for the model: front, top and right views at 1 : 2, ...`）。
-- ほかの書き出しは `Wrote out/model.html`、`Wrote 1 plates to cut (plates.json)`、
-  `Wrote robot.xml: 3 bodies, 0 joints` のように書いたファイルを出します。
+- ほかの書き出しは `書き出した: out/model.html`、`書き出した: cut/plates.json (板 1 枚)`、
+  `書き出した: robot.xml (物体 3 個、関節 0 個)` のように書いたファイルを出します（`--json` のときは標準エラーへ。標準出力は JSON だけになります）。
 - 失敗は標準エラーに 1 行で、終了コード 1 です:
   - `File format not supported: x.xyz`（書けない形式）
   - `Export failed: x.stl: it was written without triangles: ...; the file was removed`

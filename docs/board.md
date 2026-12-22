@@ -76,7 +76,7 @@ print(list(board.BoardMechSkipped))                 # 箱の無い部品（高�
 設計の検査の 1 行目に穴の数が、そのあとに穴ごとの行が出ます（`--design-check-out` を付けないときは標準エラーに）:
 
 ```
-Wrote check.json (1 overlaps; board holes: 3 aligned, 1 off, 0 with nothing on the axis)
+書き出した: check.json (1 overlaps; board holes: 3 aligned, 1 off, 0 with nothing on the axis)
 design-check:   C1 x Lid      1  200  x 50..60, y 20..30, z 25..27
 design-check: board: H2 φ3.2: hole φ2.5 of Case, offset x 0, y 0.4 mm (0.4 mm), off
 design-check: board: no box for 1 parts of unknown height: U3

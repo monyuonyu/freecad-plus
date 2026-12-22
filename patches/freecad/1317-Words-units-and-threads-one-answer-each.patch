@@ -1,0 +1,851 @@
+From cfd547755a3b2273cf764b35673945cf2cc37d8c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 16:59:36 +0900
+Subject: [PATCH 1317/1321] Words, units and threads: one answer each
+
+- Settings: the units are the ten of the program ("Building Euro" had the number of feet and inches)
+- Japanese: one spelling of property, a typo, the letters of the keys at the end, no two entries
+  with the same words (full screen, box selection, default expansion, the group of sketches)
+- The screw hole calculator and the Draft tray in Japanese; the menu's three lines are drawn
+- App::offMainThread() is the one answer to "may Python be let go?": without a window
+  WithoutPython never let it go
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/CMakeLists.txt                        |   1 +
+ src/App/WithoutPython.cpp                     |  30 +++++
+ src/App/WithoutPython.h                       |  17 ++-
+ src/Gui/Language/FreeCAD_ja.ts                |  12 +-
+ src/Mod/BIM/Resources/translations/Arch_ja.ts |   2 +-
+ src/Mod/Draft/DraftGui.py                     |   2 +-
+ .../Draft/Resources/translations/Draft_ja.ts  |  18 +--
+ .../Fem/Gui/Resources/translations/Fem_ja.ts  |   2 +-
+ .../Gui/Resources/translations/Material_ja.ts |   2 +-
+ src/Mod/Mesh/App/MeshTestsApp.py              |  25 ++++
+ src/Mod/Part/App/OffMainThread.h              |  11 +-
+ src/Mod/Part/App/ShapeWork.cpp                |  28 +----
+ src/Mod/Part/App/TopoShapePyImp.cpp           |  10 +-
+ .../Gui/Resources/translations/Part_ja.ts     |   8 +-
+ src/Mod/PartDesign/Gui/Command.cpp            |   6 +-
+ .../Gui/Resources/translations/Sketcher_ja.ts |   6 +-
+ .../Resources/translations/Spreadsheet_ja.ts  |   4 +-
+ .../Resources/translations/StartPage_ja.ts    |   2 +-
+ .../Gui/Resources/translations/Test_ja.ts     |   2 +-
+ .../translations/UnifiedWording_ja.ts         | 118 +++++++++++++++++-
+ src/Mod/Unified/LiveReloadGui.py              |   2 +-
+ src/Mod/Unified/TestEditionGui.py             |  14 +++
+ src/Mod/Unified/UnifiedChrome.py              |  16 ++-
+ src/Mod/Unified/UnifiedSettings.py            |   5 +-
+ 24 files changed, 252 insertions(+), 91 deletions(-)
+ create mode 100644 src/App/WithoutPython.cpp
+
+diff --git a/src/App/CMakeLists.txt b/src/App/CMakeLists.txt
+index 384a6e40a..19c18125a 100644
+--- a/src/App/CMakeLists.txt
++++ b/src/App/CMakeLists.txt
+@@ -307,6 +307,7 @@ SET(FreeCADApp_CPP_SRCS
+     ${Properties_CPP_SRCS}
+     Application.cpp
+     MainThreadSignal.cpp
++    WithoutPython.cpp
+     WorkAside.cpp
+     ApplicationDirectories.cpp
+     ApplicationDirectoriesPyImp.cpp
+diff --git a/src/App/WithoutPython.cpp b/src/App/WithoutPython.cpp
+new file mode 100644
+index 000000000..5fbddb611
+--- /dev/null
++++ b/src/App/WithoutPython.cpp
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// SPDX-FileNotice: Part of the FreeCAD project.
++
++#include "WithoutPython.h"
++
++bool App::offMainThread()
++{
++    static unsigned long mainIdent = 0;
++    if (mainIdent == 0) {
++        PyObject* threading = PyImport_ImportModule("threading");
++        if (!threading) {
++            PyErr_Clear();
++            return false;
++        }
++        PyObject* main = PyObject_CallMethod(threading, "main_thread", nullptr);
++        PyObject* ident = main ? PyObject_GetAttrString(main, "ident") : nullptr;
++        if (ident) {
++            mainIdent = PyLong_AsUnsignedLong(ident);
++        }
++        Py_XDECREF(ident);
++        Py_XDECREF(main);
++        Py_DECREF(threading);
++        if (PyErr_Occurred()) {
++            PyErr_Clear();
++            mainIdent = 0;
++            return false;
++        }
++    }
++    return PyThread_get_thread_ident() != mainIdent;
++}
+diff --git a/src/App/WithoutPython.h b/src/App/WithoutPython.h
+index c48bc08ba..6230e6919 100644
+--- a/src/App/WithoutPython.h
++++ b/src/App/WithoutPython.h
+@@ -7,23 +7,28 @@
+ 
+ #include <Base/Interpreter.h>
+ 
+-#include "MainThreadSignal.h"
++#include <FCGlobal.h>
+ 
+ namespace App
+ {
+ 
+-/** While one exists on a thread other than that of the window, Python may run on the others: for a
++/** Whether Python calls in from a thread other than its main one, with a window or without. The one
++ *  answer to "may Python be let go?" (MainThreadSignalConfig::isMainThread() answers another
++ *  question, "may the window be touched?": without a window every thread is the main one to it).
++ *  Python must be held. */
++AppExport bool offMainThread();
++
++/** While one exists on a thread other than the main one, Python may run on the others: for a
+  *  long computation in C++ called from Python (an exporter in Gui.runAside()). The window needs
+- *  Python to answer, and stood still for as long as the computation held it. On the thread of the
+- *  window nothing is changed. Nothing of Python may be touched in its scope.
+- *  (For the shapes of Part: Part::letGoOffMain().)
++ *  Python to answer, and stood still for as long as the computation held it. On the main
++ *  thread nothing is changed. Nothing of Python may be touched in its scope.
+  */
+ class WithoutPython
+ {
+ public:
+     WithoutPython()
+     {
+-        if (!MainThreadSignalConfig::isMainThread()) {
++        if (offMainThread()) {
+             release.emplace();
+         }
+     }
+diff --git a/src/Gui/Language/FreeCAD_ja.ts b/src/Gui/Language/FreeCAD_ja.ts
+index 97a2bed9d..e48f169f7 100644
+--- a/src/Gui/Language/FreeCAD_ja.ts
++++ b/src/Gui/Language/FreeCAD_ja.ts
+@@ -6714,7 +6714,7 @@ Exit without saving all data?</source>
+     <message>
+       <location filename="../PythonConsole.cpp" line="1348"/>
+       <source>&amp;Copy</source>
+-      <translation>&amp;コピー</translation>
++      <translation>コピー(&amp;C)</translation>
+     </message>
+     <message>
+       <location filename="../PythonConsole.cpp" line="1352"/>
+@@ -6739,7 +6739,7 @@ Exit without saving all data?</source>
+     <message>
+       <location filename="../PythonConsole.cpp" line="1368"/>
+       <source>&amp;Paste</source>
+-      <translation>&amp;貼り付け</translation>
++      <translation>貼り付け(&amp;P)</translation>
+     </message>
+     <message>
+       <location filename="../PythonConsole.cpp" line="1373"/>
+@@ -9293,7 +9293,7 @@ the current copy will be lost.
+     <message>
+       <location filename="../CommandDoc.cpp" line="1345"/>
+       <source>&amp;Copy</source>
+-      <translation>&amp;コピー</translation>
++      <translation>コピー(&amp;C)</translation>
+     </message>
+     <message>
+       <location filename="../CommandDoc.cpp" line="1346"/>
+@@ -9563,7 +9563,7 @@ the current copy will be lost.
+     <message>
+       <location filename="../CommandDoc.cpp" line="1381"/>
+       <source>&amp;Paste</source>
+-      <translation>&amp;貼り付け</translation>
++      <translation>貼り付け(&amp;P)</translation>
+     </message>
+     <message>
+       <location filename="../CommandDoc.cpp" line="1382"/>
+@@ -11984,7 +11984,7 @@ the region are non-opaque.</source>
+     <message>
+       <location filename="../CommandDoc.cpp" line="2182"/>
+       <source>Propert&amp;ies</source>
+-      <translation>プロパティー(&amp;I)</translation>
++      <translation>プロパティ(&amp;I)</translation>
+     </message>
+     <message>
+       <location filename="../CommandDoc.cpp" line="2183"/>
+@@ -13699,7 +13699,7 @@ Proceed?</source>
+     <message>
+       <location filename="../CommandView.cpp" line="1280"/>
+       <source>Toggles the visibility of all objects in the active document</source>
+-      <translation>アクテブなドキュメント内の全てのオブジェクトの表示状態を切り替え</translation>
++      <translation>アクティブなドキュメント内の全てのオブジェクトの表示状態を切り替え</translation>
+     </message>
+   </context>
+   <context>
+diff --git a/src/Mod/BIM/Resources/translations/Arch_ja.ts b/src/Mod/BIM/Resources/translations/Arch_ja.ts
+index 55b7a3c63..38d237f03 100644
+--- a/src/Mod/BIM/Resources/translations/Arch_ja.ts
++++ b/src/Mod/BIM/Resources/translations/Arch_ja.ts
+@@ -433,7 +433,7 @@ LibreOffice v6.x以降の場合：
+     <message>
+       <location filename="../ui/dialogIfcProperties.ui" line="14"/>
+       <source>IFC Properties Manager</source>
+-      <translation>IFCプロパティーマネージャー</translation>
++      <translation>IFCプロパティマネージャー</translation>
+     </message>
+     <message>
+       <location filename="../ui/dialogIfcProperties.ui" line="32"/>
+diff --git a/src/Mod/Draft/DraftGui.py b/src/Mod/Draft/DraftGui.py
+index 0c02f3486..75bd5dee7 100644
+--- a/src/Mod/Draft/DraftGui.py
++++ b/src/Mod/Draft/DraftGui.py
+@@ -253,7 +253,7 @@ class DraftToolBar:
+         self.baseWidget = DraftBaseWidget()
+         self.tray = FreeCADGui.UiLoader().createWidget("Gui::ToolBar")
+         self.tray.setObjectName("Draft tray")
+-        self.tray.setWindowTitle("Draft Tray")
++        self.tray.setWindowTitle(translate("draft", "Draft Tray"))
+         self.toptray = self.tray
+         self.bottomtray = self.tray
+         self.setupTray()
+diff --git a/src/Mod/Draft/Resources/translations/Draft_ja.ts b/src/Mod/Draft/Resources/translations/Draft_ja.ts
+index 2a37a7655..10f692147 100644
+--- a/src/Mod/Draft/Resources/translations/Draft_ja.ts
++++ b/src/Mod/Draft/Resources/translations/Draft_ja.ts
+@@ -7126,7 +7126,7 @@ This point can be decorated with an arrow or another symbol.</source>
+ as 'Text', depending on 'Label Type'.
+ 
+ 'Target' won't be used if 'Label Type' is set to 'Custom'.</source>
+-      <translation>「Label Type」に従って「Text」として表示されるプロパティーを持つオブジェクトやオプションのサブ要素。
++      <translation>「Label Type」に従って「Text」として表示されるプロパティを持つオブジェクトやオプションのサブ要素。
+ 
+ 「Label Type」が「Custom」に設定されている場合は「Target」は使用されません。</translation>
+     </message>
+@@ -7194,7 +7194,7 @@ and the object defined in 'Target'.
+ The 'Custom Text' is displayed only if 'Label Type' is set to 'Custom'.</source>
+       <translation>このラベルによって表示されるテキスト
+ 
+-このプロパティーは読み取り専用で、「Label Type」、
++このプロパティは読み取り専用で、「Label Type」、
+ 「Target」に定義されたオブジェクトによって最終的なテキストが決まります。
+ 「Label Type」が「Custom」に設定されている場合のみ「Custom Text」が表示されます。</translation>
+     </message>
+@@ -7212,9 +7212,9 @@ or from the subelement 'VertexN', 'EdgeN', or 'FaceN', respectively, if it is sp
+ 
+ 「Custom」が選択されている場合、「Custom Text」の内容が使用されます。
+ 他の種類では「Target」で定義されるオブジェクトから自動計算される文字列になります。
+-「Tag」や「Material」は BIMオブジェクトなど、そのプロパティーを持つオブジェクトでのみ動作します。
++「Tag」や「Material」は BIMオブジェクトなど、そのプロパティを持つオブジェクトでのみ動作します。
+ 
+-「位置」「長さ」「面積」のプロパティーは「Target」のメイン・オブジェクト、または
++「位置」「長さ」「面積」のプロパティは「Target」のメイン・オブジェクト、または
+ 指定された場合はサブ要素「VertexN」「EdgeN」「FaceN」からそれぞれ抽出されます。</translation>
+     </message>
+     <message>
+@@ -7247,7 +7247,7 @@ If these are present, the copies will be created along these subelements only.
+ Leave this property empty to create copies along the entire 'Path Object'.</source>
+       <translation>「Path Object」の繋がったエッジのリスト。
+ 設定されている場合はそれらサブ要素のみに沿ってコピーが作成されます。
+-「Path Object」全体に沿ってコピーを作成する場合はこのプロパティーを空欄のままにしてください。</translation>
++「Path Object」全体に沿ってコピーを作成する場合はこのプロパティを空欄のままにしてください。</translation>
+     </message>
+     <message>
+       <location filename="../../draftobjects/patharray.py" line="296"/>
+@@ -7407,7 +7407,7 @@ Its placement, position and rotation, will be used when creating polar and circu
+ Leave this property empty to be able to set 'Axis' and 'Center' manually.</source>
+       <translation>「Axis」「Center」の値を上書きする、データム線などの軸オブジェクト。
+ その配置、位置、回転量が軸周整列、円形整列の作成時に使用されます。
+-「Axis」「Center」を手作業で設定できるようにするにはこのプロパティーを空欄のままにしてください。</translation>
++「Axis」「Center」を手作業で設定できるようにするにはこのプロパティを空欄のままにしてください。</translation>
+     </message>
+     <message>
+       <location filename="../../draftobjects/array.py" line="259"/>
+@@ -7466,7 +7466,7 @@ This property is read-only, as the number depends on the parameters of the array
+       <source>Number of copies in the array.
+ This property is read-only, as the number depends on the points in 'Point Object'.</source>
+       <translation>整列内のコピーの数。
+-「Point Object」内の点に依存する数値であるためこのプロパティーは読み取り専用です。</translation>
++「Point Object」内の点に依存する数値であるためこのプロパティは読み取り専用です。</translation>
+     </message>
+     <message>
+       <location filename="../../draftobjects/pointarray.py" line="103"/>
+@@ -7683,7 +7683,7 @@ that displays the measured radius or diameter.
+ that displays the measured angle.</source>
+       <translation>寸法線、またはその延長線が通過する点。
+ 
+-- 直線寸法の場合、このプロパティーは寸法線が計測オブジェクトにどれだけ近づくかを制御します。
++- 直線寸法の場合、このプロパティは寸法線が計測オブジェクトにどれだけ近づくかを制御します。
+ - 半径寸法の場合、計測半径、計測直径を表示する寸法線の方向を制御します。
+ - 角度寸法の場合、計測角度を表示する寸法円弧の半径を制御します。</translation>
+     </message>
+@@ -7768,7 +7768,7 @@ This property is read-only because the value is calculated from
+ the 'First Angle' and 'Last Angle' properties.</source>
+       <translation>計測値。
+ 
+-値は「First Angle」と「Last Angle」プロパティから計算されるため、このプロパティーは読み取り専用です。</translation>
++値は「First Angle」と「Last Angle」プロパティから計算されるため、このプロパティは読み取り専用です。</translation>
+     </message>
+     <message>
+       <location filename="../../draftobjects/rectangle.py" line="49"/>
+diff --git a/src/Mod/Fem/Gui/Resources/translations/Fem_ja.ts b/src/Mod/Fem/Gui/Resources/translations/Fem_ja.ts
+index 5c766647f..b9049a1c9 100755
+--- a/src/Mod/Fem/Gui/Resources/translations/Fem_ja.ts
++++ b/src/Mod/Fem/Gui/Resources/translations/Fem_ja.ts
+@@ -1509,7 +1509,7 @@ exported from FreeCAD.</source>
+ 
+ FEM メッシュオブジェクト: VTK ファイル内の結果は無視され、メッシュデータのみをインポートして FreeCAD FEM メッシュオブジェクトが作成されます。
+ 
+-FreeCAD 結果オブジェクト: インポートされたデータは FreeCAD FEM 結果オブジェクトに変換されます。注意 この設定では正確な結果コンポーネント名が必要となるので、FreeCAD からエクスポートされた VTK ファイルのプロパティーをのみにしか使用できません。</translation>
++FreeCAD 結果オブジェクト: インポートされたデータは FreeCAD FEM 結果オブジェクトに変換されます。注意 この設定では正確な結果コンポーネント名が必要となるので、FreeCAD からエクスポートされた VTK ファイルのプロパティをのみにしか使用できません。</translation>
+     </message>
+     <message>
+       <location filename="../../DlgSettingsFemInOutVtk.ui" line="53"/>
+diff --git a/src/Mod/Material/Gui/Resources/translations/Material_ja.ts b/src/Mod/Material/Gui/Resources/translations/Material_ja.ts
+index eaa08c2df..1d993fe54 100644
+--- a/src/Mod/Material/Gui/Resources/translations/Material_ja.ts
++++ b/src/Mod/Material/Gui/Resources/translations/Material_ja.ts
+@@ -123,7 +123,7 @@
+     <message>
+       <location filename="../../DlgDisplayProperties.ui" line="14"/>
+       <source>Display Properties</source>
+-      <translation>プロパティーを表示</translation>
++      <translation>プロパティを表示</translation>
+     </message>
+     <message>
+       <location filename="../../DlgDisplayProperties.ui" line="20"/>
+diff --git a/src/Mod/Mesh/App/MeshTestsApp.py b/src/Mod/Mesh/App/MeshTestsApp.py
+index c641b6cec..ad6c4f587 100644
+--- a/src/Mod/Mesh/App/MeshTestsApp.py
++++ b/src/Mod/Mesh/App/MeshTestsApp.py
+@@ -802,6 +802,31 @@ class MeshProperty(unittest.TestCase):
+         self.assertEqual(len(material2["shininess"]), len1 + len2)
+         self.assertEqual(len(material2["transparency"]), len1 + len2)
+ 
++class MeshInAThread(unittest.TestCase):
++    """What C++ computes off the main thread lets Python go on, without a window too"""
++
++    def test_reading_does_not_hold_the_main_thread(self):
++        import threading
++
++        ball = Mesh.createSphere(10.0, 500)
++        with tempfile.TemporaryDirectory() as folder:
++            path = os.path.join(folder, "ball.stl")
++            ball.write(path)
++            read = Mesh.Mesh()
++            thread = threading.Thread(target=read.read, args=(path,))
++            begin = last = time.perf_counter()
++            thread.start()
++            longest = 0.0
++            while thread.is_alive():
++                time.sleep(0.001)
++                now = time.perf_counter()
++                longest = max(longest, now - last)
++                last = now
++            whole = time.perf_counter() - begin
++        self.assertEqual(read.CountFacets, ball.CountFacets)
++        self.assertLess(longest, whole / 2)
++
++
+ class MeshExportCases(unittest.TestCase):
+     """Mesh.export() gathers the shapes, links and groups, makes their triangles and writes them"""
+ 
+diff --git a/src/Mod/Part/App/OffMainThread.h b/src/Mod/Part/App/OffMainThread.h
+index 4259054a3..2f20b08ec 100644
+--- a/src/Mod/Part/App/OffMainThread.h
++++ b/src/Mod/Part/App/OffMainThread.h
+@@ -6,15 +6,12 @@
+ 
+ #include <TopoDS_Shape.hxx>
+ 
+-#include <Base/Interpreter.h>
++#include <App/WithoutPython.h>
+ #include <Mod/Part/PartGlobal.h>
+ 
+ namespace Part
+ {
+ 
+-/// Whether Python calls in from a thread other than the main one (a work left running aside)
+-PartExport bool offMainThread();
+-
+ /** Runs work, letting go of Python meanwhile when called off the main thread: the main thread
+  * and its window go on while OCC computes (a volume of a plate with 400 holes held them a third of
+  * a second, a check running aside asked for many). On the main thread nothing changes. The work
+@@ -23,11 +20,7 @@ PartExport bool offMainThread();
+ template<typename Work>
+ void letGoOffMain(Work&& work)
+ {
+-    if (!offMainThread()) {
+-        work();
+-        return;
+-    }
+-    Base::PyGILStateRelease release;
++    App::WithoutPython free;
+     work();
+ }
+ 
+diff --git a/src/Mod/Part/App/ShapeWork.cpp b/src/Mod/Part/App/ShapeWork.cpp
+index 84b65810d..cf4fe3e9d 100644
+--- a/src/Mod/Part/App/ShapeWork.cpp
++++ b/src/Mod/Part/App/ShapeWork.cpp
+@@ -254,35 +254,9 @@ bool ShapeWork::isValid(const TopoDS_Shape& shape)
+     return valid;
+ }
+ 
+-bool Part::offMainThread()
+-{
+-    static unsigned long mainIdent = 0;
+-    if (mainIdent == 0) {
+-        PyObject* threading = PyImport_ImportModule("threading");
+-        if (!threading) {
+-            PyErr_Clear();
+-            return false;
+-        }
+-        PyObject* main = PyObject_CallMethod(threading, "main_thread", nullptr);
+-        PyObject* ident = main ? PyObject_GetAttrString(main, "ident") : nullptr;
+-        if (ident) {
+-            mainIdent = PyLong_AsUnsignedLong(ident);
+-        }
+-        Py_XDECREF(ident);
+-        Py_XDECREF(main);
+-        Py_DECREF(threading);
+-        if (PyErr_Occurred()) {
+-            PyErr_Clear();
+-            mainIdent = 0;
+-            return false;
+-        }
+-    }
+-    return PyThread_get_thread_ident() != mainIdent;
+-}
+-
+ void Part::measureAside(const TopoDS_Shape& shape, const std::function<void()>& work)
+ {
+-    if (offMainThread()) {
++    if (App::offMainThread()) {
+         letGoOffMain(work);
+         return;
+     }
+diff --git a/src/Mod/Part/App/TopoShapePyImp.cpp b/src/Mod/Part/App/TopoShapePyImp.cpp
+index d59187cd0..bca5dce70 100644
+--- a/src/Mod/Part/App/TopoShapePyImp.cpp
++++ b/src/Mod/Part/App/TopoShapePyImp.cpp
+@@ -779,7 +779,7 @@ namespace
+ TopoShape booleanOffMain(const char* op, const std::vector<TopoShape>& shapes, double tol,
+                          ElementMapPolicy policy = ElementMapPolicy::Propagate)
+ {
+-    if (!offMainThread()) {
++    if (!App::offMainThread()) {
+         return TopoShape().makeElementBoolean(op, shapes, nullptr, tol, policy);
+     }
+     // Off the main thread the shapes go in without the names of their elements. The names are
+@@ -2593,13 +2593,7 @@ PyObject* TopoShapePy::distToShape(PyObject* args) const
+             failure = e.GetMessageString() ? e.GetMessageString() : "BRepExtrema_DistShapeShape failed";
+         }
+     };
+-    if (offMainThread()) {
+-        Base::PyGILStateRelease release;
+-        perform();
+-    }
+-    else {
+-        perform();
+-    }
++    letGoOffMain(perform);
+     if (!failure.empty()) {
+         PyErr_SetString(PyExc_RuntimeError, failure.c_str());
+         return nullptr;
+diff --git a/src/Mod/Part/Gui/Resources/translations/Part_ja.ts b/src/Mod/Part/Gui/Resources/translations/Part_ja.ts
+index 4c135ae8a..4370f68b6 100644
+--- a/src/Mod/Part/Gui/Resources/translations/Part_ja.ts
++++ b/src/Mod/Part/Gui/Resources/translations/Part_ja.ts
+@@ -136,7 +136,7 @@
+       <location filename="../../AttacherTexts.cpp" line="750"/>
+       <source>Attachment is disabled. Point can be moved by editing Placement property.</source>
+       <comment>AttachmentPoint mode tooltip</comment>
+-      <translation>アタッチメントは無効です。Placementプロパティーを編集することで点を移動できます。</translation>
++      <translation>アタッチメントは無効です。Placementプロパティを編集することで点を移動できます。</translation>
+     </message>
+     <message>
+       <location filename="../../AttacherTexts.cpp" line="758"/>
+@@ -271,7 +271,7 @@
+       <location filename="../../AttacherTexts.cpp" line="560"/>
+       <source>Attachment is disabled. Line can be moved by editing Placement property.</source>
+       <comment>AttachmentLine mode tooltip</comment>
+-      <translation>アタッチメントは無効です。Placementプロパティーを編集することで線を移動できます。</translation>
++      <translation>アタッチメントは無効です。Placementプロパティを編集することで線を移動できます。</translation>
+     </message>
+     <message>
+       <location filename="../../AttacherTexts.cpp" line="568"/>
+@@ -516,7 +516,7 @@
+       <location filename="../../AttacherTexts.cpp" line="308"/>
+       <source>Attachment is disabled. Object can be moved by editing Placement property.</source>
+       <comment>AttachmentPlane mode tooltip</comment>
+-      <translation>アタッチメントは無効です。Placementプロパティーを編集することでオブジェクトを移動できます。</translation>
++      <translation>アタッチメントは無効です。Placementプロパティを編集することでオブジェクトを移動できます。</translation>
+     </message>
+     <message>
+       <location filename="../../AttacherTexts.cpp" line="317"/>
+@@ -737,7 +737,7 @@
+       <location filename="../../AttacherTexts.cpp" line="55"/>
+       <source>Attachment is disabled. Object can be moved by editing Placement property.</source>
+       <comment>Attachment3D mode tooltip</comment>
+-      <translation>アタッチメントは無効です。Placementプロパティーを編集することでオブジェクトを移動できます。</translation>
++      <translation>アタッチメントは無効です。Placementプロパティを編集することでオブジェクトを移動できます。</translation>
+     </message>
+     <message>
+       <location filename="../../AttacherTexts.cpp" line="64"/>
+diff --git a/src/Mod/PartDesign/Gui/Command.cpp b/src/Mod/PartDesign/Gui/Command.cpp
+index 4a1da403a..92c665e3e 100644
+--- a/src/Mod/PartDesign/Gui/Command.cpp
++++ b/src/Mod/PartDesign/Gui/Command.cpp
+@@ -2945,9 +2945,9 @@ public:
+     {
+         sAppModule = "PartDesign";
+         sGroup = "PartDesign";
+-        sMenuText = QT_TR_NOOP("Create Datum");
+-        sToolTipText = QT_TR_NOOP("Creates a datum object or local coordinate system");
+-        sWhatsThis = "PartDesign_CompDatums";
++        sMenuText = QT_TR_NOOP("Create Sketch");
++        sToolTipText = QT_TR_NOOP("Creates a sketch, or puts one on a face");
++        sWhatsThis = "PartDesign_CompSketches";
+         sStatusTip = sToolTipText;
+         eType = ForEdit;
+ 
+diff --git a/src/Mod/Sketcher/Gui/Resources/translations/Sketcher_ja.ts b/src/Mod/Sketcher/Gui/Resources/translations/Sketcher_ja.ts
+index e5064e546..e56dae478 100644
+--- a/src/Mod/Sketcher/Gui/Resources/translations/Sketcher_ja.ts
++++ b/src/Mod/Sketcher/Gui/Resources/translations/Sketcher_ja.ts
+@@ -3477,7 +3477,7 @@ Defaults to: %N = %V
+     <message>
+       <location filename="../../SketcherSettingsDisplay.ui" line="687"/>
+       <source>Note: these settings are defaults applied to new sketches. The behavior is remembered for each sketch individually as properties on the View tab.</source>
+-      <translation>注意: これらの設定は新しいスケッチへ適用されるデフォルトです。動作は各スケッチごとにビュータブのプロパティーとして記憶されます。</translation>
++      <translation>注意: これらの設定は新しいスケッチへ適用されるデフォルトです。動作は各スケッチごとにビュータブのプロパティとして記憶されます。</translation>
+     </message>
+     <message>
+       <location filename="../../SketcherSettings.cpp" line="584"/>
+@@ -4872,7 +4872,7 @@ The grid spacing changes if it becomes smaller than the specified pixel size.</s
+       <location filename="../../../App/SketchObject.cpp" line="1116"/>
+       <location filename="../../../App/SketchObject.cpp" line="1160"/>
+       <source>Unmanaged change of Constraint Property results in invalid constraint indices</source>
+-      <translation>拘束プロパティーの管理されていない変更は無効な拘束インデックスを引き起こします。</translation>
++      <translation>拘束プロパティの管理されていない変更は無効な拘束インデックスを引き起こします。</translation>
+     </message>
+     <message>
+       <location filename="../../../App/SketchObject.cpp" line="1672"/>
+@@ -5991,7 +5991,7 @@ Instead equal constraints are applied between the original objects and their cop
+       <source>Places the selected sketch on one of the global coordinate planes.
+ This will clear the AttachmentSupport property.</source>
+       <translation>選択したスケッチをグローバル座標面の1つの上に配置します。
+-存在する場合はAttachmentSupportプロパティーが消去されます。</translation>
++存在する場合はAttachmentSupportプロパティが消去されます。</translation>
+     </message>
+   </context>
+   <context>
+diff --git a/src/Mod/Spreadsheet/Gui/Resources/translations/Spreadsheet_ja.ts b/src/Mod/Spreadsheet/Gui/Resources/translations/Spreadsheet_ja.ts
+index f5dcfb272..214217606 100644
+--- a/src/Mod/Spreadsheet/Gui/Resources/translations/Spreadsheet_ja.ts
++++ b/src/Mod/Spreadsheet/Gui/Resources/translations/Spreadsheet_ja.ts
+@@ -547,7 +547,7 @@ by that property.
+ </source>
+       <translation>開始セルのアドレス
+ 
+-範囲の1列目は設定名のリストが入力されているものとされ、文字列リストの生成と、ユーザーが動的に設定を切り替えるために与えられたプロパティーをバインドするのに使用されます。
++範囲の1列目は設定名のリストが入力されているものとされ、文字列リストの生成と、ユーザーが動的に設定を切り替えるために与えられたプロパティをバインドするのに使用されます。
+ 
+ 範囲の1行目はこのプロパティによって (間接的に) 選択された任意の行にバインドされます。
+ </translation>
+@@ -565,7 +565,7 @@ by that property.
+ </source>
+       <translation>終了セルのアドレス
+ 
+-範囲の1列目は設定名のリストが入力されているものとされ、文字列リストの生成と、ユーザーが動的に設定を切り替えるために与えられたプロパティーをバインドするのに使用されます。
++範囲の1列目は設定名のリストが入力されているものとされ、文字列リストの生成と、ユーザーが動的に設定を切り替えるために与えられたプロパティをバインドするのに使用されます。
+ 
+ 範囲の1行目はこのプロパティによって (間接的に) 選択された任意の行にバインドされます。
+ </translation>
+diff --git a/src/Mod/Start/Gui/Resources/translations/StartPage_ja.ts b/src/Mod/Start/Gui/Resources/translations/StartPage_ja.ts
+index a007ca20c..8ea58253b 100644
+--- a/src/Mod/Start/Gui/Resources/translations/StartPage_ja.ts
++++ b/src/Mod/Start/Gui/Resources/translations/StartPage_ja.ts
+@@ -52,7 +52,7 @@
+     <message>
+       <location filename="../../Manipulator.cpp" line="46"/>
+       <source>&amp;Start Page</source>
+-      <translation>&amp;スタート・ページ</translation>
++      <translation>スタートページ(&amp;S)</translation>
+     </message>
+     <message>
+       <location filename="../../Manipulator.cpp" line="47"/>
+diff --git a/src/Mod/Test/Gui/Resources/translations/Test_ja.ts b/src/Mod/Test/Gui/Resources/translations/Test_ja.ts
+index 29295110c..7241ac4b0 100644
+--- a/src/Mod/Test/Gui/Resources/translations/Test_ja.ts
++++ b/src/Mod/Test/Gui/Resources/translations/Test_ja.ts
+@@ -31,7 +31,7 @@
+     <message>
+       <location filename="../../UnitTest.ui" line="128"/>
+       <source>&amp;Copy</source>
+-      <translation>&amp;コピー</translation>
++      <translation>コピー(&amp;C)</translation>
+     </message>
+     <message>
+       <location filename="../../UnitTest.ui" line="131"/>
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 3995491e8..cf53f58c0 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -371,7 +371,7 @@ so that self intersection is avoided.</source>
+     <message>
+         <source>Attachment is disabled. Point can be moved by editing Placement property.</source>
+         <comment>AttachmentPoint mode tooltip</comment>
+-        <translation>取り付けは無効です。Placementプロパティーを編集することで点を移動できます。</translation>
++        <translation>取り付けは無効です。Placementプロパティを編集することで点を移動できます。</translation>
+     </message>
+     <message>
+         <source>Center of osculating circle of an edge. Optional vertex link defines where.</source>
+@@ -413,7 +413,7 @@ so that self intersection is avoided.</source>
+     <message>
+         <source>Attachment is disabled. Line can be moved by editing Placement property.</source>
+         <comment>AttachmentLine mode tooltip</comment>
+-        <translation>取り付けは無効です。Placementプロパティーを編集することで線を移動できます。</translation>
++        <translation>取り付けは無効です。Placementプロパティを編集することで線を移動できます。</translation>
+     </message>
+     <message>
+         <source>Line is aligned along local X axis of object. Works on objects with placements, and ellipse/parabola/hyperbola edges.</source>
+@@ -466,7 +466,7 @@ so that self intersection is avoided.</source>
+     <message>
+         <source>Attachment is disabled. Object can be moved by editing Placement property.</source>
+         <comment>AttachmentPlane mode tooltip</comment>
+-        <translation>取り付けは無効です。Placementプロパティーを編集することでオブジェクトを移動できます。</translation>
++        <translation>取り付けは無効です。Placementプロパティを編集することでオブジェクトを移動できます。</translation>
+     </message>
+     <message>
+         <source>Normal to edge</source>
+@@ -514,7 +514,7 @@ so that self intersection is avoided.</source>
+     <message>
+         <source>Attachment is disabled. Object can be moved by editing Placement property.</source>
+         <comment>Attachment3D mode tooltip</comment>
+-        <translation>取り付けは無効です。Placementプロパティーを編集することでオブジェクトを移動できます。</translation>
++        <translation>取り付けは無効です。Placementプロパティを編集することでオブジェクトを移動できます。</translation>
+     </message>
+     <message>
+         <source>Specialty mode for folding polyhedra. Select 4 edges in order: foldable edge, fold line, other fold line, other foldable edge. XY-plane will be aligned to folding the first edge.</source>
+@@ -11895,6 +11895,14 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <source>Creates a datum object or local coordinate system</source>
+         <translation>基準オブジェクトまたはローカル座標系を作成</translation>
+     </message>
++    <message>
++        <source>Create Sketch</source>
++        <translation>スケッチを作成</translation>
++    </message>
++    <message>
++        <source>Creates a sketch, or puts one on a face</source>
++        <translation>スケッチを作成、または面に貼り付け</translation>
++    </message>
+ </context>
+ <context>
+     <name>PartDesign_CompPrimitiveAdditive</name>
+@@ -12017,6 +12025,10 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <source>No drawing elements could be read from {}. It may not be a DXF file, or it may be damaged.</source>
+         <translation>{} から読める図形がありませんでした。DXF ではないファイルか、壊れているかもしれません。</translation>
+     </message>
++    <message>
++        <source>Draft Tray</source>
++        <translation>下書きの設定</translation>
++    </message>
+ </context>
+ <context>
+     <name>Unified</name>
+@@ -16835,4 +16847,102 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <translation>書き終えました:</translation>
+     </message>
+ </context>
++<context>
++    <name>Gui::PropertyEditor::PropertyEditor</name>
++    <message>
++        <source>Expand to Default</source>
++        <translation>初めの開き方に戻す</translation>
++    </message>
++    <message>
++        <source>Default Expand</source>
++        <translation>この組は初めから開いておく</translation>
++    </message>
++</context>
++<context>
++    <name>StdBoxSelection</name>
++    <message>
++        <source>&amp;Box Selection</source>
++        <translation>囲んで選ぶ(&amp;B)</translation>
++    </message>
++    <message>
++        <source>Activates the box selection tool</source>
++        <translation>ドラッグで囲んだ部品を選びます</translation>
++    </message>
++</context>
++<context>
++    <name>StdViewFullscreen</name>
++    <message>
++        <source>&amp;Fullscreen</source>
++        <translation>3D の画面だけを全画面に(&amp;F)</translation>
++    </message>
++</context>
++<context>
++    <name>DockWidget</name>
++    <message>
++        <source>Screw hole calculator</source>
++        <translation>ねじの下穴の計算</translation>
++    </message>
++    <message>
++        <source>Fastener type:</source>
++        <translation>ねじの種類:</translation>
++    </message>
++    <message>
++        <source>Screw Diameter:</source>
++        <translation>ねじの呼び径:</translation>
++    </message>
++    <message>
++        <source>Suggested Hole diameter (mm):</source>
++        <translation>おすすめの穴の直径 (mm):</translation>
++    </message>
++    <message>
++        <source>Material:</source>
++        <translation>材料:</translation>
++    </message>
++    <message>
++        <source>Metric Screw</source>
++        <translation>メートルねじ</translation>
++    </message>
++    <message>
++        <source>PEM Press-nut</source>
++        <translation>PEM 圧入ナット</translation>
++    </message>
++    <message>
++        <source>PEM Stand-off</source>
++        <translation>PEM スタンドオフ</translation>
++    </message>
++    <message>
++        <source>PEM Stud</source>
++        <translation>PEM スタッド</translation>
++    </message>
++    <message>
++        <source>Inch Screw</source>
++        <translation>インチねじ</translation>
++    </message>
++    <message>
++        <source>Screw calculator</source>
++        <translation>ねじの下穴の計算</translation>
++    </message>
++    <message>
++        <source>Show a screw hole calculator</source>
++        <translation>ねじの下穴の直径を計算する窓を出します</translation>
++    </message>
++</context>
++<context>
++    <name>StdMainFullscreen</name>
++    <message>
++        <source>Fullscreen</source>
++        <translation>ウィンドウを全画面に</translation>
++    </message>
++</context>
++<context>
++    <name>StdBoxElementSelection</name>
++    <message>
++        <source>Bo&amp;x Element Selection</source>
++        <translation>囲んで面・辺・点を選ぶ(&amp;X)</translation>
++    </message>
++    <message>
++        <source>Activates box element selection</source>
++        <translation>ドラッグで囲んだ面・辺・点を選びます</translation>
++    </message>
++</context>
+ </TS>
+diff --git a/src/Mod/Unified/LiveReloadGui.py b/src/Mod/Unified/LiveReloadGui.py
+index 019e4421e..8157ceac7 100644
+--- a/src/Mod/Unified/LiveReloadGui.py
++++ b/src/Mod/Unified/LiveReloadGui.py
+@@ -361,7 +361,7 @@ class WatchChangesCommand:
+         }
+ 
+     def IsActive(self):
+-        return True
++        return App.ActiveDocument is not None or watcher().active
+ 
+     def Activated(self, checked=None):
+         # a checkable command gets the new state; from Gui.runCommand without one: switched
+diff --git a/src/Mod/Unified/TestEditionGui.py b/src/Mod/Unified/TestEditionGui.py
+index a8c447625..004bc8389 100644
+--- a/src/Mod/Unified/TestEditionGui.py
++++ b/src/Mod/Unified/TestEditionGui.py
+@@ -525,6 +525,20 @@ class NothingFoundIsSaidTest(unittest.TestCase):
+         finally:
+             window.deleteLater()
+ 
++    def test_the_units_of_the_settings_are_those_of_the_program(self):
++        # "Building Euro (cm)" had the number of feet and inches
++        import UnifiedSettings
++
++        page = UnifiedSettings.basic_page()
++        try:
++            names = App.Units.listSchemas()
++            combo = [c for c in page.findChildren(QtWidgets.QComboBox) if c.count() == len(names)][0]
++            for k in range(len(names)):
++                self.assertEqual(combo.itemData(k), k)
++                self.assertEqual(combo.itemText(k), App.Qt.translate("UnitsApi", App.Units.listSchemas(k)))
++        finally:
++            page.deleteLater()
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index e6ef833ca..d55c32004 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -1083,13 +1083,27 @@ class TopRow(QtCore.QObject):
+             self._placing = False
+ 
+ 
++def three_lines(color):
++    """The icon of the menu: three lines with round ends"""
++    pixmap = QtGui.QPixmap(48, 48)
++    pixmap.fill(QtCore.Qt.transparent)
++    painter = QtGui.QPainter(pixmap)
++    painter.setRenderHint(QtGui.QPainter.Antialiasing)
++    painter.setPen(QtGui.QPen(color, 4, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
++    for y in (13, 24, 35):
++        painter.drawLine(8, y, 40, y)
++    painter.end()
++    return QtGui.QIcon(pixmap)
++
++
+ def menu_button(parent):
+     """ "☰": the one menu of the menu bar, opened from a button (the menus are made again when the
+     workbench is set up, so the menu is looked up when the button is pressed)"""
+     b = QtWidgets.QToolButton(parent)
+     b.setObjectName("UnifiedMenuButton")
+     b.setAutoRaise(True)
+-    b.setText("☰")
++    # Drawn, not the letter "☰": some fonts show it as the Chinese numeral three
++    b.setIcon(three_lines(b.palette().color(QtGui.QPalette.ButtonText)))
+     b.setToolTip(translate("Unified", "Menu: files, the window, the preferences and help"))
+ 
+     def open_menu():
+diff --git a/src/Mod/Unified/UnifiedSettings.py b/src/Mod/Unified/UnifiedSettings.py
+index 25b75934d..1630d8463 100644
+--- a/src/Mod/Unified/UnifiedSettings.py
++++ b/src/Mod/Unified/UnifiedSettings.py
+@@ -113,8 +113,9 @@ class Page(QtWidgets.QWidget):
+ def basic_page():
+     page = Page(T("Basic"))
+     units = Gui.Selection  # noqa: F841 (keeps the import of the GUI)
+-    schemas = [(0, T("Standard (mm, kg, s, °)")), (1, T("MKS (m, kg, s, °)")), (6, T("Metric small parts & CNC (mm, mm/min)")),
+-               (5, T("Building Euro (cm, m², m³)")), (3, T("Imperial decimal (in, lb)"))]
++    # The same list as the menu of units in the status bar. (It was written by hand here, and
++    # "Building Euro" had the number of feet and inches.)
++    schemas = [(k, translate("UnitsApi", App.Units.listSchemas(k))) for k in range(len(App.Units.listSchemas()))]
+     page.choice(T("Units"), schemas, P("Units").GetInt("UserSchema", 0),
+                 lambda v: (P("Units").SetInt("UserSchema", int(v)), _apply_units(int(v))))
+     page.number(T("Decimals"), "Units", "Decimals", 2, 0, 8)
+-- 
+2.43.0
+

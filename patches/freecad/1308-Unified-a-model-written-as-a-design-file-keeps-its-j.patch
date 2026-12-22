@@ -1,0 +1,675 @@
+From 365356df8b41582ff402abcbe9d8d290feb206e3 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 14:27:12 +0900
+Subject: [PATCH 1308/1321] Unified: a model written as a design file keeps its
+ joints and the names of its sizes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt                |   2 +-
+ src/Mod/Unified/DesignSizes.py                | 213 ++++++++++++++++++
+ src/Mod/Unified/DesignWriter.py               | 150 +++++++++++-
+ .../translations/UnifiedWording_ja.ts         |  28 ++-
+ src/Mod/Unified/TestDesignTextGui.py          |   7 +-
+ src/Mod/Unified/TestDesignWriter.py           | 128 ++++++++++-
+ src/Mod/Unified/design-file.md                |   3 +-
+ 7 files changed, 517 insertions(+), 14 deletions(-)
+ create mode 100644 src/Mod/Unified/DesignSizes.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 3218e4dab..353daca2a 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -159,7 +159,7 @@ endif(BUILD_GUI)
+ # The "in effect up to here" line of a part's history (the body's Tip, never named so), what a
+ # pick is called in words, and the short task panels: the logic tested headless
+ # ("FreeCADCmd -t TestHistoryLine", "FreeCADCmd -t TestSelectionWords", "FreeCADCmd -t TestWording")
+-list(APPEND Unified_Scripts HistoryLine.py TestHistoryLine.py SelectionWords.py TestSelectionWords.py ShapeNames.py TestShapeNames.py TestCliWords.py TestJointTree.py Requirements.py TestRequirements.py DesignFile.py TestDesignFile.py DesignWriter.py TestDesignWriter.py TestAITools.py TestLooseOutline.py AssemblyCopies.py TestAssemblyCopies.py TestRecompute.py TestAssemblySolve.py TestPartDesignFixes.py
++list(APPEND Unified_Scripts HistoryLine.py TestHistoryLine.py SelectionWords.py TestSelectionWords.py ShapeNames.py TestShapeNames.py TestCliWords.py TestJointTree.py Requirements.py TestRequirements.py DesignFile.py TestDesignFile.py DesignWriter.py DesignSizes.py TestDesignWriter.py TestAITools.py TestLooseOutline.py AssemblyCopies.py TestAssemblyCopies.py TestRecompute.py TestAssemblySolve.py TestPartDesignFixes.py
+     TaskPanels.py TestTaskPanels.py Wording.py TestWording.py)
+ if(BUILD_GUI)
+     list(APPEND Unified_Scripts HistoryLineGui.py SelectionWordsGui.py TaskPanelsGui.py HoleMultiGui.py AssemblyCopiesGui.py FollowGui.py MotionVideoGui.py
+diff --git a/src/Mod/Unified/DesignSizes.py b/src/Mod/Unified/DesignSizes.py
+new file mode 100644
+index 000000000..ba333a03d
+--- /dev/null
++++ b/src/Mod/Unified/DesignSizes.py
+@@ -0,0 +1,213 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The sizes of a model (a set of variables, the named cells of a table) in the text DesignWriter makes of it.
++
++    lines, text = DesignSizes.follow(doc, objects, write, text, took, beside)
++
++DesignWriter writes numbers. Which of them follow a size is not read from the expressions, which may be anywhere (a
++sketch, a place, another table), but found by trying: in a copy of the model each size is made a little larger, the
++text is written again, and the numbers that are others follow it: rect(60, 40) is rect(w, w/2+10). What does not go
++straight with a size (a product of two of them), or changes more than numbers, is not followed.
++"""
++
++import os
++import re
++import shutil
++import tempfile
++import time
++
++import FreeCAD as App
++
++import CheckOnSave
++import DesignFile
++
++MOST = 60  # seconds that the trying may take: a large model with many sizes is written in numbers
++_NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?![\w.])|(?<=[xyz])[-+]\d+(?:\.\d+)?(?![\w.])")
++_NEAR = 2.1e-6  # (both numbers are rounded to 6 places)
++
++
++class Apart(Exception):
++    """The text is another one, not the same with other numbers"""
++
++
++def sizes_of(doc):
++    """[(name in the text, table, property, value, what is said of it)]: those that are numbers, not formulas"""
++    out, taken = [], set()
++
++    def add(name, table, prop, value, why):
++        if name not in taken and re.fullmatch(r"[^\W\d]\w*", name):
++            taken.add(name)
++            out.append((name, table, prop, float(value), " ".join(why.split())))
++
++    for table in doc.Objects:
++        if table.TypeId == "App::VarSet":
++            own = {path.lstrip(".") for path, _text in table.ExpressionEngine}
++            for prop in table.PropertiesList:
++                if table.getGroupOfProperty(prop) == "Base" or prop in own or prop in ("ExpressionEngine", "Label", "Label2", "Visibility"):
++                    continue
++                value = getattr(table, prop)
++                value = getattr(value, "Value", value)
++                if isinstance(value, (int, float)) and not isinstance(value, bool):
++                    # (a design file keeps t as t_: an expression reads t as a unit)
++                    add(prop.rstrip("_") if table.Name.startswith(DesignFile.SIZES) else prop, table, prop, value,
++                        table.getDocumentationOfProperty(prop) or "")  # fmt: skip
++        elif table.TypeId == "Spreadsheet::Sheet":
++            for cell in table.getUsedCells():
++                alias = table.getAlias(cell)
++                if alias and not table.getContents(cell).startswith("=") or alias and re.fullmatch(
++                        r"=\s*[-\d.]+\s*(mm|deg|°)?\s*", table.getContents(cell)):  # fmt: skip
++                    value = table.get(alias)
++                    value = getattr(value, "Value", value)
++                    if isinstance(value, (int, float)):
++                        add(alias, table, cell, value, "")
++    return out
++
++
++def _tables(doc):
++    return [o for o in doc.Objects if o.TypeId in ("App::VarSet", "Spreadsheet::Sheet")]
++
++
++def others(doc):
++    """True when something follows what is no table (the length of another sketch): it is written as its number"""
++    tables = _tables(doc)
++    names = [x for t in tables for x in (t.Name, "<<%s>>" % t.Label)]
++    return any(not any(x + "." in text for x in names) for o in doc.Objects if o not in tables and hasattr(o, "ExpressionEngine")
++               for path, text in o.ExpressionEngine)  # fmt: skip
++
++
++def _set(table, prop, value):
++    if table.TypeId == "App::VarSet":
++        held = getattr(table, prop)
++        setattr(table, prop, round(value) if isinstance(held, int) else value)
++    else:
++        unit = re.search(r"(mm|deg|°)\s*$", table.getContents(prop))
++        table.set(prop, "=%r%s" % (value, " " + unit.group(1) if unit else ""))
++
++
++def _numbers(text, like=None):
++    """(the text without its numbers, the numbers)"""
++    out = [float(x) for x in _NUMBER.findall(text)]
++    frame = _NUMBER.sub("#", text)
++    if like is not None and frame != like:
++        raise Apart()
++    return frame, out
++
++
++def _share(c):
++    """(3, 4) for 0.75"""
++    for q in (1, 2, 3, 4, 5, 6, 8, 10, 12, 16):
++        if abs(c * q - round(c * q)) < 2e-4 * q and round(c * q):
++            return round(c * q), q
++    return None
++
++
++def _said(value, shares, given, names):
++    """w/2+10"""
++    from DesignWriter import n
++
++    words = ""
++    for k, (p, q) in sorted(shares.items(), key=lambda x: x[1][0] < 0):  # (what is taken off goes last)
++        words += ("-" if p < 0 else "+") + names[k] + ("*%d" % abs(p) if abs(p) > 1 else "") + ("/%d" % q if q > 1 else "")
++    left = n(value - sum(given[k] * p / q for k, (p, q) in shares.items()))
++    if abs(float(left)) > 3e-6:
++        words += left if left.startswith("-") else "+" + left
++    return words
++
++
++def follow(doc, objects, write, text, took, beside):
++    """(the lines of the sizes, the text with their names) or None when the model has none that can be followed.
++    write(objects) -> text; took: how long the first writing took, in seconds; beside: the folder of its STEP files"""
++    sizes = sizes_of(doc)
++    if not sizes or took * (len(sizes) + 2) > MOST:
++        return None
++    folder, copy = tempfile.mkdtemp(), None
++    active = App.ActiveDocument
++    try:
++        path = os.path.join(folder, "copy.FCStd")
++        with CheckOnSave.silent():
++            doc.saveCopy(path)
++        copy = App.openDocument(path, True)
++        mine = [copy.getObject(o.Name) for o in objects]
++        if None in mine:
++            return None
++        found = _shares(copy, mine, sizes, write, text)
++        if found is None:
++            return None
++        names = [s[0] for s in sizes]
++        rows, given = found, [s[3] for s in sizes]
++        numbers = iter(rows)
++
++        def named(m):
++            shares = next(numbers)
++            if not shares:
++                return m.group(0)
++            words = _said(float(m.group(0)), shares, given, names)
++            return words if m.group(0)[0] == "+" or m.start() and m.string[m.start() - 1] in "xyz" else words.lstrip("+")
++
++        text = _NUMBER.sub(named, text)
++        used = dict.fromkeys(k for shares in rows for k in sorted(shares))  # (in the order of the text)
++        from DesignWriter import n
++
++        lines = ["%s = %s%s" % (names[k], n(given[k]), "  # " + sizes[k][4] if sizes[k][4] else "") for k in used]
++        if not used or not _makes(lines, text, beside):
++            return None
++        return lines, text
++    except (Apart, RuntimeError, ValueError, OSError):
++        return None
++    finally:
++        if copy is not None and copy.Name in App.listDocuments():
++            App.closeDocument(copy.Name)
++        if active is not None and active.Name in App.listDocuments():
++            App.setActiveDocument(active.Name)
++        shutil.rmtree(folder, ignore_errors=True)
++
++
++def _shares(copy, mine, sizes, write, text):
++    """For each number of the text {size: how much of it is in the number, as (p, q)}, or None"""
++    frame, first = _numbers(text)
++
++    def tried(steps):
++        for (_name, table, prop, value, _why), step in zip(sizes, steps):
++            _set(copy.getObject(table.Name), prop, value + step)
++        copy.recompute()
++        if any(not o.isValid() for o in copy.Objects):
++            raise Apart()
++        return _numbers(write(mine), frame)[1]
++
++    steps = [1 if isinstance(getattr(t, p, None), int) else max(abs(v) * 0.01, 0.01) for _n, t, p, v, _w in sizes]
++    out = [{} for _ in first]
++    for k in range(len(steps)):
++        try:
++            now = tried([step if i == k else 0 for i, step in enumerate(steps)])
++            if now == first and steps[k] != 1 and sizes[k][3] == round(sizes[k][3]):  # how many there are of something
++                steps[k] = 1
++                now = tried([step if i == k else 0 for i, step in enumerate(steps)])
++        except Apart:
++            continue  # (this size does more than change numbers)
++        step = steps[k]
++        for i, (a, b) in enumerate(zip(first, now)):
++            if abs(b - a) > _NEAR:
++                share = _share((b - a) / step)
++                if share is None:
++                    return None
++                out[i][k] = share
++    if not any(out):
++        return None
++    # all at once, and by other steps: straight, and nothing between two of them
++    used = {k for shares in out for k in shares}
++    steps = [s * (2 if s == 1 else 1.7 - 0.3 * (k % 3)) if k in used else 0 for k, s in enumerate(steps)]
++    for a, b, shares in zip(first, tried(steps), out):
++        if abs(b - a - sum(steps[k] * p / q for k, (p, q) in shares.items())) > 5 * _NEAR:
++            return None
++    return out
++
++
++def _makes(lines, text, folder):
++    """The names can be read, and the parts are what they are with the numbers"""
++    import Part
++
++    scratch = App.newDocument("DesignSizes", hidden=True, temp=True)
++    try:
++        report = DesignFile.build("\n".join([*lines, "", text]), scratch, folder)
++        return all(r["result"] == "ok" for r in report.rows) and all(not Part.getShape(o).isNull() for o in report.parts.values())
++    finally:
++        App.closeDocument(scratch.Name)
+diff --git a/src/Mod/Unified/DesignWriter.py b/src/Mod/Unified/DesignWriter.py
+index cdbc563bd..289fe0d36 100644
+--- a/src/Mod/Unified/DesignWriter.py
++++ b/src/Mod/Unified/DesignWriter.py
+@@ -11,6 +11,8 @@ as a STEP file beside it (part 名前 from="…"), and a note says which step it
+ import math
+ import os
+ import re
++import tempfile
++import time
+ 
+ import FreeCAD as App
+ import Part
+@@ -673,8 +675,31 @@ def _leaves(objects):
+ 
+ def write(objects, folder="", stem="design"):
+     """(the text, the notes): what could not be written as steps, and why"""
++    import DesignSizes
++
++    began = time.monotonic()
++    text, notes = _write(objects, folder, stem)
++    doc = objects[0].Document
++    if any(getattr(o, "ExpressionEngine", None) for o in doc.Objects):
++
++        def again(them):
++            with tempfile.TemporaryDirectory() as other:
++                return _write(them, other, stem)[0]
++
++        followed = DesignSizes.follow(doc, objects, again, text, time.monotonic() - began, folder)
++        if followed is not None:
++            lines, text = followed
++            text = "\n".join([*lines, "", text])
++        if followed is None or DesignSizes.others(doc):
++            notes.append(T("sizes that follow a table or a formula are written as their numbers"))
++    return text, notes
++
++
++def _write(objects, folder, stem):
++    """The text with numbers only"""
+     lines, notes, taken = [], [], set()
+     written, shapes = {}, {}  # object: (its name, where its middle was); looks of a shape: the name
++    said = {}  # name of an object: what it is called in the text
+     active = App.ActiveDocument
+     leaves = _leaves(objects)
+     bar = App.Base.ProgressIndicator()
+@@ -716,6 +741,7 @@ def write(objects, folder="", stem="design"):
+                 twin, base = twin
+                 step = _free(re.sub(r"[\s:()=]+", "_", name), taken) if re.search(r"[\s:()=]", name) else name
+                 lines += ["", ("%s: copy %s%s" % (step, _quoted(twin), _stands(place, base)))]
++                said[obj.Name] = step
+             else:
+                 stands = _stands(place, base)
+                 lines += ["", "part %s%s" % (_quoted(name), _material(source))]
+@@ -726,6 +752,7 @@ def write(objects, folder="", stem="design"):
+                 if stands:
+                     lines.append("place %s%s" % (_quoted(name), stands))
+                 written[source] = name, base
++                said[obj.Name] = name
+             lines += _about(source, name) if twin is None else []
+     finally:
+         bar.stop()
+@@ -735,17 +762,132 @@ def write(objects, folder="", stem="design"):
+ 
+     doc = objects[0].Document if objects else None
+     needs = Requirements.read(doc) if doc is not None else []
++    if doc is not None:
++        lines += _joints(doc, said, taken, notes)
+     if needs:
+         lines += [""] + ["need " + " ".join(x.split()) for x in needs]
+-    if doc is not None and any(o.TypeId == "Assembly::JointGroup" and o.Group for o in doc.Objects):
+-        notes.append(T("the joints are not written"))
+-    if doc is not None and any(o.ExpressionEngine for o in doc.Objects if hasattr(o, "ExpressionEngine")):
+-        notes.append(T("sizes that follow a table or a formula are written as their numbers"))
+     if not lines:
+         raise ValueError(T("there is no part with a solid to write"))
+     return "\n".join(lines).strip() + "\n", notes
+ 
+ 
++def _joints(doc, said, taken, notes):
++    """The lines of the joints, from the parts that stand still outwards. said: {name of an object: its name in the text}"""
++    asm = next((o for o in doc.Objects if o.isDerivedFrom("Assembly::AssemblyObject")), None)
++    if asm is None:
++        return []
++    import MjcfExport
++
++    parts = MjcfExport._parts(doc)
++    grounded, edges = MjcfExport.joints_of(asm, parts)
++    far = _steps_away(grounded, edges)
++    lines, couples, pairs, names = [], [], set(), {}  # names: {(kind, part that moves): the joint}
++    for joint, a, b in edges:
++        kind = joint.JointType
++        if kind in MjcfExport.COUPLES:
++            couples.append((joint, a, b))
++            continue
++        try:
++            if kind not in _MOVES or a not in said or b not in said:
++                raise CannotSay(T("a design file has no word for it"))
++            if frozenset((a, b)) in pairs:
++                raise CannotSay(T("another joint is between the same parts"))
++            on, moves, sides = a, b, [MjcfExport.joint_side(p, r, parts[k][1]) for p, r, k in (
++                (joint.Placement1, joint.Reference1, a), (joint.Placement2, joint.Reference2, b))]  # fmt: skip
++            way = sides[0].Rotation.multVec(App.Vector(0, 0, 1))
++            if far[a] > far[b]:  # (the first one moves: the same turn is the other way round)
++                on, moves, way = b, a, way * -1
++            at = sides[moves == b].Base
++            words = [_MOVES[kind], _quoted(said[moves]), _quoted(said[on])]
++            if kind not in ("Fixed", "Ball"):
++                words.append("%s=%s" % ("along" if kind == "Slider" else "about", axis_of(way) or point(way).replace(" ", "")))
++            if kind not in ("Fixed", "Slider"):
++                words.append("at=" + point(at))
++            name = _free(re.sub(r"[\s:()=\"/&]+", "_", joint.Label), taken)
++            lines.append("%s: joint %s%s" % (name, " ".join(words), _ends(joint, kind, sides, name, notes)))
++            pairs.add(frozenset((a, b)))
++            names[kind, moves] = name
++        except CannotSay as e:
++            notes.append(T("the joint “{}” is not written: {}", joint.Label, e))
++    for joint, a, b in couples:
++        try:
++            name = _free(re.sub(r"[\s:()=\"/&]+", "_", joint.Label), taken)
++            lines.append("%s: joint %s" % (name, _couple(joint, a, b, names, parts)))
++        except CannotSay as e:
++            notes.append(T("the joint “{}” is not written: {}", joint.Label, e))
++    return [""] + lines if lines else []
++
++
++_MOVES = {kind: word for word, kind in DesignFile.JOINTS.items()}
++
++
++def _steps_away(grounded, edges):
++    """{part: how many joints it is away from what stands still}"""
++    import MjcfExport
++
++    ties = [(a, b) for j, a, b in edges if j.JointType not in MjcfExport.COUPLES]
++    far = dict.fromkeys(grounded, 0)
++    far[MjcfExport.WORLD] = 0
++    while True:
++        following = {y: far[x] + 1 for a, b in ties for x, y in ((a, b), (b, a)) if x in far and y not in far}
++        if not following:
++            loose = next((a for a, b in ties if a not in far), None)
++            if loose is None:
++                return far
++            following = {loose: 0}  # (nothing holds these: the first one stays)
++        far.update(following)
++
++
++def _ends(joint, kind, sides, name, notes):
++    """ from=… to=…: as far as it goes from where it stands now"""
++    import JointTree
++
++    angle, length = ([getattr(joint, prop + end).Value if getattr(joint, "Enable" + prop + end, False) else None
++                      for end in ("Min", "Max")] for prop in ("Angle", "Length"))  # fmt: skip
++    ends = {"Slider": length, "Revolute": angle, "Cylindrical": angle}.get(kind, (None, None))
++    others = length if kind == "Cylindrical" else (None, None)
++    if ends == [None, None] or kind in ("Fixed", "Ball"):
++        ends = None
++    elif None not in ends:
++        way = sides[0].Rotation.multVec(App.Vector(0, 0, 1))
++        now = (sides[1].Base - sides[0].Base).dot(way) if kind == "Slider" else math.degrees(JointTree._angle(*sides))
++        low, high = (round(v - now, 6) + 0.0 for v in ends)
++        if low <= 0 <= high and low < high:
++            if any(v is not None for v in others):
++                notes.append(T("the joint “{}” is written without how far it slides", name))
++            return " from=%s to=%s" % (n(low), n(high))
++    if ends is not None or any(v is not None for v in others):
++        notes.append(T("the joint “{}” is written without its ends", name))
++    return ""
++
++
++def _couple(joint, a, b, names, parts):
++    """gear, rack and screw: what the turn of one joint does to another"""
++    import MjcfExport
++
++    kind, sizes = joint.JointType, [getattr(getattr(joint, p, None), "Value", 0) for p in ("Distance", "Distance2")]
++    if kind == "Gears":
++        two = [names.get(("Revolute", x)) for x in (a, b)]
++        if None in two or min(sizes) <= 0:
++            raise CannotSay(T("it does not go by two joints that are written"))
++        return "gear %s %s teeth=(%s, %s)" % (*two, n(sizes[0]), n(sizes[1]))
++    if kind not in ("RackPinion", "Screw"):
++        raise CannotSay(T("a design file has no word for it"))
++    slides, turns = next(((x, y) for x, y in ((a, b), (b, a)) if ("Slider", x) in names and ("Revolute", y) in names), (None, None))
++    if slides is None or sizes[0] <= 0:
++        raise CannotSay(T("it does not go by two joints that are written"))
++    two = names["Slider", slides], names["Revolute", turns]
++    if kind == "Screw":
++        return "screw %s %s pitch=%s" % (*two, n(sizes[0]))
++    at = {k: MjcfExport.joint_side(p, r, parts[k][1]) for p, r, k in (
++        (joint.Placement1, joint.Reference1, a), (joint.Placement2, joint.Reference2, b))}  # fmt: skip
++    axis, wheel = at[turns].Rotation.multVec(App.Vector(0, 0, 1)), at[turns].Base
++    side, middle = (axis.cross(p - wheel) for p in (at[slides].Base, parts[slides][1].BoundBox.Center))
++    if side.dot(middle) <= 0:  # (a design file puts the teeth on the side of the wheel where the middle of the rack is)
++        raise CannotSay(T("its teeth are on the far side of the wheel"))
++    return "rack %s %s radius=%s" % (*two, n(sizes[0]))
++
++
+ def _material(obj):
+     import MassReport
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index dd723ddd5..9fdf83ada 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -16336,10 +16336,6 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>the chamfer has two sizes</source>
+         <translation>面取りの 2 辺の長さが違います</translation>
+     </message>
+-    <message>
+-        <source>the joints are not written</source>
+-        <translation>関節は書いていません</translation>
+-    </message>
+     <message>
+         <source>there is no part with a solid to write</source>
+         <translation>書き出せる立体の部品がありません</translation>
+@@ -16388,6 +16384,30 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>Writing the steps of the parts…</source>
+         <translation>部品の手順を書いています…</translation>
+     </message>
++    <message>
++        <source>another joint is between the same parts</source>
++        <translation>同じ 2 つの部品のあいだに、別の関節があります</translation>
++    </message>
++    <message>
++        <source>the joint “{}” is not written: {}</source>
++        <translation>関節「{}」は書いていません: {}</translation>
++    </message>
++    <message>
++        <source>the joint “{}” is written without how far it slides</source>
++        <translation>関節「{}」は、滑る範囲を書いていません</translation>
++    </message>
++    <message>
++        <source>the joint “{}” is written without its ends</source>
++        <translation>関節「{}」は、動く範囲を書いていません</translation>
++    </message>
++    <message>
++        <source>it does not go by two joints that are written</source>
++        <translation>つなぐ 2 つの関節のどちらかが書けていません</translation>
++    </message>
++    <message>
++        <source>its teeth are on the far side of the wheel</source>
++        <translation>歯が、歯車をはさんで反対の側にあります</translation>
++    </message>
+ </context>
+ <context>
+     <name>Unified_WriteDesign</name>
+diff --git a/src/Mod/Unified/TestDesignTextGui.py b/src/Mod/Unified/TestDesignTextGui.py
+index cd7f59e19..1a0047c2e 100644
+--- a/src/Mod/Unified/TestDesignTextGui.py
++++ b/src/Mod/Unified/TestDesignTextGui.py
+@@ -208,7 +208,9 @@ if __name__ == "__main__":
+ 
+     def test_a_model_is_written_as_a_text_and_opens_beside_it(self):
+         doc = App.newDocument("Model")
+-        doc.addObject("Part::Box", "Box")
++        table = doc.addObject("App::VarSet", "Table")
++        table.addProperty("App::PropertyLength", "wide", "Sizes", "").wide = 10
++        doc.addObject("Part::Box", "Box").setExpression("Length", "Table.wide")
+         ball = doc.addObject("Part::Sphere", "Ball")
+         ball.Placement.Base.x = 50
+         doc.recompute()
+@@ -217,7 +219,8 @@ if __name__ == "__main__":
+         self.assertIsNotNone(made)
+         with open(path, encoding="utf-8") as f:
+             text = f.read()
+-        self.assertIn("part Box\n  extrude rect(10, 10) 10\nplace Box at=(5, 5, 0)", text)
++        self.assertIn("wide = 10\n\npart Box\n  extrude rect(wide, 10) 10\nplace Box at=(wide/2, 5, 0)", text)
++        self.assertEqual(sorted(App.listDocuments()), sorted({"Model", made.Name}))
+         box = QtWidgets.QApplication.activeModalWidget() or next(
+             w for w in QtWidgets.QApplication.topLevelWidgets() if isinstance(w, QtWidgets.QMessageBox))
+         self.assertIn("Ball", box.informativeText())
+diff --git a/src/Mod/Unified/TestDesignWriter.py b/src/Mod/Unified/TestDesignWriter.py
+index 2eadedc48..b8143ab3b 100644
+--- a/src/Mod/Unified/TestDesignWriter.py
++++ b/src/Mod/Unified/TestDesignWriter.py
+@@ -155,8 +155,132 @@ need wall(板) >= 2  # 曲がるので
+         next(o for o in self.doc.Objects if o.Label == "蓋").Visibility = False
+         out, notes = self.written()
+         self.assertNotIn("蓋", out)
+-        self.assertIn("rect(30, 5)", out)
+-        self.assertEqual(len(notes), 1)  # (the size a is a number now)
++        self.assertIn("a = 5\n", out)
++        self.assertIn("rect(30, a)", out)
++        self.assertEqual(notes, [])
++
++    def test_joints(self):
++        """What moves, how, and how far, also from where it was moved to and when the first side is the one that moves"""
++        import JointTree
++
++        made = DesignFile.build("""part Base
++  a: extrude rect(100, 100) 5
++part Big
++  a: extrude circle(40) 5
++part Small
++  a: extrude circle(18) 5
++part Rack
++  a: extrude rect(60, 5) 5
++part Knob
++  a: extrude circle(5) 5
++part Nut
++  a: extrude rect(4, 4) 5
++place Nut at=(60,0,0)
++place Big at=(0,0,5.5)
++place Small at=(30,0,5.5)
++place Rack at=(0,-22.6,5.5)
++place Knob at=(10,0,10.5)
++One: joint turn Big Base from=-90 to=170
++Two: joint turn Small Base about=(0.6,0,0.8) at=(30,0,0)
++Feed: joint slide Rack Base along=x from=-9 to=9
++fix: joint fix Knob Big
++g: joint gear One Two teeth=(40, 20)
++r: joint rack Feed One radius=20
++Nuts: joint slide Nut Base along=z
++s: joint screw Nuts Two pitch=2
++""", self.doc)  # fmt: skip
++        self.assertTrue(made.ok, made.rows)
++        joints = {o.Label: o for o in self.doc.Objects if hasattr(o, "JointType")}
++        joints["g"].Label = "g (1:2)"
++        JointTree.move(self.doc, {"Feed": 4})
++        self.doc.recompute()
++        for name in ("One", "fix"):
++            j = joints[name]
++            j.Reference1, j.Reference2, j.Placement1, j.Placement2 = j.Reference2, j.Reference1, j.Placement2, j.Placement1
++        joints["One"].AngleMin, joints["One"].AngleMax = -joints["One"].AngleMax.Value, -joints["One"].AngleMin.Value
++        trees = [JointTree.read(self.doc)]
++        out, notes = self.written()
++        self.assertEqual(notes, [])
++        self.assertIn("along=x from=-13 to=5", out)
++        other = App.newDocument("Again", hidden=True)
++        report = DesignFile.build(out, other, self.dir)
++        self.assertTrue(report.ok, "%s\n%s" % (out, report.rows))
++        trees.append(JointTree.read(other))
++        for tree in trees:
++            tree["by"] = {(j["n"], j["k"]): j for j in tree["joints"]}
++        self.assertEqual(set(trees[0]["by"]), set(trees[1]["by"]))
++        for key, one in trees[0]["by"].items():
++            two = trees[1]["by"][key]
++            for end in ("lo", "hi"):
++                self.assertEqual(end in one, end in two, key)
++                self.assertAlmostEqual(one.get(end, 0), two.get(end, 0), 4, (key, out))
++            self.assertLess((App.Vector(*one["d"]) - App.Vector(*two["d"])).Length, 1e-5, key)
++        ratios = [sorted((t["joints"][r["a"]]["n"], t["joints"][r["b"]]["n"], round(r["k"], 4)) for r in t["ratios"]) for t in trees]
++        self.assertEqual(*ratios)
++        self.assertEqual(len(ratios[0]), 3)
++
++    def test_sizes_by_their_names(self):
++        """What follows a size is found by trying: in a sketch, a depth, a place, a number of holes, a joint"""
++        text = """
++w = 60  # 外の幅
++h = 20
++r = 1.5
++数 = 4
++t = 3
++
++part 箱
++  底: extrude rect(w, 40) h
++  穴: cut circle(r*2+1) through on=底/top at=(-w/2+8, 10)
++  並び: repeat 穴 数 step=9 along=x
++
++part 蓋
++  板: extrude rect(w, 40) t
++place 蓋 at=(0, 0, h)
++
++丁番: joint turn 蓋 箱 about=-x at=(0, 20, h) from=0 to=110
++"""
++        self.assertTrue(DesignFile.build(text, self.doc).ok)
++        out, notes = self.written()
++        self.assertEqual(notes, [])
++        self.assertEqual(out.strip(), text.strip())
++        self.assertEqual(self.doc.getObject("Sizes").w, 60)  # (the model is left as it was)
++
++    def test_sizes_of_a_table_and_what_is_not_straight(self):
++        table = self.doc.addObject("Spreadsheet::Sheet", "表")
++        for cell, text, alias in (("A1", "30", "wide"), ("A2", "=12 mm", "high"), ("A3", "=wide / 3", "third"), ("A4", "7", "not_used")):
++            table.set(cell, text)
++            table.setAlias(cell, alias)
++        self.doc.recompute()
++        box = self.doc.addObject("Part::Box", "Box")
++        for prop, text in (("Length", "表.wide"), ("Width", "表.third"), ("Height", "表.high")):
++            box.setExpression(prop, text.replace("表", table.Name) + (" * 1 mm" if "high" not in text else ""))
++        self.doc.recompute()
++        out, notes = self.written()
++        self.assertEqual(notes, [])
++        self.assertIn("wide = 30\nhigh = 12\n", out)
++        self.assertNotIn("not_used", out)
++        self.assertIn("extrude rect(wide, wide/3) high", out)
++        box.setExpression("Width", table.Name + ".wide * " + table.Name + ".wide / 60 mm")
++        self.doc.recompute()
++        out, notes = self.written()
++        self.assertIn("extrude rect(30, 15) 12", out)
++        self.assertEqual(len(notes), 1)
++
++    def test_joints_without_words(self):
++        made = DesignFile.build("part 台\n  extrude rect(50, 50) 5\npart 柱\n  extrude circle(5) 50\npart 腕\n  extrude rect(5, 5) 5\n"
++                                "place 柱 at=(0, 0, 5)\nplace 腕 at=(0, 0, 55)\n"
++                                "軸: joint turnslide 柱 台\n首: joint ball 腕 柱 at=(0, 0, 55)\n", self.doc)  # fmt: skip
++        self.assertTrue(made.ok, made.rows)
++        joints = {o.Label: o for o in self.doc.Objects if hasattr(o, "JointType")}
++        joints["軸"].EnableLengthMax = True
++        joints["首"].JointType = "Distance"
++        out, notes = self.written()
++        self.assertIn("軸: joint turnslide 柱 台 about=z at=(0, 0, ", out)
++        self.assertNotIn("首:", out)
++        self.assertEqual(len(notes), 2)
++        self.assertIn("首", notes[0])
++        self.assertIn("軸", notes[1])
++        self.again(out)
+ 
+     def test_command_line(self):
+         self.assertTrue(DesignFile.build(KINDS["箱"], self.doc).ok)
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index d862c3e8d..6515bc22a 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -49,7 +49,8 @@ FreeCADCmd 箱.FCStd -o 箱.fcdesign
+ - 部品の手順を 1 つずつ文にし、その文から作り直して、同じ形になったものだけを書きます。
+ - STEP から読んだような手順の無い形も、板・角材・丸棒・穴・溝のように、押し出しと切り抜きで言えるものは文にします。同じ形の部品は `copy` の 1 行になります。
+ - 文にできない部品は、隣に STEP ファイルを書いて `part 名前 from="….step"` とし、どの手順がなぜ書けなかったかを出します。
+-- 表や式に従う寸法は今の数で書きます。関節は書きません。
++- 関節（回る・滑る・玉・固定・歯車・ラック・ねじ）は、今の位置からの動く範囲で書きます。言葉の無い関節は名前を出します。
++- 変数の表や表計算の寸法は、名前のまま書きます（`幅 = 60`、`rect(幅, 幅/2)`）。少し変えてみて一緒に変わる数を探すので、掛け合わせた寸法や大きなモデルは今の数になり、そう出ます。
+ 
+ ## 決まり
+ 
+-- 
+2.43.0
+

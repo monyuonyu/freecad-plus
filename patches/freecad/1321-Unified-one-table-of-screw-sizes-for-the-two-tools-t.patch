@@ -1,0 +1,147 @@
+From e68b906b636d37315286018deb66a86e8faf8b46 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 17:29:20 +0900
+Subject: [PATCH 1321/1321] Unified: one table of screw sizes for the two tools
+ that place screws
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt   |  2 +-
+ src/Mod/Unified/DesignCheck.py   |  2 +-
+ src/Mod/Unified/Fastener.py      | 15 +--------------
+ src/Mod/Unified/FastenerTable.py | 15 +++++++++++++++
+ src/Mod/Unified/PartsShelf.py    | 21 ++++++++++++---------
+ 5 files changed, 30 insertions(+), 25 deletions(-)
+ create mode 100644 src/Mod/Unified/FastenerTable.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 353daca2a..87709b234 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -121,7 +121,7 @@ if(BUILD_GUI)
+     list(APPEND Unified_Scripts BoardMechGui.py)
+ endif(BUILD_GUI)
+ 
+-list(APPEND Unified_Scripts Fastener.py FastenerData.json TestFastener.py)
++list(APPEND Unified_Scripts Fastener.py FastenerTable.py FastenerData.json TestFastener.py)
+ 
+ # The parts list with the purchase fields kept on the parts (--bom, --bom-fields: part number,
+ # MPN, supplier, URL, unit price, totals by currency, missing fields; "FreeCADCmd -t TestBom") and
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 23c1c4cf4..ae116f70d 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -3765,7 +3765,7 @@ def screw_source(obj):
+         import PartsShelf
+ 
+         info = PartsShelf.thread_engagement(obj)
+-        if info is not None and getattr(target, "FastenerKind", "") != "nut":
++        if info is not None:
+             return float(info[0]), "shelf"
+     except Exception:
+         pass
+diff --git a/src/Mod/Unified/Fastener.py b/src/Mod/Unified/Fastener.py
+index c00ff0360..ff1a76fd3 100644
+--- a/src/Mod/Unified/Fastener.py
++++ b/src/Mod/Unified/Fastener.py
+@@ -48,7 +48,6 @@ coordinates; see hole_records()).
+ 
+ import json
+ import math
+-import os
+ 
+ import FreeCAD as App
+ 
+@@ -56,10 +55,9 @@ import PartsShelf
+ 
+ from CliWords import translate
+ from DocObjects import visible
++from FastenerTable import data
+ 
+ TOL = 1e-6
+-HERE = os.path.dirname(os.path.abspath(__file__))
+-DATA_FILE = os.path.join(HERE, "FastenerData.json")
+ 
+ # The names other tools may read (the design check): kept in one place
+ FASTENER_PROPERTIES = (
+@@ -80,17 +78,6 @@ MIN_WALL = 1.0  # material left under a blind hole's drill point (mm)
+ 
+ 
+ # --------------------------------------------------------------------------- the table
+-_data = None
+-
+-
+-def data():
+-    """The dimension tables (FastenerData.json)"""
+-    global _data
+-    if _data is None:
+-        with open(DATA_FILE, encoding="utf-8") as f:
+-            _data = json.load(f)
+-    return _data
+-
+ 
+ # The kinds by key, with the names people use for them
+ KIND_ALIASES = {
+diff --git a/src/Mod/Unified/FastenerTable.py b/src/Mod/Unified/FastenerTable.py
+new file mode 100644
+index 000000000..7b5f71c8e
+--- /dev/null
++++ b/src/Mod/Unified/FastenerTable.py
+@@ -0,0 +1,15 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The one table of the sizes of screws, nuts and washers (FastenerData.json): read by "Place
++Fastener" (Fastener.py) and by the parts shelf (PartsShelf.py)"""
++import functools
++import json
++import os
++
++DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "FastenerData.json")
++
++
++@functools.lru_cache(maxsize=None)
++def data():
++    """The dimension tables (FastenerData.json)"""
++    with open(DATA_FILE, encoding="utf-8") as f:
++        return json.load(f)
+diff --git a/src/Mod/Unified/PartsShelf.py b/src/Mod/Unified/PartsShelf.py
+index fef092b46..c451b92cd 100644
+--- a/src/Mod/Unified/PartsShelf.py
++++ b/src/Mod/Unified/PartsShelf.py
+@@ -30,6 +30,7 @@ import UnifiedFiles
+ import SnapMath
+ from CliWords import translate
+ from DocObjects import visible
++from FastenerTable import data
+ 
+ TOL = 1e-6
+ 
+@@ -83,15 +84,17 @@ class Metric:
+         return "Metric({})".format(self.name)
+ 
+ 
+-SIZES = [
+-    Metric("M3", 3, 0.5, 2.5, (3.2, 3.4, 3.6), (6.5, 3.3), 5.5, 2.4, 0.5, (3.1, 1.1, 0.7), 6.72),
+-    Metric("M4", 4, 0.7, 3.3, (4.3, 4.5, 4.8), (8.0, 4.4), 7.0, 3.2, 0.8, (4.1, 1.4, 1.0), 8.96),
+-    Metric("M5", 5, 0.8, 4.2, (5.3, 5.5, 5.8), (9.5, 5.4), 8.5, 4.7, 1.0, (5.1, 1.7, 1.3), 11.2),
+-    Metric("M6", 6, 1.0, 5.0, (6.4, 6.6, 7.0), (11.0, 6.5), 10.0, 5.2, 1.6, (6.1, 2.7, 1.5), 13.44),
+-    Metric("M8", 8, 1.25, 6.8, (8.4, 9.0, 10.0), (14.0, 8.6), 13.0, 6.8, 1.6, (8.2, 3.2, 2.0), 17.92),
+-    Metric("M10", 10, 1.5, 8.5, (10.5, 11.0, 12.0), (17.5, 10.8), 16.0, 8.4, 2.0, (10.2, 3.7, 2.5), 22.4),
+-    Metric("M12", 12, 1.75, 10.2, (13.0, 13.5, 14.5), (20.0, 13.0), 18.0, 10.8, 2.5, (12.2, 4.2, 3.0), 26.88),
+-]
++def _metric(name):
++    """The numbers are those of Fastener ("Place Fastener"): one table, FastenerData.json"""
++    size = data()["sizes"][name]
++    dims = {kind: info["dims"].get(name) for kind, info in data()["kinds"].items()}
++    spring = dims["spring_washer"]
++    return Metric(name, size["d"], size["pitch"], size["tap_drill"], tuple(size["clearance"]), tuple(size["counterbore"]),
++                  dims["socket_head"]["dk"], dims["hex_nut"]["m"], dims["plain_washer"]["h"],
++                  (spring["d1"], spring["b"], spring["h"]), dims["countersunk"]["dk"])  # fmt: skip
++
++
++SIZES = [_metric(name) for name in ("M3", "M4", "M5", "M6", "M8", "M10", "M12")]
+ SIZE = {m.name: m for m in SIZES}
+ 
+ 
+-- 
+2.43.0
+

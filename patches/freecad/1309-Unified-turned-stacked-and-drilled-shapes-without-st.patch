@@ -1,0 +1,554 @@
+From 6de8f4c3797f257f391a31844e00a1b6b6299abe Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 14:43:30 +0900
+Subject: [PATCH 1309/1321] Unified: turned, stacked and drilled shapes without
+ steps, buildings and windows as a design file; a joint with one end (to=free)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignFile.py                 |  14 +-
+ src/Mod/Unified/DesignWriter.py               | 288 ++++++++++++++++--
+ .../translations/UnifiedWording_ja.ts         |  16 +
+ src/Mod/Unified/TestDesignFile.py             |   9 +
+ src/Mod/Unified/TestDesignWriter.py           |  30 ++
+ src/Mod/Unified/design-file.md                |   4 +-
+ 6 files changed, 323 insertions(+), 38 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index e34ca214c..4803fc5b3 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -45,7 +45,7 @@ JAPANESE = {"部品": "part", "押し出す": "extrude", "切り抜く": "cut",
+             "丸め": "fillet", "面取り": "chamfer", "厚み": "shell", "鏡に映す": "mirror", "並べる": "repeat",
+             "円に並べる": "ring", "置く": "place", "写す": "copy", "条件": "need", "一言": "say", "買う": "buy",
+             "貫通": "through", "関節": "joint", "回る": "turn", "滑る": "slide", "回って滑る": "turnslide", "玉": "ball",
+-            "固定": "fix", "歯車": "gear", "ラック": "rack", "送りねじ": "screw"}  # fmt: skip
++            "固定": "fix", "自由": "free", "歯車": "gear", "ラック": "rack", "送りねじ": "screw"}  # fmt: skip
+ 
+ 
+ _ROUGH = re.compile(r"^(?:仮(?=[:：\s（(]|$)|rough\b)[:：\s]*", re.I)  # 幅 = 60  # 仮: when the board is here
+@@ -974,11 +974,13 @@ class Builder:
+         at = self.numbers(args.keys.get("at", "(0,0,0)"), 3)
+         ends = {}
+         if kind in ("turn", "slide", "turnslide") and ("from" in args.keys or "to" in args.keys):
+-            low, high = (self.number(args.keys.get(k, "0")) for k in ("from", "to"))
+-            if not low.value <= 0 <= high.value or low.value == high.value:
+-                raise DesignError(T("it goes from {:g} to {:g}: 0 is where the part was placed, and has to be between them",
+-                                    low.value, high.value))  # fmt: skip
+-            ends = {("Length" if kind == "slide" else "Angle") + "Min": low, ("Length" if kind == "slide" else "Angle") + "Max": high}
++            free = [k for k in ("from", "to") if JAPANESE.get(args.keys.get(k), args.keys.get(k)) == "free"]
++            low, high = (None if k in free else self.number(args.keys.get(k, "0")) for k in ("from", "to"))
++            a, b = -math.inf if low is None else low.value, math.inf if high is None else high.value
++            if not a <= 0 <= b or a == b:
++                raise DesignError(T("it goes from {:g} to {:g}: 0 is where the part was placed, and has to be between them", a, b))
++            what = "Length" if kind == "slide" else "Angle"
++            ends = {what + end: v for end, v in (("Min", low), ("Max", high)) if v is not None}
+         args.done("at", *({"slide": ("along", "from", "to"), "ball": (), "fix": ()}.get(kind, ("about", "from", "to"))
+                           + (("about", "along") if kind in ("turn", "slide", "turnslide") else ())))  # fmt: skip
+         axis = App.Rotation(_AXES["z"], way)
+diff --git a/src/Mod/Unified/DesignWriter.py b/src/Mod/Unified/DesignWriter.py
+index 289fe0d36..c0b861c07 100644
+--- a/src/Mod/Unified/DesignWriter.py
++++ b/src/Mod/Unified/DesignWriter.py
+@@ -57,12 +57,16 @@ def same(a, b):
+     """The two shapes are one shape: as much of it, in the same place, and nothing that only one of them has"""
+     if a.isNull() or b.isNull() or len(a.Solids) != len(b.Solids):
+         return False
+-    if abs(a.Volume - b.Volume) > 1e-6 * max(a.Volume, b.Volume) or abs(a.Area - b.Area) > 1e-5 * max(a.Area, b.Area):
+-        return False
+-    if (a.CenterOfGravity - b.CenterOfGravity).Length > 1e-4:
+-        return False
+-    # (mirror twins and turned ones have all of that in common)
+-    return a.cut(b).Volume < 1e-5 * a.Volume
++    volume, area = abs(a.Volume / b.Volume - 1), abs(a.Area / b.Area - 1)
++    off = (a.CenterOfGravity - b.CenterOfGravity).Length
++    if volume > 1e-6 or area > 1e-5 or off > 1e-4:
++        # (where a hole meets a round face the edge is a free curve, and two of them are never quite one)
++        if volume > 2e-5 or area > 2e-5 or off > 1e-5 * a.BoundBox.DiagonalLength or len(a.Faces) != len(b.Faces):
++            return False
++        return a.cut(b).Volume < 1e-9 * a.Volume and b.cut(a).Volume < 1e-9 * a.Volume
++    # (mirror twins and turned ones have all of that in common. As much is missing from one as from the other: when
++    # only one of the two says so, it is the cutting that went wrong)
++    return any(abs(x.cut(y).Volume) < 1e-5 * a.Volume for x, y in ((a, b), (b, a)))
+ 
+ 
+ # ---------------------------------------------------------------- outlines
+@@ -544,15 +548,213 @@ def _prism_of(solid, axis):
+     return ends[0], low, high
+ 
+ 
++def _one_hole(f, g):
++    """Two faces are of one round hole"""
++    a, b = f.Surface, g.Surface
++    return (type(b).__name__ == "Cylinder" and abs(a.Radius - b.Radius) < 1e-6 and a.Axis.cross(b.Axis).Length < 1e-7
++            and (a.Center - b.Center).cross(a.Axis).Length < 1e-5)  # fmt: skip
++
++
++def _axis_of_turning(solid):
++    """(z, a point of it) when every face goes round one axis"""
++    line, centres = None, []
++    for f in solid.Faces:
++        kind, s = type(f.Surface).__name__, f.Surface
++        if kind == "Sphere":
++            centres.append(s.Center)
++        elif kind == "Plane":
++            centres.append(f.CenterOfMass)  # (square to the axis, and round it)
++        elif kind not in ("Cylinder", "Cone", "Toroid"):
++            return None
++        way = getattr(s, "Axis", None)
++        if way is None or kind == "Sphere":
++            continue
++        if line is None:
++            line = [way, None]
++        if way.cross(line[0]).Length > 1e-7:
++            return None
++        if kind != "Plane":
++            centres.append(getattr(s, "Center", None) or s.Apex)
++    axis = axis_of(line[0]) if line else None
++    if axis is None or any((p - centres[0]).cross(line[0]).Length > 1e-5 for p in centres):
++        return None
++    return axis[-1], centres[0]
++
++
+ class ShapeWriter:
+-    """A solid without steps: an outline pushed out, and what is cut from it, each piece pushed out too"""
++    """A solid without steps: an outline pushed out, and what is cut from it, each piece pushed out too; or turned;
++    or one pushed out on the other. The holes are left out of it first, when it is not simply said with them"""
+ 
+-    most = 40  # pieces cut away
++    most = 40  # pieces cut away, or put on each other
+ 
+     def __init__(self, solid):
+         self.solid = solid
+         self.box = solid.optimalBoundingBox(False)
+ 
++    def ways(self):
++        """[(the lines, where the origin is for them)], the shortest first; then why there are no others"""
++        still, out, why = App.Vector(), [], []
++
++        def tried(do, more=0):
++            try:
++                lines, moved = do()
++                out.append((len(lines) + more, len(out), lines, moved))
++                return lines, moved
++            except (CannotSay, Part.OCCError, RuntimeError, ValueError) as e:
++                why.append((CannotSay(str(e)), still))
++                return None
++
++        tried(lambda: (self.lines(), still))
++        tried(self._turned, 1.5)  # (a disc is rather pushed out)
++        tried(lambda: (self._stacked(), still))
++        try:
++            plugged, holes = self._without_holes()
++        except (CannotSay, Part.OCCError, RuntimeError, ValueError):
++            plugged = None
++        if plugged is not None:
++            whole = ShapeWriter(plugged)
++            whole.box = self.box
++            tried(lambda: (whole.lines() + self._said("cut", holes), still))
++            tried(lambda: (whole._stacked() + self._said("cut", holes), still))
++            tried(lambda: self._turned_with(whole, holes), 1.5)
++        return [x[2:] for x in sorted(out, key=lambda x: x[:2])] + why
++
++    def _turned_with(self, whole, holes):
++        lines, moved = whole._turned()
++        back = App.Placement(moved * -1, App.Rotation()).toMatrix()
++        there = ShapeWriter(self.solid.transformed(back, True))
++        return lines + there._said("cut", [
++            (end.transformed(back, True), way, low - moved.dot(_AXES[way]), high - moved.dot(_AXES[way]))
++            for end, way, low, high in holes]), moved  # fmt: skip
++
++    def _turned(self):
++        """Half of it cut through its axis, turned about it"""
++        found = _axis_of_turning(self.solid)
++        if found is None:
++            raise CannotSay(T("it is not turned about one axis"))
++        axis, at = found
++        way = _AXES[axis]
++        moved = at - way * at.dot(way)
++        solid = self.solid.copy()
++        solid.translate(moved * -1)
++        out = App.Vector(1, 0, 0) if axis != "x" else App.Vector(0, 0, 1)
++        if axis == "y":
++            out = App.Vector(1, 0, 0)
++        reach = 2 * self.solid.BoundBox.DiagonalLength
++        low = way * (solid.BoundBox.Center.dot(way) - reach)
++        half = Part.Face(Part.makePolygon([low, low + out * reach, low + out * reach + way * 2 * reach, low + way * 2 * reach, low]))
++        faces = solid.common(half).removeSplitter().Faces
++        if len(faces) != 1 or len(faces[0].Wires) != 1:
++            raise CannotSay(T("it is hollow"))
++        drawn = Drawn(faces[0].Wires, out.cross(way), App.Vector())
++        ((shape, place),) = drawn.said([0])
++        return ["revolve %s%s%s%s" % (shape, "" if drawn.on() == "xz" else " on=" + drawn.on(), place,
++                                      "" if axis == "z" else " about=" + axis)], moved  # fmt: skip
++
++    def _stacked(self):
++        """Between two levels it is pushed out straight: from the thickest of these layers outwards"""
++        best, why = None, T("no flat side of it is square to its axes")
++        for axis in "zyx":
++            way = _AXES[axis]
++            levels = sorted({round(f.Vertexes[0].Point.dot(way), 5) for f in self.solid.Faces
++                             if type(f.Surface).__name__ == "Plane" and abs(f.Surface.Axis.dot(way)) > 1 - 1e-9})  # fmt: skip
++            if not 2 < len(levels) <= 12:
++                continue
++            try:
++                layers = [self._layer(axis, a, b) for a, b in zip(levels, levels[1:])]
++            except CannotSay as e:
++                why = str(e)
++                continue
++            layers = self._thick(layers)
++            pieces = sorted((x for layer in layers for x in layer), key=lambda x: -x[0].Area * (x[3] - x[2]))
++            if len(pieces) > self.most:
++                raise CannotSay(T("too much is cut from it"))
++            lines, made = [], []
++            while pieces:  # (each one on what is there already: a part is in one piece at every step)
++                piece = next((x for x in pieces if not made or any(self._touch(x, y) for y in made)), pieces[0])
++                pieces.remove(piece)
++                made.append(piece)
++                end, w, a, b = piece
++                lines += self._said("extrude", [piece])
++                inner = [Part.Face(x) for x in end.Wires if not x.isSame(end.OuterWire)]
++                lines += self._said("cut", [(f, w, a, b) for f in inner], False)
++            if best is None or len(lines) < len(best):
++                best = lines
++        if best is None:
++            raise CannotSay(why)
++        return best
++
++    @staticmethod
++    def _touch(one, other):
++        """One stands on the other"""
++        (f, axis, a, b), (g, _axis, c, d) = one, other
++        if abs(a - d) > 2e-5 and abs(b - c) > 2e-5:
++            return False
++        f, g = f.copy(), g.copy()
++        f.translate(_AXES[axis] * -a)
++        g.translate(_AXES[axis] * -c)
++        return f.common(g).Area > 1e-6
++
++    @staticmethod
++    def _thick(layers):
++        """What goes on with the same outline in the next layer is one piece"""
++        going, out = {}, [[] for _ in layers]
++        for k, layer in enumerate(layers):
++            now = {}
++            for end, axis, low, high in layer:
++                flat = end.copy()
++                flat.translate(_AXES[axis] * -low)
++                key = _looks(flat)
++                key = key[0], tuple(round(c, 3) + 0.0 for c in key[1])
++                where = going.get(key)
++                if where is None:
++                    where = k, len(out[k])
++                    out[k].append((end, axis, low, high))
++                else:
++                    end, axis, low, _high = out[where[0]][where[1]]
++                    out[where[0]][where[1]] = end, axis, low, high
++                now[key] = where
++            going = now
++        return out
++
++    def _layer(self, axis, low, high):
++        box, way = self.solid.BoundBox, _AXES[axis]
++        corner = App.Vector(box.XMin - 1, box.YMin - 1, box.ZMin - 1)
++        size = App.Vector(box.XLength + 2, box.YLength + 2, box.ZLength + 2)
++        corner += way * (low - corner.dot(way))
++        size += way * (high - low - size.dot(way))
++        cut = self.solid.common(Part.makeBox(size.x, size.y, size.z, corner))
++        return [(end, axis, a, b) for end, a, b in (_prism_of(s.removeSplitter(), axis) for s in cut.Solids)]
++
++    def _without_holes(self):
++        """(it without its round holes, the holes)"""
++        round_ = [f for f in self.solid.Faces if type(f.Surface).__name__ == "Cylinder" and axis_of(f.Surface.Axis)
++                  and f.normalAt(*(sum(f.ParameterRange[k : k + 2]) / 2 for k in (0, 2))).dot(
++                      f.valueAt(*(sum(f.ParameterRange[k : k + 2]) / 2 for k in (0, 2))) - f.Surface.Center) < 0]  # fmt: skip
++        round_ = [f for f in round_ if sum(g.ParameterRange[1] - g.ParameterRange[0] for g in round_ if _one_hole(f, g)) > 2 * math.pi - 1e-6]
++        if not round_:
++            raise CannotSay(T("it has no holes"))
++        plugged = self.solid.defeaturing(round_)
++        if len(plugged.Solids) != 1 or not plugged.isValid():
++            raise CannotSay(T("its holes cannot be left out"))
++        holes, said = [], []
++        for f in round_:
++            if any(_one_hole(f, g) for g in said):
++                continue
++            said.append(f)
++            axis, at = axis_of(f.Surface.Axis)[-1], f.Surface.Center
++            way = _AXES[axis]
++            levels = [v.Point.dot(way) for g in round_ if _one_hole(f, g) for v in g.Vertexes]
++            low, high = self._ends(axis)
++            # as far as it can go without taking more: from side to side, else out at one end
++            for a, b in ((low, high), (low, max(levels)), (min(levels), high), (min(levels), max(levels))):
++                foot = Part.makeCircle(f.Surface.Radius, at + way * (a - at.dot(way)), way)
++                end = Part.Face(Part.Wire(foot))
++                if end.extrude(way * (b - a)).common(self.solid).Volume < 1e-7 * self.solid.Volume:
++                    break
++            holes.append((end, axis, a, b))
++        return plugged.Solids[0], holes
++
+     def lines(self):
+         flat = [f for f in self.solid.Faces if type(f.Surface).__name__ == "Plane" and axis_of(f.Surface.Axis)]
+         best, why = None, T("no flat side of it is square to its axes")
+@@ -600,14 +802,14 @@ class ShapeWriter:
+                 raise CannotSay(T("what is cut from it is not pushed out straight"))
+         return lines + self._said("cut", cuts)
+ 
+-    def _said(self, verb, steps):
+-        """Equal outlines of one plane and one depth are one line"""
++    def _said(self, verb, steps, whole=True):
++        """Equal outlines of one plane and one depth are one line. whole: a cut from side to side is “through”"""
+         found = {}
+         for face, axis, low, high in steps:
+             drawn = Drawn([face.OuterWire], _AXES[axis], face.Vertexes[0].Point)
+             ends = self._ends(axis)
+             # what is open at both ends goes through, and does so when the part gets thicker
+-            through = verb == "cut" and low - ends[0] < _NEAR and ends[1] - high < _NEAR
++            through = whole and verb == "cut" and low - ends[0] < _NEAR and ends[1] - high < _NEAR
+             where = drawn.plane if through else drawn.on()
+             key = ("through" if through else n(high - low), "" if where == "xy" else " on=" + where)
+             found.setdefault(key, []).append(drawn)
+@@ -650,8 +852,14 @@ def _leaves(objects):
+     seen, out = set(), []
+ 
+     def add(obj, place):
+-        if obj.TypeId in ("App::Part", "App::DocumentObjectGroup", "Assembly::AssemblyObject"):
+-            inner = place.multiply(obj.Placement) if hasattr(obj, "Placement") else place
++        building = obj.TypeId != "PartDesign::Body" and getattr(obj, "Group", None) and hasattr(obj, "Proxy")
++        if obj.TypeId in ("App::Part", "App::DocumentObjectGroup", "Assembly::AssemblyObject") or building:
++            if obj.Name in seen:
++                return
++            seen.add(obj.Name)
++            # (a storey of a building only holds its walls: they lie where they say)
++            carries = obj.hasExtension("App::GeoFeatureGroupExtension")
++            inner = place.multiply(obj.Placement) if carries else place
+             for o in obj.Group:
+                 add(o, inner)
+             return
+@@ -695,21 +903,32 @@ def write(objects, folder="", stem="design"):
+     return text, notes
+ 
+ 
++def _pieces(leaves):
++    """[(object, place, None, or which of its solids)]: a window of a frame and a pane is two parts, and so is a row of
++    beams; a bought connector of 60 solids stays one part, in a STEP file"""
++    out = []
++    for obj, place in leaves:
++        count = len(Part.getShape(obj).Solids)
++        apart = 1 < count <= (100 if hasattr(obj, "IfcType") else 4) and not any(o.TypeId == "Assembly::JointGroup" for o in obj.Document.Objects)
++        out += [(obj, place, k) for k in range(count)] if apart else [(obj, place, None)]
++    return out
++
++
+ def _write(objects, folder, stem):
+     """The text with numbers only"""
+     lines, notes, taken = [], [], set()
+     written, shapes = {}, {}  # object: (its name, where its middle was); looks of a shape: the name
+     said = {}  # name of an object: what it is called in the text
+     active = App.ActiveDocument
+-    leaves = _leaves(objects)
++    leaves = _pieces(_leaves(objects))
+     bar = App.Base.ProgressIndicator()
+     bar.start(T("Writing the steps of the parts…"), len(leaves))
+     try:
+-        for obj, place in leaves:
++        for obj, place, only in leaves:
+             bar.next(True)  # (Escape ends it here)
+             name = _free(re.sub(r"[\"/&]", "_", obj.Label), taken)
+             source = obj.getLinkedObject() if obj.isDerivedFrom("App::Link") else obj
+-            twin, steps, why = written.get(source), None, ""
++            twin, steps, why = written.get((source, only)), None, ""
+             with Quiet(("Err", "Wrn")):
+                 if twin is None and source.TypeId == "PartDesign::Body":
+                     try:
+@@ -719,6 +938,8 @@ def _write(objects, folder, stem):
+                 if twin is None and steps is None:  # by its shape
+                     shape = Part.getShape(source)
+                     shape.Placement = App.Placement()
++                    if only is not None:
++                        shape = shape.Solids[only]
+                     looks, corner = _looks(shape)
+                     if looks in shapes:
+                         first, off = shapes[looks]
+@@ -726,7 +947,8 @@ def _write(objects, folder, stem):
+                     else:
+                         shape, base = _stepless(shape)
+                         try:
+-                            steps = _of_shape(shape)
++                            steps, moved = _of_shape(shape)
++                            base += moved
+                             if why:
+                                 notes.append(T("“{}” is written by its shape, not its steps: {}", name, why))
+                         except (CannotSay, Part.OCCError, RuntimeError, ValueError) as e:
+@@ -751,9 +973,9 @@ def _write(objects, folder, stem):
+                     lines += ["  " + x for x in steps]
+                 if stands:
+                     lines.append("place %s%s" % (_quoted(name), stands))
+-                written[source] = name, base
++                written[source, only] = name, base
+                 said[obj.Name] = name
+-            lines += _about(source, name) if twin is None else []
++            lines += _about(source, name) if twin is None and not only else []
+     finally:
+         bar.stop()
+         if active is not None and active.Name in App.listDocuments():
+@@ -846,17 +1068,15 @@ def _ends(joint, kind, sides, name, notes):
+                       for end in ("Min", "Max")] for prop in ("Angle", "Length"))  # fmt: skip
+     ends = {"Slider": length, "Revolute": angle, "Cylindrical": angle}.get(kind, (None, None))
+     others = length if kind == "Cylindrical" else (None, None)
+-    if ends == [None, None] or kind in ("Fixed", "Ball"):
+-        ends = None
+-    elif None not in ends:
++    if any(v is not None for v in ends):
+         way = sides[0].Rotation.multVec(App.Vector(0, 0, 1))
+         now = (sides[1].Base - sides[0].Base).dot(way) if kind == "Slider" else math.degrees(JointTree._angle(*sides))
+-        low, high = (round(v - now, 6) + 0.0 for v in ends)
+-        if low <= 0 <= high and low < high:
++        low, high = (None if v is None else round(v - now, 6) + 0.0 for v in ends)
++        if (low is None or low <= 0) and (high is None or high >= 0) and low != high:
+             if any(v is not None for v in others):
+                 notes.append(T("the joint “{}” is written without how far it slides", name))
+-            return " from=%s to=%s" % (n(low), n(high))
+-    if ends is not None or any(v is not None for v in others):
++            return " from=%s to=%s" % tuple("free" if v is None else n(v) for v in (low, high))
++    if any(v is not None for v in (*ends, *others)):
+         notes.append(T("the joint “{}” is written without its ends", name))
+     return ""
+ 
+@@ -961,12 +1181,20 @@ def _of_steps(obj):
+ 
+ 
+ def _of_shape(shape):
++    """(the lines, where the origin of the part is put for them)"""
+     if len(shape.Solids) != 1:
+         raise CannotSay(T("it is {} solids", len(shape.Solids)))
+-    lines = ShapeWriter(shape.Solids[0]).lines()
+-    if not _made_again(lines, shape):
+-        raise CannotSay(T("what was written gave another shape"))
+-    return lines
++    why = None
++    for lines, moved in ShapeWriter(shape.Solids[0]).ways():
++        if isinstance(lines, CannotSay):
++            why = why or lines
++            continue
++        there = shape.copy()
++        there.translate(moved * -1)
++        if _made_again(lines, there):
++            return lines, moved
++        why = why or CannotSay(T("what was written gave another shape"))
++    raise why
+ 
+ 
+ def export(objects, path):
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 9fdf83ada..9b3f5e611 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -16408,6 +16408,22 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>its teeth are on the far side of the wheel</source>
+         <translation>歯が、歯車をはさんで反対の側にあります</translation>
+     </message>
++    <message>
++        <source>it is not turned about one axis</source>
++        <translation>1 本の軸のまわりに回した形ではありません</translation>
++    </message>
++    <message>
++        <source>it is hollow</source>
++        <translation>中に空洞があります</translation>
++    </message>
++    <message>
++        <source>it has no holes</source>
++        <translation>穴がありません</translation>
++    </message>
++    <message>
++        <source>its holes cannot be left out</source>
++        <translation>穴を除いた形を作れません</translation>
++    </message>
+ </context>
+ <context>
+     <name>Unified_WriteDesign</name>
+diff --git a/src/Mod/Unified/TestDesignFile.py b/src/Mod/Unified/TestDesignFile.py
+index a60036923..d16d8c5ec 100644
+--- a/src/Mod/Unified/TestDesignFile.py
++++ b/src/Mod/Unified/TestDesignFile.py
+@@ -149,6 +149,15 @@ class DesignFileTest(unittest.TestCase):
+         row = Requirements.check(other)[0]
+         self.assertEqual((row["result"], row["parts"]), ("fail", ["Lid", "Box"]))
+ 
++    def test_a_joint_with_one_end(self):
++        report = self.build("part A\n  extrude rect(9, 9) 5\npart B\n  extrude rect(5, 5) 5\nplace B at=(0, 0, 5)\n"
++                            "s: joint slide B A from=自由 to=8\n")  # fmt: skip
++        self.assertTrue(report.ok, report.rows)
++        joint = next(o for o in self.doc.Objects if o.Label == "s")
++        self.assertEqual((joint.EnableLengthMin, joint.EnableLengthMax, joint.LengthMax.Value), (False, True, 8))
++        self.assertFalse(DesignFile.build("part A\n  extrude rect(9, 9) 5\npart B\n  extrude rect(5, 5) 5\n"
++                                          "joint slide B A from=2 to=free\n", App.newDocument("Other", hidden=True)).ok)  # fmt: skip
++
+     def test_gears_and_racks_and_joints_that_cannot_be(self):
+         import JointTree
+ 
+diff --git a/src/Mod/Unified/TestDesignWriter.py b/src/Mod/Unified/TestDesignWriter.py
+index b8143ab3b..ea7ddff92 100644
+--- a/src/Mod/Unified/TestDesignWriter.py
++++ b/src/Mod/Unified/TestDesignWriter.py
+@@ -282,6 +282,36 @@ place 蓋 at=(0, 0, h)
+         self.assertIn("軸", notes[1])
+         self.again(out)
+ 
++    def test_turned_stacked_and_plugged_shapes(self):
++        """From a STEP file: a shaft along any axis, one block on the other, holes across, a hole in a round face"""
++        x, y, z = (App.Vector(*(k == i for k in range(3))) for i in range(3))
++        o = App.Vector()
++
++        def rod(r, long, at=o, way=z):
++            return Part.makeCylinder(r, long, at, way)
++
++        shaft = rod(10, 30).fuse([rod(6, 20, z * 30), Part.makeCone(6, 3, 5, z * 50)]).cut(rod(2, 80))
++        wall = Part.makeBox(60, 40, 8).fuse([Part.makeBox(60, 8, 30), rod(9, 25, App.Vector(45, 25, 0))]).removeSplitter()
++        shapes = {
++            "Shaft": (shaft, "revolve"),
++            "AlongX": (shaft.rotated(o, y, 90), "about=x"),
++            "AlongY": (shaft.rotated(o, x, -90).translated(App.Vector(7, 8, 9)), "about=y"),
++            "Bracket": (wall, "extrude"),
++            "Drilled": (wall.cut(rod(3, 90, App.Vector(12, -9, 20), y)).cut(rod(4, 90, App.Vector(45, 25, -9))), "through on=xz"),
++            "Pin": (rod(10, 60).cut(rod(2, 40, App.Vector(0, -20, 50), y)), "cut circle(4) through on=xz"),
++            "Eye": (shaft.cut(rod(1, 40, App.Vector(-20, 0, 40), x)), "cut circle(2)"),
++        }  # fmt: skip
++        for name, (shape, _word) in shapes.items():
++            f = self.doc.addObject("Part::Feature", name)
++            f.Shape = shape.removeSplitter()
++            f.Placement = App.Placement(App.Vector(1, 2, 3), App.Rotation(App.Vector(1, 1, 0), 30))
++        out, notes = self.written()
++        self.assertEqual(notes, [], out)
++        parts = self.again(out)
++        for name, (_shape, word) in shapes.items():
++            self.assertTrue(DesignWriter.same(Part.getShape(parts[name]), Part.getShape(self.doc.getObject(name))), name)
++            self.assertIn(word, out.partition("part " + name + "\n")[2].partition("\npart ")[0])
++
+     def test_command_line(self):
+         self.assertTrue(DesignFile.build(KINDS["箱"], self.doc).ok)
+         model, text = os.path.join(self.dir, "箱.FCStd"), os.path.join(self.dir, "書き 戻し.fcdesign")
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index 6515bc22a..15b2dcbe7 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -47,7 +47,7 @@ FreeCADCmd 箱.FCStd -o 箱.fcdesign
+ 画面では ☰ の「読み込み・書き出し」から「設計ファイル（文）…」。書いたあと、文と形が横に並んで開きます。
+ 
+ - 部品の手順を 1 つずつ文にし、その文から作り直して、同じ形になったものだけを書きます。
+-- STEP から読んだような手順の無い形も、板・角材・丸棒・穴・溝のように、押し出しと切り抜きで言えるものは文にします。同じ形の部品は `copy` の 1 行になります。
++- STEP から読んだような手順の無い形も、板・角材・段付きの台・丸棒や軸・穴（横穴も）・溝のように、押し出す・重ねる・回す・切り抜くで言えるものは文にします。同じ形の部品は `copy` の 1 行になります。
+ - 文にできない部品は、隣に STEP ファイルを書いて `part 名前 from="….step"` とし、どの手順がなぜ書けなかったかを出します。
+ - 関節（回る・滑る・玉・固定・歯車・ラック・ねじ）は、今の位置からの動く範囲で書きます。言葉の無い関節は名前を出します。
+ - 変数の表や表計算の寸法は、名前のまま書きます（`幅 = 60`、`rect(幅, 幅/2)`）。少し変えてみて一緒に変わる数を探すので、掛け合わせた寸法や大きなモデルは今の数になり、そう出ます。
+@@ -127,7 +127,7 @@ FreeCADCmd 箱.FCStd -o 箱.fcdesign
+ | 書き方 | 動き |
+ |---|---|
+ | `丁番: joint turn ふた 箱 about=-x at=(0, 20, 20) from=0 to=110` | 「ふた」が「箱」の上で、点 `at` を通る軸のまわりを回る |
+-| `引出: joint slide 引出し 箱 along=y from=0 to=30` | まっすぐ滑る |
++| `引出: joint slide 引出し 箱 along=y from=0 to=30` | まっすぐ滑る。`to=free` は、そちらに端が無い |
+ | `joint turnslide 軸 台 about=z` | 回りながら滑る（丸棒と穴） |
+ | `joint ball 首 台 at=(0, 0, 50)` | どの向きにも傾く |
+ | `joint fix 取っ手 ふた` | くっついて一緒に動く |
+-- 
+2.43.0
+

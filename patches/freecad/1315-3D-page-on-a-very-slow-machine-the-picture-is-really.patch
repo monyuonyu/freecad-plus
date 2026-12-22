@@ -1,0 +1,109 @@
+From 37c8cdeb5a016e7d05aeaf882d289ba9c395a54f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 16:53:22 +0900
+Subject: [PATCH 1315/1321] 3D page: on a very slow machine the picture is
+ really made lighter while it moves
+
+The page measured the time between two pictures and left out everything above 0.4 s, so a machine
+without a GPU, which needs it most, kept drawing 600 parts in full: 1.2 s a picture. Now the end
+of the drawing is waited for (a fence), the picture goes down to coarse shapes and fewer pixels
+while it moves, parts outside the window are left out, and the full picture comes back when it
+stops: 0.12 s with SwiftShader. Also: two English lines of the web export are gone.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/BIM/OfflineRenderingUtils.py          |  2 +-
+ src/Mod/Part/PartWebViewer.html               | 27 ++++++++++++++-----
+ .../translations/UnifiedWording_ja.ts         |  7 +++++
+ 3 files changed, 28 insertions(+), 8 deletions(-)
+
+diff --git a/src/Mod/BIM/OfflineRenderingUtils.py b/src/Mod/BIM/OfflineRenderingUtils.py
+index 5f0b24ad8..0f7969712 100755
+--- a/src/Mod/BIM/OfflineRenderingUtils.py
++++ b/src/Mod/BIM/OfflineRenderingUtils.py
+@@ -449,7 +449,7 @@ def getCamera(filepath):
+     guidata = getGuiData(filepath)
+     if "GuiCameraSettings" in guidata:
+         return guidata["GuiCameraSettings"].strip()
+-    print("No camera found in file")
++    FreeCAD.Console.PrintLog("No camera found in file\n")
+     return None
+ 
+ 
+diff --git a/src/Mod/Part/PartWebViewer.html b/src/Mod/Part/PartWebViewer.html
+index f7452939e..b65d98bd0 100644
+--- a/src/Mod/Part/PartWebViewer.html
++++ b/src/Mod/Part/PartWebViewer.html
+@@ -393,16 +393,20 @@ let camM = null, camE = null, pend = false, idle = 0;
+ const visible = p => p.show && !(p.wall && mode === "view" && (wallMode === 2 || (wallMode === 0 && dot(norm(sub(camE, center)), p.wall) > 0.05)));
+ const cutVec = () => { if (!section.on || mode !== "view") return NOCUT; const v = [0, 0, 0], s = section.flip ? -1 : 1; v[section.axis] = s; return [...v, s * section.at]; };
+ function kick() { if (!pend) { pend = true; requestAnimationFrame(frame); } }
++// 重い機械では、動いているあいだだけ軽く描く（止まったら元の細かさ）。描くのは別のスレッドなので draw() の長さでは分からず、
++// コマの間隔では、とても重い機械と、手を止めていただけのときの区別がつかない。描き終わりの合図(fence)を待って測る
++let fence = null;
++function timed(t0) { if (fence || quality > 2) return; const s = fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); gl.flush();
++  const look = () => { const ms = performance.now() - t0; if (gl.getSyncParameter(s, gl.SYNC_STATUS) !== gl.SIGNALED && ms < 4000) return setTimeout(look, 6);
++    gl.deleteSync(s); fence = null; slow = slow * 0.8 + ms * 0.2; if (slow > 48 || ms > 250) { quality = ms > 250 ? 3 : Math.min(3, quality + 1); slow = 25; } }; setTimeout(look, 0); }
+ function frame(now) { pend = false; let moving = false; const dt = Math.min(0.1, (now - lastFrame) / 1000);
+   if (goal) { const f = ease((now - goal.t0) / goal.ms), a = goal.from, b = goal.to; yaw = a.yaw + (b.yaw - a.yaw) * f; pitch = a.pitch + (b.pitch - a.pitch) * f; dist = a.dist * Math.pow(b.dist / a.dist, f); target = mix(a.target, b.target, f); if (f >= 1) goal = null; else moving = true; }
+   if (Math.abs(explodeTo - explode) > 1e-3) { explode += (explodeTo - explode) * Math.min(1, dt * 12 + 0.02); poseDirty = true; moving = true; } else if (explode !== explodeTo) { explode = explodeTo; poseDirty = true; }
+   if (J && J.playing) { if (mode === "view" && tool === "move") { playJoint(Math.min(dt, 0.05)); moving = true; } else J.playing = 0; }
+   if (mode === "build" && build.playing) { build.t = Math.min(build.total, build.t + dt); poseDirty = true; moving = true; if (build.t >= build.total) { build.playing = false; moving = false; showStep(); if (!touched) goTo(home(), 900); } followStep(); }
+   if (mode === "build" && !touched && !goal && build.t < build.total) { const v = build.views[stepAt()], g = fit(v.r), f = 1 - Math.exp(-dt * 1.6); if (len(sub(v.target, target)) > radius * 2e-3 || Math.abs(g - dist) > dist * 2e-3) { target = mix(target, v.target, f); dist += (g - dist) * f; moving = true; } }
+-  // 重い機械では、動いているあいだだけ軽く描く（止まったら元の細かさ）
+-  if (moving || ptrs.size) { if (now - lastFrame < 400) { const ms = now - lastFrame; slow = slow * 0.85 + ms * 0.15; if (slow > 48 && quality < 2) { quality++; slow = 25; } } }
+-  lastFrame = now; draw(moving || ptrs.size > 0);
+-  if (moving || goal) kick(); else { clearTimeout(idle); if (quality) idle = setTimeout(() => { if (!pend && !ptrs.size) draw(false); }, 160); } }
++  const busy = moving || ptrs.size > 0, t0 = performance.now(); lastFrame = now; draw(busy); if (busy) timed(t0);
++  if (moving || goal) kick(); else { clearTimeout(idle); if (quality) idle = setTimeout(() => { if (!pend && !ptrs.size) draw(false); }, quality > 2 ? 500 : 160); } }
+ function drawShadow(cut) { const [lo, hi] = emptyBox();
+   const all = parts.concat(props); all.forEach(p => { if (!p.show) return; for (let i = 0; i < 8; i++) grow(lo, hi, apply(p.M, [i & 1 ? p.hi[0] : p.lo[0], i & 2 ? p.hi[1] : p.lo[1], i & 4 ? p.hi[2] : p.lo[2]])); });
+   if (lo[0] > hi[0]) return; const c = scl(add(lo, hi), 0.5); sunR = len(sub(hi, lo)) / 2 * 1.04;
+@@ -412,16 +416,25 @@ function drawShadow(cut) { const [lo, hi] = emptyBox();
+   all.forEach(p => { if (!p.show || p.alpha < 1 || !p.nt || p.wall) return; gl.uniformMatrix4fv(P_DEPTH.u.M, false, p.M); gl.bindVertexArray(p.vt); gl.drawArrays(gl.TRIANGLES, 0, p.nt); });
+   gl.bindFramebuffer(gl.FRAMEBUFFER, null); shadowDirty = false; }
+ function useShadow(P, taps) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, smTex); gl.uniform1i(P.u.sm, 0); gl.uniformMatrix4fv(P.u.S, false, sunMat); gl.uniform1f(P.u.texel, 6.5 / SM); gl.uniform1f(P.u.taps, taps); gl.uniform1f(P.u.bias, 0.0022); }
++// 動いているあいだ、とても重い機械(画質 3)で使う粗い形: 点を目の粗さ g の升にまとめ、つぶれた三角形を捨てる。小さい穴や丸みは消えるが、輪郭は残る
++function coarse(p) { const t = p.tri, g = radius / 90, seen = new Map(), out = [], nrm = [];
++  if (!t || p.nt < 180) return { v: p.vt, n: p.nt };
++  const at = i => { const k = Math.round(t[i] / g) + "," + Math.round(t[i + 1] / g) + "," + Math.round(t[i + 2] / g); let v = seen.get(k); if (!v) seen.set(k, v = [t[i], t[i + 1], t[i + 2]]); return v; };
++  for (let i = 0; i < t.length; i += 9) { const a = at(i), b = at(i + 3), c = at(i + 6); if (a === b || b === c || c === a) continue; const m = norm(cross(sub(b, a), sub(c, a))); out.push(...a, ...b, ...c); nrm.push(...m, ...m, ...m); }
++  return out.length ? { v: vao([new Float32Array(out), new Float32Array(nrm)]), n: out.length / 3 } : { v: p.vt, n: p.nt }; }
++// 画面の外の部品は描かない(m は世界 → 画面の行列)
++function inView(m) { const row = i => [m[i], m[i + 4], m[i + 8], m[i + 12]], w = row(3), planes = [0, 1].flatMap(i => [1, -1].map(s => { const r = row(i), q = w.map((v, k) => v + s * r[k]), l = Math.hypot(q[0], q[1], q[2]) || 1; return q.map(v => v / l); }));
++  return p => { const c = apply(p.M, p.c), r = len(sub(p.hi, p.lo)) / 2; return planes.every(q => q[0] * c[0] + q[1] * c[1] + q[2] * c[2] + q[3] > -r); }; }
+ function draw(moving) { const radius = scale();
+   if (poseDirty) pose();
+-  const cut = cutVec(), light = moving && quality > 0, dpr = Math.min(window.devicePixelRatio || 1, 2.5) * (light ? (quality > 1 ? 0.55 : 0.75) : 1), w = Math.max(1, Math.round(cv.clientWidth * dpr)), h = Math.max(1, Math.round(cv.clientHeight * dpr));
++  const cut = cutVec(), light = moving && quality > 0, dpr = Math.min(window.devicePixelRatio || 1, 2.5) * (light ? [1, 0.75, 0.55, 0.4][quality] : 1), w = Math.max(1, Math.round(cv.clientWidth * dpr)), h = Math.max(1, Math.round(cv.clientHeight * dpr));
+   if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+   const taps = !shadowsOn || (moving && quality > 1) ? 0 : light ? 6 : 16; if ((shadowDirty && taps) || !sunMat) drawShadow(cut);
+   gl.viewport(0, 0, w, h); const bg = dark ? [0.063, 0.071, 0.082] : [0.953, 0.957, 0.961]; gl.clearColor(...bg, 1); gl.depthMask(true); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+   const e = camE = eyeOf(), up = Math.abs(Math.cos(pitch)) < 1e-3 ? [-Math.sin(yaw), Math.cos(yaw), 0] : [0, 0, 1], far = dist + radius * (mode === "build" ? 14 : 9), near = Math.max(dist / 60, far / 6000, Math.min(len(sub(e, mode === "build" ? build.mid : center)) - (mode === "build" ? build.r : radius * (1 + explode * 1.3)) * 1.1, e[2] > FLOOR ? (e[2] - FLOOR) * 0.6 : Infinity)), pj = persp(fov, w / h, near, far), sh = shift(); pj[8] = -sh[0]; pj[9] = -sh[1]; const m = camM = mul(pj, lookAt(e, target, up));
+-  const vis = parts.concat(props).filter(visible), opaque = vis.filter(p => p.alpha >= 1), clear = vis.filter(p => p.alpha < 1), P = section.on && mode === "view" ? P_CUT : P_FACE, ink = lin(dark ? [0.42, 0.66, 1.0] : [0.16, 0.46, 0.9]);
++  const vis = parts.concat(props).filter(visible).filter(inView(m)), rough = moving && quality > 2 && mode === "view", opaque = vis.filter(p => p.alpha >= 1), clear = vis.filter(p => p.alpha < 1), P = section.on && mode === "view" ? P_CUT : P_FACE, ink = lin(dark ? [0.42, 0.66, 1.0] : [0.16, 0.46, 0.9]);
+   const setFace = () => { gl.useProgram(P.p); gl.uniformMatrix4fv(P.u.m, false, m); gl.uniform3fv(P.u.eye, e); gl.uniform3fv(P.u.sun, SUN); gl.uniform3fv(P.u.ink, ink); gl.uniform1f(P.u.dark, dark ? 1 : 0); gl.uniform1f(P.u.noff, sunR * 0.0022); if (P === P_CUT) gl.uniform4fv(P.u.cut, cut); useShadow(P, taps); };
+-  const face = p => { if (!p.nt) return; gl.uniformMatrix4fv(P.u.M, false, p.M); gl.uniform3fv(P.u.col, p.lin); gl.uniform1f(P.u.a, p.alpha); gl.uniform1f(P.u.glow, Math.max(p.glow * (mode === "build" ? 1 : 0), p.index === hot || p.glow2 ? 0.35 : 0)); gl.bindVertexArray(p.vt); gl.drawArrays(gl.TRIANGLES, 0, p.nt); };
++  const face = p => { if (!p.nt) return; gl.uniformMatrix4fv(P.u.M, false, p.M); gl.uniform3fv(P.u.col, p.lin); gl.uniform1f(P.u.a, p.alpha); gl.uniform1f(P.u.glow, Math.max(p.glow * (mode === "build" ? 1 : 0), p.index === hot || p.glow2 ? 0.35 : 0)); const s = rough ? p.rough || (p.rough = coarse(p)) : { v: p.vt, n: p.nt }; gl.bindVertexArray(s.v); gl.drawArrays(gl.TRIANGLES, 0, s.n); };
+   setFace(); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1); opaque.forEach(face);
+   const clouds = vis.filter(p => p.np);
+   if (clouds.length) { gl.useProgram(P_POINT.p); gl.uniformMatrix4fv(P_POINT.u.m, false, m); gl.uniform1f(P_POINT.u.sz, 2 * dpr); gl.uniform4fv(P_POINT.u.cut, cut); for (const p of clouds) { gl.uniformMatrix4fv(P_POINT.u.M, false, p.M); gl.bindVertexArray(p.vp); gl.drawArrays(gl.POINTS, 0, p.np); } }
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index eaebbb427..3995491e8 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -16828,4 +16828,11 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <translation>開いているモデルを、部品・手順・条件を書いた短い文にします。文にできない部品は、隣に STEP ファイルで置きます</translation>
+     </message>
+ </context>
++<context>
++    <name>Arch</name>
++    <message>
++        <source>Successfully written</source>
++        <translation>書き終えました:</translation>
++    </message>
++</context>
+ </TS>
+-- 
+2.43.0
+
