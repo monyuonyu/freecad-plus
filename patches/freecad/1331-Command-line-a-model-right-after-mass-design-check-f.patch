@@ -1,0 +1,111 @@
+From ede416635c96ab01a3b446190c49d2cdc2c83a59 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 21:45:42 +0900
+Subject: [PATCH 1331/1336] Command line: a model right after --mass,
+ --design-check, --faces is the model
+
+It was taken for the value of the option; without a model the run waited for a
+script on standard input and said nothing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp          |  2 ++
+ src/App/CliOptions.cpp           | 18 ++++++++++++++++++
+ src/App/CliOptions.h             |  6 ++++++
+ src/Mod/Unified/TestCliExport.py | 14 ++++++++++++++
+ 4 files changed, 40 insertions(+)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 6f43282e4..1a1fe8065 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2600,6 +2600,8 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+         }
+     }
+ 
++    App::CliOptions::modelsFirst(args);
++
+     // 0000659: SIGABRT on startup in boost::program_options (Boost 1.49)
+     // Add some text to the constructor
+     boost::program_options::options_description cmdline_options("Command-line options");
+diff --git a/src/App/CliOptions.cpp b/src/App/CliOptions.cpp
+index 318c6870e..3ee018a0b 100644
+--- a/src/App/CliOptions.cpp
++++ b/src/App/CliOptions.cpp
+@@ -464,6 +464,24 @@ void toConfig(const po::variables_map& vm, std::map<std::string, std::string>& c
+     implied(vm, config);
+ }
+ 
++void modelsFirst(std::vector<std::string>& args)
++{
++    const auto mayStandAlone = [](const std::string& arg) {
++        return std::ranges::any_of(groups(), [&arg](const Group& group) {
++            return std::ranges::any_of(group.options, [&arg](const Option& option) {
++                return option.takes == Takes::ValueOrNot && arg == std::string("--") + option.name;
++            });
++        });
++    };
++    for (std::size_t i = 0; i + 1 < args.size(); ++i) {
++        const Base::FileInfo file(args[i + 1]);
++        if (mayStandAlone(args[i]) && file.hasExtension({"FCStd", "fcdesign", "step", "stp", "iges", "igs", "brep"})
++            && file.exists() && std::ranges::count(args, args[i + 1]) == 1) {  // (twice: refused elsewhere)
++            std::swap(args[i], args[i + 1]);
++        }
++    }
++}
++
+ void checkTogether(const po::variables_map& vm)
+ {
+     struct Rule
+diff --git a/src/App/CliOptions.h b/src/App/CliOptions.h
+index 0c0007528..cbaa818c4 100644
+--- a/src/App/CliOptions.h
++++ b/src/App/CliOptions.h
+@@ -5,6 +5,7 @@
+ #include <exception>
+ #include <map>
+ #include <string>
++#include <vector>
+ 
+ namespace boost::program_options
+ {
+@@ -20,6 +21,11 @@ namespace App::CliOptions
+ // Adds the options, group by group
+ void declare(boost::program_options::options_description& shown);
+ 
++/** A model right after an option that may stand alone is the model: --mass part.FCStd is
++ * part.FCStd --mass. Taken for the value of the option it left the run without a model, waiting
++ * for a script on standard input. */
++void modelsFirst(std::vector<std::string>& args);
++
+ // The options given into the configuration (App::GetApplication().Config())
+ void toConfig(const boost::program_options::variables_map& vm, std::map<std::string, std::string>& config);
+ 
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 76eb8af6c..8952ddd8d 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -2169,6 +2169,20 @@ class RefusedInOneLineTest(unittest.TestCase):
+             self.assertEqual(code, 1, text)
+             self.assertFalse(os.path.exists(self.path("出.step")))
+ 
++    def test_the_model_right_after_an_option_that_may_stand_alone(self):
++        """--mass model.FCStd took the model for the file to write, had none to weigh and waited for a script"""
++        self.doc.addObject("Part::Box", "箱")
++        self.doc.recompute()
++        src = self.save()
++        code, text = self.run_cli("--mass", src)
++        self.assertEqual(code, 0, text)
++        self.assertIn("箱", text)
++        code, text = self.run_cli("--mass", src, self.path("重さ.json"))
++        self.assertEqual(code, 0, text)
++        self.assertTrue(os.path.exists(self.path("重さ.json")))
++        code, text = self.run_cli("--design-check", src)
++        self.assertEqual(code, 0, text)
++
+     def test_the_size_of_a_broken_shape(self):
+         nan = float("nan")
+         self.doc.addObject("Part::Feature", "Broken").Shape = Part.makePolygon([V(0, 0, 0), V(1, 0, 0)])
+-- 
+2.43.0
+

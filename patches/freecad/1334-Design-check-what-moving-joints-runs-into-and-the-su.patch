@@ -1,0 +1,322 @@
+From a38ec7fcd0b4879a896a4472a246b23ecc57a83f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 22:13:45 +0900
+Subject: [PATCH 1334/1336] Design check: what moving joints runs into and the
+ suggested moves are kept for the next run
+
+A save after a change measures the pairs of the parts that changed: the check
+of a model of 271 parts and 24 joints takes 4 s the second time instead of 12.
+The point a face is named by is found once for each face.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CheckMemory.py     | 38 ++++++++++++++++++++++-----
+ src/Mod/Unified/DesignCheck.py     | 13 +++++++---
+ src/Mod/Unified/DesignMotion.py    | 41 +++++++++++++++++++++++-------
+ src/Mod/Unified/SelectionWords.py  | 19 +++++++++++++-
+ src/Mod/Unified/TestCheckMemory.py | 38 +++++++++++++++++++++++++++
+ 5 files changed, 130 insertions(+), 19 deletions(-)
+
+diff --git a/src/Mod/Unified/CheckMemory.py b/src/Mod/Unified/CheckMemory.py
+index bf9e41a9f..981fd22f2 100644
+--- a/src/Mod/Unified/CheckMemory.py
++++ b/src/Mod/Unified/CheckMemory.py
+@@ -78,9 +78,10 @@ class Memory:
+ 
+     def __init__(self, doc):
+         self.path = None
+-        self.known = {"valid": {}, "touch": {}, "pairs": {}, "details": {}}
++        self.known = {"valid": {}, "touch": {}, "pairs": {}, "details": {}, "moved": {}, "moves": {}}
+         self.pairs = {}  # what this check went through
+         self.details = {}
++        self.moved = {}
+         self._places = {}
+         param = App.ParamGet("User parameter:BaseApp/Preferences/Mod/DesignCheck")
+         if not doc.FileName or not param.GetBool("KeepMeasured", True):
+@@ -96,15 +97,17 @@ class Memory:
+         except Exception:  # noqa: BLE001  not there, cut off, of another format: as with nothing kept
+             pass
+ 
+-    def give(self, valid, touch):
++    def give(self, valid, touch, moves):
+         """What is known by the shapes alone, into the caches of the check"""
+         try:
+             for k, v in self.known["valid"].items():
+                 valid.setdefault(bytes.fromhex(k), bool(v))
+             for k, (tol, kind, v) in self.known["touch"].items():
+                 touch.setdefault((bytes.fromhex(k.split("/")[0]), tol, kind), bool(v))
++            for k, v in self.known["moves"].items():
++                moves.setdefault(k, None if v is None else App.Vector(*v))
+         except Exception:  # noqa: BLE001
+-            self.known["valid"], self.known["touch"] = {}, {}
++            self.known["valid"], self.known["touch"], self.known["moves"] = {}, {}, {}
+ 
+     def _pair_key(self, shapes, digests, told):
+         digest = hashlib.blake2b(digest_size=16)
+@@ -173,12 +176,35 @@ class Memory:
+         except TypeError:
+             pass
+ 
+-    def write(self, digests, valid, touch, seconds):
+-        """digests: of the parts checked; valid, touch: the caches of the check"""
++    def moved_key(self, a, b, least):
++        """(key, the placement what is kept is told from) of two solids (digest, solid) as they lie to
++        each other in some pose of a mechanism, or None"""
++        if self.path is None or a[0] is None or b[0] is None:
++            return None
++        digest, b_first = Part.pairDigest(a[0], a[1], b[0], b[1])
++        key = hashlib.blake2b(digest + repr(least).encode(), digest_size=16).hexdigest()
++        return key, (b if b_first else a)[1].Placement
++
++    def moved_pair(self, key):
++        """(volume, where) of their overlap, 0 when there is none, None when it is not known"""
++        kept = self.known["moved"].get(key[0])
++        if kept is None:
++            return None
++        self.moved[key[0]] = kept
++        return (kept[0], tuple(key[1].multVec(App.Vector(*kept[1:])))) if kept else 0
++
++    def keep_moved_pair(self, key, overlap):
++        """overlap: (volume, where) or None"""
++        self.moved[key[0]] = [overlap[0], *key[1].inverse().multVec(App.Vector(*overlap[1]))] if overlap else 0
++
++    def write(self, digests, valid, touch, seconds, moves=None):
++        """digests: of the parts checked; valid, touch: the caches of the check; moves: {key: the move that takes a
++        pair apart} it went through, None: it was not asked for them"""
+         if self.path is None or (seconds < MIN_SECONDS and not any(self.known.values())):
+             return
+         here = {d for d in digests if d is not None}
+-        new = {"valid": {d.hex(): valid[d] for d in here if d in valid}, "touch": {}, "pairs": self.pairs,
++        new = {"valid": {d.hex(): valid[d] for d in here if d in valid}, "touch": {}, "pairs": self.pairs, "moved": self.moved,
++               "moves": self.known["moves"] if moves is None else {k: v and list(v) for k, v in moves.items()},
+                # (behind the window they are not asked for: those of the last run without it stay)
+                "details": dict(self.known["details"]) if App.GuiUp else self.details}  # fmt: skip
+         for key, value in list(touch.items()):
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 7958cc2d5..e80b1c616 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -5,6 +5,7 @@ GUI が無くても動く（FreeCADCmd から `import DesignCheck; DesignCheck.r
+ GUI の一覧は DesignCheckGui.py。結果は Issue のリストで、重さは "error" / "warning" / "info"。
+ """
+ 
++import hashlib
+ import time
+ 
+ import FreeCAD as App
+@@ -786,7 +787,7 @@ def iter_motion(doc, issues, opt, shapes):
+ 
+     solid = {n: s for n, s in shapes.items() if s.countElement("Solid") and not is_reserved_space(doc.getObject(n))}
+     result = None
+-    for result in DesignMotion.iter_collisions(doc, solid):
++    for result in DesignMotion.iter_collisions(doc, solid, memory=opt.get("memory")):
+         yield Progress(0, 0, translate("DesignCheck", "Moving the joints from end to end"))
+     found, left = result or ([], [])
+     allowed = pair_rule(doc, opt.get("ignore_pairs"), opt.get("no_ignore"))
+@@ -3408,6 +3409,7 @@ def _may_be_threaded(doc, na, a, nb, b):
+ 
+ 
+ _MOVES = {}  # {two parts as they lie to each other: the shortest move that takes them apart, or None}
++_MOVES_USED = set()  # those of them the check that runs has asked for
+ 
+ 
+ def _separate_move(doc, na, nb, shapes, opt, ground=()):
+@@ -3430,6 +3432,8 @@ def _separate_move(doc, na, nb, shapes, opt, ground=()):
+         sign = -1 if next((c for c in q if abs(c) > 1e-9), 1) < 0 else 1
+         twin = (*twin, tuple(round(c * sign, 9) + 0.0 for c in q), opt["interference_mm3"],
+                 _hint_in_part(_hint_pair(doc, mover), a), _hint_in_part(_hint_pair(doc, other), b))  # fmt: skip
++        twin = hashlib.blake2b(repr(twin).encode(), digest_size=16).hexdigest()
++        _MOVES_USED.add(twin)
+         if twin in _MOVES:
+             vector = _MOVES[twin]
+             return None if vector is None else _make_move(doc, "separate", [mover], other, vector)
+@@ -4948,7 +4952,7 @@ def iter_run(doc=None, **options):
+ 
+     begin = time.perf_counter()
+     memory = opt["memory"] = CheckMemory.Memory(doc)
+-    memory.give(_VALID_CACHE, _TOUCH_CACHE)
++    memory.give(_VALID_CACHE, _TOUCH_CACHE, _MOVES)
+     for name, check in (("loaded", check_loaded), ("features", check_features), ("bodies", check_bodies),
+                         ("hidden", check_hidden), ("shapes", None),
+                         ("sketches", check_sketches), ("drawings", check_drawings),
+@@ -4984,7 +4988,6 @@ def iter_run(doc=None, **options):
+         checks.append({"check": "motion", "rules": CHECK_RULES["motion"], "seconds": round(time.perf_counter() - start, 3)})
+     else:
+         merged = []
+-    memory.write({_digest(s) for s in shapes.values()}, _VALID_CACHE, _TOUCH_CACHE, time.perf_counter() - begin)
+     for i in issues:
+         _mark_ignored(doc, i, opt)
+     kept = Issues(i for i in issues if not i.excluded)
+@@ -5000,9 +5003,13 @@ def iter_run(doc=None, **options):
+     # (contact=False asks for no contact check: the option and the report share the key)
+     report = opt.get("contact")
+     kept.contact = _contact_hidden(report if isinstance(report, dict) else None, kept.excluded)
++    moves = None
+     if opt.get("suggest_fixes"):
++        _MOVES_USED.clear()
+         for done, total in iter_suggest_fixes(doc, kept, **options):
+             yield Progress(done, total, translate("DesignCheck", "Finding the moves that fix the overlaps and floats"))
++        moves = {k: _MOVES[k] for k in _MOVES_USED if k in _MOVES}
++    memory.write({_digest(s) for s in shapes.values()}, _VALID_CACHE, _TOUCH_CACHE, time.perf_counter() - begin, moves)
+     yield kept
+ 
+ 
+diff --git a/src/Mod/Unified/DesignMotion.py b/src/Mod/Unified/DesignMotion.py
+index 9f9952e3b..aeecdc9c9 100644
+--- a/src/Mod/Unified/DesignMotion.py
++++ b/src/Mod/Unified/DesignMotion.py
+@@ -38,10 +38,10 @@ def _together(tree):
+     return {frozenset((r["a"], r["b"])) for r in tree["ratios"]}
+ 
+ 
+-def iter_collisions(doc, shapes, places=PLACES):
++def iter_collisions(doc, shapes, places=PLACES, memory=None):
+     """yields None while at work, and at the end (found, left): found [{"joint": index, "name", "k", "pair": (name, name),
+     "volume", "at", "where", "free": (from, to), "ends": it has ends or a loop leads it}], the worst place of each pair;
+-    left [(label of a joint, why it was not gone through)]"""
++    left [(label of a joint, why it was not gone through)]. memory: a CheckMemory.Memory with what was measured before"""
+     tree = JointTree.read(doc)
+     if tree is None:
+         yield [], []
+@@ -56,16 +56,39 @@ def iter_collisions(doc, shapes, places=PLACES):
+     found, left, led = {}, [(n, translate("DesignCheck", "it is not followed")) for n in tree.get("left") or []], set()
+     at_rest = {}  # {pair of solids: they are in each other where they stand}
+ 
+-    def volumes(placed, pairs):
+-        """yields None, and at the end [(volume, where) or None] of the pairs of placed. In the window a few at a time:
+-        it is to answer meanwhile"""
++    digests = {}  # {number of a solid: its digest}
++
++    def digest(i):
++        if i not in digests:
++            digests[i] = Part.shapeDigest(solids[i])
++        return digests[i]
++
++    def volumes(placed, pairs, which):
++        """yields None, and at the end [(volume, where) or None] of the pairs of placed (which[i]: the number of the
++        solid placed[i] is). In the window a few at a time: it is to answer meanwhile"""
+         out, many = [None] * len(pairs), 8 if in_window else max(1, len(pairs))
+         index = {p: x for x, p in enumerate(pairs)}
+-        for x in range(0, len(pairs), many):
++        keys, todo = {}, []
++        for i, j in pairs:
++            key = memory and memory.moved_key((digest(which[i]), placed[i]), (digest(which[j]), placed[j]), LEAST)
++            known = memory.moved_pair(key) if key else None
++            if known is None:
++                keys[i, j] = key
++                todo.append((i, j))
++            else:
++                out[index[i, j]] = known or None
++        for x in range(0, len(todo), many):
++            some = todo[x:x + many]
++            failed = set()
+             for i, j, volume, at in Part.findInterferences(placed, minVolume=LEAST, centers=True, background=in_window,
+-                                                           pairs=pairs[x:x + many]):  # fmt: skip
++                                                           pairs=some):  # fmt: skip
+                 if volume > 0:
+                     out[index[i, j]] = (volume, at)
++                else:
++                    failed.add((i, j))
++            for p in some:
++                if keys[p] and p not in failed:
++                    memory.keep_moved_pair(keys[p], out[index[p]])
+             yield None
+         yield out
+ 
+@@ -104,11 +127,11 @@ def iter_collisions(doc, shapes, places=PLACES):
+                     placed.append(solid)
+             pairs.append(tuple(sorted((number[x, a], number[x, b]))))
+         measured = []
+-        for measured in volumes(placed, pairs):
++        for measured in volumes(placed, pairs, [i for _x, i in number]):
+             yield None
+         hit = [(x, a, b, *m) for (x, a, b), m in zip(near, measured) if m]
+         new = sorted({(a, b) for _x, a, b, *_m in hit} - at_rest.keys())
+-        for measured in volumes(solids, new) if new else ():
++        for measured in volumes(solids, new, range(len(solids))) if new else ():
+             yield None
+         if new:
+             at_rest.update((p, m is not None) for p, m in zip(new, measured))
+diff --git a/src/Mod/Unified/SelectionWords.py b/src/Mod/Unified/SelectionWords.py
+index a18effc0a..2ddeed6e5 100644
+--- a/src/Mod/Unified/SelectionWords.py
++++ b/src/Mod/Unified/SelectionWords.py
+@@ -104,8 +104,25 @@ def _element(leaf, element):
+     return shape if not shape.isNull() else None
+ 
+ 
++_SAMPLES = {}  # {hash of a face: [(face, its sample)]}
++
++
+ def _face_sample(face):
+-    """A point well inside the face, and the outward normal there"""
++    """A point well inside the face, and the outward normal there. Each step of a part asks for the same ones.
++    (Only the very same face: taken over from a face alike elsewhere, another of two triangles as large was the
++    largest, and the names that go by the point, inner#9, were others)"""
++    if len(_SAMPLES) > 5000:
++        _SAMPLES.clear()
++    alike = _SAMPLES.setdefault(face.hashCode(), [])
++    for known, (p, n) in alike:
++        if known.isEqual(face):
++            return App.Vector(p), App.Vector(n)
++    p, n = _find_face_sample(face)
++    alike.append((face, (App.Vector(p), App.Vector(n))))
++    return p, n
++
++
++def _find_face_sample(face):
+     try:
+         pts, tris = face.tessellate(0.5)
+     except Exception:
+diff --git a/src/Mod/Unified/TestCheckMemory.py b/src/Mod/Unified/TestCheckMemory.py
+index 934d428c4..5eb457f7e 100644
+--- a/src/Mod/Unified/TestCheckMemory.py
++++ b/src/Mod/Unified/TestCheckMemory.py
+@@ -72,6 +72,44 @@ class CheckMemoryTest(unittest.TestCase):
+         # (and what was kept is still there after a check that measured nothing)
+         self.assertEqual(self.check(), (first, []))
+ 
++    def test_the_moves_that_take_parts_apart(self):
++        """the suggestions are kept too, and those of a check without them stay"""
++        def moves():
++            DesignCheck._MOVES.clear()
++            with mock.patch.object(DesignCheck, "separation", side_effect=DesignCheck.separation) as search:
++                issues = DesignCheck.run(self.doc, suggest_fixes=True)
++            return [i.move["vector"] for i in issues if i.rule == "interference"], search.call_count
++
++        first, searched = moves()
++        self.assertEqual((len(first), searched), (1, 1))
++        self.check()
++        self.assertEqual(moves(), (first, 0))
++
++    def test_what_happens_as_joints_move(self):
++        """two solids as they lie to each other somewhere: the same volume, the place turned along"""
++        ball, box = Part.makeSphere(4).Solids[0], Part.makeBox(6, 6, 6).Solids[0]
++        ball.Placement = App.Placement(App.Vector(1, 2, 7), App.Rotation())
++        digests = [Part.shapeDigest(s) for s in (ball, box)]
++        memory = CheckMemory.Memory(self.doc)
++        key = memory.moved_key((digests[0], ball), (digests[1], box), 0.5)
++        self.assertIsNone(memory.moved_pair(key))
++        where = ball.common(box).Solids[0].CenterOfMass
++        memory.keep_moved_pair(key, (12.5, tuple(where)))
++        memory.write(digests, {}, {}, 1.0)
++        turned = App.Placement(App.Vector(30, -5, 2), App.Rotation(App.Vector(1, 1, 0), 70))
++        put = [s.copy() for s in (ball, box)]
++        for s in put:
++            s.Placement = turned * s.Placement
++        again = CheckMemory.Memory(self.doc)
++        for x, y in ((0, 1), (1, 0)):
++            key = again.moved_key((digests[x], put[x]), (digests[y], put[y]), 0.5)
++            volume, at = again.moved_pair(key)
++            self.assertEqual(volume, 12.5)
++            self.assertLess((App.Vector(*at) - turned.multVec(where)).Length, 1e-6)
++        self.assertIsNone(again.moved_pair(again.moved_key((digests[0], put[0]), (digests[1], put[1]), 0.1)))
++        put[0].translate(App.Vector(0, 0, 0.01))
++        self.assertIsNone(again.moved_pair(again.moved_key((digests[0], put[0]), (digests[1], put[1]), 0.5)))
++
+     def test_what_changed_is_measured_again(self):
+         first, _ = self.check()
+         box = self.doc.Objects[2]
+-- 
+2.43.0
+

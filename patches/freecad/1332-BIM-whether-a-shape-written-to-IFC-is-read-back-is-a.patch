@@ -1,0 +1,66 @@
+From e759b86cb50991827ab321b6140232b6661768b7 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 21:56:57 +0900
+Subject: [PATCH 1332/1336] BIM: whether a shape written to IFC is read back is
+ asked once for the same shape
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/BIM/importers/exportIFC.py | 27 ++++++++++++++++++++++++---
+ 1 file changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/BIM/importers/exportIFC.py b/src/Mod/BIM/importers/exportIFC.py
+index f7814dbd1..9d077df1d 100644
+--- a/src/Mod/BIM/importers/exportIFC.py
++++ b/src/Mod/BIM/importers/exportIFC.py
+@@ -2428,7 +2428,7 @@ def getRepresentation(
+                                     # IfcOpenShell v0.6.0
+                                     # Serialization.cpp:IfcUtil::IfcBaseClass* IfcGeom::serialise(const std::string& schema_name, const TopoDS_Shape& shape, bool advanced)
+                                     p = geom.serialise(preferences["SCHEMA"], brep_data)
+-                                if p and not _readsBack(clean, preferences["SCHEMA"]):
++                                if p and not _readsBack(clean, preferences["SCHEMA"], obj, "as it is"):
+                                     p = None
+                                     readBackFailed = True
+                                 if not p:
+@@ -2441,7 +2441,7 @@ def getRepresentation(
+                                             p = geom.serialise(nurbs.exportBrepToString())
+                                         except TypeError:
+                                             p = geom.serialise(preferences["SCHEMA"], nurbs.exportBrepToString())
+-                                        if p and _readsBack(nurbs, preferences["SCHEMA"]):
++                                        if p and _readsBack(nurbs, preferences["SCHEMA"], obj, "B-splines"):
+                                             clean = nurbs
+                                             FreeCAD.Console.PrintMessage(
+                                                 "IFC: %s written with its faces as B-spline surfaces "
+@@ -2812,7 +2812,28 @@ def _enclosed(points, indices):
+     return volume
+ 
+ 
+-def _readsBack(shape, schema):
++_READ_BACK = {}  # {(a shape, how it is turned, how it is written, the schema): whether it is read back}
++
++
++def _readsBack(shape, schema, obj, written):
++    """_isReadBack, asked once for the same shape turned the same way: it was most of the time of
++    writing a model with the same part many times (80 s of 93, 24 arms of a robot). shape:
++    that of obj in metres, made ready for the serializer as `written` says"""
++    import Part
++
++    digest = Part.shapeDigest(obj.Shape)  # (but for where it is)
++    if digest is None:
++        return _isReadBack(shape, schema)
++    turn = tuple(round(q, 9) + 0.0 for q in obj.getGlobalPlacement().Rotation.Q)
++    key = (digest, turn, written, schema)
++    if key not in _READ_BACK:
++        if len(_READ_BACK) > 5000:
++            _READ_BACK.clear()
++        _READ_BACK[key] = _isReadBack(shape, schema)
++    return _READ_BACK[key]
++
++
++def _isReadBack(shape, schema):
+     """Whether the IfcAdvancedBrep the serializer made of shape is read back as the same solid:
+     IfcOpenShell made nothing of a sphere or a torus written so, and a cone came back as one face
+     (trial report 2026-12: the parts were gone from the IFC file read again). The volume of the
+-- 
+2.43.0
+

@@ -1,0 +1,469 @@
+From c6c62556333e504dcae37a5e257e14b8b057878c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 22:43:23 +0900
+Subject: [PATCH 1335/1336] Assembly: what is joined to the ground is asked
+ once for all parts, joint markers are copied
+
+Every joint's icon in the tree went through all joints for every part, and
+the three markers of a joint were put together in Python: a file of 270
+joints stood still for 13 s after opening.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Assembly/App/AssemblyObject.cpp | 202 ++++++++++--------------
+ src/Mod/Assembly/App/AssemblyObject.h   |  13 +-
+ src/Mod/Assembly/SoSwitchMarker.py      | 101 ++++++------
+ 3 files changed, 145 insertions(+), 171 deletions(-)
+
+diff --git a/src/Mod/Assembly/App/AssemblyObject.cpp b/src/Mod/Assembly/App/AssemblyObject.cpp
+index da62de070..d69d73ccd 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.cpp
++++ b/src/Mod/Assembly/App/AssemblyObject.cpp
+@@ -968,8 +968,9 @@ bool AssemblyObject::requiresRigidSolveForMove(const std::vector<App::DocumentOb
+ void AssemblyObject::preDrag(std::vector<App::DocumentObject*> dragParts)
+ {
+     bundleFixed = true;
+-    bool hasUnconnectedDragPart = std::ranges::any_of(dragParts, [this](App::DocumentObject* part) {
+-        return part && !isPartConnected(part);
++    const auto held = getPartsConnectedToGround();
++    bool hasUnconnectedDragPart = std::ranges::any_of(dragParts, [&](App::DocumentObject* part) {
++        return part && !held.contains(part);
+     });
+ 
+     if (hasUnconnectedDragPart) {
+@@ -986,6 +987,7 @@ void AssemblyObject::preDrag(std::vector<App::DocumentObject*> dragParts)
+ 
+     draggedParts.clear();
+ 
++    const auto connected = getPartsConnectedToGround();  // (the solve may have changed it)
+     for (auto part : dragParts) {
+         const bool isRigidClustered = getRigidRepresentative(part) != nullptr;
+ 
+@@ -998,7 +1000,7 @@ void AssemblyObject::preDrag(std::vector<App::DocumentObject*> dragParts)
+         // During ungrounded island dragging, prepareMbdForIslandDrag seeds the MBD system from
+         // the dragged parts, so objectPartMap is the source of truth instead.
+         // - Active rigid-cluster members are solver-connected through the shared MbD part.
+-        if (!isPartConnected(part) && (!objectPartMap.contains(part) || !isRigidClustered)) {
++        if (!connected.contains(part) && (!objectPartMap.contains(part) || !isRigidClustered)) {
+             continue;
+         }
+ 
+@@ -2175,124 +2177,112 @@ bool AssemblyObject::isJointTypeConnecting(App::DocumentObject* joint)
+ }
+ 
+ 
+-bool AssemblyObject::isObjInSetOfObjRefs(App::DocumentObject* obj, const std::vector<ObjRef>& set)
+-{
+-    if (!obj) {
+-        return false;
+-    }
+-
+-    for (const auto& pair : set) {
+-        if (pair.obj == obj) {
+-            return true;
+-        }
+-    }
+-    return false;
+-}
+-
+ void AssemblyObject::removeUnconnectedJoints(
+     std::vector<App::DocumentObject*>& joints,
+     std::unordered_set<App::DocumentObject*> groundedObjs
+ )
+ {
+-    std::vector<ObjRef> connectedParts;
+-
+-    // Initialize connectedParts with groundedObjs
+-    for (auto* groundedObj : groundedObjs) {
+-        connectedParts.push_back({groundedObj, nullptr});
+-    }
+-
+-    // Perform a traversal from each grounded object
+-    for (auto* groundedObj : groundedObjs) {
+-        traverseAndMarkConnectedParts(groundedObj, connectedParts, joints);
+-    }
+-
+-    // Filter out unconnected joints
+-    joints.erase(
+-        std::remove_if(
+-            joints.begin(),
+-            joints.end(),
+-            [&](App::DocumentObject* joint) {
+-                App::DocumentObject* obj1 = getMovingPartFromRef(joint, "Reference1");
+-                App::DocumentObject* obj2 = getMovingPartFromRef(joint, "Reference2");
+-                return (
+-                    !isObjInSetOfObjRefs(obj1, connectedParts)
+-                    || !isObjInSetOfObjRefs(obj2, connectedParts)
+-                );
+-            }
+-        ),
+-        joints.end()
+-    );
+-}
++    const auto connected = getPartsConnectedTo(groundedObjs, joints);
+ 
+-void AssemblyObject::traverseAndMarkConnectedParts(
+-    App::DocumentObject* currentObj,
+-    std::vector<ObjRef>& connectedParts,
+-    const std::vector<App::DocumentObject*>& joints
+-)
+-{
+-    // getConnectedParts returns the objs connected to the currentObj by any joint
+-    auto connectedObjs = getConnectedParts(currentObj, joints);
+-    for (auto& nextObjRef : connectedObjs) {
+-        if (!isObjInSetOfObjRefs(nextObjRef.obj, connectedParts)) {
+-            // Create a new ObjRef with the nextObj and a nullptr for PropertyXLinkSub*
+-            connectedParts.push_back(nextObjRef);
+-            traverseAndMarkConnectedParts(nextObjRef.obj, connectedParts, joints);
+-        }
+-    }
++    std::erase_if(joints, [&](App::DocumentObject* joint) {
++        App::DocumentObject* obj1 = getMovingPartFromRef(joint, "Reference1");
++        App::DocumentObject* obj2 = getMovingPartFromRef(joint, "Reference2");
++        return !obj1 || !obj2 || !connected.contains(obj1) || !connected.contains(obj2);
++    });
+ }
+ 
+-std::vector<ObjRef> AssemblyObject::getConnectedParts(
+-    App::DocumentObject* part,
++std::vector<ObjRef> AssemblyObject::traverseConnectedParts(
++    const std::vector<App::DocumentObject*>& starts,
+     const std::vector<App::DocumentObject*>& joints
+ )
+ {
+-    if (!part) {
+-        return {};
+-    }
+-
+-    std::vector<ObjRef> connectedParts;
+-
+-    for (auto joint : joints) {
++    // What each part is joined to, read once from the joints: asked again for every part, the
++    // time grew with the parts times the joints
++    std::unordered_map<App::DocumentObject*, std::vector<ObjRef>> neighbours;
++    for (auto* joint : joints) {
+         if (!isJointTypeConnecting(joint)) {
+             continue;
+         }
+ 
+-        App::DocumentObject* obj1 = getMovingPartFromRef(joint, "Reference1");
+-        App::DocumentObject* obj2 = getMovingPartFromRef(joint, "Reference2");
+-
++        auto* ref1 = joint->getPropertyByName<App::PropertyXLinkSub>("Reference1");
++        auto* ref2 = joint->getPropertyByName<App::PropertyXLinkSub>("Reference2");
++        App::DocumentObject* obj1 = getMovingPartFromRef(ref1);
++        App::DocumentObject* obj2 = getMovingPartFromRef(ref2);
+         if (!obj1 || !obj2) {
+             continue;
+         }
+ 
+-        if (obj1 == part) {
+-            auto* ref = dynamic_cast<App::PropertyXLinkSub*>(joint->getPropertyByName("Reference2"));
+-            if (!ref) {
+-                continue;
+-            }
+-            connectedParts.push_back({obj2, ref});
++        neighbours[obj1].push_back({obj2, ref2});
++        neighbours[obj2].push_back({obj1, ref1});
++    }
++
++    // The members of a rigid cluster hold each other like a fixed joint.
++    const auto neighboursOf = [&](App::DocumentObject* part) {
++        std::vector<ObjRef> found;
++        if (auto it = neighbours.find(part); it != neighbours.end()) {
++            found = it->second;
+         }
+-        else if (obj2 == part) {
+-            auto* ref = dynamic_cast<App::PropertyXLinkSub*>(joint->getPropertyByName("Reference1"));
+-            if (!ref) {
+-                continue;
++        if (const auto* members = part ? getRigidMembers(part) : nullptr) {
++            for (auto* member : *members) {
++                if (member) {
++                    found.push_back({member, nullptr});
++                }
+             }
+-            connectedParts.push_back({obj1, ref});
++        }
++        return found;
++    };
++
++    std::vector<ObjRef> connectedParts;
++    std::unordered_set<App::DocumentObject*> seen;
++    for (auto* start : starts) {
++        if (seen.insert(start).second) {
++            connectedParts.push_back({start, nullptr});
+         }
+     }
+ 
+-    // Add rigid-cluster neighbors as fixed-like connectivity edges.
+-    if (const auto* members = getRigidMembers(part)) {
+-        for (auto* member : *members) {
+-            if (!member || member == part || isObjInSetOfObjRefs(member, connectedParts)) {
++    // Depth first, on a stack of our own: a long chain of parts does not use up the program's
++    struct Step
++    {
++        std::vector<ObjRef> next;
++        std::size_t index = 0;
++    };
++    for (auto* start : starts) {
++        std::vector<Step> path {{neighboursOf(start)}};
++        while (!path.empty()) {
++            Step& step = path.back();
++            if (step.index == step.next.size()) {
++                path.pop_back();
+                 continue;
+             }
+-            connectedParts.push_back({member, nullptr});
++            const ObjRef next = step.next[step.index++];
++            if (seen.insert(next.obj).second) {
++                connectedParts.push_back(next);
++                path.push_back({neighboursOf(next.obj)});
++            }
+         }
+     }
+ 
+     return connectedParts;
+ }
+ 
++std::unordered_set<App::DocumentObject*> AssemblyObject::getPartsConnectedTo(
++    const std::unordered_set<App::DocumentObject*>& starts,
++    const std::vector<App::DocumentObject*>& joints
++)
++{
++    std::unordered_set<App::DocumentObject*> connected;
++    for (const auto& part : traverseConnectedParts({starts.begin(), starts.end()}, joints)) {
++        connected.insert(part.obj);
++    }
++    return connected;
++}
++
++std::unordered_set<App::DocumentObject*> AssemblyObject::getPartsConnectedToGround()
++{
++    return getPartsConnectedTo(getGroundedParts(), getJoints());
++}
++
++
+ bool AssemblyObject::isPartGrounded(App::DocumentObject* obj)
+ {
+     if (!obj) {
+@@ -2312,32 +2302,7 @@ bool AssemblyObject::isPartGrounded(App::DocumentObject* obj)
+ 
+ bool AssemblyObject::isPartConnected(App::DocumentObject* obj)
+ {
+-    if (!obj) {
+-        return false;
+-    }
+-
+-    auto groundedObjs = getGroundedParts();
+-    std::vector<App::DocumentObject*> joints = getJoints();
+-
+-    std::vector<ObjRef> connectedParts;
+-
+-    // Initialize connectedParts with groundedObjs
+-    for (auto* groundedObj : groundedObjs) {
+-        connectedParts.push_back({groundedObj, nullptr});
+-    }
+-
+-    // Perform a traversal from each grounded object
+-    for (auto* groundedObj : groundedObjs) {
+-        traverseAndMarkConnectedParts(groundedObj, connectedParts, joints);
+-    }
+-
+-    for (auto& objRef : connectedParts) {
+-        if (obj == objRef.obj) {
+-            return true;
+-        }
+-    }
+-
+-    return false;
++    return obj && getPartsConnectedToGround().contains(obj);
+ }
+ 
+ void AssemblyObject::jointParts(std::vector<App::DocumentObject*> joints)
+@@ -3264,12 +3229,11 @@ std::vector<ObjRef> AssemblyObject::getDownstreamParts(
+ 
+     std::vector<App::DocumentObject*> joints = getJoints();
+ 
+-    std::vector<ObjRef> connectedParts = {{part, nullptr}};
+-    traverseAndMarkConnectedParts(part, connectedParts, joints);
++    const auto grounded = getPartsConnectedToGround();
+ 
+     std::vector<ObjRef> downstreamParts;
+-    for (auto& parti : connectedParts) {
+-        if (!isPartConnected(parti.obj) && (parti.obj != part)) {
++    for (auto& parti : traverseConnectedParts({part}, joints)) {
++        if (!grounded.contains(parti.obj) && (parti.obj != part)) {
+             downstreamParts.push_back(parti);
+         }
+     }
+diff --git a/src/Mod/Assembly/App/AssemblyObject.h b/src/Mod/Assembly/App/AssemblyObject.h
+index 483ab1e7c..4944bcff1 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.h
++++ b/src/Mod/Assembly/App/AssemblyObject.h
+@@ -182,20 +182,21 @@ public:
+     bool isJointConnectingPartToGround(App::DocumentObject* joint, const char* partPropName);
+     bool isJointTypeConnecting(App::DocumentObject* joint);
+ 
+-    bool isObjInSetOfObjRefs(App::DocumentObject* obj, const std::vector<ObjRef>& pairs);
+     void removeUnconnectedJoints(
+         std::vector<App::DocumentObject*>& joints,
+         std::unordered_set<App::DocumentObject*> groundedObjs
+     );
+-    void traverseAndMarkConnectedParts(
+-        App::DocumentObject* currentPart,
+-        std::vector<ObjRef>& connectedParts,
++    /// The start parts and every part joined to them, directly or through others.
++    std::vector<ObjRef> traverseConnectedParts(
++        const std::vector<App::DocumentObject*>& starts,
+         const std::vector<App::DocumentObject*>& joints
+     );
+-    std::vector<ObjRef> getConnectedParts(
+-        App::DocumentObject* part,
++    std::unordered_set<App::DocumentObject*> getPartsConnectedTo(
++        const std::unordered_set<App::DocumentObject*>& starts,
+         const std::vector<App::DocumentObject*>& joints
+     );
++    /// For many parts ask this once, not isPartConnected() for each.
++    std::unordered_set<App::DocumentObject*> getPartsConnectedToGround();
+     bool isPartGrounded(App::DocumentObject* part);
+     bool isPartConnected(App::DocumentObject* part);
+ 
+diff --git a/src/Mod/Assembly/SoSwitchMarker.py b/src/Mod/Assembly/SoSwitchMarker.py
+index 841105d29..a2bc7dc05 100644
+--- a/src/Mod/Assembly/SoSwitchMarker.py
++++ b/src/Mod/Assembly/SoSwitchMarker.py
+@@ -37,55 +37,53 @@ import UtilsAssembly
+ import Preferences
+ 
+ 
+-class SoSwitchMarker(coin.SoSwitch):
+-    def __init__(self, vobj):
+-        super().__init__()  # Initialize the SoSwitch base class
++# The marker's drawing, by the colours of its axes: put together once, then copied by Coin. An
++# assembly of 270 joints has 810 markers, put together in Python they held up the opening
++_drawings = {}
+ 
+-        self.axis_thickness = 3
+-        self.scaleFactor = 40
++# The places of the parts below in the drawing
++TRANSFORM, PICK, PLANE, X_AXIS, Y_AXIS, Z_AXIS = range(6)
+ 
+-        view_params = App.ParamGet("User parameter:BaseApp/Preferences/View")
+-        param_x_axis_color = view_params.GetUnsigned("AxisXColor", 0xCC333300)
+-        param_y_axis_color = view_params.GetUnsigned("AxisYColor", 0x33CC3300)
+-        param_z_axis_color = view_params.GetUnsigned("AxisZColor", 0x3333CC00)
+ 
+-        self.x_axis_so_color = coin.SoBaseColor()
+-        self.x_axis_so_color.rgb.setValue(UtilsAssembly.color_from_unsigned(param_x_axis_color))
+-        self.y_axis_so_color = coin.SoBaseColor()
+-        self.y_axis_so_color.rgb.setValue(UtilsAssembly.color_from_unsigned(param_y_axis_color))
+-        self.z_axis_so_color = coin.SoBaseColor()
+-        self.z_axis_so_color.rgb.setValue(UtilsAssembly.color_from_unsigned(param_z_axis_color))
++def axis_colors():
++    view_params = App.ParamGet("User parameter:BaseApp/Preferences/View")
++    return (
++        view_params.GetUnsigned("AxisXColor", 0xCC333300),
++        view_params.GetUnsigned("AxisYColor", 0x33CC3300),
++        view_params.GetUnsigned("AxisZColor", 0x3333CC00),
++    )
+ 
+-        self.app_obj = vobj.Object
+-        app_doc = self.app_obj.Document
+-        self.gui_doc = Gui.getDocument(app_doc)
+ 
+-        self.transform = coin.SoTransform()
++def new_drawing():
++    """A drawing of the marker of its own, to be moved and coloured by its joint"""
++    colors = axis_colors()
++    if colors not in _drawings:
++        _drawings[colors] = MarkerDrawing().make(colors)
++    return _drawings[colors].copy()
++
+ 
++class MarkerDrawing:
++    axis_thickness = 3
++    scaleFactor = 40
++
++    def make(self, colors):
+         self.draw_style = coin.SoDrawStyle()
+         self.draw_style.style = coin.SoDrawStyle.LINES
+         self.draw_style.lineWidth = self.axis_thickness
+ 
+-        self.pick = coin.SoPickStyle()
+-        self.setPickableState(True)
++        pick = coin.SoPickStyle()
++        pick.style.setValue(coin.SoPickStyle.SHAPE_ON_TOP)
+ 
+         JCS = coin.SoAnnotation()
+-        JCS.addChild(self.transform)
+-        JCS.addChild(self.pick)
+-
+-        base_plane_sep = self.plane_sep(0.4, 15)
+-        X_axis_sep = self.line_sep([0.5, 0, 0], [1, 0, 0], self.x_axis_so_color)
+-        Y_axis_sep = self.line_sep([0, 0.5, 0], [0, 1, 0], self.y_axis_so_color)
+-        Z_axis_sep = self.line_sep([0, 0, 0], [0, 0, 1], self.z_axis_so_color)
+-
+-        JCS.addChild(base_plane_sep)
+-        JCS.addChild(X_axis_sep)
+-        JCS.addChild(Y_axis_sep)
+-        JCS.addChild(Z_axis_sep)
+-
+-        switch_JCS = coin.SoSwitch()
+-        self.addChild(JCS)
+-        self.whichChild = coin.SO_SWITCH_NONE
++        JCS.addChild(coin.SoTransform())
++        JCS.addChild(pick)
++        JCS.addChild(self.plane_sep(0.4, 15))
++        ends = [([0.5, 0, 0], [1, 0, 0]), ([0, 0.5, 0], [0, 1, 0]), ([0, 0, 0], [0, 0, 1])]
++        for (start, end), color in zip(ends, colors):
++            so_color = coin.SoBaseColor()
++            so_color.rgb.setValue(UtilsAssembly.color_from_unsigned(color))
++            JCS.addChild(self.line_sep(start, end, so_color))
++        return JCS
+ 
+     def line_sep(self, startPoint, endPoint, soColor):
+         line = coin.SoLineSet()
+@@ -143,6 +141,21 @@ class SoSwitchMarker(coin.SoSwitch):
+ 
+         return scale
+ 
++
++class SoSwitchMarker(coin.SoSwitch):
++    def __init__(self, vobj):
++        super().__init__()  # Initialize the SoSwitch base class
++
++        self.app_obj = vobj.Object
++        self.gui_doc = Gui.getDocument(self.app_obj.Document)
++
++        self.JCS = new_drawing()
++        self.transform = self.JCS.getChild(TRANSFORM)
++        self.pick = self.JCS.getChild(PICK)
++
++        self.addChild(self.JCS)
++        self.whichChild = coin.SO_SWITCH_NONE
++
+     def set_marker_placement(self, placement, ref):
+         # change plc to be relative to the origin of the document.
+         global_plc = UtilsAssembly.getGlobalPlacement(ref)
+@@ -169,12 +182,8 @@ class SoSwitchMarker(coin.SoSwitch):
+             self.whichChild = coin.SO_SWITCH_NONE
+ 
+     def onChanged(self, vp, prop):
+-        if prop == "color_X_axis":
+-            c = vp.getPropertyByName("color_X_axis")
+-            self.x_axis_so_color.rgb.setValue(c[0], c[1], c[2])
+-        if prop == "color_Y_axis":
+-            c = vp.getPropertyByName("color_Y_axis")
+-            self.y_axis_so_color.rgb.setValue(c[0], c[1], c[2])
+-        if prop == "color_Z_axis":
+-            c = vp.getPropertyByName("color_Z_axis")
+-            self.z_axis_so_color.rgb.setValue(c[0], c[1], c[2])
++        axes = {"color_X_axis": X_AXIS, "color_Y_axis": Y_AXIS, "color_Z_axis": Z_AXIS}
++        if prop in axes:
++            axis_sep = self.JCS.getChild(axes[prop]).getPart("shape", False)
++            c = vp.getPropertyByName(prop)
++            axis_sep.getChild(1).rgb.setValue(c[0], c[1], c[2])
+-- 
+2.43.0
+
