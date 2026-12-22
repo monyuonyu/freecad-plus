@@ -1,0 +1,260 @@
+From a6554cce6eac71200bd8a7888f2c87595632d594 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 21:10:28 +0900
+Subject: [PATCH 1330/1330] Drawings: round faces are counted once in a model
+ of any size; mesh fillets: halves instead of one by one
+
+The round faces of 200 shapes were kept: a model of 271 parts forgot each of
+them before it was asked for again. The numbers of the 3D page are written at
+once. The edges a fillet fails for are found by halves, without a limit of time.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/PartMeshTools.py               | 70 +++++++++++++--------
+ src/Mod/Part/parttests/TestPartMeshTools.py | 25 ++++++++
+ src/Mod/Unified/CableRoute.py               |  4 +-
+ src/Mod/Unified/DrawingAuto.py              | 14 +++--
+ src/Mod/Unified/U3dWriter.py                | 17 ++---
+ 5 files changed, 87 insertions(+), 43 deletions(-)
+
+diff --git a/src/Mod/Part/PartMeshTools.py b/src/Mod/Part/PartMeshTools.py
+index bf9649608..1827a74b3 100644
+--- a/src/Mod/Part/PartMeshTools.py
++++ b/src/Mod/Part/PartMeshTools.py
+@@ -225,7 +225,7 @@ def _dihedral(shape, edge):
+ 
+ 
+ def fillet_mesh_solid(source, radius, edges=None, min_angle=30.0, tolerance=0.01, report=False,
+-                      max_seconds=60.0):  # fmt: skip
++                      max_seconds=None):  # fmt: skip
+     """Round edges of a solid made from a mesh (STL).
+ 
+     A triangle soup has no edges to fillet: its "edges" are the sides of triangles.  This
+@@ -238,8 +238,9 @@ def fillet_mesh_solid(source, radius, edges=None, min_angle=30.0, tolerance=0.01
+     Works for prismatic parts (3D printed brackets, plates, boxes).  It cannot round
+     edges on curved regions of the mesh (a cylinder is many narrow flat faces; their
+     edges are below min_angle and left alone) nor edges that run into such regions in a
+-    way the fillet cannot follow.  When filleting all edges at once fails, they are tried
+-    one by one for at most max_seconds (the rest stay sharp).
++    way the fillet cannot follow.  When filleting all edges at once fails, each half of them
++    is tried, and so on down to the edges it fails for: a few that fail among many are found
++    in a few tries (with max_seconds, for that long at most: the rest stay sharp).
+     Returns the shape, or (shape, report) with report=True;
+     report has "filleted", "skipped" (edge indices) and the solid_from_mesh report."""
+     if isinstance(source, Part.Shape) and source.ShapeType == "Solid" and len(source.Faces) < 2000 \
+@@ -268,36 +269,51 @@ def fillet_mesh_solid(source, radius, edges=None, min_angle=30.0, tolerance=0.01
+                 raise RuntimeError("invalid result")
+             done = list(chosen)
+         except Exception:
+-            # one by one, on the original edges (matched by their end points)
++            # in halves, on the original edges (matched by their end points)
+             import time
+ 
+             result = solid
+             start = time.time()
+-            for i in chosen:
+-                if time.time() - start > max_seconds:
+-                    skipped.append(i)
+-                    continue
+-                e = solid.Edges[i]
+-                ends = (e.Vertexes[0].Point, e.Vertexes[-1].Point)
+-                match = None
+-                for f in result.Edges:
+-                    p = (f.Vertexes[0].Point, f.Vertexes[-1].Point)
+-                    if (p[0].isEqual(ends[0], tolerance) and p[1].isEqual(ends[1], tolerance)) or \
+-                            (p[0].isEqual(ends[1], tolerance) and p[1].isEqual(ends[0], tolerance)):  # fmt: skip
+-                        match = f
+-                        break
+-                if match is None:
+-                    skipped.append(i)
+-                    continue
++
++            def ends(e):
++                return e.Vertexes[0].Point, e.Vertexes[-1].Point
++
++            def same(p, q):
++                return p[0].isEqual(q[0], tolerance) and p[1].isEqual(q[1], tolerance) or \
++                    p[0].isEqual(q[1], tolerance) and p[1].isEqual(q[0], tolerance)
++
++            def rounded(some):
++                """result with these edges rounded as well, or None"""
++                now = [(e, ends(e)) for e in result.Edges]
++                found = [next((e for e, p in now if same(p, ends(solid.Edges[i]))), None) for i in some]
++                if None in found:
++                    return None
+                 try:
+-                    trial = result.makeFillet(radius, [match])
++                    trial = result.makeFillet(radius, found)
+                     if trial.isValid() and trial.Solids:
+-                        result = trial.Solids[0] if len(trial.Solids) == 1 else trial
+-                        done.append(i)
+-                    else:
+-                        skipped.append(i)
++                        return trial.Solids[0] if len(trial.Solids) == 1 else trial
+                 except Exception:
+-                    skipped.append(i)
++                    pass
++                return None
++
++            todo = [chosen[len(chosen) // 2:], chosen[:len(chosen) // 2]]
++            while todo:
++                some = todo.pop()
++                if not some:
++                    continue
++                if max_seconds is not None and time.time() - start > max_seconds:
++                    skipped += some
++                    continue
++                trial = rounded(some)
++                if trial is not None:
++                    result = trial
++                    done += some
++                elif len(some) == 1:
++                    skipped += some
++                else:
++                    todo += [some[len(some) // 2:], some[:len(some) // 2]]
++            done.sort()
++            skipped.sort()
+     info = dict(info)
+     info["filleted"] = done
+     info["skipped"] = skipped
+@@ -310,7 +326,7 @@ def part_solid_from_mesh(mesh, tolerance=0.01, refine=True, fillHoles=20, report
+ 
+ 
+ def part_fillet_mesh_solid(shape, radius, edges=None, minAngle=30.0, tolerance=0.01, report=False,
+-                           maxSeconds=60.0):  # fmt: skip
++                           maxSeconds=None):  # fmt: skip
+     """Part.filletMeshSolid: see its doc string."""
+     return fillet_mesh_solid(shape, radius, edges=edges, min_angle=minAngle, tolerance=tolerance,
+                              report=report, max_seconds=maxSeconds)  # fmt: skip
+diff --git a/src/Mod/Part/parttests/TestPartMeshTools.py b/src/Mod/Part/parttests/TestPartMeshTools.py
+index e0bb6263b..46624353a 100644
+--- a/src/Mod/Part/parttests/TestPartMeshTools.py
++++ b/src/Mod/Part/parttests/TestPartMeshTools.py
+@@ -72,6 +72,31 @@ class TestFilletMeshSolid(unittest.TestCase):
+         self.assertLess(rounded.Volume, bracket.Volume)
+         self.assertTrue(any(f.Surface.TypeId == "Part::GeomCylinder" for f in rounded.Faces))
+ 
++    def testTheEdgesThatFailAreFoundInFewTries(self):
++        """8 blocks on a plate, one of them too thin for the radius: only its edges stay sharp"""
++        from unittest import mock
++
++        import PartMeshTools
++
++        plate = Part.makeBox(90, 48, 5)
++        for k in range(8):
++            thin = k == 5
++            plate = plate.fuse(Part.makeBox(1.5 if thin else 12, 12, 8, App.Vector(4 + 21 * (k % 4), 4 + 21 * (k // 4), 4)))
++        solid = plate.removeSplitter().Solids[0]
++        up = [i for i, e in enumerate(solid.Edges) if len(e.Vertexes) == 2 and e.Vertexes[0].Z != e.Vertexes[1].Z
++              and min(v.Z for v in e.Vertexes) > 4]  # fmt: skip
++        thin = {i for i in up if 24 < solid.Edges[i].CenterOfMass.x < 28 and 24 < solid.Edges[i].CenterOfMass.y < 38}
++        self.assertEqual((len(up), len(thin)), (32, 4))
++        tries = []
++        valid = PartMeshTools.Part.Shape.isValid
++        with mock.patch("time.time", side_effect=lambda: tries.append(1) or 0.0):
++            rounded, rep = PartMeshTools.fillet_mesh_solid(solid, 1.0, edges=up, report=True, max_seconds=1.0)
++        self.assertTrue(valid(rounded))
++        self.assertEqual(sorted(rep["filleted"] + rep["skipped"]), up)
++        self.assertTrue(set(rep["skipped"]) <= thin)
++        self.assertGreater(len(rep["skipped"]), 0)
++        self.assertLess(len(tries), 20)  # (one by one: 32)
++
+     def testCurvedRegionsLeftAlone(self):
+         mesh = _soup(Part.makeCylinder(5, 10), deflection=0.3)
+         rounded, rep = Part.filletMeshSolid(mesh, 0.5, report=True, maxSeconds=5)
+diff --git a/src/Mod/Unified/CableRoute.py b/src/Mod/Unified/CableRoute.py
+index b72f075d1..e8c0b6984 100644
+--- a/src/Mod/Unified/CableRoute.py
++++ b/src/Mod/Unified/CableRoute.py
+@@ -419,8 +419,8 @@ class Grid:
+         q = np.floor((pts - self.o) / self.h).astype(np.int64)
+         if (q < 0).any() or (q >= np.array(self.n)).any():
+             return False
+-        st = self.blocked | self.border
+-        return not st[q[:, 0], q[:, 1], q[:, 2]].any()
++        st = np.frombuffer(self.state(), dtype=np.uint8)
++        return not st[(q[:, 0] * self.n[1] + q[:, 1]) * self.n[2] + q[:, 2]].any()
+ 
+     def cubes_of(self, pts):
+         np = _np()
+diff --git a/src/Mod/Unified/DrawingAuto.py b/src/Mod/Unified/DrawingAuto.py
+index 7396994f7..64323177b 100644
+--- a/src/Mod/Unified/DrawingAuto.py
++++ b/src/Mod/Unified/DrawingAuto.py
+@@ -191,14 +191,17 @@ def _fills(pin, hole):
+     return min(ends[1], end) - max(ends[0], start) > 0.5 * (end - start)
+ 
+ 
+-# [(shape, holes, round outsides)]: those of a shape are found once. The shape is kept, and asked
+-# whether it is the one (isSame): its address alone could be that of another shape made since.
+-_ROUND = []
++# {hash of a shape: [(shape, holes, round outsides)]}: those of a shape are found once. The shape is
++# kept, and asked whether it is the one (isSame): its hash alone could be that of another made since.
++_ROUND = {}
+ 
+ 
+ def _round_faces_of(shape):
+     """(walls of holes, round outsides), each (radius, point of the axis, axis, from, to along it)"""
+-    for known, walls, rounds in _ROUND:
++    if len(_ROUND) > 5000:
++        _ROUND.clear()
++    alike = _ROUND.setdefault(shape.hashCode(), [])
++    for known, walls, rounds in alike:
+         try:
+             if known.isSame(shape):
+                 return walls, rounds
+@@ -222,8 +225,7 @@ def _round_faces_of(shape):
+         if radial.Length > 1e-9:
+             along = sorted((v.Point - c.Center).dot(a) for v in f.Vertexes) or [0.0]
+             (walls if n.dot(radial) < 0 else rounds).append((c.Radius, App.Vector(c.Center), a, along[0], along[-1]))
+-    del _ROUND[:-200]
+-    _ROUND.append((shape, walls, rounds))
++    alike.append((shape, walls, rounds))
+     return walls, rounds
+ 
+ 
+diff --git a/src/Mod/Unified/U3dWriter.py b/src/Mod/Unified/U3dWriter.py
+index 251442b09..c16120e91 100644
+--- a/src/Mod/Unified/U3dWriter.py
++++ b/src/Mod/Unified/U3dWriter.py
+@@ -212,6 +212,10 @@ class BitWriter:
+     def f64(self, v):
+         self.u64(struct.unpack("<Q", struct.pack("<d", float(v)))[0])
+ 
++    def f32s(self, values):
++        """Many f32 one after the other"""
++        self.raw(struct.pack("<%df" % len(values), *values))
++
+     def string(self, s):
+         data = s.encode("utf-8")
+         if len(data) > 0xFFFF:
+@@ -222,6 +226,9 @@ class BitWriter:
+ 
+     def raw(self, data):
+         """Bytes written as U8 (the blocks inside a modifier chain)"""
++        if self.low == 0 and self.high == 0xFFFF and self.underflow == 0 and self.bits == 0:
++            self.out += data  # (as u8 does it, all at once)
++            return
+         for b in data:
+             self.u8(b)
+ 
+@@ -412,14 +419,8 @@ def _clod_base_mesh(m):
+     w.u32(0)
+     w.u32(0)
+     w.u32(0)
+-    for p in m.positions:
+-        w.f32(p[0])
+-        w.f32(p[1])
+-        w.f32(p[2])
+-    for n in m.normals:
+-        w.f32(n[0])
+-        w.f32(n[1])
+-        w.f32(n[2])
++    w.f32s([x for p in m.positions for x in p[:3]])
++    w.f32s([x for n in m.normals for x in n[:3]])
+     rp = static_context(len(m.positions))
+     rn = static_context(len(m.normals))
+     for shading, ps, ns in m.faces:
+-- 
+2.43.0
+

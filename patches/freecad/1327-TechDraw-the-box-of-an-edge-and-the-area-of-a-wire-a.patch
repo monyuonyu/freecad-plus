@@ -1,0 +1,342 @@
+From 1221ffcd68f93a7fec67e8e453c604ee53f4cf46 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 20:34:22 +0900
+Subject: [PATCH 1327/1330] TechDraw: the box of an edge and the area of a wire
+ are measured once; Assembly: a frame of fixed parts holds
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Assembly/App/AssemblyObject.cpp   | 53 +++++++++++++----------
+ src/Mod/Assembly/App/AssemblyObject.h     |  1 +
+ src/Mod/TechDraw/App/DrawProjectSplit.cpp | 12 +++--
+ src/Mod/TechDraw/App/DrawProjectSplit.h   |  3 +-
+ src/Mod/TechDraw/App/DrawViewPart.cpp     | 26 +++++------
+ src/Mod/TechDraw/App/EdgeWalker.cpp       | 14 +++++-
+ src/Mod/Unified/TestAssemblySolve.py      |  7 ++-
+ 7 files changed, 68 insertions(+), 48 deletions(-)
+
+diff --git a/src/Mod/Assembly/App/AssemblyObject.cpp b/src/Mod/Assembly/App/AssemblyObject.cpp
+index 033ae616b..bf5f5f50b 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.cpp
++++ b/src/Mod/Assembly/App/AssemblyObject.cpp
+@@ -27,7 +27,6 @@
+ #include <cmath>
+ #include <cstring>
+ #include <algorithm>
+-#include <numbers>
+ #include <vector>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -594,6 +593,7 @@ int AssemblyObject::solveOnce(bool enableRedo, std::vector<App::DocumentObject*>
+     objectPartMap.clear();
+     heldTogether.clear();
+     heldByBundle.clear();
++    redundantInBundle.clear();
+     rebuildRigidClusters();
+     syncActiveRigidGroupPlacements();
+     motions.clear();
+@@ -870,6 +870,8 @@ void AssemblyObject::updateSolveStatus()
+         }
+     });
+ 
++    lastRedundantJoints.insert(lastRedundantJoints.end(), redundantInBundle.begin(), redundantInBundle.end());
++
+     // Update the summary boolean flag
+     if (!lastRedundantJoints.empty()) {
+         lastHasRedundancies = true;
+@@ -884,6 +886,7 @@ int AssemblyObject::generateSimulation(App::DocumentObject* sim)
+     objectPartMap.clear();
+     heldTogether.clear();
+     heldByBundle.clear();
++    redundantInBundle.clear();
+ 
+     motions = getMotionsFromSimulation(sim);
+ 
+@@ -1032,6 +1035,7 @@ void AssemblyObject::prepareMbdForIslandDrag(std::vector<App::DocumentObject*> d
+     objectPartMap.clear();
+     heldTogether.clear();
+     heldByBundle.clear();
++    redundantInBundle.clear();
+     motions.clear();
+ 
+     auto seededParts = fixGroundedParts();
+@@ -1270,6 +1274,7 @@ void AssemblyObject::exportAsASMT(std::string fileName)
+     objectPartMap.clear();
+     heldTogether.clear();
+     heldByBundle.clear();
++    redundantInBundle.clear();
+     rebuildRigidClusters();
+     fixGroundedParts();
+ 
+@@ -1283,13 +1288,15 @@ void AssemblyObject::exportAsASMT(std::string fileName)
+ // A machine is mostly screws and brackets that are fixed to something. Each was a body of its own to
+ // the solver, with six equations: 271 parts on 24 hinges took 35 s where 25 bodies take a blink.
+ // Taken as one body are parts whose fixed joint holds where they stand, so that the solver would not
+-// move them against each other anyway. A joint that does not hold yet stays an equation, and so do
+-// all those of a body that would have another joint inside: that one is redundant, or contradicts
+-// them, and the solver is the one to say it.
++// move them against each other anyway. A joint that does not hold yet stays an equation. A fixed
++// joint more than it takes, that holds too, is redundant and is said to be; the solver, left to find
++// that out in a frame of bars, came back with a frame that did not hold. With a joint of another
++// kind inside, the body is not one: whether that joint contradicts the others is the solver's to say.
+ void AssemblyObject::findHeldTogether()
+ {
+     heldTogether.clear();
+     heldByBundle.clear();
++    redundantInBundle.clear();
+     if (bundleFixed) {
+         return;
+     }
+@@ -1317,10 +1324,10 @@ void AssemblyObject::findHeldTogether()
+             const Base::Placement a = side("Reference1", "Placement1");
+             const Base::Placement b = side("Reference2", "Placement2");
+             const Base::Placement between = a.inverse() * b;
+-            Base::Vector3d axis;
+-            double angle = 0.0;
+-            between.getRotation().getValue(axis, angle);
+-            angle = std::fabs(std::remainder(angle, 2 * std::numbers::pi));
++            // (by the sine of the half angle: the cosine cannot tell 0 from 2e-8)
++            double q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
++            between.getRotation().getValue(q0, q1, q2, q3);
++            const double angle = 2 * std::sqrt(q0 * q0 + q1 * q1 + q2 * q2);
+             holds = between.getPosition().Length() < 1e-7 && angle < 1e-8;
+         }
+         edges.push_back({joint, one, other, holds});
+@@ -1352,32 +1359,28 @@ void AssemblyObject::findHeldTogether()
+     auto hangs = [&](const Edge& e) {
+         return e.holds && (count[e.one] == 1 || count[e.other] == 1);
+     };
++    std::unordered_set<App::DocumentObject*> spare;  // fixed joints between parts already held together
+     for (const auto& e : edges) {
+         if (e.holds && !hangs(e)) {
+             parent.try_emplace(e.one, e.one);
+             parent.try_emplace(e.other, e.other);
++            if (root(e.other) == root(e.one)) {
++                spare.insert(e.joint);
++            }
+             parent[root(e.other)] = root(e.one);
+         }
+     }
+-    // bodies with more joints inside than hold them together
+-    std::unordered_map<App::DocumentObject*, int> spare;
+-    for (const auto& [part, _] : parent) {
+-        boost::ignore_unused(_);
+-        --spare[root(part)];
+-    }
+-    std::unordered_set<App::DocumentObject*> onGround;
+-    for (auto* part : grounded) {
+-        if (parent.contains(part) && !onGround.insert(root(part)).second) {
+-            ++spare[root(part)];
+-        }
+-    }
++    std::unordered_set<App::DocumentObject*> mixed;  // bodies with a joint inside that does not hold, or another kind
+     for (const auto& e : edges) {
+-        if (!hangs(e) && parent.contains(e.one) && parent.contains(e.other) && root(e.one) == root(e.other)) {
+-            ++spare[root(e.one)];
++        if (!e.holds && parent.contains(e.one) && parent.contains(e.other) && root(e.one) == root(e.other)) {
++            mixed.insert(root(e.one));
+         }
+     }
+     for (const auto& e : edges) {
+-        if (hangs(e) || (e.holds && spare[root(e.one)] < 0)) {
++        if (hangs(e) || (e.holds && !mixed.contains(root(e.one)))) {
++            if (spare.contains(e.joint)) {
++                redundantInBundle.emplace_back(e.joint->getNameInDocument());
++            }
+             heldByBundle.insert(e.joint);
+             heldTogether[e.one].push_back(e.other);
+             heldTogether[e.other].push_back(e.one);
+@@ -2065,10 +2068,14 @@ std::unordered_set<App::DocumentObject*> AssemblyObject::fixGroundedParts()
+ {
+     auto groundedParts = getGroundedParts();
+ 
++    std::unordered_set<const MbD::ASMTPart*> bodies;
+     for (auto obj : groundedParts) {
+         if (!obj) {
+             continue;
+         }
++        if (heldTogether.contains(obj) && !bodies.insert(getMbDPart(obj).get()).second) {
++            continue;  // the body it is a part of is on the ground
++        }
+ 
+         Base::Placement plc = getPlacementFromProp(obj, "Placement");
+         std::string str = obj->getFullName();
+diff --git a/src/Mod/Assembly/App/AssemblyObject.h b/src/Mod/Assembly/App/AssemblyObject.h
+index 27bb7d015..483ab1e7c 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.h
++++ b/src/Mod/Assembly/App/AssemblyObject.h
+@@ -294,6 +294,7 @@ private:
+     // to the solver as one body (findHeldTogether)
+     std::unordered_map<App::DocumentObject*, std::vector<App::DocumentObject*>> heldTogether;
+     std::unordered_set<App::DocumentObject*> heldByBundle;
++    std::vector<std::string> redundantInBundle;
+     void findHeldTogether();
+ 
+     // True while solve() is running; breaks the solve()/updateSolveStatus() cycle.
+diff --git a/src/Mod/TechDraw/App/DrawProjectSplit.cpp b/src/Mod/TechDraw/App/DrawProjectSplit.cpp
+index 8ae9bc923..b93b64a4f 100644
+--- a/src/Mod/TechDraw/App/DrawProjectSplit.cpp
++++ b/src/Mod/TechDraw/App/DrawProjectSplit.cpp
+@@ -122,14 +122,20 @@ TechDraw::GeometryObjectPtr DrawProjectSplit::buildGeometryObject(TopoDS_Shape s
+ 
+ //this routine is the big time consumer.  gets called many times (and is slow?))
+ //note param gets modified here
+-bool DrawProjectSplit::isOnEdge(TopoDS_Edge e, TopoDS_Vertex v, double& param, bool allowEnds)
++bool DrawProjectSplit::isOnEdge(TopoDS_Edge e, TopoDS_Vertex v, double& param, bool allowEnds,
++                                const Bnd_Box* box)
+ {
+     param = -2;
+ 
+     //eliminate obvious cases
+     Bnd_Box sBox;
+-    BRepBndLib::AddOptimal(e, sBox);
+-    sBox.SetGap(0.1);
++    if (box) {
++        sBox = *box;
++    }
++    else {
++        BRepBndLib::AddOptimal(e, sBox);
++        sBox.SetGap(0.1);
++    }
+     if (!sBox.IsVoid()) {
+         gp_Pnt pt = BRep_Tool::Pnt(v);
+         if (sBox.IsOut(pt)) {
+diff --git a/src/Mod/TechDraw/App/DrawProjectSplit.h b/src/Mod/TechDraw/App/DrawProjectSplit.h
+index 962b1b672..860036a4b 100644
+--- a/src/Mod/TechDraw/App/DrawProjectSplit.h
++++ b/src/Mod/TechDraw/App/DrawProjectSplit.h
+@@ -35,6 +35,7 @@
+ #include "Geometry.h"
+ 
+ 
++class Bnd_Box;
+ class gp_Pnt;
+ class gp_Ax2;
+ 
+@@ -102,7 +103,7 @@ public:
+     static std::vector<TopoDS_Edge> getEdgesForWalker(TopoDS_Shape shape, double scale, Base::Vector3d direction);
+     static TechDraw::GeometryObjectPtr  buildGeometryObject(TopoDS_Shape shape, const gp_Ax2& viewAxis);
+ 
+-    static bool isOnEdge(TopoDS_Edge e, TopoDS_Vertex v, double& param, bool allowEnds = false);
++    static bool isOnEdge(TopoDS_Edge e, TopoDS_Vertex v, double& param, bool allowEnds = false, const Bnd_Box* box = nullptr);
+     static std::vector<TopoDS_Edge> splitEdges(std::vector<TopoDS_Edge> orig, std::vector<splitPoint> splits);
+     static std::vector<TopoDS_Edge> split1Edge(TopoDS_Edge e, std::vector<splitPoint> splitPoints);
+ 
+diff --git a/src/Mod/TechDraw/App/DrawViewPart.cpp b/src/Mod/TechDraw/App/DrawViewPart.cpp
+index 7c1e5c489..8e6052ee0 100644
+--- a/src/Mod/TechDraw/App/DrawViewPart.cpp
++++ b/src/Mod/TechDraw/App/DrawViewPart.cpp
+@@ -904,33 +904,29 @@ void DrawViewPart::findFacesV0_17(const std::vector<BaseGeomPtr> &goEdges)
+     //HLR algo does not provide all edge intersections for edge endpoints.
+     //need to split long edges touched by Vertex of another edge
+     std::vector<splitPoint> splits;
++    // the box of each edge, once: it was measured again for each pair of edges, and that was most of
++    // the time of a drawing (a view of 271 parts: 4 s, of which the hidden lines took half a second)
++    std::vector<Bnd_Box> boxes(nonZero.size());
++    for (std::size_t i = 0; i < nonZero.size(); ++i) {
++        BRepBndLib::AddOptimal(nonZero[i], boxes[i]);
++        boxes[i].SetGap(0.1);
++    }
+     std::vector<TopoDS_Edge>::iterator itOuter = nonZero.begin();
+     int iOuter = 0;
+     for (; itOuter != nonZero.end(); ++itOuter, iOuter++) {//*** itOuter != nonZero.end() - 1
+         TopoDS_Vertex v1 = TopExp::FirstVertex((*itOuter));
+         TopoDS_Vertex v2 = TopExp::LastVertex((*itOuter));
+-        Bnd_Box sOuter;
+-        BRepBndLib::AddOptimal(*itOuter, sOuter);
+-        sOuter.SetGap(0.1);
++        const Bnd_Box& sOuter = boxes[iOuter];
+         if (sOuter.IsVoid()) {
+             continue;
+         }
+-        if (DrawUtil::isZeroEdge(*itOuter)) {
+-            continue;                   //skip zero length edges. shouldn't happen ;)
+-        }
+         int iInner = 0;
+         std::vector<TopoDS_Edge>::iterator itInner = nonZero.begin();//***sb itOuter + 1;
+         for (; itInner != nonZero.end(); ++itInner, iInner++) {
+             if (iInner == iOuter) {
+                 continue;
+             }
+-            if (DrawUtil::isZeroEdge((*itInner))) {
+-                continue;//skip zero length edges. shouldn't happen ;)
+-            }
+-
+-            Bnd_Box sInner;
+-            BRepBndLib::AddOptimal(*itInner, sInner);
+-            sInner.SetGap(0.1);
++            const Bnd_Box& sInner = boxes[iInner];
+             if (sInner.IsVoid()) {
+                 continue;
+             }
+@@ -939,7 +935,7 @@ void DrawViewPart::findFacesV0_17(const std::vector<BaseGeomPtr> &goEdges)
+             }
+ 
+             double param = -1;
+-            if (DrawProjectSplit::isOnEdge((*itInner), v1, param, false)) {
++            if (DrawProjectSplit::isOnEdge((*itInner), v1, param, false, &sInner)) {
+                 gp_Pnt pnt1 = BRep_Tool::Pnt(v1);
+                 splitPoint s1;
+                 s1.i = iInner;
+@@ -947,7 +943,7 @@ void DrawViewPart::findFacesV0_17(const std::vector<BaseGeomPtr> &goEdges)
+                 s1.param = param;
+                 splits.push_back(s1);
+             }
+-            if (DrawProjectSplit::isOnEdge((*itInner), v2, param, false)) {
++            if (DrawProjectSplit::isOnEdge((*itInner), v2, param, false, &sInner)) {
+                 gp_Pnt pnt2 = BRep_Tool::Pnt(v2);
+                 splitPoint s2;
+                 s2.i = iInner;
+diff --git a/src/Mod/TechDraw/App/EdgeWalker.cpp b/src/Mod/TechDraw/App/EdgeWalker.cpp
+index 744ae552f..4c6a8db2d 100644
+--- a/src/Mod/TechDraw/App/EdgeWalker.cpp
++++ b/src/Mod/TechDraw/App/EdgeWalker.cpp
+@@ -367,8 +367,18 @@ std::vector<TopoDS_Wire> EdgeWalker::sortStrip(std::vector<TopoDS_Wire> fw, bool
+ std::vector<TopoDS_Wire> EdgeWalker::sortWiresBySize(std::vector<TopoDS_Wire>& w, bool ascend)
+ {
+     //Base::Console().message("TRACE - EW::sortWiresBySize()\n");
+-    std::vector<TopoDS_Wire> wires = w;
+-    std::sort(wires.begin(), wires.end(), EdgeWalker::wireCompare);
++    // the area of each wire, once: it was measured again at each comparison
++    std::vector<std::pair<double, TopoDS_Wire>> sized;
++    sized.reserve(w.size());
++    for (const auto& wire : w) {
++        sized.emplace_back(ShapeAnalysis::ContourArea(wire), wire);
++    }
++    std::sort(sized.begin(), sized.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++    std::vector<TopoDS_Wire> wires;
++    wires.reserve(sized.size());
++    for (const auto& [area, wire] : sized) {
++        wires.push_back(wire);
++    }
+     if (ascend) {
+         std::reverse(wires.begin(), wires.end());
+     }
+diff --git a/src/Mod/Unified/TestAssemblySolve.py b/src/Mod/Unified/TestAssemblySolve.py
+index 93fac794e..fdd706f42 100644
+--- a/src/Mod/Unified/TestAssemblySolve.py
++++ b/src/Mod/Unified/TestAssemblySolve.py
+@@ -225,8 +225,8 @@ class AssemblySolveTest(unittest.TestCase):
+         import JointObject
+ 
+         V, R, P = App.Vector, App.Rotation, App.Placement
+-        for case, off, dof, bodies, redundant in (("held", 0.0, 1, 2, []), ("off", 0.01, 1, 3, []),
+-                                                  ("loop", 0.0, 1, 5, ["a joint"]), ("ground", 0.0, 0, None, None)):  # fmt: skip
++        for case, off, dof, bodies, redundant in (("held", 0.0, 1, 2, 0), ("off", 0.01, 1, 3, 0), ("loop", 0.0, 1, 2, 1),
++                                                  ("ground", 0.0, -5, 2, 0)):  # (the hinge is locked: 5 too many)
+             with self.subTest(case):
+                 doc = App.newDocument("onebody")
+                 try:
+@@ -257,8 +257,7 @@ class AssemblySolveTest(unittest.TestCase):
+                     self.assertEqual(asm.solve(), 0)
+                     state = asm.solverState()
+                     self.assertEqual(state["dof"], dof, state)
+-                    if bodies is not None:
+-                        self.assertEqual((state["bodies"], bool(state["redundant"])), (bodies, bool(redundant)), state)
++                    self.assertEqual((state["bodies"], len(state["redundant"])), (bodies, redundant), state)
+                     for s, at in zip(screws, where):
+                         self.assertTrue(s.Placement.isSame(arm.Placement.multiply(at), 1e-6), case)
+                 finally:
+-- 
+2.43.0
+

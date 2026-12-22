@@ -1,0 +1,238 @@
+From 1b33253c08342297dbb946e7968468e61050918b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 20:17:00 +0900
+Subject: [PATCH 1325/1330] Assembly: parts whose fixed joint holds go to the
+ solver as one body
+
+271 parts on 24 hinges took 35 s, nearly all of them screws with six equations each.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Assembly/App/AssemblyObject.cpp | 133 +++++++++++++++++++++++-
+ src/Mod/Assembly/App/AssemblyObject.h   |   7 ++
+ 2 files changed, 139 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Assembly/App/AssemblyObject.cpp b/src/Mod/Assembly/App/AssemblyObject.cpp
+index 49276624e..230f74fd2 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.cpp
++++ b/src/Mod/Assembly/App/AssemblyObject.cpp
+@@ -27,6 +27,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <algorithm>
++#include <numbers>
+ #include <vector>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -591,9 +592,12 @@ int AssemblyObject::solveOnce(bool enableRedo, std::vector<App::DocumentObject*>
+ 
+     mbdAssembly = makeMbdAssembly();
+     objectPartMap.clear();
++    heldTogether.clear();
++    heldByBundle.clear();
+     rebuildRigidClusters();
+     syncActiveRigidGroupPlacements();
+     motions.clear();
++    findHeldTogether();
+ 
+     auto groundedObjs = fixGroundedParts();
+     if (groundedObjs.empty()) {
+@@ -869,6 +873,8 @@ int AssemblyObject::generateSimulation(App::DocumentObject* sim)
+ {
+     mbdAssembly = makeMbdAssembly();
+     objectPartMap.clear();
++    heldTogether.clear();
++    heldByBundle.clear();
+ 
+     motions = getMotionsFromSimulation(sim);
+ 
+@@ -1015,6 +1021,8 @@ void AssemblyObject::prepareMbdForIslandDrag(std::vector<App::DocumentObject*> d
+ 
+     mbdAssembly = makeMbdAssembly();
+     objectPartMap.clear();
++    heldTogether.clear();
++    heldByBundle.clear();
+     motions.clear();
+ 
+     auto seededParts = fixGroundedParts();
+@@ -1251,6 +1259,8 @@ void AssemblyObject::exportAsASMT(std::string fileName)
+ {
+     mbdAssembly = makeMbdAssembly();
+     objectPartMap.clear();
++    heldTogether.clear();
++    heldByBundle.clear();
+     rebuildRigidClusters();
+     fixGroundedParts();
+ 
+@@ -1261,6 +1271,111 @@ void AssemblyObject::exportAsASMT(std::string fileName)
+     mbdAssembly->outputFile(fileName);
+ }
+ 
++// A machine is mostly screws and brackets that are fixed to something. Each was a body of its own to
++// the solver, with six equations: 271 parts on 24 hinges took 35 s where 25 bodies take a blink.
++// Taken as one body are parts whose fixed joint holds where they stand, so that the solver would not
++// move them against each other anyway. A joint that does not hold yet stays an equation, and so do
++// all those of a body that would have another joint inside: that one is redundant, or contradicts
++// them, and the solver is the one to say it.
++void AssemblyObject::findHeldTogether()
++{
++    heldTogether.clear();
++    heldByBundle.clear();
++    if (bundleFixed) {
++        return;
++    }
++    struct Edge
++    {
++        App::DocumentObject* joint;
++        App::DocumentObject* one;
++        App::DocumentObject* other;
++        bool holds;
++    };
++    std::vector<Edge> edges;
++    for (auto* joint : getJoints()) {
++        auto* one = getMovingPartFromRef(joint, "Reference1");
++        auto* other = getMovingPartFromRef(joint, "Reference2");
++        if (!one || !other) {
++            continue;
++        }
++        bool holds = false;
++        if (getJointType(joint) == JointType::Fixed && !getRigidRepresentative(one)
++            && !getRigidRepresentative(other)) {
++            auto side = [&](const char* refName, const char* plcName) {
++                auto* ref = joint->getPropertyByName<App::PropertyXLinkSub>(refName);
++                return App::GeoFeature::getGlobalPlacement(nullptr, ref) * jointPlacement(joint, plcName);
++            };
++            const Base::Placement a = side("Reference1", "Placement1");
++            const Base::Placement b = side("Reference2", "Placement2");
++            const Base::Placement between = a.inverse() * b;
++            Base::Vector3d axis;
++            double angle = 0.0;
++            between.getRotation().getValue(axis, angle);
++            angle = std::fabs(std::remainder(angle, 2 * std::numbers::pi));
++            holds = between.getPosition().Length() < 1e-7 && angle < 1e-8;
++        }
++        edges.push_back({joint, one, other, holds});
++    }
++
++    std::unordered_map<App::DocumentObject*, App::DocumentObject*> parent;
++    auto root = [&](App::DocumentObject* part) {
++        auto* top = part;
++        for (auto it = parent.find(top); it != parent.end() && it->second != top; it = parent.find(top)) {
++            top = it->second;
++        }
++        while (part != top) {
++            auto* next = parent[part];
++            parent[part] = top;
++            part = next;
++        }
++        return top;
++    };
++    // a part with one joint only, a fixed one (a screw): never a part of a loop, whatever it is on
++    std::unordered_map<App::DocumentObject*, int> count;
++    for (const auto& e : edges) {
++        ++count[e.one];
++        ++count[e.other];
++    }
++    const auto grounded = getGroundedParts();
++    for (auto* part : grounded) {
++        ++count[part];  // (the ground holds it like a joint)
++    }
++    auto hangs = [&](const Edge& e) {
++        return e.holds && (count[e.one] == 1 || count[e.other] == 1);
++    };
++    for (const auto& e : edges) {
++        if (e.holds && !hangs(e)) {
++            parent.try_emplace(e.one, e.one);
++            parent.try_emplace(e.other, e.other);
++            parent[root(e.other)] = root(e.one);
++        }
++    }
++    // bodies with more joints inside than hold them together
++    std::unordered_map<App::DocumentObject*, int> spare;
++    for (const auto& [part, _] : parent) {
++        boost::ignore_unused(_);
++        --spare[root(part)];
++    }
++    std::unordered_set<App::DocumentObject*> onGround;
++    for (auto* part : grounded) {
++        if (parent.contains(part) && !onGround.insert(root(part)).second) {
++            ++spare[root(part)];
++        }
++    }
++    for (const auto& e : edges) {
++        if (!hangs(e) && parent.contains(e.one) && parent.contains(e.other) && root(e.one) == root(e.other)) {
++            ++spare[root(e.one)];
++        }
++    }
++    for (const auto& e : edges) {
++        if (hangs(e) || (e.holds && spare[root(e.one)] < 0)) {
++            heldByBundle.insert(e.joint);
++            heldTogether[e.one].push_back(e.other);
++            heldTogether[e.other].push_back(e.one);
++        }
++    }
++}
++
+ void AssemblyObject::rebuildRigidClusters()
+ {
+     rigidRepByPart.clear();
+@@ -2248,7 +2363,7 @@ std::shared_ptr<ASMTJoint> AssemblyObject::makeMbdJointOfType(App::DocumentObjec
+ {
+     switch (type) {
+         case JointType::Fixed:
+-            if (bundleFixed) {
++            if (bundleFixed || heldByBundle.contains(joint)) {
+                 return nullptr;
+             }
+             return CREATE<ASMTFixedJoint>::With();
+@@ -3042,6 +3157,22 @@ AssemblyObject::MbDPartData AssemblyObject::getMbDData(App::DocumentObject* part
+ 
+         addConnectedFixedParts(part, addConnectedFixedParts);
+     }
++    else if (heldTogether.contains(part)) {
++        std::vector<App::DocumentObject*> open {part};
++        while (!open.empty()) {
++            const auto beside = heldTogether.find(open.back());
++            open.pop_back();
++            if (beside == heldTogether.end()) {
++                continue;
++            }
++            for (auto* other : beside->second) {
++                const Base::Placement there = plc.inverse() * getPlacementFromProp(other, "Placement");
++                if (objectPartMap.try_emplace(other, MbDPartData {mbdPart, there}).second) {
++                    open.push_back(other);
++                }
++            }
++        }
++    }
+     return data;
+ }
+ 
+diff --git a/src/Mod/Assembly/App/AssemblyObject.h b/src/Mod/Assembly/App/AssemblyObject.h
+index 5832ba9cb..0947ec5af 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.h
++++ b/src/Mod/Assembly/App/AssemblyObject.h
+@@ -27,6 +27,7 @@
+ #include <map>
+ #include <boost/signals2.hpp>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include <Mod/Assembly/AssemblyGlobal.h>
+@@ -286,6 +287,12 @@ private:
+ 
+     bool bundleFixed;
+ 
++    // The fixed joints that hold as they are, and what lies on their other side: their parts go
++    // to the solver as one body (findHeldTogether)
++    std::unordered_map<App::DocumentObject*, std::vector<App::DocumentObject*>> heldTogether;
++    std::unordered_set<App::DocumentObject*> heldByBundle;
++    void findHeldTogether();
++
+     // True while solve() is running; breaks the solve()/updateSolveStatus() cycle.
+     bool solveInProgress {false};
+     // A big step of a driving value (e.g. a crank angle from 0 to 90 degrees) may not
+-- 
+2.43.0
+

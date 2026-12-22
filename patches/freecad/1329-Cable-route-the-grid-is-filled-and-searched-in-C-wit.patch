@@ -1,0 +1,1193 @@
+From da24d113193a7b1aaf407f3b1c61db892422f97f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 21:05:34 +0900
+Subject: [PATCH 1329/1330] Cable route: the grid is filled and searched in
+ C++, without a limit of time
+
+Part.trianglesOf, Part.markCubes, Part.cubePath. The cubes near a part are
+told by the exact distance from its triangles, no longer from points strewn
+over them; the search looks at millions of cubes, so they are as fine as the
+wire needs them, and it is no longer given up after a minute.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/CMakeLists.txt   |   2 +
+ src/Mod/Part/App/CubeGrid.cpp     | 305 ++++++++++++++++++++++++++++++
+ src/Mod/Part/App/CubeGrid.h       |  69 +++++++
+ src/Mod/Part/App/ViewToolsPy.cpp  | 214 +++++++++++++++++++++
+ src/Mod/Unified/CableRoute.py     | 278 ++++++---------------------
+ src/Mod/Unified/TestCableRoute.py |  80 ++++++++
+ src/Mod/Unified/cable-route.md    |   6 +-
+ 7 files changed, 730 insertions(+), 224 deletions(-)
+ create mode 100644 src/Mod/Part/App/CubeGrid.cpp
+ create mode 100644 src/Mod/Part/App/CubeGrid.h
+
+diff --git a/src/Mod/Part/App/CMakeLists.txt b/src/Mod/Part/App/CMakeLists.txt
+index 31d8c188d..d1b9a469a 100644
+--- a/src/Mod/Part/App/CMakeLists.txt
++++ b/src/Mod/Part/App/CMakeLists.txt
+@@ -632,6 +632,8 @@ SET(Part_SRCS
+     ShapeDigest.cpp
+     ShapeDigest.h
+     ShapeNear.cpp
++    CubeGrid.cpp
++    CubeGrid.h
+     ShapeOverlap.cpp
+     ViewProjection.cpp
+     ViewRender.cpp
+diff --git a/src/Mod/Part/App/CubeGrid.cpp b/src/Mod/Part/App/CubeGrid.cpp
+new file mode 100644
+index 000000000..22fe638c8
+--- /dev/null
++++ b/src/Mod/Part/App/CubeGrid.cpp
+@@ -0,0 +1,305 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++// Space as cubes: which of them are near the parts, and the cheapest way through the others (the
++// route of a cable).  A model of 3 m with a wire of 4 mm takes millions of cubes: in Python the
++// search went through 50 000 of them a second, so the cubes had to be made coarser than the gaps
++// the wire fits through, and a search was given up after a minute.
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <limits>
++#include <queue>
++#include <thread>
++#include <tuple>
++
++#include <BRepBuilderAPI_Copy.hxx>
++#include <BRepMesh_IncrementalMesh.hxx>
++#include <BRep_Tool.hxx>
++#include <Poly_Triangulation.hxx>
++#include <Standard_Failure.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopoDS.hxx>
++#include <TopoDS_Face.hxx>
++#include <gp_XYZ.hxx>
++
++#include "CubeGrid.h"
++
++using namespace Part::ViewTools;
++
++namespace
++{
++
++void forEach(std::size_t count, std::size_t chunk, const std::function<void(std::size_t, std::size_t)>& some)
++{
++    const std::size_t threads = std::max(1U, std::thread::hardware_concurrency());
++    std::atomic<std::size_t> next {0};
++    auto work = [&]() {
++        for (std::size_t from = next.fetch_add(chunk); from < count; from = next.fetch_add(chunk)) {
++            some(from, std::min(count, from + chunk));
++        }
++    };
++    std::vector<std::thread> pool;
++    for (std::size_t i = 1; i < threads && i * chunk < count; ++i) {
++        pool.emplace_back(work);
++    }
++    work();
++    for (auto& t : pool) {
++        t.join();
++    }
++}
++
++std::vector<double> trianglesOfOne(const TopoDS_Shape& placed, double deflection)
++{
++    std::vector<double> out;
++    try {
++        const TopoDS_Shape shape = BRepBuilderAPI_Copy(placed, Standard_True, Standard_False).Shape();
++        BRepMesh_IncrementalMesh(shape, deflection, Standard_False, 0.5, Standard_False);
++        for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
++            TopLoc_Location where;
++            const auto triangles = BRep_Tool::Triangulation(TopoDS::Face(it.Current()), where);
++            if (triangles.IsNull()) {
++                continue;
++            }
++            const gp_Trsf at = where.Transformation();
++            for (int i = 1; i <= triangles->NbTriangles(); ++i) {
++                std::array<int, 3> nodes {};
++                triangles->Triangle(i).Get(nodes[0], nodes[1], nodes[2]);
++                for (int node : nodes) {
++                    const gp_XYZ p = triangles->Node(node).Transformed(at).XYZ();
++                    out.insert(out.end(), {p.X(), p.Y(), p.Z()});
++                }
++            }
++        }
++    }
++    catch (const Standard_Failure&) {
++        // what there is of it
++    }
++    return out;
++}
++
++// The square of the distance of a point from a triangle
++struct Triangle
++{
++    gp_XYZ a, ab, ac, bc;
++    gp_XYZ normal;
++    double abab, acac, bcbc, nn;
++
++    explicit Triangle(const double* t)
++        : a(t[0], t[1], t[2])
++        , ab(gp_XYZ(t[3], t[4], t[5]) - a)
++        , ac(gp_XYZ(t[6], t[7], t[8]) - a)
++        , bc(ac - ab)
++        , normal(ab.Crossed(ac))
++        , abab(ab.SquareModulus())
++        , acac(ac.SquareModulus())
++        , bcbc(bc.SquareModulus())
++        , nn(normal.SquareModulus())
++    {}
++
++    static double toLine(const gp_XYZ& p, const gp_XYZ& along, double square)
++    {
++        const double t = square > 0 ? std::clamp(p.Dot(along) / square, 0.0, 1.0) : 0.0;
++        return (p - along * t).SquareModulus();
++    }
++
++    double squareTo(const gp_XYZ& point) const
++    {
++        const gp_XYZ p = point - a;
++        const gp_XYZ q = p - ab;
++        if (nn > 1e-24 && ab.Crossed(p).Dot(normal) >= 0 && bc.Crossed(q).Dot(normal) >= 0
++            && p.Crossed(ac).Dot(normal) >= 0) {
++            const double d = p.Dot(normal);
++            return d * d / nn;
++        }
++        return std::min({toLine(p, ab, abab), toLine(p, ac, acac), toLine(q, bc, bcbc)});
++    }
++};
++
++}  // namespace
++
++std::vector<std::vector<double>> Part::ViewTools::trianglesOf(const std::vector<TopoDS_Shape>& shapes, double deflection)
++{
++    std::vector<std::vector<double>> out(shapes.size());
++    forEach(shapes.size(), 1, [&](std::size_t from, std::size_t to) {
++        for (std::size_t i = from; i < to; ++i) {
++            out[i] = trianglesOfOne(shapes[i], deflection);
++        }
++    });
++    return out;
++}
++
++void Part::ViewTools::markCubes(
++    const double* triangles,
++    std::size_t count,
++    const CubeGrid& grid,
++    double reach,
++    std::uint8_t* target
++)
++{
++    const double h = grid.size;
++    forEach(count, 16, [&](std::size_t from, std::size_t to) {
++        for (std::size_t n = from; n < to; ++n) {
++            const double* t = triangles + 9 * n;
++            const Triangle triangle(t);
++            // the cubes whose middle is within reach of its box
++            const auto range = [&](int axis, double low, double high) {
++                const double first = std::ceil((low - reach - grid.origin[axis]) / h - 0.5);
++                const double last = std::floor((high + reach - grid.origin[axis]) / h - 0.5);
++                const auto end = static_cast<double>(grid.n[axis] - 1);
++                return std::pair<std::int64_t, std::int64_t>(static_cast<std::int64_t>(std::clamp(first, 0.0, end + 1)),
++                                                             static_cast<std::int64_t>(std::clamp(last, -1.0, end)));
++            };
++            const auto [i0, i1] = range(0, std::min({t[0], t[3], t[6]}), std::max({t[0], t[3], t[6]}));
++            for (std::int64_t i = i0; i <= i1; ++i) {
++                // of a long slanted triangle only what lies in this slice, reach to either side
++                const double x = grid.origin[0] + (static_cast<double>(i) + 0.5) * h;
++                double yl = 1e300, yh = -1e300, zl = 1e300, zh = -1e300;
++                const auto add = [&](double y, double z) {
++                    yl = std::min(yl, y);
++                    yh = std::max(yh, y);
++                    zl = std::min(zl, z);
++                    zh = std::max(zh, z);
++                };
++                for (int c = 0; c < 3; ++c) {
++                    const double* p = t + static_cast<std::ptrdiff_t>(3) * c;
++                    const double* q = t + static_cast<std::ptrdiff_t>(3) * ((c + 1) % 3);
++                    if (std::fabs(p[0] - x) <= reach) {
++                        add(p[1], p[2]);
++                    }
++                    for (const double side : {x - reach, x + reach}) {
++                        if ((p[0] < side) != (q[0] < side)) {
++                            const double u = (side - p[0]) / (q[0] - p[0]);
++                            add(p[1] + u * (q[1] - p[1]), p[2] + u * (q[2] - p[2]));
++                        }
++                    }
++                }
++                if (yl > yh) {
++                    continue;
++                }
++                const auto [j0, j1] = range(1, yl, yh);
++                const auto [k0, k1] = range(2, zl, zh);
++                for (std::int64_t j = j0; j <= j1; ++j) {
++                    const double y = grid.origin[1] + (static_cast<double>(j) + 0.5) * h;
++                    std::uint8_t* row = target + (i * grid.n[1] + j) * grid.n[2];
++                    for (std::int64_t k = k0; k <= k1; ++k) {
++                        std::atomic_ref<std::uint8_t> cube(row[k]);
++                        if (cube.load(std::memory_order_relaxed) == 0
++                            && triangle.squareTo(gp_XYZ(x, y, grid.origin[2] + (static_cast<double>(k) + 0.5) * h))
++                                <= reach * reach) {
++                            cube.store(1, std::memory_order_relaxed);
++                        }
++                    }
++                }
++            }
++        }
++    });
++}
++
++CubePath Part::ViewTools::cubePath(
++    const std::uint8_t* state,
++    const CubeGrid& grid,
++    std::int64_t start,
++    std::int64_t goal,
++    const double* factor,
++    const std::uint8_t* depth,
++    double penalty,
++    const std::function<bool(std::int64_t, std::int64_t)>& goOn
++)
++{
++    const std::int64_t ny = grid.n[1], nz = grid.n[2], count = grid.count();
++    struct Move
++    {
++        std::int64_t by = 0;
++        double length = 0;
++        std::vector<std::int64_t> past;  // the cubes a step over an edge or a corner passes
++    };
++    std::vector<Move> moves;
++    for (int i = -1; i <= 1; ++i) {
++        for (int j = -1; j <= 1; ++j) {
++            for (int k = -1; k <= 1; ++k) {
++                if (i == 0 && j == 0 && k == 0) {
++                    continue;
++                }
++                Move move {(i * ny + j) * nz + k, grid.size * std::sqrt(double(i * i + j * j + k * k)), {}};
++                for (int part = 1; part < 7; ++part) {
++                    const std::int64_t to = (((part & 1) ? i : 0) * ny + ((part & 2) ? j : 0)) * nz + ((part & 4) ? k : 0);
++                    if (to != 0 && to != move.by) {
++                        move.past.push_back(to);
++                    }
++                }
++                moves.push_back(std::move(move));
++            }
++        }
++    }
++    const double least = grid.size * *std::min_element(factor, factor + count);
++    const auto place = [&](std::int64_t f) {
++        return std::array<std::int64_t, 3> {f / nz / ny, f / nz % ny, f % nz};
++    };
++    const auto end = place(goal);
++    const auto left = [&](std::int64_t f) {
++        const auto at = place(f);
++        const auto i = at[0] - end[0], j = at[1] - end[1], k = at[2] - end[2];
++        return least * std::sqrt(static_cast<double>(i * i + j * j + k * k));
++    };
++
++    CubePath out;
++    std::vector<double> best(count, std::numeric_limits<double>::infinity());
++    std::vector<std::int64_t> from(count, -1);
++    std::vector<char> done(count);
++    using Open = std::tuple<double, double, std::int64_t>;  // (cost to the goal at least, so far, cube)
++    std::priority_queue<Open, std::vector<Open>, std::greater<>> open;
++    best[start] = 0;
++    open.emplace(left(start), 0.0, start);
++    double nearest = std::numeric_limits<double>::infinity();
++    while (!open.empty()) {
++        const auto [at_least, cost, cube] = open.top();
++        open.pop();
++        if (done[cube]) {
++            continue;
++        }
++        if (cube == goal) {
++            for (std::int64_t f = cube; f != -1; f = from[f]) {
++                out.cubes.push_back(f);
++            }
++            std::reverse(out.cubes.begin(), out.cubes.end());
++            return out;
++        }
++        done[cube] = 1;
++        ++out.explored;
++        if (at_least - cost < nearest) {
++            nearest = at_least - cost;
++            out.nearest = cube;
++        }
++        if (out.explored % 100000 == 0 && goOn && !goOn(out.explored, out.nearest)) {
++            out.stopped = true;
++            return out;
++        }
++        for (const Move& move : moves) {
++            const std::int64_t next = cube + move.by;
++            if (done[next] || state[next] == 2) {
++                continue;
++            }
++            double step = 0;
++            if (state[next] != 0) {
++                if (!depth) {
++                    continue;
++                }
++                step = move.length * (1.0 + penalty * depth[next] * depth[next]);
++            }
++            else {
++                if (!depth
++                    && std::any_of(move.past.begin(), move.past.end(), [&](std::int64_t p) { return state[cube + p] != 0; })) {
++                    continue;
++                }
++                step = move.length * factor[next];
++            }
++            if (cost + step < best[next]) {
++                best[next] = cost + step;
++                from[next] = cube;
++                open.emplace(cost + step + left(next), cost + step, next);
++            }
++        }
++    }
++    return out;
++}
+diff --git a/src/Mod/Part/App/CubeGrid.h b/src/Mod/Part/App/CubeGrid.h
+new file mode 100644
+index 000000000..a53b117b1
+--- /dev/null
++++ b/src/Mod/Part/App/CubeGrid.h
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <vector>
++
++#include <TopoDS_Shape.hxx>
++
++#include <Mod/Part/PartGlobal.h>
++
++namespace Part::ViewTools
++{
++
++/// A box of space cut into cubes, numbered (i * n[1] + j) * n[2] + k
++struct CubeGrid
++{
++    std::array<double, 3> origin {};
++    double size = 1;
++    std::array<std::int64_t, 3> n {};
++
++    std::int64_t count() const
++    {
++        return n[0] * n[1] * n[2];
++    }
++};
++
++/** The triangles of each shape where it lies, nine numbers each, at most about \a deflection off its
++ * surface.  The shapes themselves get no triangles.  A face that cannot be cut into triangles is
++ * left out. */
++PartExport std::vector<std::vector<double>> trianglesOf(const std::vector<TopoDS_Shape>& shapes, double deflection);
++
++/// Sets \a target (one byte a cube) to 1 where the middle of the cube is within \a reach of a triangle
++PartExport void markCubes(
++    const double* triangles,
++    std::size_t count,
++    const CubeGrid& grid,
++    double reach,
++    std::uint8_t* target
++);
++
++struct CubePath
++{
++    std::vector<std::int64_t> cubes;  // from start to goal, empty when there is no way
++    std::int64_t explored = 0;
++    std::int64_t nearest = -1;  // of those explored, one of the nearest to the goal
++    bool stopped = false;
++};
++
++/** The cheapest way from cube to cube, through faces, edges and corners.
++ * \a state: 0 free, 1 blocked, 2 the border (there has to be one all around); a step over an edge
++ * or a corner passes no blocked cube.  \a factor: what a mm in each cube costs.  \a depth, when
++ * given: blocked cubes may be crossed, at 1 + penalty * depth² a mm.  \a goOn is asked now and then
++ * (explored, nearest) whether to go on. */
++PartExport CubePath cubePath(
++    const std::uint8_t* state,
++    const CubeGrid& grid,
++    std::int64_t start,
++    std::int64_t goal,
++    const double* factor,
++    const std::uint8_t* depth,
++    double penalty,
++    const std::function<bool(std::int64_t, std::int64_t)>& goOn
++);
++
++}  // namespace Part::ViewTools
+diff --git a/src/Mod/Part/App/ViewToolsPy.cpp b/src/Mod/Part/App/ViewToolsPy.cpp
+index 4636982d6..d7b35227a 100644
+--- a/src/Mod/Part/App/ViewToolsPy.cpp
++++ b/src/Mod/Part/App/ViewToolsPy.cpp
+@@ -11,6 +11,8 @@
+ #include <array>
+ #include <cmath>
+ #include <cstdint>
++#include <functional>
++#include <new>
+ #include <string>
+ #include <vector>
+ 
+@@ -28,6 +30,7 @@
+ #include <Base/PlacementPy.h>
+ #include <Base/VectorPy.h>
+ 
++#include "CubeGrid.h"
+ #include "OCCError.h"
+ #include "TopoShapePy.h"
+ #include "ShapeDigest.h"
+@@ -775,6 +778,194 @@ PyObject* interferenceProgressPy(PyObject* /*self*/, PyObject* /*args*/)
+     return Py_BuildValue("(nn)", static_cast<Py_ssize_t>(done), static_cast<Py_ssize_t>(total));
+ }
+ 
++// What a function made of buffers is given, let go of at its end
++struct Buffer
++{
++    Py_buffer view {};
++
++    Buffer() = default;
++    Buffer(const Buffer&) = delete;
++    Buffer& operator=(const Buffer&) = delete;
++    ~Buffer()
++    {
++        if (view.obj) {
++            PyBuffer_Release(&view);
++        }
++    }
++    void expect(std::int64_t bytes, const char* what) const
++    {
++        if (view.len != bytes) {
++            throw Py::ValueError(std::string(what) + ": not one value for each cube");
++        }
++    }
++};
++
++// Work without the interpreter held; an exception comes out with it held again
++template<typename Work>
++void withoutInterpreter(const Work& work)
++{
++    PyThreadState* state = PyEval_SaveThread();
++    try {
++        work();
++    }
++    catch (...) {
++        PyEval_RestoreThread(state);
++        throw;
++    }
++    PyEval_RestoreThread(state);
++}
++
++template<typename Work>
++PyObject* saidInPython(const Work& work)
++{
++    try {
++        return work();
++    }
++    catch (const Py::Exception&) {
++        return nullptr;
++    }
++    catch (const Base::Exception& e) {
++        e.setPyException();
++        return nullptr;
++    }
++    catch (const Standard_Failure& e) {
++        PyErr_SetString(Part::PartExceptionOCCError, e.GetMessageString());
++        return nullptr;
++    }
++    catch (const std::bad_alloc&) {
++        return PyErr_NoMemory();
++    }
++}
++
++void checkGrid(const CubeGrid& grid)
++{
++    if (!(grid.size > 0) || std::ranges::any_of(grid.n, [](std::int64_t n) { return n < 1 || n > 1000000; })
++        || grid.count() > 2000000000) {
++        throw Py::ValueError("the size of the cubes and how many there are along X, Y and Z");
++    }
++}
++
++PyObject* trianglesOfPy(PyObject* /*self*/, PyObject* args)
++{
++    PyObject* shapesObj {};
++    double deflection = 0;
++    if (!PyArg_ParseTuple(args, "Od", &shapesObj, &deflection)) {
++        return nullptr;
++    }
++    return saidInPython([&]() -> PyObject* {
++        std::vector<TopoDS_Shape> shapes;
++        for (const auto& o : Py::Sequence(shapesObj)) {
++            if (!PyObject_TypeCheck(o.ptr(), &Part::TopoShapePy::Type)) {
++                throw Py::TypeError("trianglesOf expects shapes");
++            }
++            shapes.push_back(static_cast<Part::TopoShapePy*>(o.ptr())->getTopoShapePtr()->getShape());
++            if (shapes.back().IsNull()) {
++                throw Py::ValueError("trianglesOf: a shape is empty");
++            }
++        }
++        if (!(deflection > 0)) {
++            throw Py::ValueError("trianglesOf: the deflection has to be more than 0");
++        }
++        std::vector<std::vector<double>> triangles;
++        withoutInterpreter([&] { triangles = trianglesOf(shapes, deflection); });
++        Py::List list;
++        for (const auto& t : triangles) {
++            list.append(Py::asObject(PyBytes_FromStringAndSize(
++                reinterpret_cast<const char*>(t.data()), static_cast<Py_ssize_t>(t.size() * sizeof(double)))));
++        }
++        return Py::new_reference_to(list);
++    });
++}
++
++PyObject* markCubesPy(PyObject* /*self*/, PyObject* args)
++{
++    Buffer triangles, target;
++    CubeGrid grid;
++    double reach = 0;
++    if (!PyArg_ParseTuple(args, "y*(ddd)d(LLL)dw*", &triangles.view, &grid.origin[0], &grid.origin[1], &grid.origin[2],
++                          &grid.size, &grid.n[0], &grid.n[1], &grid.n[2], &reach, &target.view)) {
++        return nullptr;
++    }
++    return saidInPython([&]() -> PyObject* {
++        checkGrid(grid);
++        target.expect(grid.count(), "markCubes: target");
++        const std::size_t one = 9 * sizeof(double);
++        if (triangles.view.len % one != 0) {
++            throw Py::ValueError("markCubes: a triangle is nine numbers");
++        }
++        withoutInterpreter([&] {
++            markCubes(static_cast<const double*>(triangles.view.buf), triangles.view.len / one, grid, reach,
++                      static_cast<std::uint8_t*>(target.view.buf));
++        });
++        Py_RETURN_NONE;
++    });
++}
++
++PyObject* cubePathPy(PyObject* /*self*/, PyObject* args, PyObject* kwds)
++{
++    static const char* kwlist[]
++        = {"state", "size", "n", "start", "goal", "factor", "depth", "penalty", "goOn", nullptr};
++    Buffer state, factor, depth;
++    CubeGrid grid;
++    long long start = 0, goal = 0;
++    double penalty = 40;
++    PyObject* goOn = Py_None;
++    if (!PyArg_ParseTupleAndKeywords(args, kwds, "y*d(LLL)LLy*|z*dO", const_cast<char**>(kwlist), &state.view,
++                                     &grid.size, &grid.n[0], &grid.n[1], &grid.n[2], &start, &goal, &factor.view,
++                                     &depth.view, &penalty, &goOn)) {
++        return nullptr;
++    }
++    return saidInPython([&]() -> PyObject* {
++        checkGrid(grid);
++        state.expect(grid.count(), "cubePath: state");
++        factor.expect(grid.count() * static_cast<std::int64_t>(sizeof(double)), "cubePath: factor");
++        if (depth.view.buf) {
++            depth.expect(grid.count(), "cubePath: depth");
++        }
++        const auto* cubes = static_cast<const std::uint8_t*>(state.view.buf);
++        for (const long long f : {start, goal}) {
++            if (f < 0 || f >= grid.count() || cubes[f] == 2) {
++                throw Py::ValueError("cubePath: start and goal are cubes inside the border");
++            }
++        }
++        for (std::int64_t f = 0; f < grid.count(); ++f) {
++            const auto i = f / grid.n[2] / grid.n[1], j = f / grid.n[2] % grid.n[1], k = f % grid.n[2];
++            if ((i == 0 || j == 0 || k == 0 || i == grid.n[0] - 1 || j == grid.n[1] - 1 || k == grid.n[2] - 1)
++                && cubes[f] != 2) {
++                throw Py::ValueError("cubePath: the border has to be all around");
++            }
++        }
++        bool failed = false;
++        std::function<bool(std::int64_t, std::int64_t)> ask;
++        if (goOn != Py_None) {
++            ask = [&](std::int64_t explored, std::int64_t nearest) {
++                Base::PyGILStateLocker lock;
++                PyObject* said = PyObject_CallFunction(goOn, "LL", static_cast<long long>(explored),
++                                                       static_cast<long long>(nearest));
++                const int yes = said ? PyObject_IsTrue(said) : -1;
++                Py_XDECREF(said);
++                failed = yes < 0;
++                return yes > 0;
++            };
++        }
++        CubePath way;
++        withoutInterpreter([&] {
++            way = cubePath(cubes, grid, start, goal, static_cast<const double*>(factor.view.buf),
++                           static_cast<const std::uint8_t*>(depth.view.buf), penalty, ask);
++        });
++        if (failed) {
++            return nullptr;
++        }
++        Py::List path;
++        for (const std::int64_t f : way.cubes) {
++            path.append(Py::Long(static_cast<PY_LONG_LONG>(f)));
++        }
++        return Py::new_reference_to(Py::TupleN(path, Py::Long(static_cast<PY_LONG_LONG>(way.explored)),
++                                               Py::Long(static_cast<PY_LONG_LONG>(way.nearest)),
++                                               Py::Boolean(way.stopped)));
++    });
++}
++
+ PyObject* nearPairsPy(PyObject* /*self*/, PyObject* args, PyObject* kwds)
+ {
+     static const char* kwlist[] = {"shapes", "bodies", "places", "background", nullptr};
+@@ -1156,6 +1347,29 @@ PyMethodDef methods[] = {
+      "(findInterferences(pairs=...)). bodies: for each shape the number of the body it goes with.\n"
+      "places: a list for each place, with the Placement by which each body has moved from where\n"
+      "the shapes are. Pairs that lie to each other as they do at rest are left out."},
++    {"trianglesOf",
++     trianglesOfPy,
++     METH_VARARGS,
++     "trianglesOf(shapes, deflection)\n"
++     "For each shape the bytes of its triangles where it lies (nine float64 each), at most about\n"
++     "deflection off its surface. The shapes get no triangles of their own."},
++    {"markCubes",
++     markCubesPy,
++     METH_VARARGS,
++     "markCubes(triangles, origin, size, n, reach, target)\n"
++     "Space from origin as n = (nx, ny, nz) cubes: target (a writable buffer, one byte a cube,\n"
++     "numbered (i * ny + j) * nz + k) is set to 1 where the middle of the cube is within reach\n"
++     "of a triangle (trianglesOf)."},
++    {"cubePath",
++     reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(cubePathPy)),
++     METH_VARARGS | METH_KEYWORDS,
++     "cubePath(state, size, n, start, goal, factor, depth=None, penalty=40.0, goOn=None)\n"
++     "(path, explored, nearest, stopped): the cheapest way over the cubes of markCubes from cube\n"
++     "start to cube goal, [] when there is none. state: a byte a cube, 0 free, 1 blocked, 2 the\n"
++     "border, which has to be all around. factor: a float64 a cube, what a mm in it costs. depth (a\n"
++     "byte a cube): blocked cubes may be crossed, at 1 + penalty * depth**2 a mm. goOn(explored,\n"
++     "nearest) is asked now and then; False stops the search. nearest: the cube explored that is\n"
++     "nearest to the goal."},
+     {nullptr, nullptr, 0, nullptr},
+ };
+ 
+diff --git a/src/Mod/Unified/CableRoute.py b/src/Mod/Unified/CableRoute.py
+index f4c511ff8..b72f075d1 100644
+--- a/src/Mod/Unified/CableRoute.py
++++ b/src/Mod/Unified/CableRoute.py
+@@ -28,11 +28,10 @@ coordinates; or a bare [x, y, z].
+ How the route is found:
+ 
+ 1. A grid of cubes (voxels) over the model's box. The cube size h is the wire's radius plus the
+-   clearance (R), made coarser while there would be more cubes than max_cells (default 400 000).
+-2. The parts are made blocked cubes: their faces are sampled (tessellated, then points at most h/2
+-   apart) and every cube whose centre is within R + 0.87 h of a sample is blocked (half a cube's
+-   diagonal more than R, so that any point in a free cube is R from the parts). The inside of a
+-   thick part is not filled: its faces wall it.
++   clearance (R), made coarser while there would be more cubes than max_cells (default 8 000 000).
++2. The parts are made blocked cubes: every cube whose centre is within R + 0.87 h of the triangles
++   of their faces is blocked (half a cube's diagonal more than R, so that any point in a free cube
++   is R from the parts). The inside of a thick part is not filled: its faces wall it.
+ 3. A* over the free cubes (26 neighbours; a diagonal move only when the cubes it cuts past are free
+    too). A cube beside a part costs a little less (wall_bonus 0.15) so that the route follows walls
+    and frames; one near an "along" part less still (along_bonus 0.35).
+@@ -59,7 +58,6 @@ the direction by `pull` mm (AssemblySequence.sweep_path, as --service): the part
+ """
+ 
+ import fnmatch
+-import heapq
+ import json
+ import math
+ import os
+@@ -78,19 +76,18 @@ DEFAULTS = {
+     "bend_factor": 5.0,      # minimum bend radius = bend_factor x diameter when not given
+     "service_loop": 10.0,    # % added to the length
+     "pull": 20.0,            # mm the plug is pulled out
+-    "max_cells": 400000,     # cubes of the grid at most
++    "max_cells": 8000000,    # cubes of the grid at most
+     "resolution": None,      # mm: the cube size (default the wire's radius + clearance)
+     "wall_bonus": 0.15,      # a cube beside a part costs this much less
+     "along_bonus": 0.35,     # a cube near an "along" part
+     "insert": None,          # mm the cable goes into the connector part (default its diameter)
+     "lead": None,            # mm straight out of the connector (default the bend radius + R)
+-    "max_seconds": 60.0,     # search time of one cable at most
+-    "time_limit": 900.0,     # s: the whole of one cable at most (grid, search); then it stops and says where
++    "max_seconds": None,     # search time of one cable at most (no limit unless given)
++    "time_limit": None,      # s: the whole of one cable at most (grid, search); then it stops and says where
+     "region": None,          # [x0, y0, z0, x1, y1, z1]: only the parts in this box are obstacles
+ }
+ ERROR, WARNING, INFO = "error", "warning", "info"
+ SEVERITY_JA = {ERROR: "エラー", WARNING: "警告", INFO: "情報"}
+-MAX_SAMPLES = 4000000        # surface points at most (the sampling is made coarser beyond)
+ 
+ 
+ def _np():
+@@ -171,6 +168,11 @@ def _num(value, what, name, positive=True, zero_ok=False):
+     return x
+ 
+ 
++def _seconds(value):
++    """A limit of time, None: none"""
++    return None if value is None else float(value)
++
++
+ def cable_options(spec, c, index):
+     """The options of one cable with the file's defaults filled in"""
+     if not isinstance(c, dict):
+@@ -203,8 +205,8 @@ def cable_options(spec, c, index):
+            "wall_bonus": float(opt("wall_bonus", default=DEFAULTS["wall_bonus"])),
+            "along_bonus": float(opt("along_bonus", default=DEFAULTS["along_bonus"])),
+            "insert": opt("insert"), "lead": opt("lead"),
+-           "max_seconds": float(opt("max_seconds", default=DEFAULTS["max_seconds"])),
+-           "time_limit": float(opt("time_limit", default=DEFAULTS["time_limit"])),
++           "max_seconds": _seconds(opt("max_seconds")),
++           "time_limit": _seconds(opt("time_limit")),
+            "region": opt("region", default=DEFAULTS["region"])}  # fmt: skip
+     if out["region"] is not None:
+         out["region"] = region_box(out["region"], name)
+@@ -336,53 +338,6 @@ def resolve_end(doc, e, where, shapes, default_pull):
+ 
+ 
+ # ------------------------------------------------------------------ the grid
+-def surface_points(shape, s):
+-    """Points on the faces of shape at most about s apart (numpy N x 3)"""
+-    np = _np()
+-    tol = max(0.02, min(0.5, s * 0.25))
+-    try:
+-        pts, tris = shape.tessellate(tol)
+-    except Exception:
+-        pts, tris = [], []
+-    if not pts:
+-        return np.zeros((0, 3))
+-    P = np.array([(p.x, p.y, p.z) for p in pts], dtype=float)
+-    if not tris:
+-        return P
+-    T = np.asarray(tris, dtype=np.int64)
+-    A, B, C = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
+-    # the longest edge as the base (B-C), the apex A: rows parallel to the base
+-    e = [np.linalg.norm(B - C, axis=1), np.linalg.norm(C - A, axis=1), np.linalg.norm(A - B, axis=1)]
+-    which = np.argmax(np.stack(e, axis=1), axis=1)
+-    A2 = np.where((which == 0)[:, None], A, np.where((which == 1)[:, None], B, C))
+-    B2 = np.where((which == 0)[:, None], B, np.where((which == 1)[:, None], C, A))
+-    C2 = np.where((which == 0)[:, None], C, np.where((which == 1)[:, None], A, B))
+-    base = np.linalg.norm(C2 - B2, axis=1)
+-    area2 = np.linalg.norm(np.cross(B2 - A2, C2 - A2), axis=1)
+-    height = np.where(base > 1e-12, area2 / np.maximum(base, 1e-12), 0.0)
+-    nr = np.clip(np.ceil(height / s).astype(np.int64), 1, 400)
+-    nc = np.clip(np.ceil(base / s).astype(np.int64), 1, 400)
+-    out = [P]
+-    keys = nr * 1000 + nc
+-    for key in np.unique(keys):
+-        r, c = int(key // 1000), int(key % 1000)
+-        if r <= 1 and c <= 1:
+-            continue
+-        sel = keys == key
+-        t = np.linspace(0.0, 1.0, r + 1)
+-        u = np.linspace(0.0, 1.0, c + 1)
+-        tt, uu = np.meshgrid(t, u, indexing="ij")
+-        tt, uu = tt.ravel(), uu.ravel()
+-        # P(t, u) = (1 - t)((1 - u) B + u C) + t A
+-        wa = tt
+-        wb = (1 - tt) * (1 - uu)
+-        wc = (1 - tt) * uu
+-        pts = (A2[sel][:, None, :] * wa[None, :, None] + B2[sel][:, None, :] * wb[None, :, None]
+-               + C2[sel][:, None, :] * wc[None, :, None])  # fmt: skip
+-        out.append(pts.reshape(-1, 3))
+-    return np.concatenate(out)
+-
+-
+ class Grid:
+     """Cubes of size h over a box, one blocked layer around it. state: 0 free, 1 blocked (a part
+     within reach), 2 the border"""
+@@ -428,34 +383,10 @@ class Grid:
+     def inside(self, ijk):
+         return all(0 <= ijk[a] < self.n[a] for a in range(3))
+ 
+-    def mark(self, pts, reach, target):
+-        """target[cube] = True for each cube whose centre is within reach of a point, and each cube
+-        a point is in"""
+-        np = _np()
+-        if len(pts) == 0:
+-            return
+-        h = self.h
+-        q = (pts - self.o) / h
+-        base = np.floor(q).astype(np.int64)
+-        flat_t = target.reshape(-1)
+-        _nx, ny, nz = self.n
+-        m = int(math.ceil(reach / h + 0.5))
+-        n_arr = np.array(self.n)
+-        for di in range(-m, m + 1):
+-            for dj in range(-m, m + 1):
+-                for dk in range(-m, m + 1):
+-                    lb = h * math.sqrt(sum(max(0.0, abs(x) - 0.5) ** 2 for x in (di, dj, dk)))
+-                    if lb > reach:
+-                        continue
+-                    ci = base + np.array([di, dj, dk])
+-                    ok = np.all((ci >= 0) & (ci < n_arr), axis=1)
+-                    if (di, dj, dk) != (0, 0, 0):
+-                        c = (ci + 0.5) * h + self.o
+-                        ok &= np.einsum("ij,ij->i", pts - c, pts - c) <= reach * reach
+-                    if not ok.any():
+-                        continue
+-                    sel = ci[ok]
+-                    flat_t[(sel[:, 0] * ny + sel[:, 1]) * nz + sel[:, 2]] = True
++    def mark(self, triangles, reach, target):
++        """target[cube] = True for each cube whose centre is within reach of the triangles
++        (Part.trianglesOf)"""
++        Part.markCubes(triangles, tuple(self.o), self.h, self.n, reach, target)
+         self._state = None
+ 
+     def state(self):
+@@ -510,96 +441,22 @@ def choose_resolution(box, R, d, max_cells, given=None):
+ 
+ 
+ # ------------------------------------------------------------------ the search
+-def _moves(n, h):
+-    sx, sy = n[1] * n[2], n[2]
+-    out = []
+-    for di in (-1, 0, 1):
+-        for dj in (-1, 0, 1):
+-            for dk in (-1, 0, 1):
+-                if (di, dj, dk) == (0, 0, 0):
+-                    continue
+-                subs = []
+-                for a in ((0, di) if di else (0,)):
+-                    for b in ((0, dj) if dj else (0,)):
+-                        for c in ((0, dk) if dk else (0,)):
+-                            if (a, b, c) not in ((0, 0, 0), (di, dj, dk)):
+-                                subs.append(a * sx + b * sy + c)
+-                out.append((di * sx + dj * sy + dk, h * math.sqrt(di * di + dj * dj + dk * dk), tuple(subs)))
+-    return out
++def search(grid, start, goal, factor, deadline=None, depth=None, progress=None):
++    """(cubes (flat) from start to goal, how many were looked at, the one nearest the goal). The cubes
++    None when there is no way, "timeout" when the deadline came first. factor: cost of a mm in each
++    cube. depth: how deep each cube is in the blocked band (1 at its edge .. 4 at a part's face):
++    blocked cubes may be crossed then, at many times the cost"""
+ 
++    def go_on(explored, _nearest):
++        if progress is not None:
++            progress(explored)
++        return deadline is None or time.monotonic() <= deadline
+ 
+-def astar(grid, start, goal, factor, deadline, relaxed=None, penalty=40.0, progress=None, closest=None):
+-    """Cubes (flat) from start to goal, or None. factor: cost a cube (list). relaxed: the depth of
+-    each cube in the blocked band (bytes, 1 at its edge .. 4 at a part's face): blocked cubes may be
+-    crossed at (1 + penalty x depth²) times the cost. ("timeout", explored) when out of time"""
+-    state = grid.state()
+-    nz, ny = grid.n[2], grid.n[1]
+-    h = grid.h
+-    moves = _moves(grid.n, h)
+-    gi, gj, gk = grid.unflat(goal)
+-    fmin = min(factor) if factor else 1.0
+-    hk = h * fmin
+-    sqrt = math.sqrt
+-
+-    def heur(f):
+-        k = f % nz
+-        r = f // nz
+-        j = r % ny
+-        i = r // ny
+-        return hk * sqrt((i - gi) ** 2 + (j - gj) ** 2 + (k - gk) ** 2)
+-
+-    g = {start: 0.0}
+-    came = {start: -1}
+-    closed = bytearray(grid.N)
+-    heap = [(heur(start), 0.0, start)]
+-    pops = 0
+-    push, pop = heapq.heappush, heapq.heappop
+-    while heap:
+-        _f, gc, cur = pop(heap)
+-        if closed[cur]:
+-            continue
+-        if cur == goal:
+-            path = [cur]
+-            while came[path[-1]] != -1:
+-                path.append(came[path[-1]])
+-            path.reverse()
+-            return path, pops
+-        closed[cur] = 1
+-        pops += 1
+-        if pops % 20000 == 0:
+-            if closest is not None:
+-                # the cube nearest the goal reached so far (said when the search runs out of time)
+-                if not closest or heur(cur) < closest[1]:
+-                    closest[:] = [cur, heur(cur)]
+-            if progress is not None:
+-                progress(pops)
+-            if time.monotonic() > deadline:
+-                return "timeout", pops
+-        for off, ln, subs in moves:
+-            nb = cur + off
+-            s = state[nb]
+-            if closed[nb] or s == 2:
+-                continue
+-            if s:
+-                if not relaxed:
+-                    continue
+-                c = ln * (1.0 + penalty * relaxed[nb] * relaxed[nb])
+-            else:
+-                if not relaxed and subs:
+-                    bad = False
+-                    for x in subs:
+-                        if state[cur + x]:
+-                            bad = True
+-                            break
+-                    if bad:
+-                        continue
+-                c = ln * factor[nb]
+-            ng = gc + c
+-            if ng < g.get(nb, 1e300):
+-                g[nb] = ng
+-                came[nb] = cur
+-                push(heap, (ng + heur(nb), ng, nb))
+-    return None, pops
++    if deadline is not None and time.monotonic() > deadline:
++        return "timeout", 0, start
++    path, explored, nearest, stopped = Part.cubePath(grid.state(), grid.h, grid.n, start, goal, factor, depth,
++                                                     goOn=go_on)  # fmt: skip
++    return "timeout" if stopped else path or None, explored, nearest
+ 
+ 
+ def _free_near(grid, ijk, cubes=3):
+@@ -1023,11 +880,10 @@ def _bottleneck(doc, grid, start, goal, factor, shapes, R, Rg, deadline):
+     depth = np.zeros(grid.n, dtype=np.uint8)
+     for frac in (1.0, 0.75, 0.5, 0.25):
+         m = np.zeros(grid.n, dtype=bool)
+-        for pts in grid.samples.values():
+-            grid.mark(pts, max(Rg * frac, 1e-3), m)
++        grid.mark(grid.triangles, Rg * frac, m)
+         depth += m
+     depth[~grid.blocked] = 0
+-    path, _n = astar(grid, start, goal, factor, deadline + 30.0, relaxed=depth.reshape(-1).tobytes())
++    path, _n, _nearest = search(grid, start, goal, factor, None if deadline is None else deadline + 30.0, depth)
+     if not path or path == "timeout":
+         return []
+     runs, cur = [], []
+@@ -1080,7 +936,7 @@ def route_cable(doc, co, shapes, cable_names, grids, progress=None):
+     a = resolve_end(doc, co["from"], "%s の from" % name, shapes, co["pull"])
+     b = resolve_end(doc, co["to"], "%s の to" % name, shapes, co["pull"])
+     obstacles = {n: s for n, s in shapes.items() if n not in cable_names}
+-    limit = t0 + co["time_limit"]
++    limit = math.inf if co["time_limit"] is None else t0 + co["time_limit"]
+     region = co.get("region")
+     if region is not None:
+         # only the parts in the box: a large model (1,234 parts) took longer than the run's limit
+@@ -1118,44 +974,26 @@ def route_cable(doc, co, shapes, cable_names, grids, progress=None):
+     grid = grids.get(key)
+     if grid is None:
+         grid = Grid(box, h)
+-        samples = {}
+-        s = min(h, R) * 0.5
+-        said = time.monotonic()
+-        total = len(obstacles)
++        tol = max(0.02, min(0.5, min(h, R) * 0.1))
++        total, some, triangles = len(obstacles), 16, []
+         if progress:
+             progress("配線 %s: 格子 %d×%d×%d（%.1f mm 角）に部品 %d 個を置く …" % ((name,) + grid.n + (h, total)))
+-        slow = []  # (seconds, label) of the parts that took long to place
+-        for k, (n, sh) in enumerate(obstacles.items()):
++        said = time.monotonic()
++        parts_ = list(obstacles.values())
++        for k in range(0, total, some):
+             now = time.monotonic()
+             if progress and now - said > 5.0:
+                 said = now
+                 progress("配線 %s: 格子に部品を置いています %d/%d（%.0f 秒）" % (name, k, total, now - t0))
+             if now > limit:
+-                worst = "、".join("%s %.0f 秒" % (lb, sec) for sec, lb in sorted(slow, reverse=True)[:3])
+-                issues.append(_issue(ERROR, "timeout", "時間切れ（%.0f 秒）: 格子に部品を置く途中（%d/%d 個）%s。region で範囲を絞るか、"
+-                                     "time_limit を延ばすか、resolution を粗く" % (
+-                                         co["time_limit"], k, total,
+-                                         "。時間のかかった部品: " + worst if worst else "")))  # fmt: skip
++                issues.append(_issue(ERROR, "timeout", "時間切れ（%.0f 秒）: 格子に部品を置く途中（%d/%d 個）。region で範囲を絞るか、"
++                                     "time_limit を延ばすか、resolution を粗く" % (co["time_limit"], k, total)))  # fmt: skip
+                 rep["seconds"] = _r(time.monotonic() - t0)
+                 return rep, None
+-            began = time.monotonic()
+-            pts = surface_points(sh, s)
+-            if len(pts) > MAX_SAMPLES:
+-                pts = surface_points(sh, s * math.sqrt(len(pts) / float(MAX_SAMPLES)))
+-            took = time.monotonic() - began
+-            if took > 5.0:
+-                # one part can take minutes (a big part with many curved faces): said by name, so
+-                # the progress does not just stop (trial 2026-12)
+-                o = doc.getObject(n.split("#")[0]) if doc is not None else None
+-                lb = o.Label if o is not None else n
+-                slow.append((took, lb))
+-                if progress:
+-                    progress("配線 %s: %s を置くのに %.0f 秒（%d/%d）" % (name, lb, took, k + 1, total))
+-                    said = time.monotonic()
+-            grid.mark(pts, Rg + s * 0.5, grid.blocked)
+-            samples[n] = pts
++            triangles += Part.trianglesOf(parts_[k:k + some], tol)
++        grid.triangles = b"".join(triangles)
++        grid.mark(grid.triangles, Rg + tol, grid.blocked)
+         grid.reach = Rg
+-        grid.samples = samples
+         grids[key] = grid
+     grid_seconds = time.monotonic() - tg
+     rep["grid"] = {"cube": _r(h, 3), "cubes": grid.N, "size": list(grid.n), "reach": _r(Rg, 3),
+@@ -1184,10 +1022,8 @@ def route_cable(doc, co, shapes, cable_names, grids, progress=None):
+                 issues.append(_issue(WARNING, "along_missing", "along: %r に合う部品がありません" % pat))
+             along_names += hit
+         for n in along_names:
+-            pts = surface_points(obstacles[n], min(h, R) * 0.5)
+-            grid.mark(pts, Rg + 2.0 * h, mask)
++            grid.mark(Part.trianglesOf([obstacles[n]], 0.5)[0], Rg + 2.0 * h, mask)
+         factor[mask & ~grid.blocked & ~grid.border] = 1.0 - co["along_bonus"]
+-    fac_list = factor.reshape(-1).tolist()
+     cost = _Cost(grid, factor)
+     # the points the route goes through: the ends' leads, the vias
+     stubs = []
+@@ -1224,7 +1060,8 @@ def route_cable(doc, co, shapes, cable_names, grids, progress=None):
+                                  % (k + 1, p.x, p.y, p.z)))  # fmt: skip
+             rep["seconds"] = _r(time.monotonic() - t0)
+             return rep, None
+-    deadline = min(time.monotonic() + co["max_seconds"], limit)
++    until = min(time.monotonic() + (math.inf if co["max_seconds"] is None else co["max_seconds"]), limit)
++    deadline = None if until == math.inf else until
+     ta = time.monotonic()
+     free = int(grid.N - grid.blocked.sum() - grid.border.sum())
+     said = [time.monotonic()]
+@@ -1240,24 +1077,23 @@ def route_cable(doc, co, shapes, cable_names, grids, progress=None):
+     for k in range(len(stops) - 1):
+         ci, cj = grid.cell(stops[k]), grid.cell(stops[k + 1])
+         si, gj = grid.flat(ci), grid.flat(cj)
+-        closest = []
+-        path, n = astar(grid, si, gj, fac_list, deadline, progress=searched, closest=closest)
++        path, n, closest = search(grid, si, gj, factor, deadline, progress=searched)
+         explored += n
+         if path == "timeout":
+-            text = "時間切れ（探索 %.0f 秒・全体 %.0f 秒まで）: 経路を探しきれませんでした（空きの格子 %d 個のうち %d 個を探した）" % (
+-                co["max_seconds"], co["time_limit"], free, explored)
+-            if closest:
+-                at = grid.center(grid.unflat(closest[0]))
+-                text += "。いちばん近づいた所 (%.0f, %.0f, %.0f)、行き先まで直線で %.0f mm" % (
+-                    at.x, at.y, at.z, (at - stops[k + 1]).Length)
+-                rep["closest"] = [_r(at.x), _r(at.y), _r(at.z)]
++            text = "時間切れ（%s）: 経路を探しきれませんでした（空きの格子 %d 個のうち %d 個を探した）" % (
++                "・".join("%s %g 秒まで" % (what, co[key]) for what, key in (("探索", "max_seconds"), ("全体", "time_limit"))
++                         if co[key] is not None), free, explored)  # fmt: skip
++            at = grid.center(grid.unflat(closest))
++            text += "。いちばん近づいた所 (%.0f, %.0f, %.0f)、行き先まで直線で %.0f mm" % (
++                at.x, at.y, at.z, (at - stops[k + 1]).Length)
++            rep["closest"] = [_r(at.x), _r(at.y), _r(at.z)]
+             text += "。max_seconds を延ばすか、region で範囲を絞るか、resolution を粗く"
+             issues.append(_issue(ERROR, "timeout", text))
+             rep["seconds"] = _r(time.monotonic() - t0)
+             rep["search"] = {"explored": explored, "free": free, "seconds": _r(time.monotonic() - ta, 2)}
+             return rep, None
+         if path is None:
+-            where = _bottleneck(doc, grid, si, gj, fac_list, obstacles, R, Rg, deadline)
++            where = _bottleneck(doc, grid, si, gj, factor, obstacles, R, Rg, deadline)
+             rep["bottleneck"] = where
+             text = "経路がありません（%s から %s へ）" % (("from" if k == 0 else "via %d" % k),
+                                                 ("to" if k == len(stops) - 2 else "via %d" % (k + 1)))
+diff --git a/src/Mod/Unified/TestCableRoute.py b/src/Mod/Unified/TestCableRoute.py
+index 0b1769d88..8dfcfb622 100644
+--- a/src/Mod/Unified/TestCableRoute.py
++++ b/src/Mod/Unified/TestCableRoute.py
+@@ -259,6 +259,86 @@ class TestCableRoute(unittest.TestCase):
+         timeout = [i for i in c["issues"] if i["code"] == "timeout"][0]
+         self.assertIn("region", timeout["message"])
+ 
++    def test_no_limit_of_time_unless_asked(self):
++        options = CR.cable_options({}, CABLE, 0)
++        self.assertEqual((options["max_seconds"], options["time_limit"]), (None, None))
++        model(self.doc)
++        c = self._route([dict(CABLE, max_seconds=0.0)]).report["cables"][0]
++        self.assertEqual([i["code"] for i in c["issues"] if i["severity"] == "error"], ["timeout"])
++        self.assertEqual(len(c["closest"]), 3)
++
++    def test_cubes_near_the_triangles(self):
++        """each cube against the distance of its middle from the shape"""
++        import numpy as np
++
++        shape = Part.makeCylinder(4, 9, V(6, 7, 3), V(1, 0.3, 0.6)).cut(Part.makeBox(5, 5, 5, V(6, 6, 3)))
++        size, n, origin, reach = 1.3, (16, 14, 15), (-1.0, -2.0, -1.5), 1.7
++        target = np.zeros(n, dtype=bool)
++        Part.markCubes(Part.trianglesOf([shape], 0.002)[0], origin, size, n, reach, target)
++        faces = Part.Compound(shape.Faces)
++        for ijk in np.ndindex(*n):
++            at = V(*(o + (x + 0.5) * size for o, x in zip(origin, ijk)))
++            away = Part.Vertex(at).distToShape(faces)[0]
++            if abs(away - reach) > 0.01:
++                self.assertEqual(bool(target[ijk]), away < reach, (ijk, away))
++        self.assertTrue(target.any() and not target.all())
++        for wrong in (lambda: Part.markCubes(b"12", origin, size, n, reach, target),
++                      lambda: Part.markCubes(b"", origin, size, (3, 3, 3), reach, target)):  # fmt: skip
++            self.assertRaises(ValueError, wrong)
++
++    def test_the_way_found_is_the_cheapest(self):
++        """against the plainest search there is (every cube, no guess of what is left)"""
++        import heapq
++        import random
++
++        import numpy as np
++
++        some, n, size = random.Random(3), (9, 8, 10), 2.0
++        for wall in (0.15, 0.35, 0.6):
++            state = np.array([1 if some.random() < wall else 0 for _ in range(9 * 8 * 10)], dtype=np.uint8).reshape(n)
++            state[1, 1, 1] = state[7, 6, 8] = 0
++            inner = np.zeros(n, dtype=bool)
++            inner[1:-1, 1:-1, 1:-1] = True
++            state[~inner] = 2
++            factor = np.array([some.choice((0.65, 0.85, 1.0)) for _ in range(9 * 8 * 10)]).reshape(n)
++            for depth in (None, np.where(state == 1, 2, 0).astype(np.uint8)):
++
++                def step(a, b):
++                    """The cost of the step from cube a to its neighbour b, None: not free"""
++                    if state[b] == 2 or (state[b] and depth is None):
++                        return None
++                    if depth is None and any(state[c] for c in np.ndindex(2, 2, 2)
++                                             for c in [tuple(a[x] + c[x] * (b[x] - a[x]) for x in range(3))] if c != a):
++                        return None
++                    long = size * sum((a[x] - b[x]) ** 2 for x in range(3)) ** 0.5
++                    return long * (1 + 40.0 * int(depth[b]) ** 2 if state[b] else factor[b])
++
++                costs, open_ = {}, [(0.0, (1, 1, 1))]
++                while open_:
++                    cost, a = heapq.heappop(open_)
++                    if a in costs:
++                        continue
++                    costs[a] = cost
++                    for by in np.ndindex(3, 3, 3):
++                        b = tuple(a[x] + by[x] - 1 for x in range(3))
++                        c = None if b == a or b in costs else step(a, b)
++                        if c is not None:
++                            heapq.heappush(open_, (cost + c, b))
++                flat = lambda c: (c[0] * n[1] + c[1]) * n[2] + c[2]  # noqa: E731
++                path, explored, nearest, stopped = Part.cubePath(state, size, n, flat((1, 1, 1)), flat((7, 6, 8)), factor,
++                                                                 depth)  # fmt: skip
++                self.assertFalse(stopped)
++                if (7, 6, 8) not in costs:
++                    self.assertEqual(path, [])
++                    self.assertEqual(explored, len(costs))
++                    continue
++                cubes = [tuple(int(x) for x in np.unravel_index(f, n)) for f in path]
++                self.assertEqual((cubes[0], cubes[-1]), ((1, 1, 1), (7, 6, 8)))
++                self.assertAlmostEqual(sum(step(a, b) for a, b in zip(cubes, cubes[1:])), costs[7, 6, 8], places=9)
++        self.assertRaises(ValueError, Part.cubePath, state, size, n, 0, flat((7, 6, 8)), factor)
++        state[0, 0, 0] = 0
++        self.assertRaises(ValueError, Part.cubePath, state, size, n, flat((1, 1, 1)), flat((7, 6, 8)), factor)
++
+     def test_spec_errors(self):
+         model(self.doc)
+         with self.assertRaises(ValueError):
+diff --git a/src/Mod/Unified/cable-route.md b/src/Mod/Unified/cable-route.md
+index 0b1cb3163..f99734736 100644
+--- a/src/Mod/Unified/cable-route.md
++++ b/src/Mod/Unified/cable-route.md
+@@ -51,10 +51,10 @@ freecadcmd-plus model.FCStd --cables cables.json -o wired.FCStd --report route.j
+ | `insert` | コネクタの中へ入る長さ（mm）。既定は太さ。この部分だけ、設計の検査で重なってよいとする |
+ | `lead` | コネクタからまっすぐ出す長さ（mm）。既定は曲げ半径＋線の半径＋すき間 |
+ | `resolution` | 格子の大きさ（mm）。既定は線の半径＋すき間 |
+-| `max_cells` | 格子の数の上限。既定 400000。超えるときは格子を粗くする |
++| `max_cells` | 格子の数の上限。既定 8000000。超えるときは格子を粗くする |
+ | `wall_bonus`, `along_bonus` | 壁ぎわ・沿わせる部品の近くを安くする割合（既定 0.15、0.35。0 で無し） |
+-| `max_seconds` | 1 本の探索の時間の上限（秒）。既定 60 |
+-| `time_limit` | 1 本にかける時間の上限（秒、格子づくりと探索の合計）。既定 900。過ぎたら、どこまで進んだか（格子に置いた部品の数、探索でいちばん近づいた所）を言って止まる |
++| `max_seconds` | 1 本の探索の時間の上限（秒）。既定は上限なし |
++| `time_limit` | 1 本にかける時間の上限（秒、格子づくりと探索の合計）。既定は上限なし。過ぎたら、どこまで進んだか（格子に置いた部品の数、探索でいちばん近づいた所）を言って止まる |
+ | `region` | `[x0, y0, z0, x1, y1, z1]`（mm）: この箱に掛かる部品だけを障害物にする。部品の多いモデル向け。コマンドラインの `--cable-region x0,y0,z0,x1,y1,z1` は、region の無いケーブル全部に効く |
+ 
+ ### 端
+-- 
+2.43.0
+

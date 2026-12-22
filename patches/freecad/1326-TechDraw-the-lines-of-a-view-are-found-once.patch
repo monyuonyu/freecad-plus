@@ -1,0 +1,523 @@
+From 468299d389ef9de021da8632e5ef716daf9c7db7 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 20:22:34 +0900
+Subject: [PATCH 1326/1330] TechDraw: the lines of a view are found once
+
+The same view was worked out for each change of its scale, for the document and by the program that writes the PDF.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Assembly/App/AssemblyObject.cpp      |   9 +
+ src/Mod/Assembly/App/AssemblyObject.h        |   3 +
+ src/Mod/Assembly/App/AssemblyObject.pyi      |   8 +
+ src/Mod/Assembly/App/AssemblyObjectPyImp.cpp |  17 ++
+ src/Mod/TechDraw/App/CMakeLists.txt          |   2 +
+ src/Mod/TechDraw/App/DrawnLines.cpp          | 186 +++++++++++++++++++
+ src/Mod/TechDraw/App/DrawnLines.h            |  41 ++++
+ src/Mod/TechDraw/App/GeometryObject.cpp      |  24 +++
+ src/Mod/Unified/CliWriters.py                |   5 +
+ src/Mod/Unified/DrawingPdf.py                |   3 +-
+ src/Mod/Unified/TestAssemblySolve.py         |  45 +++++
+ 11 files changed, 342 insertions(+), 1 deletion(-)
+ create mode 100644 src/Mod/TechDraw/App/DrawnLines.cpp
+ create mode 100644 src/Mod/TechDraw/App/DrawnLines.h
+
+diff --git a/src/Mod/Assembly/App/AssemblyObject.cpp b/src/Mod/Assembly/App/AssemblyObject.cpp
+index 230f74fd2..033ae616b 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.cpp
++++ b/src/Mod/Assembly/App/AssemblyObject.cpp
+@@ -777,6 +777,15 @@ void AssemblyObject::rememberHeldJoints(const std::vector<App::DocumentObject*>&
+     }
+ }
+ 
++std::size_t AssemblyObject::numberOfSolverBodies() const
++{
++    std::unordered_set<const MbD::ASMTPart*> bodies;
++    for (const auto& [part, data] : objectPartMap) {
++        bodies.insert(data.part.get());
++    }
++    return bodies.size();
++}
++
+ void AssemblyObject::updateSolveStatus()
+ {
+     lastRedundantJoints.clear();
+diff --git a/src/Mod/Assembly/App/AssemblyObject.h b/src/Mod/Assembly/App/AssemblyObject.h
+index 0947ec5af..27bb7d015 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.h
++++ b/src/Mod/Assembly/App/AssemblyObject.h
+@@ -223,6 +223,9 @@ public:
+     int numberOfComponents() const;
+ 
+     void updateSolveStatus();
++    /// How many bodies the solver was given: parts that a fixed joint holds together are one
++    std::size_t numberOfSolverBodies() const;
++
+     inline int getLastDoF() const
+     {
+         return lastDoF;
+diff --git a/src/Mod/Assembly/App/AssemblyObject.pyi b/src/Mod/Assembly/App/AssemblyObject.pyi
+index 5d3918a81..3e670852f 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.pyi
++++ b/src/Mod/Assembly/App/AssemblyObject.pyi
+@@ -95,6 +95,14 @@ class AssemblyObject(Part):
+         Returns: None"""
+         ...
+ 
++    @constmethod
++    def solverState(self) -> dict:
++        """
++        What the last solve found, as the message of the panel says it:
++        {"dof": degrees of freedom left, "redundant": [names of joints], "bodies": parts the solver was given}
++        """
++        ...
++
+     @constmethod
+     def undoSolve(self) -> Any:
+         """Undo the last solve of the assembly and return part placements to their initial position.
+diff --git a/src/Mod/Assembly/App/AssemblyObjectPyImp.cpp b/src/Mod/Assembly/App/AssemblyObjectPyImp.cpp
+index fbf82658b..4df631737 100644
+--- a/src/Mod/Assembly/App/AssemblyObjectPyImp.cpp
++++ b/src/Mod/Assembly/App/AssemblyObjectPyImp.cpp
+@@ -134,6 +134,23 @@ PyObject* AssemblyObjectPy::updateSolveStatus(PyObject* args) const
+     Py_Return;
+ }
+ 
++PyObject* AssemblyObjectPy::solverState(PyObject* args) const
++{
++    if (!PyArg_ParseTuple(args, "")) {
++        return nullptr;
++    }
++    const auto* assembly = this->getAssemblyObjectPtr();
++    Py::Dict state;
++    state["dof"] = Py::Long(assembly->getLastDoF());
++    Py::List redundant;
++    for (const auto& name : assembly->getLastRedundant()) {
++        redundant.append(Py::String(name));
++    }
++    state["redundant"] = redundant;
++    state["bodies"] = Py::Long(static_cast<long>(assembly->numberOfSolverBodies()));
++    return Py::new_reference_to(state);
++}
++
+ PyObject* AssemblyObjectPy::undoSolve(PyObject* args) const
+ {
+     if (!PyArg_ParseTuple(args, "")) {
+diff --git a/src/Mod/TechDraw/App/CMakeLists.txt b/src/Mod/TechDraw/App/CMakeLists.txt
+index 541e1576f..ee52b95c1 100644
+--- a/src/Mod/TechDraw/App/CMakeLists.txt
++++ b/src/Mod/TechDraw/App/CMakeLists.txt
+@@ -167,6 +167,8 @@ SET(TechDraw_SRCS
+ SET(Geometry_SRCS
+     Geometry.cpp
+     Geometry.h
++    DrawnLines.cpp
++    DrawnLines.h
+     GeometryObject.cpp
+     GeometryObject.h
+     ScaledParts.cpp
+diff --git a/src/Mod/TechDraw/App/DrawnLines.cpp b/src/Mod/TechDraw/App/DrawnLines.cpp
+new file mode 100644
+index 000000000..42359cab0
+--- /dev/null
++++ b/src/Mod/TechDraw/App/DrawnLines.cpp
+@@ -0,0 +1,186 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include <bit>
++#include <cstdio>
++#include <list>
++#include <mutex>
++
++#include <BinTools.hxx>
++#include <BRep_Builder.hxx>
++#include <Standard_Failure.hxx>
++#include <TopoDS_Compound.hxx>
++#include <TopoDS_Iterator.hxx>
++#include <gp_Ax2.hxx>
++
++#include <App/Application.h>
++#include <Base/FileInfo.h>
++#include <Base/Stream.h>
++#include <Mod/Part/App/ShapeDigest.h>
++
++#include "DrawnLines.h"
++
++using namespace TechDraw;
++
++namespace
++{
++
++struct Kept
++{
++    DrawnLines::Key key;
++    DrawnLines::Lines lines;
++};
++
++constexpr std::size_t MOST = 12;  // views: a sheet of three, at a scale or two
++
++std::mutex mutex;
++std::list<Kept> kept;  // the last used first
++
++std::string fileOf(const DrawnLines::Key& key)
++{
++    const auto& config = App::Application::Config();
++    const auto folder = config.find("DrawnLinesFolder");
++    if (folder == config.end() || folder->second.empty()) {
++        return {};
++    }
++    // FNV-1a, two of them: the whole key is in the file as well
++    std::uint64_t one = 0xcbf29ce484222325ULL, two = 0x9ae16a3b2f90404fULL;
++    for (const auto part : key) {
++        one = (one ^ part) * 0x100000001b3ULL;
++        two = (two ^ std::rotl(part, 29)) * 0x100000001b3ULL;
++    }
++    std::array<char, 40> name {};
++    std::snprintf(name.data(), name.size(), "/%016llx%016llx", static_cast<unsigned long long>(one),
++                  static_cast<unsigned long long>(two));
++    return folder->second + name.data();
++}
++
++std::optional<DrawnLines::Lines> read(const DrawnLines::Key& key)
++{
++    const std::string name = fileOf(key);
++    Base::FileInfo file(name);
++    if (name.empty() || !file.exists()) {
++        return std::nullopt;
++    }
++    try {
++        Base::ifstream in(file, std::ios::in | std::ios::binary);
++        DrawnLines::Key written(key.size());
++        std::uint64_t which = 0;
++        in.read(reinterpret_cast<char*>(written.data()), static_cast<std::streamsize>(written.size() * 8));
++        in.read(reinterpret_cast<char*>(&which), 8);
++        TopoDS_Shape all;
++        if (!in || written != key) {
++            return std::nullopt;
++        }
++        BinTools::Read(all, in);
++        DrawnLines::Lines lines;
++        TopoDS_Iterator it(all);
++        for (std::size_t i = 0; i < lines.size(); ++i) {
++            if ((which >> i & 1U) != 0) {
++                if (!it.More()) {
++                    return std::nullopt;
++                }
++                lines[i] = it.Value();
++                it.Next();
++            }
++        }
++        return lines;
++    }
++    catch (const Standard_Failure&) {
++        return std::nullopt;  // (they are found again)
++    }
++}
++
++void write(const DrawnLines::Key& key, const DrawnLines::Lines& lines)
++{
++    const std::string name = fileOf(key);
++    if (name.empty()) {
++        return;
++    }
++    try {
++        BRep_Builder builder;
++        TopoDS_Compound all;
++        builder.MakeCompound(all);
++        std::uint64_t which = 0;
++        for (std::size_t i = 0; i < lines.size(); ++i) {
++            if (!lines[i].IsNull()) {
++                builder.Add(all, lines[i]);
++                which |= std::uint64_t {1} << i;
++            }
++        }
++        // under another name until it is whole
++        Base::FileInfo part(name + ".part");
++        {
++            Base::ofstream out(part, std::ios::out | std::ios::binary | std::ios::trunc);
++            out.write(reinterpret_cast<const char*>(key.data()), static_cast<std::streamsize>(key.size() * 8));
++            out.write(reinterpret_cast<const char*>(&which), 8);
++            BinTools::Write(all, out);
++            if (!out) {
++                return;
++            }
++        }
++        part.renameFile(name.c_str());
++    }
++    catch (const Standard_Failure&) {
++        return;
++    }
++}
++
++}  // namespace
++
++std::optional<DrawnLines::Key> DrawnLines::keyOf(
++    const TopoDS_Shape& shape,
++    const gp_Ax2& viewAxis,
++    int isoCount,
++    std::optional<double> focus
++)
++{
++    if (shape.IsNull()) {
++        return std::nullopt;
++    }
++    const auto digest = Part::digestOf(shape, true);
++    if (!digest) {
++        return std::nullopt;
++    }
++    Key key {(*digest)[0], (*digest)[1], static_cast<std::uint64_t>(isoCount), focus ? 1ULL : 0ULL,
++             static_cast<std::uint64_t>(shape.Orientation())};
++    auto add = [&key](double value) { key.push_back(std::bit_cast<std::uint64_t>(value + 0.0)); };
++    add(focus.value_or(0.0));
++    const gp_Trsf placed = shape.Location().Transformation();
++    for (int r = 1; r <= 3; ++r) {
++        for (int c = 1; c <= 4; ++c) {
++            add(placed.Value(r, c));
++        }
++    }
++    for (const gp_XYZ& v : {viewAxis.Location().XYZ(), viewAxis.Direction().XYZ(), viewAxis.XDirection().XYZ()}) {
++        add(v.X());
++        add(v.Y());
++        add(v.Z());
++    }
++    return key;
++}
++
++std::optional<DrawnLines::Lines> DrawnLines::find(const Key& key)
++{
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        for (auto it = kept.begin(); it != kept.end(); ++it) {
++            if (it->key == key) {
++                kept.splice(kept.begin(), kept, it);
++                return kept.front().lines;
++            }
++        }
++    }
++    return read(key);
++}
++
++void DrawnLines::keep(const Key& key, const Lines& lines)
++{
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        kept.push_front({key, lines});
++        if (kept.size() > MOST) {
++            kept.pop_back();
++        }
++    }
++    write(key, lines);
++}
+diff --git a/src/Mod/TechDraw/App/DrawnLines.h b/src/Mod/TechDraw/App/DrawnLines.h
+new file mode 100644
+index 000000000..52c70e3d3
+--- /dev/null
++++ b/src/Mod/TechDraw/App/DrawnLines.h
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++#include <TopoDS_Shape.hxx>
++
++class gp_Ax2;
++
++namespace TechDraw
++{
++
++/** The lines of a shape seen from one side, kept: to find them is nearly all of the time of a drawing,
++ * and it was done three times over for the same view (the scale set, the document computed again, and
++ * once more by the program that writes the PDF).
++ *
++ * Kept in memory for this run, and in the folder of the configuration value "DrawnLinesFolder" when one
++ * is given, for the program that writes the page. Told by the geometry of the shape bit for bit. */
++class DrawnLines
++{
++public:
++    /// visible hard, smooth, seam, outline, iso; the same hidden
++    using Lines = std::array<TopoDS_Shape, 10>;
++    using Key = std::vector<std::uint64_t>;
++
++    /// @return nothing for a shape that cannot be told from another
++    static std::optional<Key> keyOf(
++        const TopoDS_Shape& shape,
++        const gp_Ax2& viewAxis,
++        int isoCount,
++        std::optional<double> focus
++    );
++    static std::optional<Lines> find(const Key& key);
++    static void keep(const Key& key, const Lines& lines);
++};
++
++}  // namespace TechDraw
+diff --git a/src/Mod/TechDraw/App/GeometryObject.cpp b/src/Mod/TechDraw/App/GeometryObject.cpp
+index 1d77f4bef..7d868d7a9 100644
+--- a/src/Mod/TechDraw/App/GeometryObject.cpp
++++ b/src/Mod/TechDraw/App/GeometryObject.cpp
+@@ -61,7 +61,9 @@
+ #include <gp_Vec.hxx>
+ 
+ #include <algorithm>
++#include <array>
+ #include <chrono>
++#include <optional>
+ 
+ #include <Base/Console.h>
+ #include <Mod/Part/App/OccProgress.h>
+@@ -72,6 +74,7 @@
+ #include "DrawUtil.h"
+ #include "DrawViewDetail.h"
+ #include "DrawViewPart.h"
++#include "DrawnLines.h"
+ #include "GeometryObject.h"
+ #include "DrawProjectSplit.h"
+ #include "ShapeUtils.h"
+@@ -171,6 +174,20 @@ void GeometryObject::projectShape(const TopoDS_Shape& inShape, const gp_Ax2& vie
+ {
+     clear();
+ 
++    const std::array<TopoDS_Shape*, 10> lines {&visHard, &visSmooth, &visSeam, &visOutline, &visIso,
++                                               &hidHard, &hidSmooth, &hidSeam, &hidOutline, &hidIso};
++    const auto key = DrawnLines::keyOf(inShape, viewAxis, m_isoCount,
++                                       m_isPersp ? std::optional<double>(m_focus) : std::nullopt);
++    if (key) {
++        if (const auto known = DrawnLines::find(*key)) {
++            for (std::size_t i = 0; i < lines.size(); ++i) {
++                *lines[i] = (*known)[i];
++            }
++            makeTDGeometry();
++            return;
++        }
++    }
++
+     Handle(HLRBRep_Algo) brep_hlr;
+     try {
+         brep_hlr = new HLRBRep_Algo();
+@@ -269,6 +286,13 @@ void GeometryObject::projectShape(const TopoDS_Shape& inShape, const gp_Ax2& vie
+     if (isAbandoned()) {
+         return;
+     }
++    if (key) {
++        DrawnLines::Lines found;
++        for (std::size_t i = 0; i < lines.size(); ++i) {
++            found[i] = *lines[i];
++        }
++        DrawnLines::keep(*key, found);
++    }
+     makeTDGeometry();
+ }
+ 
+diff --git a/src/Mod/Unified/CliWriters.py b/src/Mod/Unified/CliWriters.py
+index 20545fe96..bc5fdfff4 100644
+--- a/src/Mod/Unified/CliWriters.py
++++ b/src/Mod/Unified/CliWriters.py
+@@ -556,6 +556,7 @@ def _model_pdf(doc, path, line_width=None, check_layout=False, dimensions=None):
+     coarse = DrawingAuto.many_faces(objs)
+     before = {o.Name for o in doc.Objects}
+     folder = tempfile.mkdtemp(prefix="fc-pdf-")
++    App.ConfigSet("DrawnLinesFolder", folder)  # the lines found here are taken by the program that writes the page
+     try:
+         page = doc.addObject("TechDraw::DrawPage", "Page")
+         tpl = doc.addObject("TechDraw::DrawSVGTemplate", "Template")
+@@ -599,12 +600,16 @@ def _model_pdf(doc, path, line_width=None, check_layout=False, dimensions=None):
+         global last_model_drawing
+         last_model_drawing = {"scale": scale, "paper": _paper_of(page)}
+         source = _saved_copy(doc, folder)
++    except BaseException:
++        App.ConfigSet("DrawnLinesFolder", "")
++        raise
+     finally:
+         _remove_new(doc, before)
+     try:
+         written = DrawingPdf.export(source, path, seconds=1800 if coarse else 120, line_width=line_width,
+                                     check_layout=check_layout)  # fmt: skip
+     finally:
++        App.ConfigSet("DrawnLinesFolder", "")
+         shutil.rmtree(folder, ignore_errors=True)
+     sizes = translate("CommandLine", "{0} sizes").format(added.get("dimensions", 0)) if dimensions \
+         else translate("CommandLine", "no sizes (--no-dimensions)")
+diff --git a/src/Mod/Unified/DrawingPdf.py b/src/Mod/Unified/DrawingPdf.py
+index afce770a9..12d77fccc 100644
+--- a/src/Mod/Unified/DrawingPdf.py
++++ b/src/Mod/Unified/DrawingPdf.py
+@@ -90,7 +90,7 @@ def export(path, out, pages=None, seconds=120, line_width=None, check_layout=Fal
+         result = os.path.join(tmp, "result.json")
+         job = {"path": os.path.abspath(path), "out": os.path.abspath(out), "pages": pages,
+                "seconds": seconds, "result": result, "line_width": line_width,
+-               "check_layout": check_layout}  # fmt: skip
++               "check_layout": check_layout, "lines": App.ConfigGet("DrawnLinesFolder")}  # fmt: skip
+         env = offscreen_env()
+         env[JOB_ENV] = json.dumps(job)
+         code = "import DrawingPdf\nDrawingPdf._child()\n"
+@@ -129,6 +129,7 @@ def _child():
+     try:
+         import FreeCADGui as Gui
+ 
++        App.ConfigSet("DrawnLinesFolder", job.get("lines") or "")
+         Gui.showMainWindow()
+         from PySide import QtCore, QtWidgets
+ 
+diff --git a/src/Mod/Unified/TestAssemblySolve.py b/src/Mod/Unified/TestAssemblySolve.py
+index ab88e94e2..93fac794e 100644
+--- a/src/Mod/Unified/TestAssemblySolve.py
++++ b/src/Mod/Unified/TestAssemblySolve.py
+@@ -219,6 +219,51 @@ class AssemblySolveTest(unittest.TestCase):
+         finally:
+             App.closeDocument(doc.Name)
+ 
++    def test_parts_fixed_to_each_other_are_one_body(self):
++        """Screws and brackets: 271 parts on 24 hinges took 35 s, each screw a body of its own. What is said of the
++        joints stays the same"""
++        import JointObject
++
++        V, R, P = App.Vector, App.Rotation, App.Placement
++        for case, off, dof, bodies, redundant in (("held", 0.0, 1, 2, []), ("off", 0.01, 1, 3, []),
++                                                  ("loop", 0.0, 1, 5, ["a joint"]), ("ground", 0.0, 0, None, None)):  # fmt: skip
++            with self.subTest(case):
++                doc = App.newDocument("onebody")
++                try:
++                    asm = doc.addObject("Assembly::AssemblyObject", "Assembly")
++                    group = asm.newObject("Assembly::JointGroup", "Joints")
++                    base, arm, *screws = [asm.newObject("Part::Box", n) for n in ("Base", "Arm", "S1", "S2", "S3")]
++                    arm.Placement = P(V(20, 0, 5), R(V(0, 0, 1), 30))
++                    where = [P(V(3 * n, 1, 2), R(V(1, 0, 0), 20 * n)) for n in (1, 2, 3)]
++                    for s, at in zip(screws, where):
++                        s.Placement = arm.Placement.multiply(at)
++                    screws[0].Placement.Base.x += off
++
++                    def joint(kind, a, pa, b, pb):
++                        j = group.newObject("App::FeaturePython", "Joint")
++                        JointObject.Joint(j, JointObject.JointTypes.index(kind))
++                        j.Detach1 = j.Detach2 = True
++                        j.Reference1, j.Reference2 = (a, ["", ""]), (b, ["", ""])
++                        j.Placement1, j.Placement2 = pa, pb
++
++                    JointObject.GroundedJoint(group.newObject("App::FeaturePython", "Ground"), base)
++                    if case == "ground":
++                        JointObject.GroundedJoint(group.newObject("App::FeaturePython", "Ground"), screws[1])
++                    joint("Revolute", base, arm.Placement, arm, P())
++                    for s, at in zip(screws, where):
++                        joint("Fixed", arm, at, s, P())
++                    if case == "loop":
++                        joint("Fixed", screws[0], P(), screws[1], where[0].inverse().multiply(where[1]))
++                    self.assertEqual(asm.solve(), 0)
++                    state = asm.solverState()
++                    self.assertEqual(state["dof"], dof, state)
++                    if bodies is not None:
++                        self.assertEqual((state["bodies"], bool(state["redundant"])), (bodies, bool(redundant)), state)
++                    for s, at in zip(screws, where):
++                        self.assertTrue(s.Placement.isSame(arm.Placement.multiply(at), 1e-6), case)
++                finally:
++                    App.closeDocument(doc.Name)
++
+     def test_a_reversed_fixed_joint_holds(self):
+         # "Reverse" on a fixed joint turns the part half a turn: still held (it was taken as not
+         # holding and the whole assembly stood still; engine field test 0.7.7)
+-- 
+2.43.0
+

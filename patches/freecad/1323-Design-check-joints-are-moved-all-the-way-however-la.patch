@@ -1,0 +1,1034 @@
+From 18523dfd4f222afb636c2813b147dfd1088c977c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 19:30:46 +0900
+Subject: [PATCH 1323/1330] Design check: joints are moved all the way, however
+ large the assembly
+
+What the triangles of two parts show to be apart needs no boolean (Part.nearPairs); nothing is left out for want of time.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/CMakeLists.txt   |   1 +
+ src/Mod/Part/App/ShapeNear.cpp    | 447 ++++++++++++++++++++++++++++++
+ src/Mod/Part/App/ShapeOverlap.cpp |  28 +-
+ src/Mod/Part/App/ViewTools.h      |  22 ++
+ src/Mod/Part/App/ViewToolsPy.cpp  | 113 +++++++-
+ src/Mod/Unified/DesignCheck.py    |   2 +-
+ src/Mod/Unified/DesignMotion.py   | 135 ++++-----
+ src/Mod/Unified/JointTree.py      |  10 +-
+ src/Mod/Unified/design-check.md   |   2 +-
+ 9 files changed, 666 insertions(+), 94 deletions(-)
+ create mode 100644 src/Mod/Part/App/ShapeNear.cpp
+
+diff --git a/src/Mod/Part/App/CMakeLists.txt b/src/Mod/Part/App/CMakeLists.txt
+index ed9d39224..31d8c188d 100644
+--- a/src/Mod/Part/App/CMakeLists.txt
++++ b/src/Mod/Part/App/CMakeLists.txt
+@@ -631,6 +631,7 @@ SET(Part_SRCS
+     Tools.h
+     ShapeDigest.cpp
+     ShapeDigest.h
++    ShapeNear.cpp
+     ShapeOverlap.cpp
+     ViewProjection.cpp
+     ViewRender.cpp
+diff --git a/src/Mod/Part/App/ShapeNear.cpp b/src/Mod/Part/App/ShapeNear.cpp
+new file mode 100644
+index 000000000..6f3ffe2a9
+--- /dev/null
++++ b/src/Mod/Part/App/ShapeNear.cpp
+@@ -0,0 +1,447 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++// The pairs of parts that may touch while a mechanism moves (nearPairs)
++//
++// The common of two solids takes milliseconds to seconds; an assembly of 24 joints looked at in 37
++// places each took 9 minutes, nearly all of it for parts that were plainly apart though their boxes
++// met. Here each part is a set of triangles that lies within a known distance of its surface: where
++// the triangles of two parts are farther apart than that, the surfaces do not meet, and only one
++// part being inside the other is left to ask. What cannot be told is reported as near: this only
++// ever spares a boolean that would have come back empty.
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <map>
++#include <memory>
++#include <numbers>
++#include <optional>
++#include <thread>
++
++#include <BRepBuilderAPI_Copy.hxx>
++#include <BRepBndLib.hxx>
++#include <BRepMesh_IncrementalMesh.hxx>
++#include <BRep_Tool.hxx>
++#include <Bnd_Box.hxx>
++#include <Poly_Triangulation.hxx>
++#include <Standard_Failure.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopoDS.hxx>
++#include <TopoDS_Face.hxx>
++#include <gp_XYZ.hxx>
++
++#include <Base/UserActivity.h>
++
++#include "ShapeDigest.h"
++#include "ViewTools.h"
++
++using namespace Part::ViewTools;
++
++namespace
++{
++
++struct Box
++{
++    gp_XYZ low {1e100, 1e100, 1e100};
++    gp_XYZ high {-1e100, -1e100, -1e100};
++
++    void add(const gp_XYZ& p)
++    {
++        for (int i = 1; i <= 3; ++i) {
++            low.SetCoord(i, std::min(low.Coord(i), p.Coord(i)));
++            high.SetCoord(i, std::max(high.Coord(i), p.Coord(i)));
++        }
++    }
++    gp_XYZ middle() const
++    {
++        return (low + high) * 0.5;
++    }
++    gp_XYZ half() const
++    {
++        return (high - low) * 0.5;
++    }
++};
++
++struct Node
++{
++    Box box;
++    int first = 0;  // its triangles, or (count 0) the first of its two nodes
++    int count = 0;
++    int second = 0;
++};
++
++// A part as triangles, where it lies by itself (without its placement)
++struct Mesh
++{
++    std::vector<std::array<gp_XYZ, 3>> triangles;
++    std::vector<Node> nodes;
++    double off = 0;      // how far the triangles may be from the surface
++    bool whole = false;  // every face has its triangles
++
++    void build()
++    {
++        nodes.reserve(triangles.size());
++        nodes.emplace_back();
++        split(0, 0, static_cast<int>(triangles.size()));
++    }
++
++private:
++    void split(int node, int first, int count)
++    {
++        Box box, middles;
++        for (int i = first; i < first + count; ++i) {
++            for (const auto& p : triangles[i]) {
++                box.add(p);
++            }
++            middles.add(middleOf(triangles[i]));
++        }
++        nodes[node].box = box;
++        if (count <= 4) {
++            nodes[node].first = first;
++            nodes[node].count = count;
++            return;
++        }
++        const gp_XYZ size = middles.high - middles.low;
++        const int axis = size.X() >= size.Y() && size.X() >= size.Z() ? 1 : (size.Y() >= size.Z() ? 2 : 3);
++        const int half = count / 2;
++        std::nth_element(
++            triangles.begin() + first,
++            triangles.begin() + first + half,
++            triangles.begin() + first + count,
++            [&](const auto& a, const auto& b) { return middleOf(a).Coord(axis) < middleOf(b).Coord(axis); }
++        );
++        const int one = static_cast<int>(nodes.size());
++        nodes.emplace_back();
++        nodes.emplace_back();
++        nodes[node].first = one;
++        nodes[node].second = one + 1;
++        split(one, first, half);
++        split(one + 1, first + half, count - half);
++    }
++    static gp_XYZ middleOf(const std::array<gp_XYZ, 3>& t)
++    {
++        return (t[0] + t[1] + t[2]) / 3.0;
++    }
++};
++
++std::shared_ptr<Mesh> meshOf(const TopoDS_Shape& placed)
++{
++    auto mesh = std::make_shared<Mesh>();
++    try {
++        // a copy: the triangles the view draws stay as they are
++        const TopoDS_Shape shape
++            = BRepBuilderAPI_Copy(placed.Located(TopLoc_Location()), Standard_True, Standard_False).Shape();
++        Bnd_Box box;
++        BRepBndLib::Add(shape, box, Standard_False);
++        const double size = box.IsVoid() ? 0.0 : std::sqrt(box.SquareExtent());
++        const double fine = std::max(0.02, size * 5e-5);
++        BRepMesh_IncrementalMesh(shape, fine, Standard_False, 0.35, Standard_False);
++        mesh->off = 2 * fine;  // (what is asked for is not kept to the last bit)
++        mesh->whole = true;
++        for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
++            const TopoDS_Face& face = TopoDS::Face(it.Current());
++            TopLoc_Location where;
++            const auto triangles = BRep_Tool::Triangulation(face, where);
++            if (triangles.IsNull() || triangles->NbTriangles() == 0) {
++                mesh->whole = false;
++                return mesh;
++            }
++            const gp_Trsf at = where.Transformation();
++            const bool turned = (face.Orientation() == TopAbs_REVERSED) != at.IsNegative();
++            for (int i = 1; i <= triangles->NbTriangles(); ++i) {
++                int a = 0, b = 0, c = 0;
++                triangles->Triangle(i).Get(a, b, c);
++                if (turned) {
++                    std::swap(b, c);
++                }
++                mesh->triangles.push_back({triangles->Node(a).Transformed(at).XYZ(),
++                                           triangles->Node(b).Transformed(at).XYZ(),
++                                           triangles->Node(c).Transformed(at).XYZ()});
++            }
++        }
++        if (mesh->triangles.empty()) {
++            mesh->whole = false;
++            return mesh;
++        }
++        mesh->build();
++    }
++    catch (const Standard_Failure&) {
++        mesh->whole = false;
++    }
++    return mesh;
++}
++
++// A turn and a shift, as plain numbers
++struct Way
++{
++    std::array<std::array<double, 3>, 3> turn {};
++    std::array<std::array<double, 3>, 3> size {};  // its values without their sign
++    gp_XYZ shift;
++
++    explicit Way(const gp_Trsf& t)
++        : shift(t.TranslationPart())
++    {
++        for (int r = 0; r < 3; ++r) {
++            for (int c = 0; c < 3; ++c) {
++                turn[r][c] = t.Value(r + 1, c + 1);
++                size[r][c] = std::fabs(turn[r][c]);
++            }
++        }
++    }
++    gp_XYZ operator()(const gp_XYZ& p) const
++    {
++        return gp_XYZ(turn[0][0] * p.X() + turn[0][1] * p.Y() + turn[0][2] * p.Z(),
++                      turn[1][0] * p.X() + turn[1][1] * p.Y() + turn[1][2] * p.Z(),
++                      turn[2][0] * p.X() + turn[2][1] * p.Y() + turn[2][2] * p.Z())
++            + shift;
++    }
++};
++
++// Boxes a (placed by way) and b farther apart than tol: along the axes of b, then of a
++bool apart(const Box& a, const Box& b, const Way& way, double tol)
++{
++    const gp_XYZ ha = a.half(), hb = b.half();
++    const gp_XYZ d = way(a.middle()) - b.middle();
++    for (int r = 0; r < 3; ++r) {
++        const double reach = way.size[r][0] * ha.X() + way.size[r][1] * ha.Y() + way.size[r][2] * ha.Z();
++        if (std::fabs(d.Coord(r + 1)) > reach + hb.Coord(r + 1) + tol) {
++            return true;
++        }
++    }
++    for (int c = 0; c < 3; ++c) {
++        const double reach = way.size[0][c] * hb.X() + way.size[1][c] * hb.Y() + way.size[2][c] * hb.Z();
++        const double off = way.turn[0][c] * d.X() + way.turn[1][c] * d.Y() + way.turn[2][c] * d.Z();
++        if (std::fabs(off) > reach + ha.Coord(c + 1) + tol) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// Triangles farther apart than tol, as far as a plane between them shows it
++bool apart(const std::array<gp_XYZ, 3>& a, const std::array<gp_XYZ, 3>& b, double tol)
++{
++    auto along = [&](const gp_XYZ& axis) {
++        const double length = axis.Modulus();
++        if (length < 1e-12) {
++            return false;
++        }
++        double al = 1e100, ah = -1e100, bl = 1e100, bh = -1e100;
++        for (int i = 0; i < 3; ++i) {
++            const double p = axis.Dot(a[i]), q = axis.Dot(b[i]);
++            al = std::min(al, p);
++            ah = std::max(ah, p);
++            bl = std::min(bl, q);
++            bh = std::max(bh, q);
++        }
++        return std::max(bl - ah, al - bh) > tol * length;
++    };
++    const std::array<gp_XYZ, 3> ea {a[1] - a[0], a[2] - a[1], a[0] - a[2]};
++    const std::array<gp_XYZ, 3> eb {b[1] - b[0], b[2] - b[1], b[0] - b[2]};
++    const gp_XYZ na = ea[0].Crossed(ea[1]), nb = eb[0].Crossed(eb[1]);
++    if (along(na) || along(nb)) {
++        return true;
++    }
++    for (const auto& x : ea) {
++        if (along(na.Crossed(x))) {
++            return true;
++        }
++        for (const auto& y : eb) {
++            if (along(x.Crossed(y))) {
++                return true;
++            }
++        }
++    }
++    return std::any_of(eb.begin(), eb.end(), [&](const gp_XYZ& y) { return along(nb.Crossed(y)); });
++}
++
++// Whether triangles of a (placed by way) come within tol of those of b
++bool meet(const Mesh& a, const Mesh& b, const Way& way, double tol)
++{
++    std::vector<std::pair<int, int>> open {{0, 0}};
++    while (!open.empty()) {
++        const auto [i, j] = open.back();
++        open.pop_back();
++        const Node &x = a.nodes[i], &y = b.nodes[j];
++        if (apart(x.box, y.box, way, tol)) {
++            continue;
++        }
++        if (x.count > 0 && y.count > 0) {
++            for (int s = x.first; s < x.first + x.count; ++s) {
++                const auto& t = a.triangles[s];
++                const std::array<gp_XYZ, 3> here {way(t[0]), way(t[1]), way(t[2])};
++                for (int u = y.first; u < y.first + y.count; ++u) {
++                    if (!apart(here, b.triangles[u], tol)) {
++                        return true;
++                    }
++                }
++            }
++        }
++        else if (y.count > 0 || (x.count == 0 && x.box.half().SquareModulus() > y.box.half().SquareModulus())) {
++            open.emplace_back(x.first, j);
++            open.emplace_back(x.second, j);
++        }
++        else {
++            open.emplace_back(i, y.first);
++            open.emplace_back(i, y.second);
++        }
++    }
++    return false;
++}
++
++// Whether a point well off the surface may be inside: how often the triangles go round it
++bool inside(const Mesh& mesh, const gp_XYZ& p)
++{
++    double sum = 0;
++    for (const auto& t : mesh.triangles) {
++        const gp_XYZ a = t[0] - p, b = t[1] - p, c = t[2] - p;
++        const double la = a.Modulus(), lb = b.Modulus(), lc = c.Modulus();
++        sum += 2 * std::atan2(a.Dot(b.Crossed(c)),
++                              la * lb * lc + a.Dot(b) * lc + b.Dot(c) * la + c.Dot(a) * lb);
++    }
++    return std::fabs(sum) > 0.1 * 4 * std::numbers::pi;  // (0 outside of a closed skin, 1 inside)
++}
++
++bool same(const gp_Trsf& a, const gp_Trsf& b)
++{
++    for (int r = 1; r <= 3; ++r) {
++        for (int c = 1; c <= 4; ++c) {
++            if (std::fabs(a.Value(r, c) - b.Value(r, c)) > (c == 4 ? 1e-7 : 1e-10)) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++}  // namespace
++
++std::vector<NearPair> Part::ViewTools::nearPairs(
++    const std::vector<TopoDS_Shape>& shapes,
++    const std::vector<int>& bodies,
++    const std::vector<std::vector<gp_Trsf>>& places,
++    bool background
++)
++{
++    const int n = static_cast<int>(shapes.size());
++    const int threads = static_cast<int>(std::max(1U, std::thread::hardware_concurrency()));
++    auto forEach = [&](std::size_t count, const auto& one) {
++        std::atomic<std::size_t> next {0};
++        auto work = [&]() {
++            for (std::size_t k = next++; k < count; k = next++) {
++                if (background) {
++                    Base::UserActivity::waitUntilQuiet(
++                        std::chrono::milliseconds(300), std::chrono::milliseconds(20000), [] { return false; });
++                }
++                one(k);
++            }
++        };
++        std::vector<std::thread> pool;
++        for (int i = 1; i < threads && i < static_cast<int>(count); ++i) {
++            pool.emplace_back(work);
++        }
++        work();
++        for (auto& t : pool) {
++            t.join();
++        }
++    };
++
++    // the same screw a hundred times is cut into triangles once
++    std::vector<std::optional<Part::ShapeDigest>> digests(n);
++    forEach(n, [&](std::size_t i) { digests[i] = Part::digestOf(shapes[i], true); });
++    std::map<Part::ShapeDigest, int> known;
++    std::vector<int> like(n), kinds;
++    for (int i = 0; i < n; ++i) {
++        like[i] = digests[i] ? known.emplace(*digests[i], i).first->second : i;
++        if (like[i] == i) {
++            kinds.push_back(i);
++        }
++    }
++    std::vector<std::shared_ptr<Mesh>> meshes(n);
++    forEach(kinds.size(), [&](std::size_t k) { meshes[kinds[k]] = meshOf(shapes[kinds[k]]); });
++    std::vector<gp_Trsf> rest(n);
++    std::vector<char> plain(n);  // its triangles say where it is
++    for (int i = 0; i < n; ++i) {
++        meshes[i] = meshes[like[i]];
++        rest[i] = shapes[i].Location().Transformation();
++        plain[i] = meshes[i]->whole && std::fabs(rest[i].ScaleFactor() - 1) < 1e-9;
++    }
++
++    std::vector<std::vector<NearPair>> found(places.size());
++    forEach(places.size(), [&](std::size_t place) {
++        const auto& at = places[place];
++        // which bodies go together at this place: two that do lie to each other as they did
++        const int m = static_cast<int>(at.size());
++        std::vector<int> with(m);
++        for (int b = 0; b < m; ++b) {
++            with[b] = b;
++            for (int c = 0; c < b; ++c) {
++                if (with[c] == c && same(at[b], at[c])) {
++                    with[b] = c;
++                    break;
++                }
++            }
++        }
++        std::vector<gp_Trsf> now(n);
++        std::vector<Box> boxes(n);
++        for (int i = 0; i < n; ++i) {
++            now[i] = at[bodies[i]] * rest[i];
++            if (plain[i]) {
++                const Way way(now[i]);
++                const Box& b = meshes[i]->nodes[0].box;
++                const gp_XYZ middle = way(b.middle()), h = b.half();
++                const double off = meshes[i]->off;
++                const gp_XYZ reach(way.size[0][0] * h.X() + way.size[0][1] * h.Y() + way.size[0][2] * h.Z() + off,
++                                   way.size[1][0] * h.X() + way.size[1][1] * h.Y() + way.size[1][2] * h.Z() + off,
++                                   way.size[2][0] * h.X() + way.size[2][1] * h.Y() + way.size[2][2] * h.Z() + off);
++                boxes[i].low = middle - reach;
++                boxes[i].high = middle + reach;
++            }
++            else {
++                Bnd_Box b;
++                BRepBndLib::Add(shapes[i], b, Standard_False);
++                if (!b.IsVoid()) {
++                    b = b.Transformed(at[bodies[i]]);
++                    boxes[i].low = b.CornerMin().XYZ();
++                    boxes[i].high = b.CornerMax().XYZ();
++                }
++            }
++        }
++        std::vector<int> order(n);
++        for (int i = 0; i < n; ++i) {
++            order[i] = i;
++        }
++        std::sort(order.begin(), order.end(), [&](int a, int b) { return boxes[a].low.X() < boxes[b].low.X(); });
++        for (int x = 0; x < n; ++x) {
++            const int i = order[x];
++            for (int y = x + 1; y < n && boxes[order[y]].low.X() <= boxes[i].high.X(); ++y) {
++                const int j = order[y];
++                if (with[bodies[i]] == with[bodies[j]] || boxes[i].low.Y() > boxes[j].high.Y()
++                    || boxes[j].low.Y() > boxes[i].high.Y() || boxes[i].low.Z() > boxes[j].high.Z()
++                    || boxes[j].low.Z() > boxes[i].high.Z()) {
++                    continue;
++                }
++                if (plain[i] && plain[j]) {
++                    const Mesh &a = *meshes[i], &b = *meshes[j];
++                    const gp_Trsf between = now[j].Inverted() * now[i];
++                    if (!meet(a, b, Way(between), a.off + b.off)
++                        && !inside(b, Way(between)(a.triangles[0][0]))
++                        && !inside(a, Way(between.Inverted())(b.triangles[0][0]))) {
++                        continue;
++                    }
++                }
++                found[place].push_back({static_cast<int>(place), std::min(i, j), std::max(i, j)});
++            }
++        }
++    });
++    std::vector<NearPair> all;
++    for (auto& some : found) {
++        std::sort(some.begin(), some.end(), [](const NearPair& a, const NearPair& b) {
++            return a.a != b.a ? a.a < b.a : a.b < b.b;
++        });
++        all.insert(all.end(), some.begin(), some.end());
++    }
++    return all;
++}
+diff --git a/src/Mod/Part/App/ShapeOverlap.cpp b/src/Mod/Part/App/ShapeOverlap.cpp
+index 824f640a5..df94d559a 100644
+--- a/src/Mod/Part/App/ShapeOverlap.cpp
++++ b/src/Mod/Part/App/ShapeOverlap.cpp
+@@ -147,7 +147,8 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+     int threads,
+     InterferenceStats* stats,
+     const std::vector<bool>* moving,
+-    bool background
++    bool background,
++    const std::vector<std::pair<int, int>>* only
+ )
+ {
+     using clock = std::chrono::steady_clock;
+@@ -202,7 +203,7 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+         });
+     }
+     std::vector<Box> boxes(n);
+-    {
++    if (!only) {
+         struct Turned
+         {
+             Part::ShapeDigest digest;
+@@ -292,6 +293,9 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+             candidates.emplace_back(a, b);
+         }
+     }
++    if (only) {
++        candidates = *only;
++    }
+     std::sort(candidates.begin(), candidates.end());
+     auto t1 = clock::now();
+ 
+@@ -335,18 +339,20 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+ 
+     auto worker = [&]() {
+         // each thread has its own copies, the geometry too: with the surfaces shared the threads
+-        // counted the users of the same ones up and down, and all of it took a tenth longer
+-        std::unordered_map<int, TopoDS_Shape> copies;
+-        auto get = [&](int i) -> const TopoDS_Shape& {
++        // counted the users of the same ones up and down, and all of it took a tenth longer. A part
++        // at many places (a mechanism that moves) is copied once
++        std::unordered_map<const void*, TopoDS_Shape> copies;
++        auto get = [&](int i) -> TopoDS_Shape {
+             if (nthreads == 1) {
+                 return shapes[i];
+             }
+-            auto it = copies.find(i);
++            const void* same = shapes[i].TShape().get();
++            auto it = copies.find(same);
+             if (it == copies.end()) {
+-                it = copies.emplace(i, BRepBuilderAPI_Copy(shapes[i], Standard_True, Standard_False).Shape())
+-                         .first;
++                const TopoDS_Shape bare = shapes[i].Located(TopLoc_Location()).Oriented(TopAbs_FORWARD);
++                it = copies.emplace(same, BRepBuilderAPI_Copy(bare, Standard_True, Standard_False).Shape()).first;
+             }
+-            return it->second;
++            return it->second.Located(shapes[i].Location()).Oriented(shapes[i].Orientation());
+         };
+         Handle(InterferenceProgress) progress = new InterferenceProgress(generation, background);
+         for (size_t at = next++; at < todo.size();
+@@ -358,8 +364,8 @@ std::vector<InterferencePair> Part::ViewTools::findInterferences(
+             }
+             try {
+                 bool done = false;
+-                const TopoDS_Shape& first = get(candidates[k].first);
+-                const TopoDS_Shape& second = get(candidates[k].second);
++                const TopoDS_Shape first = get(candidates[k].first);
++                const TopoDS_Shape second = get(candidates[k].second);
+                 TopoDS_Shape common
+                     = commonOf(first, second, tol, progress, done);
+                 if (progress->cancelled()) {
+diff --git a/src/Mod/Part/App/ViewTools.h b/src/Mod/Part/App/ViewTools.h
+index 8b916198d..44fb4026a 100644
+--- a/src/Mod/Part/App/ViewTools.h
++++ b/src/Mod/Part/App/ViewTools.h
+@@ -16,6 +16,7 @@
+ 
+ #include <gp_Dir.hxx>
+ #include <gp_Pnt.hxx>
++#include <gp_Trsf.hxx>
+ #include <gp_Vec.hxx>
+ #include <TopoDS_Shape.hxx>
+ 
+@@ -195,6 +196,7 @@ struct InterferenceStats
+ /// only pairs with at least one moving shape are tested (a mechanism in many poses: the
+ /// still parts do not change against each other).  With \a background the threads wait
+ /// while the user is at work (Base::UserActivity): for a check left running behind the GUI.
++/// With \a only, just these pairs of indices are measured, whatever their boxes.
+ /** Stop the findInterferences running now (their unchecked pairs are left out): the
+  * application quits, a document closes. Each call returns at its next pair. */
+ PartExport void cancelInterferences();
+@@ -211,6 +213,26 @@ PartExport std::vector<InterferencePair> findInterferences(
+     int threads,
+     InterferenceStats* stats = nullptr,
+     const std::vector<bool>* moving = nullptr,
++    bool background = false,
++    const std::vector<std::pair<int, int>>* only = nullptr
++);
++
++/// Two shapes that may touch at one of the places of a mechanism
++struct NearPair
++{
++    int place = 0;
++    int a = 0;
++    int b = 0;
++};
++
++/** The pairs of shapes that may touch or overlap at each place of a mechanism, but for those that
++ * lie to each other as they do at rest. Told by triangles: a pair left out is surely clear, a pair
++ * named may be. \a bodies: which body each shape goes with; \a places: at each place, how far each
++ * body has moved from where the shapes are. */
++PartExport std::vector<NearPair> nearPairs(
++    const std::vector<TopoDS_Shape>& shapes,
++    const std::vector<int>& bodies,
++    const std::vector<std::vector<gp_Trsf>>& places,
+     bool background = false
+ );
+ 
+diff --git a/src/Mod/Part/App/ViewToolsPy.cpp b/src/Mod/Part/App/ViewToolsPy.cpp
+index f88712118..4636982d6 100644
+--- a/src/Mod/Part/App/ViewToolsPy.cpp
++++ b/src/Mod/Part/App/ViewToolsPy.cpp
+@@ -7,6 +7,7 @@
+ #include <cstring>
+ #include <Python.h>
+ 
++#include <algorithm>
+ #include <array>
+ #include <cmath>
+ #include <cstdint>
+@@ -24,6 +25,7 @@
+ 
+ #include <Base/Exception.h>
+ #include <Base/Interpreter.h>
++#include <Base/PlacementPy.h>
+ #include <Base/VectorPy.h>
+ 
+ #include "OCCError.h"
+@@ -773,9 +775,86 @@ PyObject* interferenceProgressPy(PyObject* /*self*/, PyObject* /*args*/)
+     return Py_BuildValue("(nn)", static_cast<Py_ssize_t>(done), static_cast<Py_ssize_t>(total));
+ }
+ 
++PyObject* nearPairsPy(PyObject* /*self*/, PyObject* args, PyObject* kwds)
++{
++    static const char* kwlist[] = {"shapes", "bodies", "places", "background", nullptr};
++    PyObject *shapesObj {}, *bodiesObj {}, *placesObj {};
++    PyObject* inBackground = Py_False;
++    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OOO|O!", const_cast<char**>(kwlist), &shapesObj, &bodiesObj, &placesObj, &PyBool_Type, &inBackground)) {
++        return nullptr;
++    }
++    try {
++        std::vector<TopoDS_Shape> shapes;
++        for (const auto& o : Py::Sequence(shapesObj)) {
++            if (!PyObject_TypeCheck(o.ptr(), &Part::TopoShapePy::Type)) {
++                throw Py::TypeError("nearPairs expects shapes");
++            }
++            shapes.push_back(static_cast<Part::TopoShapePy*>(o.ptr())->getTopoShapePtr()->getShape());
++            if (shapes.back().IsNull()) {
++                throw Py::ValueError("nearPairs: a shape is empty");
++            }
++        }
++        std::vector<int> bodies;
++        int most = -1;
++        for (const auto& o : Py::Sequence(bodiesObj)) {
++            bodies.push_back((int)Py::Long(o).as_long());
++            most = std::max(most, bodies.back());
++            if (bodies.back() < 0) {
++                throw Py::IndexError("nearPairs: a body is numbered from 0");
++            }
++        }
++        if (bodies.size() != shapes.size()) {
++            throw Py::ValueError("nearPairs: one body for each shape");
++        }
++        std::vector<std::vector<gp_Trsf>> places;
++        for (const auto& o : Py::Sequence(placesObj)) {
++            places.emplace_back();
++            for (const auto& p : Py::Sequence(o)) {
++                if (!PyObject_TypeCheck(p.ptr(), &Base::PlacementPy::Type)) {
++                    throw Py::TypeError("nearPairs: a place is a list of placements");
++                }
++                places.back().push_back(Part::TopoShape::convert(
++                    static_cast<Base::PlacementPy*>(p.ptr())->getPlacementPtr()->toMatrix()));
++            }
++            if ((int)places.back().size() <= most) {
++                throw Py::ValueError("nearPairs: a placement for each body at each place");
++            }
++        }
++        std::vector<NearPair> pairs;
++        const bool background = Base::asBoolean(inBackground);
++        {
++            Py_BEGIN_ALLOW_THREADS
++            try {
++                pairs = nearPairs(shapes, bodies, places, background);
++            }
++            catch (...) {
++                Py_BLOCK_THREADS
++                throw;
++            }
++            Py_END_ALLOW_THREADS
++        }
++        Py::List list;
++        for (const auto& p : pairs) {
++            list.append(Py::TupleN(Py::Long(p.place), Py::Long(p.a), Py::Long(p.b)));
++        }
++        return Py::new_reference_to(list);
++    }
++    catch (const Py::Exception&) {
++        return nullptr;
++    }
++    catch (const Base::Exception& e) {
++        e.setPyException();
++        return nullptr;
++    }
++    catch (const Standard_Failure& e) {
++        PyErr_SetString(Part::PartExceptionOCCError, e.GetMessageString());
++        return nullptr;
++    }
++}
++
+ PyObject* findInterferencesPy(PyObject* /*self*/, PyObject* args, PyObject* kwds)
+ {
+-    static const char* kwlist[] = {"shapes", "tolerance", "minVolume", "threads", "stats", "moving", "centers", "background", nullptr};
++    static const char* kwlist[] = {"shapes", "tolerance", "minVolume", "threads", "stats", "moving", "centers", "background", "pairs", nullptr};
+     PyObject* objs {};
+     double tolerance = 0.0, minVolume = 1e-6;
+     int threads = 0;
+@@ -783,7 +862,8 @@ PyObject* findInterferencesPy(PyObject* /*self*/, PyObject* args, PyObject* kwds
+     PyObject* movingObj = Py_None;
+     PyObject* withCenters = Py_False;
+     PyObject* inBackground = Py_False;
+-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|ddiO!OO!O!", const_cast<char**>(kwlist), &objs, &tolerance, &minVolume, &threads, &PyBool_Type, &withStats, &movingObj, &PyBool_Type, &withCenters, &PyBool_Type, &inBackground)) {
++    PyObject* pairsObj = Py_None;
++    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|ddiO!OO!O!O", const_cast<char**>(kwlist), &objs, &tolerance, &minVolume, &threads, &PyBool_Type, &withStats, &movingObj, &PyBool_Type, &withCenters, &PyBool_Type, &inBackground, &pairsObj)) {
+         return nullptr;
+     }
+     try {
+@@ -815,6 +895,18 @@ PyObject* findInterferencesPy(PyObject* /*self*/, PyObject* args, PyObject* kwds
+                 moving[i] = true;
+             }
+         }
++        std::vector<std::pair<int, int>> only;
++        if (pairsObj != Py_None) {
++            for (const auto& o : Py::Sequence(pairsObj)) {
++                Py::Sequence two(o);
++                const long i = Py::Long(two[0]).as_long();
++                const long j = Py::Long(two[1]).as_long();
++                if (i < 0 || j < 0 || i == j || i >= (long)shapes.size() || j >= (long)shapes.size()) {
++                    throw Py::IndexError("findInterferences: an index of pairs is out of the shapes");
++                }
++                only.emplace_back((int)std::min(i, j), (int)std::max(i, j));
++            }
++        }
+         InterferenceStats stats;
+         std::vector<InterferencePair> pairs;
+         const bool background = Base::asBoolean(inBackground);
+@@ -822,7 +914,8 @@ PyObject* findInterferencesPy(PyObject* /*self*/, PyObject* args, PyObject* kwds
+             Py_BEGIN_ALLOW_THREADS
+             try {
+                 pairs = findInterferences(shapes, tolerance, minVolume, threads, &stats,
+-                                          movingObj != Py_None ? &moving : nullptr, background);
++                                          movingObj != Py_None ? &moving : nullptr, background,
++                                          pairsObj != Py_None ? &only : nullptr);
+             }
+             catch (...) {
+                 Py_BLOCK_THREADS
+@@ -1044,7 +1137,7 @@ PyMethodDef methods[] = {
+      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(findInterferencesPy)),
+      METH_VARARGS | METH_KEYWORDS,
+      "findInterferences(shapes, tolerance=0, minVolume=1e-6, threads=0, stats=False,\n"
+-     "                  moving=None, centers=False, background=False)\n"
++     "                  moving=None, centers=False, background=False, pairs=None)\n"
+      "Pairs (i, j, volume) of shapes that overlap by more than minVolume.  Bounding boxes\n"
+      "pick the candidate pairs; only those get a boolean common (in parallel threads).\n"
+      "A volume of -1 means the boolean failed for that pair.  centers=True: (i, j, volume,\n"
+@@ -1052,7 +1145,17 @@ PyMethodDef methods[] = {
+      "(pairs, {'candidates', 'secondsBoxes', 'secondsBooleans', 'shapes'}).  moving: indices\n"
+      "of the shapes that move; pairs of two still shapes are then not tested (check a\n"
+      "mechanism pose by pose against the still parts once).  background=True: the threads\n"
+-     "wait while the user is at work in the GUI (a picture is drawn, a key or button pressed)."},
++     "wait while the user is at work in the GUI (a picture is drawn, a key or button pressed).\n"
++     "pairs: [(i, j), ...] measures just these pairs, whatever their boxes."},
++    {"nearPairs",
++     reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(nearPairsPy)),
++     METH_VARARGS | METH_KEYWORDS,
++     "nearPairs(shapes, bodies, places, background=False)\n"
++     "[(place, i, j), ...]: the pairs of shapes that may touch or overlap at each place of a\n"
++     "mechanism. A pair that is not there is clear; one that is there has to be measured\n"
++     "(findInterferences(pairs=...)). bodies: for each shape the number of the body it goes with.\n"
++     "places: a list for each place, with the Placement by which each body has moved from where\n"
++     "the shapes are. Pairs that lie to each other as they do at rest are left out."},
+     {nullptr, nullptr, 0, nullptr},
+ };
+ 
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 01fdceaa3..961d7789a 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -788,7 +788,7 @@ def iter_motion(doc, issues, opt, shapes):
+ 
+     solid = {n: s for n, s in shapes.items() if s.countElement("Solid") and not is_reserved_space(doc.getObject(n))}
+     result = None
+-    for result in DesignMotion.iter_collisions(doc, solid, opt.get("motion_seconds", DesignMotion.SECONDS)):
++    for result in DesignMotion.iter_collisions(doc, solid):
+         yield Progress(0, 0, translate("DesignCheck", "Moving the joints from end to end"))
+     found, left = result or ([], [])
+     allowed = pair_rule(doc, opt.get("ignore_pairs"), opt.get("no_ignore"))
+diff --git a/src/Mod/Unified/DesignMotion.py b/src/Mod/Unified/DesignMotion.py
+index ffbf5791e..f59c901cd 100644
+--- a/src/Mod/Unified/DesignMotion.py
++++ b/src/Mod/Unified/DesignMotion.py
+@@ -6,10 +6,12 @@ turned: the check looked at the parts where they stand, and the condition moving
+ where somebody had written it (2026-12-22). Every joint goes from one end to the other here, the
+ gears in mesh and the loops closed (JointTree), and the parts are measured at each place.
+ Pairs that are in each other where they stand are left to the rule of the overlaps.
++
++Nothing is left out for want of time: most pairs are told clear by their triangles (Part.nearPairs), and only what may
++touch is measured.
+ """
+ 
+ import math
+-import time
+ 
+ import FreeCAD as App
+ import Part
+@@ -18,7 +20,6 @@ import JointTree
+ from CliWords import translate
+ 
+ PLACES = 36  # of one joint: 10 degrees of a whole turn
+-SECONDS = 20.0  # for all the joints of one check; what is left is said
+ LEAST = 0.01  # mm3: a pin turned in its hole of the same size gives less
+ 
+ 
+@@ -32,17 +33,12 @@ def _joints(tree):
+                                                              tree["joints"][k].get("lo") is not None, k))  # fmt: skip
+ 
+ 
+-def _box(shape):
+-    b = shape.BoundBox
+-    return b.XMin, b.YMin, b.ZMin, b.XMax, b.YMax, b.ZMax
+-
+-
+ def _together(tree):
+     """The pairs of joints whose parts are in mesh: teeth that touch are no collision"""
+     return {frozenset((r["a"], r["b"])) for r in tree["ratios"]}
+ 
+ 
+-def iter_collisions(doc, shapes, seconds=SECONDS, places=PLACES):
++def iter_collisions(doc, shapes, places=PLACES):
+     """yields None while at work, and at the end (found, left): found [{"joint": index, "name", "k", "pair": (name, name),
+     "volume", "at", "where", "free": (from, to), "ends": it has ends or a loop leads it}], the worst place of each pair;
+     left [(label of a joint, why it was not gone through)]"""
+@@ -50,91 +46,82 @@ def iter_collisions(doc, shapes, seconds=SECONDS, places=PLACES):
+     if tree is None:
+         yield [], []
+         return
+-    begin, solids, owner = time.perf_counter(), [], []
++    solids, owner = [], []
+     for name, shape in shapes.items():
+         for x in shape.Solids:
+             solids.append(x)
+             owner.append(name)
+-    mesh, of = _together(tree), tree["of"]
++    bodies = [tree["of"].get(n, -1) + 1 for n in owner]  # (0: what stands on the ground)
++    mesh, in_window = _together(tree), bool(App.GuiUp)
+     found, left, led = {}, [(n, translate("DesignCheck", "it is not followed")) for n in tree.get("left") or []], set()
+-    at_rest = {}
+-
+-    boxes = [_box(s) for s in solids]
+-
+-    def overlaps(placed, moving):
+-        """{pair: (volume, where)} of the solids that move, each with all others. Only those whose boxes touch are
+-        handed on: most poses of an arm in a model of 600 parts touch nothing"""
+-        now = dict.fromkeys(moving)
+-        for i in moving:
+-            now[i] = _box(placed[i])
+-        near = set()
+-        for i, (ax, ay, az, bx, by, bz) in now.items():
+-            for n, still in enumerate(boxes):
+-                cx, cy, cz, dx, dy, dz = now.get(n) or still
+-                if n != i and ax <= dx and cx <= bx and ay <= dy and cy <= by and az <= dz and cz <= bz \
+-                        and owner[n] != owner[i]:
+-                    near.add(i)
+-                    near.add(n)
+-        few, out = sorted(near), {}
+-        if not few:
+-            return out
+-        at_work = [x for x, i in enumerate(few) if i in now]
+-        for i, j, volume, at in Part.findInterferences([placed[i] for i in few], minVolume=LEAST, centers=True,
+-                                                       moving=at_work, background=bool(App.GuiUp)):  # fmt: skip
+-            pair = tuple(sorted((owner[few[i]], owner[few[j]])))
+-            if pair[0] == pair[1] or volume <= 0 or frozenset((of.get(pair[0], -1), of.get(pair[1], -1))) in mesh:
+-                continue
+-            if pair not in out or volume > out[pair][0]:
+-                out[pair] = (volume, at)
+-        return out
++    at_rest = {}  # {pair of solids: they are in each other where they stand}
++
++    def volumes(placed, pairs):
++        """yields None, and at the end [(volume, where) or None] of the pairs of placed. In the window a few at a time:
++        it is to answer meanwhile"""
++        out, many = [None] * len(pairs), 8 if in_window else max(1, len(pairs))
++        index = {p: x for x, p in enumerate(pairs)}
++        for x in range(0, len(pairs), many):
++            for i, j, volume, at in Part.findInterferences(placed, minVolume=LEAST, centers=True, background=in_window,
++                                                           pairs=pairs[x:x + many]):  # fmt: skip
++                if volume > 0:
++                    out[index[i, j]] = (volume, at)
++            yield None
++        yield out
+ 
+     for k in _joints(tree):
+         j = tree["joints"][k]
+         if k in led:
+             continue  # (another joint of its loop, or a gear in mesh with it, has taken it all the way)
+-        if time.perf_counter() - begin > seconds:
+-            left.append((j["n"], translate("DesignCheck", "the check had no more time")))
+-            continue
+         try:
+             low, high, gone = JointTree.way(tree, k, places)
+         except ValueError as e:
+             left.append((j["n"], str(e)))
+             continue
+-        moved = JointTree.pose(tree, gone(low if low else high))
+-        moving = [i for i, n in enumerate(owner) if n in moved]
+-        if not moving:
+-            continue
+-        key = frozenset(moving)
+-        if key not in at_rest:
+-            at_rest[key] = set(overlaps(solids, moving))
++        whole = _turns_whole(j, low, high)
++        qs = sorted([low + (high - low) * x / places for x in range(places + (0 if whole else 1))], key=abs)
++        moved = [JointTree.pose_of_joints(tree, gone(q)) for q in qs]
++        still = App.Placement()
++        at = [[m.get(b - 1, still) for b in range(len(tree["joints"]) + 1)] for m in moved]
++        near = [(x, a, b) for x, a, b in Part.nearPairs(solids, bodies, at, background=in_window)
++                if owner[a] != owner[b] and frozenset((bodies[a] - 1, bodies[b] - 1)) not in mesh]  # fmt: skip
+         yield None
+-        stands, hits, cut_short = at_rest[key], {}, False
+-        qs = [low + (high - low) * x / places for x in range(places + 1)]
+-        if _turns_whole(j, low, high):
+-            qs.pop()
+-        for q in sorted(qs, key=abs):
+-            if time.perf_counter() - begin > seconds:
+-                cut_short = True
+-                break
+-            went, placed = JointTree.pose(tree, gone(q)), list(solids)
+-            for i in moving:
+-                placed[i] = solids[i].copy(False)
+-                placed[i].Placement = went[owner[i]].multiply(solids[i].Placement)
+-            for pair, (volume, at) in overlaps(placed, moving).items():
+-                if pair not in stands:
+-                    hits.setdefault(pair, []).append((q, volume, at))
++        placed, pairs, number = [], [], {}
++        for x, a, b in near:
++            for i in (a, b):
++                if (x, i) not in number:
++                    number[x, i] = len(placed)
++                    solid = solids[i].copy(False)
++                    solid.Placement = at[x][bodies[i]].multiply(solids[i].Placement)
++                    placed.append(solid)
++            pairs.append(tuple(sorted((number[x, a], number[x, b]))))
++        measured = []
++        for measured in volumes(placed, pairs):
++            yield None
++        hit = [(x, a, b, *m) for (x, a, b), m in zip(near, measured) if m]
++        new = sorted({(a, b) for _x, a, b, *_m in hit} - at_rest.keys())
++        for measured in volumes(solids, new) if new else ():
+             yield None
+-        if cut_short:
+-            left.append((j["n"], translate("DesignCheck", "the check had no more time")))
+-        elif _turns_whole(j, low, high):
++        if new:
++            at_rest.update((p, m is not None) for p, m in zip(new, measured))
++        stand = {tuple(sorted((owner[a], owner[b]))) for (a, b), there in at_rest.items() if there}
++        hits = {}  # {pair of parts: {place: (volume, where)}}
++        for x, a, b, volume, where in hit:
++            pair = tuple(sorted((owner[a], owner[b])))
++            if pair not in stand:
++                places_of = hits.setdefault(pair, {})
++                if x not in places_of or volume > places_of[x][0]:
++                    places_of[x] = (volume, where)
++        if whole:
+             led |= set(gone(high))  # (all that goes round with it has been everywhere)
+         for pair, places_of in hits.items():
+-            below = max((q for q, _v, _a in places_of if q < 0), default=None)
+-            above = min((q for q, _v, _a in places_of if q > 0), default=None)
+-            if _turns_whole(j, low, high) and above is not None:  # (seen the other way round it is behind)
+-                below = max(q for q, _v, _a in places_of) - 2 * math.pi
+-            q, volume, at = max(places_of, key=lambda x: x[1])
+-            row = {"joint": k, "name": j["n"], "k": j["k"], "pair": pair, "volume": volume, "at": at, "where": q,
++            here = [qs[x] for x in places_of]
++            below, above = max((q for q in here if q < 0), default=None), min((q for q in here if q > 0), default=None)
++            if whole and above is not None:  # (seen the other way round it is behind)
++                below = max(here) - 2 * math.pi
++            x = max(places_of, key=lambda n: places_of[n][0])
++            volume, where = places_of[x]
++            row = {"joint": k, "name": j["n"], "k": j["k"], "pair": pair, "volume": volume, "at": where, "where": qs[x],
+                    "free": (below, above), "ends": JointTree.in_loop(tree, k) or j.get("lo") is not None or j.get("hi") is not None}
+             if pair not in found or volume > found[pair]["volume"]:
+                 found[pair] = row
+diff --git a/src/Mod/Unified/JointTree.py b/src/Mod/Unified/JointTree.py
+index b36070d8d..41c470858 100644
+--- a/src/Mod/Unified/JointTree.py
++++ b/src/Mod/Unified/JointTree.py
+@@ -155,6 +155,12 @@ def chain(tree, k):
+ 
+ def pose(tree, went):
+     """{part name: how it has moved} (App.Placement in the model) when each joint of went goes that far"""
++    moved = pose_of_joints(tree, went)
++    return {part: moved[k] for part, k in tree["of"].items() if k in moved}
++
++
++def pose_of_joints(tree, went):
++    """{joint: how what it carries has moved}, without the joints that stay where they are"""
+     steps = {}
+     for k, q in went.items():
+         j = tree["joints"][k]
+@@ -162,10 +168,10 @@ def pose(tree, went):
+         steps[k] = (App.Placement(App.Vector(), App.Rotation(axis, math.degrees(q)), point) if j["k"] == "r"
+                     else App.Placement(axis * q, App.Rotation()))  # fmt: skip
+     out = {}
+-    for part, k in tree["of"].items():
++    for k in set(tree["of"].values()):
+         for x in chain(tree, k):
+             if x in steps:
+-                out[part] = out.get(part, App.Placement()).multiply(steps[x])
++                out[k] = out.get(k, App.Placement()).multiply(steps[x])
+     return out
+ 
+ 
+diff --git a/src/Mod/Unified/design-check.md b/src/Mod/Unified/design-check.md
+index 4809b3d74..81dd1c02c 100644
+--- a/src/Mod/Unified/design-check.md
++++ b/src/Mod/Unified/design-check.md
+@@ -175,7 +175,7 @@ FreeCADCmd model.FCStd --design-check --ground "F1_*" --strict
+ - 当たる組ごとに、いちばん深く重なる所と体積、いまの位置からどこで当たり始めるかを言います（`motion_overlap`、警告）。
+ - 端の決まっていない関節（端を付けていない丁番など）で当たるものは**情報**です。そこまで動かさない物なら、関節に端を付けてください。
+ - いまの位置で既に重なっている組は、重なりの検査が言うので、ここでは言いません。重なってよいと決めた組は除きます。
+-- 2 つの関節を同時に動かしたときの当たりは見ていません。端の無いすべり、時間（20 秒）が足りなかった関節は、
++- 2 つの関節を同時に動かしたときの当たりは見ていません。端の無いすべりのように動かせない関節は、
+   「動かして調べていない関節」（`motion_unchecked`、情報）として名前を出します。
+ - 3D のページ（`--export-web`、`PartWebView.export`）を書き出したときも、保存と同じ検査が走ります。
+ 
+-- 
+2.43.0
+

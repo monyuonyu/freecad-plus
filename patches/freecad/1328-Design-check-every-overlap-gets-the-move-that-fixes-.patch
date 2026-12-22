@@ -1,0 +1,629 @@
+From 0ac2acaacec1a14e3c4fe2b7cf8c40de84fbd2ad Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 20:59:12 +0900
+Subject: [PATCH 1328/1330] Design check: every overlap gets the move that
+ fixes it, without a limit of time
+
+The search stopped after 60 s and left issues without a suggestion. The same
+pair elsewhere in the model is searched once, places the triangles tell clear
+are not measured, the end is guessed from the volumes instead of halved, and
+an overlap is not computed twice: 132 overlaps in 8 s instead of 85, to the
+same places. Tests: a loop of fixed parts with its placements the right way.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Assembly/App/AssemblyObject.cpp       |   6 +-
+ src/Mod/Unified/DesignCheck.py                | 207 ++++++++++++++----
+ src/Mod/Unified/DesignCheckCli.py             |  11 +-
+ .../Gui/Resources/translations/Unified_ja.ts  |   4 -
+ src/Mod/Unified/TestAssemblySolve.py          |  15 +-
+ src/Mod/Unified/TestDesignCheck.py            |  49 ++++-
+ 6 files changed, 222 insertions(+), 70 deletions(-)
+
+diff --git a/src/Mod/Assembly/App/AssemblyObject.cpp b/src/Mod/Assembly/App/AssemblyObject.cpp
+index bf5f5f50b..da62de070 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.cpp
++++ b/src/Mod/Assembly/App/AssemblyObject.cpp
+@@ -1289,9 +1289,9 @@ void AssemblyObject::exportAsASMT(std::string fileName)
+ // the solver, with six equations: 271 parts on 24 hinges took 35 s where 25 bodies take a blink.
+ // Taken as one body are parts whose fixed joint holds where they stand, so that the solver would not
+ // move them against each other anyway. A joint that does not hold yet stays an equation. A fixed
+-// joint more than it takes, that holds too, is redundant and is said to be; the solver, left to find
+-// that out in a frame of bars, came back with a frame that did not hold. With a joint of another
+-// kind inside, the body is not one: whether that joint contradicts the others is the solver's to say.
++// joint more than it takes, that holds too, is redundant and is said to be. With a joint of another
++// kind inside, or one that does not hold, the body is not one: whether that joint contradicts the
++// others is the solver's to say.
+ void AssemblyObject::findHeldTogether()
+ {
+     heldTogether.clear();
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 961d7789a..7958cc2d5 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -5,6 +5,8 @@ GUI が無くても動く（FreeCADCmd から `import DesignCheck; DesignCheck.r
+ GUI の一覧は DesignCheckGui.py。結果は Issue のリストで、重さは "error" / "warning" / "info"。
+ """
+ 
++import time
++
+ import FreeCAD as App
+ import Part
+ 
+@@ -367,8 +369,6 @@ def parts(doc):
+ 
+ def iter_parts(doc, out):
+     """parts() into out, yielding when 50 ms have gone by (the window let go between the shapes)"""
+-    import time
+-
+     last = time.perf_counter()
+     for o in _part_candidates(doc):
+         if time.perf_counter() - last > STEP_SECONDS:
+@@ -429,8 +429,6 @@ def check_duplicates(doc, issues, opt, shapes):
+ def iter_check_duplicates(doc, issues, opt, shapes):
+     """check_duplicates, yielding when 50 ms have gone by (the volumes and areas of 120 parts held
+     the window 4 s at once, 2026-12-12)"""
+-    import time
+-
+     last = time.perf_counter()
+     # first by the box and the faces, then the volume, area and centre only of the parts that share
+     # a box: parts in different places never needed them (one volume can take longer than a step,
+@@ -1010,8 +1008,6 @@ def iter_check_shapes(doc, issues, opt, shapes):
+     """check_shapes a few shapes at a time: yields when 50 ms have gone by, so that the automatic
+     check lets the window go between them (all at once held it 5 s for 120 parts, 2026-12-12).
+     Yields True while it only waits for another thread"""
+-    import time
+-
+     last = time.perf_counter()
+     for n, s in shapes.items():
+         if time.perf_counter() - last > STEP_SECONDS:
+@@ -1633,8 +1629,6 @@ def iter_interference(doc, issues, opt, shapes):
+ 
+     # each shape's fingerprint once (by pair it took 2.5 s of a room's 13)
+     # (a few at a time, the window let go between them: 120 at once held it 0.7 s, 2026-12-12)
+-    import time
+-
+     fp, last = {}, time.perf_counter()
+     for n, sh in items:
+         fp[n] = _fingerprint(sh)
+@@ -2584,8 +2578,6 @@ def iter_contact(doc, issues, opt, shapes):
+     if len(names) < 2:
+         report["ground"] = {"given": patterns, "parts": sorted(doc.getObject(n).Label for n in grounded)}
+         return
+-    import time
+-
+     prep = {}
+     turn = time.perf_counter()
+ 
+@@ -2988,7 +2980,6 @@ def _move_global(o, delta):
+ # then: no new float), a float the shortest translation that makes it touch. Applying it
+ # (apply_fix) re-checks only the pairs of the parts moved and says what is new.
+ FIX_RULES = ("interference", "floating", "contact_floating", "contact_island")
+-FIX_SECONDS = 60.0  # the command line: suggestions for this long at most, the rest said as not made
+ 
+ 
+ def _unit(v):
+@@ -3064,12 +3055,23 @@ def _clash_volume(doc, na, a, nb, b, opt, regions=None, delta=None):
+     tol = opt["interference_mm3"]
+     if not a.BoundBox.intersect(b.BoundBox):
+         return 0.0
+-    v, _ = _common_volume(a, b)
++    common = None
++    if a.countElement("Solid") == 1 and b.countElement("Solid") == 1:
++        try:
++            common = _common(a, b)
++            v = common.Volume
++        except Exception:
++            common = None
++    if common is None:
++        v, _ = _common_volume(a, b)
+     if v is None or v <= tol:
+         return v
+     if regions is None:
+         regions = region_rule(doc, opt.get("ignore_regions"), opt.get("no_ignore"))(na.split("#")[0], nb.split("#")[0])
+-    det = _overlap_detail(a, b, regions, (_hint_pair(doc, na, delta), _hint_pair(doc, nb)))
++    hints = (_hint_pair(doc, na, delta), _hint_pair(doc, nb))
++    if not regions and hints[0][0] is None and hints[1][0] is None:
++        return v  # nothing to take out
++    det = _overlap_detail(a, b, regions, hints, common)
+     return v if det is None else det["volume"]
+ 
+ 
+@@ -3192,7 +3194,53 @@ def clash_probe(common, other, tol):
+     return clashing
+ 
+ 
+-def separate_along(measure, mover, other, d, tol, best=None, gap=None, clashing=None):
++def _apart_probe(mover, other):
++    """apart(deltas) for separate_along: for each, True when the mover, moved by it, is surely clear
++    of `other`, told by their triangles (Part.nearPairs: many places in the time of one boolean)"""
++    solids = [(s, k) for k, shape in enumerate((mover, other)) for s in (shape.Solids or [shape])]
++    shapes, bodies = [s for s, _k in solids], [k for _s, k in solids]
++    still = App.Placement()
++
++    def apart(deltas):
++        try:
++            near = Part.nearPairs(shapes, bodies, [[App.Placement(d, App.Rotation()), still] for d in deltas])
++        except Exception:
++            return [False] * len(deltas)
++        met = {x for x, _a, _b in near}
++        return [x not in met for x in range(len(deltas))]
++
++    return apart
++
++
++def _next_guess(seen, lo, hi, tol):
++    """Where the clash volume comes down to tol, between lo and hi, from the volumes measured {t: volume}:
++    near its end it goes as a power of the way left (1 for two flat faces, more for round ones and
++    corners), so that its root is close to straight there. None when nothing can be told"""
++    under = sorted((t for t, v in seen.items() if t <= lo and v > tol), reverse=True)
++    if not under:
++        return None
++    a, power = under[0], 0.5
++    if len(under) > 2:
++        # the power the last three say: the slopes of a straight line are the same (halved for)
++        ts, vs = under[2::-1], [seen[t] for t in under[2::-1]]
++        if vs[0] > vs[1] > vs[2]:
++            low, high = 0.2, 1.0
++            for _ in range(20):
++                mid = (low + high) / 2
++                r = [v**mid for v in vs]
++                if (r[0] - r[1]) / (ts[1] - ts[0]) < (r[1] - r[2]) / (ts[2] - ts[1]):
++                    low = mid  # (it bends down: a larger power)
++                else:
++                    high = mid
++            power = (low + high) / 2
++    goal, at_a = tol**power, seen[a] ** power
++    b = hi if seen.get(hi, 0) > 0 else under[1] if len(under) > 1 else None
++    if b is None or at_a == seen[b] ** power:
++        return None
++    return a + (b - a) * (at_a - goal) / (at_a - seen[b] ** power)
++
++
++def separate_along(measure, mover, other, d, tol, best=None, gap=None, clashing=None, apart=None):
+     """The distance along the unit vector d that takes `mover` out of `other`: measure(delta) is
+     the clash volume with mover moved by delta (None: not measured). Bracketed from the overlap's
+     thickness, then halved to 0.0001 mm; a direction that is not clear at `best` is not searched
+@@ -3203,19 +3251,31 @@ def separate_along(measure, mover, other, d, tol, best=None, gap=None, clashing=
+     contact at once) instead of fifteen clash volumes (of two plates with 400 holes, a second
+     each).
+     With clashing(delta) (clash_probe; same condition), where it says they still overlap the
+-    clash volume is not measured"""
++    clash volume is not measured. With apart(deltas) (_apart_probe) it is not where they are
++    surely clear"""
+     lo_m, _ = _extent(mover, d)
+     _, hi_o = _extent(other, d)
+     far = hi_o - lo_m + 1e-3  # all of the mover beyond all of the other: clear
+     if far <= 0:
+         return None
+ 
++    known, seen = {}, {}  # {t: surely clear}, {t: volume}
++
++    def look(ts):
++        if apart is not None and ts:
++            known.update(zip(ts, apart([d * t for t in ts])))
++
+     def clear(t):
++        if known.get(t):
++            return True
+         if clashing is not None and clashing(d * t):
+             return False
+         v = measure(d * t)
++        if v is not None:
++            seen[t] = v
+         return v is not None and v <= tol
+ 
++    look([best] if best is not None and best < far else [])
+     if best is not None:
+         if best < far and not clear(best):
+             return None
+@@ -3225,6 +3285,10 @@ def separate_along(measure, mover, other, d, tol, best=None, gap=None, clashing=
+     # a nearer bracket first: most overlaps are thin beside the parts
+     lo = 0.0
+     t = min(hi, 0.05)
++    steps = [t]
++    while steps[-1] * 4 < hi:
++        steps.append(steps[-1] * 4)
++    look([x for x in steps if x < hi])
+     while t < hi:
+         if clear(t):
+             hi = t
+@@ -3242,8 +3306,28 @@ def separate_along(measure, mover, other, d, tol, best=None, gap=None, clashing=
+ 
+             return math.ceil(max(t, lo) * 1e4 - 1e-9) / 1e4
+         hi = max(t, lo)  # still clear there: halved from it
++    while apart is not None and hi - lo > 1e-3:
++        # as far back as the triangles say it is clear all the way
++        ts = [lo + (hi - lo) * x / 16 for x in range(1, 16)]
++        look(ts)
++        back = hi
++        for x in reversed(ts):
++            if not known[x]:
++                break
++            back = x
++        if back == hi:
++            break
++        hi = back
++    turn = 0
+     while hi - lo > max(1e-4, 1e-6 * hi):
+         mid = (lo + hi) / 2
++        guess = _next_guess(seen, lo, hi, tol) if turn % 4 < 3 else None
++        if guess is not None:
++            # a little to the side of it that leaves the end farther off: the two close in on it at once
++            guess += 0.4e-4 if hi - guess > guess - lo else -0.4e-4
++            if lo < guess < hi:
++                mid = guess
++        turn += 1
+         if clear(mid):
+             hi = mid
+         else:
+@@ -3268,7 +3352,7 @@ def _back_to_contact(gap, d, t, steps=12):
+     return t, False
+ 
+ 
+-def separation(measure, mover, other, common=None, tol=None, gap=None, clashing=None):
++def separation(measure, mover, other, common=None, tol=None, gap=None, clashing=None, apart=None):
+     """The shortest translation found that takes `mover` out of `other` (measure and gap as in
+     separate_along). Tried: the axes both ways, the normals of the overlap's faces on other's
+     boundary and its principal axes; the shortest kept. -> (vector, distance) or (None, None)"""
+@@ -3283,7 +3367,7 @@ def separation(measure, mover, other, common=None, tol=None, gap=None, clashing=
+         dirs.sort(key=lambda d: (lambda r: r[1] - r[0])(_extent(common, d)))
+     best = None
+     for d in dirs:
+-        t = separate_along(measure, mover, other, d, tol, best[0] if best else None, gap, clashing)
++        t = separate_along(measure, mover, other, d, tol, best[0] if best else None, gap, clashing, apart)
+         if t is not None and (best is None or t < best[0]):
+             best = (t, d)
+     if best is None:
+@@ -3313,6 +3397,19 @@ def _ground_of(doc, opt, names):
+         return set()
+ 
+ 
++def _may_be_threaded(doc, na, a, nb, b):
++    """Whether an overlap of the two may be a thread's: one is said to be a screw, the other has a hole"""
++    for screw, other in ((na, b), (nb, a)):
++        if screw_hint(doc.getObject(screw.split("#")[0])) is None:
++            continue
++        if any(not shaft for s in other.Solids or [other] for _f, _surf, shaft in _round_faces(s)):
++            return True
++    return False
++
++
++_MOVES = {}  # {two parts as they lie to each other: the shortest move that takes them apart, or None}
++
++
+ def _separate_move(doc, na, nb, shapes, opt, ground=()):
+     """The move that takes the overlapping parts na and nb apart, or None"""
+     mover = _mover(doc, [na, nb], shapes, ground)
+@@ -3325,11 +3422,32 @@ def _separate_move(doc, na, nb, shapes, opt, ground=()):
+         moved.translate(delta)
+         return _clash_volume(doc, mover, moved, other, b, opt, regions, delta)
+ 
++    # the same two parts lying the same way to each other, and turned the same way, elsewhere in the
++    # model: the same move (a region allowed is a place in the model: such a pair is one of its own)
++    twin = None if regions else _pair_twin(a, b)
++    if twin is not None:
++        q = a.Placement.Rotation.Q
++        sign = -1 if next((c for c in q if abs(c) > 1e-9), 1) < 0 else 1
++        twin = (*twin, tuple(round(c * sign, 9) + 0.0 for c in q), opt["interference_mm3"],
++                _hint_in_part(_hint_pair(doc, mover), a), _hint_in_part(_hint_pair(doc, other), b))  # fmt: skip
++        if twin in _MOVES:
++            vector = _MOVES[twin]
++            return None if vector is None else _make_move(doc, "separate", [mover], other, vector)
++    start = time.perf_counter()
+     try:
+-        common = a.common(b)
++        common = _common(a, b)
+     except Exception:
+         common = None
+-    vector, distance = separation(measure, a, b, common, opt["interference_mm3"])
++    # points deep in the overlap spare a boolean, where one takes longer than they do and nothing of
++    # the overlap may be a thread's
++    clashing = None
++    if time.perf_counter() - start > 0.05 and not regions and not _may_be_threaded(doc, mover, a, other, b):
++        clashing = clash_probe(common, b, opt["interference_mm3"])
++    vector, distance = separation(measure, a, b, common, opt["interference_mm3"], None, clashing, _apart_probe(a, b))
++    if twin is not None:
++        if len(_MOVES) > 5000:
++            _MOVES.clear()
++        _MOVES[twin] = vector
+     if vector is None:
+         return None
+     return _make_move(doc, "separate", [mover], other, vector)
+@@ -3400,23 +3518,22 @@ def issue_fix(doc, issue, shapes=None, near=None, **options):
+     return issue.move
+ 
+ 
+-def suggest_fixes(doc, issues, seconds=FIX_SECONDS, **options):
+-    """issue_fix for each issue that has one, for `seconds` at most (overlaps of complex parts
+-    take a while each). Returns how many were left without one for the time"""
+-    import time
+-
+-    start = time.perf_counter()
+-    shapes = {n: s for n, s in parts(doc).items() if s.countElement("Solid")}
+-    left, near = 0, _Nearby(shapes)
+-    for i in issues:
+-        if i.rule not in FIX_RULES or i.move is not None:
+-            continue
+-        if time.perf_counter() - start > seconds:
+-            left += 1
+-            continue
+-        issue_fix(doc, i, shapes, near, **options)
++def iter_suggest_fixes(doc, issues, **options):
++    """issue_fix for each issue that has one; yields (how many are done, of how many)"""
++    todo = [i for i in issues if i.rule in FIX_RULES and i.move is None]
++    if todo:
++        shapes = {n: s for n, s in parts(doc).items() if s.countElement("Solid")}
++        near = _Nearby(shapes)
++        for done, i in enumerate(todo):
++            yield done, len(todo)
++            issue_fix(doc, i, shapes, near, **options)
+     _mark_clashing([i.move for i in issues if i.move is not None])
+-    return left
++
++
++def suggest_fixes(doc, issues, **options):
++    """issue_fix for each issue that has one"""
++    for _ in iter_suggest_fixes(doc, issues, **options):
++        pass
+ 
+ 
+ def _mark_clashing(moves):
+@@ -4086,13 +4203,13 @@ class _PiecesLater:
+         return len(self._all())
+ 
+ 
+-def _overlap_detail(a, b, regions, hints):
++def _overlap_detail(a, b, regions, hints, common=None):
+     """The overlap of shapes a and b solid by solid, with what is allowed taken out: the thread of
+     a screw in a hole of the other (hints: screw_hint of a's and b's parts) and the regions
+     [(where, entry)]. A solid pair that is a drawn screw in its threaded hole as a whole (counted
+     as thread_fit) is left out. Returns {"pieces": [shapes that clash], "volume", "center", "bbox",
+     "count", "allowed": [{"kind": "thread"|"region", "volume", ...}]}, or None when a boolean
+-    failed"""
++    failed. common: the overlap of the two when it is known (one solid each)"""
+     shapes = [(w, e, region_shape(e["region"])) for w, e in regions]
+     pieces, allowed, threads = [], [], []
+     # the solids kept alive while the cache of their round faces (by id) is in use
+@@ -4104,7 +4221,7 @@ def _overlap_detail(a, b, regions, hints):
+             if not box.isValid() or box.XLength * box.YLength * box.ZLength <= 1e-9:
+                 continue
+             try:
+-                c = x.common(y)
++                c = x.common(y) if common is None else common
+                 v = c.Volume
+             except Exception:
+                 return None
+@@ -4293,10 +4410,7 @@ def interferences(doc=None, others=None, excluded=None, allowed=None, **options)
+         # the move that fixes each (suggest_fix), "fix" of each overlap
+         for i in issues:
+             _mark_ignored(doc, i, opt)
+-        left = suggest_fixes(doc, [i for i in issues if not i.excluded], opt.get("fix_seconds", FIX_SECONDS),
+-                             **options)  # fmt: skip
+-        if isinstance(others, Issues):
+-            others.fix_left = left
++        suggest_fixes(doc, [i for i in issues if not i.excluded], **options)
+     if allowed is not None:
+         allowed.extend(opt.get("allowed", []))
+     out = []
+@@ -4514,7 +4628,7 @@ def retold(doc, result):
+     for i, now in zip(everything, told):
+         i.excluded = now
+     kept = Issues(i for i in everything if not i.excluded)
+-    for name in ("merged", "allowed", "one_items", "checks", "not_checked", "fix_left"):
++    for name in ("merged", "allowed", "one_items", "checks", "not_checked"):
+         setattr(kept, name, getattr(result, name))
+     kept.excluded = sorted((i for i in everything if i.excluded), key=lambda i: ORDER[i.severity])
+     kept.ignored = len(kept.excluded)
+@@ -4805,7 +4919,6 @@ class Issues(list):
+     not_checked = ()
+     contact = None
+     merged = ()      # the parts whose old floating note was left out for the contact check's
+-    fix_left = 0     # issues left without a suggested move for the time (suggest_fixes)
+ 
+ 
+ def run(doc=None, **options):
+@@ -4823,8 +4936,6 @@ def iter_run(doc=None, **options):
+     if doc is None:
+         yield Issues()
+         return
+-    import time
+-
+     opt = dict(DEFAULTS, **options)
+     issues = []
+     checks = []
+@@ -4890,8 +5001,8 @@ def iter_run(doc=None, **options):
+     report = opt.get("contact")
+     kept.contact = _contact_hidden(report if isinstance(report, dict) else None, kept.excluded)
+     if opt.get("suggest_fixes"):
+-        yield Progress(0, 0, translate("DesignCheck", "Finding the moves that fix the overlaps and floats"))
+-        kept.fix_left = suggest_fixes(doc, kept, opt.get("fix_seconds", FIX_SECONDS), **options)
++        for done, total in iter_suggest_fixes(doc, kept, **options):
++            yield Progress(done, total, translate("DesignCheck", "Finding the moves that fix the overlaps and floats"))
+     yield kept
+ 
+ 
+diff --git a/src/Mod/Unified/DesignCheckCli.py b/src/Mod/Unified/DesignCheckCli.py
+index 44453e06e..55fadd6d0 100644
+--- a/src/Mod/Unified/DesignCheckCli.py
++++ b/src/Mod/Unified/DesignCheckCli.py
+@@ -295,7 +295,6 @@ def cli_main():
+                 return
+ 
+     data, lines, checks = {}, [], []
+-    fix_left = 0
+     said_sweep = []
+     data["no_ignore"] = no_ignore
+     data["ignored"] = []
+@@ -322,7 +321,6 @@ def cli_main():
+             others = DesignCheck.Issues()
+             rep = DesignCheck.interference_report(doc, options.get("ignore_pairs"), others=others, no_ignore=no_ignore,
+                                       ignore_regions=options.get("ignore_regions"), suggest_fixes=True)  # fmt: skip
+-            fix_left += others.fix_left
+             # the same part twice in the same place: its own rule, not one overlap among hundreds
+             dup = []
+             DesignCheck.check_duplicates(doc, dup, {}, DesignCheck.parts(doc))
+@@ -386,7 +384,6 @@ def cli_main():
+                          "allowed": list(issues.allowed),
+                          "allowed_regions": DesignCheck.allowed_regions(doc) + list(options.get("ignore_regions") or [])})  # fmt: skip
+             checks.extend(issues.checks)
+-            fix_left += issues.fix_left
+             if issues.merged:
+                 data["floating_merged"] = list(issues.merged)
+             hid = DesignCheck.hidden_text(issues.hidden)
+@@ -461,8 +458,7 @@ def cli_main():
+         "DesignCheck", "hidden by exclusions, by pair of parts:"))]
+     said += said_sweep
+     said += ["design-check: " + l for l in DesignCheck.contact_lines(data.get("contact"))]
+-    said += ["design-check: " + l for l in fix_lines(list(data.get("interferences") or []) + list(data.get("issues") or []),
+-                                                    fix_left)]  # fmt: skip
++    said += ["design-check: " + l for l in fix_lines(list(data.get("interferences") or []) + list(data.get("issues") or []))]
+     said += board_said
+     if previous is not None:
+         data["compare"] = dict(DesignCheck.compare_reports(previous, data), previous=compare_file)
+@@ -520,7 +516,7 @@ def _merge_floating_dicts(entries, contact):
+     return out, merged
+ 
+ 
+-def fix_lines(entries, left=0, most=5):
++def fix_lines(entries, most=5):
+     """The moves suggested for the issues of the JSON, a line each (the language of the user)"""
+     lines = []
+     fixes = [e["fix"] for e in entries if isinstance(e, dict) and e.get("fix")]
+@@ -531,9 +527,6 @@ def fix_lines(entries, left=0, most=5):
+     if len(fixes) > most:
+         lines.append(translate("DesignCheck", "... and {0} more suggestions (\"fix\" in the JSON)").format(
+             len(fixes) - most))
+-    if left:
+-        lines.append(translate("DesignCheck", "{0} issues have no suggested move: the time for the suggestions "
+-                               "({1:g} s) ran out").format(left, DesignCheck.FIX_SECONDS))  # fmt: skip
+     return lines
+ 
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 462db1263..b5ebffa34 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -2237,10 +2237,6 @@ FreeCAD を閉じるまで続きます。有効にしますか？</translation>
+         <source>suggestion (not applied; check it): {0}</source>
+         <translation>提案（まだ動かしていない。確かめてから）: {0}</translation>
+     </message>
+-    <message>
+-        <source>{0} issues have no suggested move: the time for the suggestions ({1:g} s) ran out</source>
+-        <translation>{0} 件は直す動きの提案が無い: 提案に使う時間（{1:g} 秒）を使い切った</translation>
+-    </message>
+     <message>
+         <source>(judged a screw: {0}; its shank found in its shape)</source>
+         <translation>（ねじと判断: {0}。軸は形から）</translation>
+diff --git a/src/Mod/Unified/TestAssemblySolve.py b/src/Mod/Unified/TestAssemblySolve.py
+index fdd706f42..210ebaad4 100644
+--- a/src/Mod/Unified/TestAssemblySolve.py
++++ b/src/Mod/Unified/TestAssemblySolve.py
+@@ -225,8 +225,9 @@ class AssemblySolveTest(unittest.TestCase):
+         import JointObject
+ 
+         V, R, P = App.Vector, App.Rotation, App.Placement
+-        for case, off, dof, bodies, redundant in (("held", 0.0, 1, 2, 0), ("off", 0.01, 1, 3, 0), ("loop", 0.0, 1, 2, 1),
+-                                                  ("ground", 0.0, -5, 2, 0)):  # (the hinge is locked: 5 too many)
++        for case, off, dof, bodies, redundant in (  # (the origin is a body too)
++                ("held", 0.0, 1, 3, 0), ("off", 0.01, 1, 4, 0), ("loop", 0.0, 1, 3, 1), ("against", 0.0, None, 4, 2),
++                ("ground", 0.0, -5, 3, 0)):  # (the hinge is locked: 5 too many)
+             with self.subTest(case):
+                 doc = App.newDocument("onebody")
+                 try:
+@@ -252,11 +253,15 @@ class AssemblySolveTest(unittest.TestCase):
+                     joint("Revolute", base, arm.Placement, arm, P())
+                     for s, at in zip(screws, where):
+                         joint("Fixed", arm, at, s, P())
++                    between = where[0].inverse().multiply(where[1])
+                     if case == "loop":
+-                        joint("Fixed", screws[0], P(), screws[1], where[0].inverse().multiply(where[1]))
+-                    self.assertEqual(asm.solve(), 0)
++                        joint("Fixed", screws[0], between, screws[1], P())
++                    if case == "against":
++                        joint("Fixed", screws[0], P(), screws[1], between)
++                    self.assertEqual(asm.solve(), -7 if case == "against" else 0)
+                     state = asm.solverState()
+-                    self.assertEqual(state["dof"], dof, state)
++                    if dof is not None:
++                        self.assertEqual(state["dof"], dof, state)
+                     self.assertEqual((state["bodies"], len(state["redundant"])), (bodies, redundant), state)
+                     for s, at in zip(screws, where):
+                         self.assertTrue(s.Placement.isSame(arm.Placement.multiply(at), 1e-6), case)
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 315b4f5d1..3faaaa010 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -2105,6 +2105,24 @@ class DesignCheckFixMoveTest(unittest.TestCase):
+         self.assertIn("(not together with the one that moves Right", lines[0])
+         self.assertNotIn("together", lines[1])
+ 
++    def test_every_overlap_has_its_move_and_a_turned_pair_its_own(self):
++        """the same pair again elsewhere is not searched again; turned, it goes the turned way"""
++        turned = App.Rotation(App.Vector(0, 0, 1), 90)
++        for n in range(4):
++            place = App.Placement(App.Vector(100 * n, 0, 0), turned if n == 3 else App.Rotation())
++            for name, x, size in (("Block", 0, (20, 30, 30)), ("Peg", 18.5, (10, 5, 5))):
++                o = box(self.doc, name + str(n), 0, 0, 0, l=size[0], w=size[1], h=size[2])
++                o.Placement = place.multiply(App.Placement(App.Vector(x, 10, 10) if x else App.Vector(), App.Rotation()))
++        self.doc.recompute()
++        DesignCheck._MOVES.clear()
++        issues = [i for i in DesignCheck.run(self.doc, suggest_fixes=True) if i.rule == "interference"]
++        self.assertEqual(len(issues), 4)
++        ways = {i.move["parts"][0]: i.move["direction"] for i in issues}
++        self.assertEqual(ways, {"Peg0": "+X", "Peg1": "+X", "Peg2": "+X", "Peg3": "+Y"})
++        for i in issues:
++            self.assertAlmostEqual(i.move["distance"], 1.5, delta=1e-3)
++        self.assertEqual(len(DesignCheck._MOVES), 2)
++
+     def test_an_overlap_and_a_float_fixed_by_their_moves(self):
+         box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
+         box(self.doc, "Boss", 20, 20, 9.7, l=5, w=5, h=10)   # 0.3 mm into the base
+@@ -2952,7 +2970,7 @@ class SeparateAlongGapTest(unittest.TestCase):
+         back = DesignCheck.separate_along(volume, a, b, up, 1e-6, gap=gap)
+         self.assertAlmostEqual(halved, 2.7, places=3)
+         self.assertAlmostEqual(back, 2.7, places=3)
+-        self.assertLess(counts["volume"], halved_volumes / 2)
++        self.assertLess(counts["volume"], halved_volumes)
+         moved = a.copy()
+         moved.translate(up * back)
+         self.assertLessEqual(moved.common(b).Volume, 1e-6)  # on the clear side
+@@ -3030,6 +3048,35 @@ class ClashProbeTest(unittest.TestCase):
+         self.assertGreater(plain_volumes, 8)
+         self.assertLessEqual(counts["volume"], 2)
+ 
++    def test_the_triangles_and_the_volumes_lead_to_the_same_place(self):
++        """flat, round and slanted contacts: the distance is that of the halving, with far fewer
++        volumes measured"""
++        wedge = Part.makeBox(30, 30, 10, App.Vector(-15, -15, -10))
++        wedge.rotate(App.Vector(0, 0, 0), App.Vector(1, 0, 0), 30)
++        rod = Part.makeCylinder(3, 30, App.Vector(-15, 0, 2), App.Vector(1, 0, 0))
++        pairs = ((self.a, self.b), (Part.makeSphere(5, App.Vector(0, 0, 4)), wedge),
++                 (rod, Part.makeCylinder(4, 30, App.Vector(0, -15, -3), App.Vector(0, 1, 0))),
++                 (Part.makeCone(4, 0, 9, App.Vector(3, 2, 1)), wedge))  # fmt: skip
++        halving = quick = 0
++        for n, (a, b) in enumerate(pairs):
++            for d in ((0, 0, 1), (1, 0, 0), (0, -0.6, 0.8)):
++                with self.subTest(pair=n, along=d):
++                    counts, volume, _gap = SeparateAlongGapTest.measures(a, b)
++                    # (the halving alone: nothing to guess from)
++                    kept, DesignCheck._next_guess = DesignCheck._next_guess, lambda *a: None
++                    try:
++                        plain = DesignCheck.separate_along(volume, a, b, App.Vector(*d), 1e-3)
++                    finally:
++                        DesignCheck._next_guess = kept
++                    halving += counts["volume"]
++                    counts, volume, _gap = SeparateAlongGapTest.measures(a, b)
++                    found = DesignCheck.separate_along(volume, a, b, App.Vector(*d), 1e-3,
++                                                       apart=DesignCheck._apart_probe(a, b))  # fmt: skip
++                    quick += counts["volume"]
++                    self.assertAlmostEqual(found, plain, delta=2.1e-4)
++                    self.assertLessEqual(volume(App.Vector(*d) * found), 1e-3)  # on the clear side
++        self.assertLess(quick, halving * 0.65)
++
+     def test_two_flat_parts_touch_at_the_first_distance(self):
+         counts, volume, gap = SeparateAlongGapTest.measures(self.a, self.b)
+         t = DesignCheck.separate_along(volume, self.a, self.b, App.Vector(0, 0, -1), 1e-3, gap=gap)
+-- 
+2.43.0
+

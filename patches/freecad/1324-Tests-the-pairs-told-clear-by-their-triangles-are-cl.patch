@@ -1,0 +1,126 @@
+From 31f87dc97af2bc802c03db5a630aaa78453b0991 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 19:36:34 +0900
+Subject: [PATCH 1324/1330] Tests: the pairs told clear by their triangles are
+ clear
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignMotion.py  | 25 ++++++++++++-------
+ src/Mod/Unified/TestJointTree.py | 41 ++++++++++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+), 8 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignMotion.py b/src/Mod/Unified/DesignMotion.py
+index f59c901cd..9f9952e3b 100644
+--- a/src/Mod/Unified/DesignMotion.py
++++ b/src/Mod/Unified/DesignMotion.py
+@@ -69,6 +69,7 @@ def iter_collisions(doc, shapes, places=PLACES):
+             yield None
+         yield out
+ 
++    still, ways = App.Placement(), []  # (joint, does it go all the way round, its places, [the placement of each body] there)
+     for k in _joints(tree):
+         j = tree["joints"][k]
+         if k in led:
+@@ -81,8 +82,15 @@ def iter_collisions(doc, shapes, places=PLACES):
+         whole = _turns_whole(j, low, high)
+         qs = sorted([low + (high - low) * x / places for x in range(places + (0 if whole else 1))], key=abs)
+         moved = [JointTree.pose_of_joints(tree, gone(q)) for q in qs]
+-        still = App.Placement()
+-        at = [[m.get(b - 1, still) for b in range(len(tree["joints"]) + 1)] for m in moved]
++        ways.append((k, whole, qs, [[m.get(b - 1, still) for b in range(len(tree["joints"]) + 1)] for m in moved]))
++        if whole:
++            led |= set(gone(high))  # (all that goes round with it has been everywhere)
++        yield None
++
++    # all joints at once: the threads share them better. In the window one after the other, it is to answer meanwhile
++    for some in [[w] for w in ways] if in_window else [ways] if ways else []:
++        at = [there for _k, _whole, _qs, places_of in some for there in places_of]
++        which = [(n, x) for n, (_k, _whole, qs, _at) in enumerate(some) for x in range(len(qs))]
+         near = [(x, a, b) for x, a, b in Part.nearPairs(solids, bodies, at, background=in_window)
+                 if owner[a] != owner[b] and frozenset((bodies[a] - 1, bodies[b] - 1)) not in mesh]  # fmt: skip
+         yield None
+@@ -105,21 +113,22 @@ def iter_collisions(doc, shapes, places=PLACES):
+         if new:
+             at_rest.update((p, m is not None) for p, m in zip(new, measured))
+         stand = {tuple(sorted((owner[a], owner[b]))) for (a, b), there in at_rest.items() if there}
+-        hits = {}  # {pair of parts: {place: (volume, where)}}
++        hits = {}  # {(number of the joint, pair of parts): {place of the joint: (volume, where)}}
+         for x, a, b, volume, where in hit:
+             pair = tuple(sorted((owner[a], owner[b])))
+             if pair not in stand:
+-                places_of = hits.setdefault(pair, {})
++                n, x = which[x]
++                places_of = hits.setdefault((n, pair), {})
+                 if x not in places_of or volume > places_of[x][0]:
+                     places_of[x] = (volume, where)
+-        if whole:
+-            led |= set(gone(high))  # (all that goes round with it has been everywhere)
+-        for pair, places_of in hits.items():
++        for (n, pair), places_of in hits.items():
++            k, whole, qs, _at = some[n]
++            j = tree["joints"][k]
+             here = [qs[x] for x in places_of]
+             below, above = max((q for q in here if q < 0), default=None), min((q for q in here if q > 0), default=None)
+             if whole and above is not None:  # (seen the other way round it is behind)
+                 below = max(here) - 2 * math.pi
+-            x = max(places_of, key=lambda n: places_of[n][0])
++            x = max(places_of, key=lambda y: places_of[y][0])
+             volume, where = places_of[x]
+             row = {"joint": k, "name": j["n"], "k": j["k"], "pair": pair, "volume": volume, "at": where, "where": qs[x],
+                    "free": (below, above), "ends": JointTree.in_loop(tree, k) or j.get("lo") is not None or j.get("hi") is not None}
+diff --git a/src/Mod/Unified/TestJointTree.py b/src/Mod/Unified/TestJointTree.py
+index 2af328834..a37cdb358 100644
+--- a/src/Mod/Unified/TestJointTree.py
++++ b/src/Mod/Unified/TestJointTree.py
+@@ -185,6 +185,47 @@ class MotionTest(unittest.TestCase):
+         (issue,) = self.said()
+         self.assertEqual(issue.severity, DesignCheck.INFO)
+ 
++    def test_pairs_told_clear_by_their_triangles_are_clear(self):
++        import random
++
++        import Part
++
++        some, V = random.Random(5), App.Vector
++        hollow = Part.makeBox(60, 60, 60).cut(Part.makeBox(50, 50, 50, V(5, 5, 5)))  # (what is in it touches nothing)
++        tube = Part.makeCylinder(12, 30).cut(Part.makeCylinder(6.1, 40, V(0, 0, -5)))
++        kinds = [hollow, tube, Part.makeCylinder(6, 40), Part.makeSphere(9), Part.makeSphere(2), Part.makeTorus(15, 3),
++                 Part.makeBox(1, 80, 1), Part.makeBox(20, 20, 20)]  # fmt: skip
++        turn = lambda: App.Placement(V(*(some.uniform(-25, 25) for _ in "xyz")),  # noqa: E731
++                                     App.Rotation(V(some.random(), some.random(), 1), some.uniform(0, 360)))
++        solids = [k.Solids[0] for k in kinds]
++        places = [[turn() for _ in kinds] for _ in range(12)]
++        near = set(Part.nearPairs(solids, list(range(len(kinds))), places))
++        over = 0
++        for x, at in enumerate(places):
++            put = [s.copy() for s in solids]
++            for s, where in zip(put, at):
++                s.Placement = where
++            for i in range(len(put)):
++                for j in range(i + 1, len(put)):
++                    if put[i].common(put[j]).Volume > 1e-3:
++                        over += 1
++                        self.assertIn((x, i, j), near)
++        self.assertGreater(over, 20)
++        self.assertLess(len(near), over * 1.2 + 5)  # (and it does spare the others)
++
++    def test_a_pin_in_its_hole_and_parts_that_go_together(self):
++        import Part
++
++        tube = Part.makeCylinder(12, 30).cut(Part.makeCylinder(6.1, 40, App.Vector(0, 0, -5))).Solids[0]
++        pin, there = Part.makeCylinder(6, 30).Solids[0], App.Placement()
++        turned = App.Placement(App.Vector(), App.Rotation(App.Vector(0, 0, 1), 40))
++        aside = App.Placement(App.Vector(1, 0, 0), App.Rotation())
++        self.assertEqual(Part.nearPairs([tube, pin], [0, 1], [[there, turned], [there, aside], [aside, aside]]), [(1, 0, 1)])
++        self.assertEqual(Part.nearPairs([tube, pin], [0, 0], [[aside]]), [])
++        for wrong in (lambda: Part.nearPairs([tube], [1], [[there]]), lambda: Part.nearPairs([tube], [], []),
++                      lambda: Part.findInterferences([tube, pin], pairs=[(0, 2)])):  # fmt: skip
++            self.assertRaises((ValueError, IndexError), wrong)
++
+     def test_a_page_is_checked_as_a_save_is(self):
+         import contextlib
+         import io
+-- 
+2.43.0
+
