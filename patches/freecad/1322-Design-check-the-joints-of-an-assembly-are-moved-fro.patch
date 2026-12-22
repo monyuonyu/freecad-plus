@@ -1,0 +1,681 @@
+From 39129044e9a753534ba96bc9faff961503202769 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 18:34:12 +0900
+Subject: [PATCH 1322/1322] Design check: the joints of an assembly are moved
+ from end to end
+
+What stands clear and collides on the way (a piston through its cylinder) was found only by a
+condition somebody had written. A page of the 3D view written by a script is checked as a save is.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/ProgramHelp.cpp                       |   4 +-
+ src/Mod/Part/PartWebView.py                   |  15 ++
+ src/Mod/Unified/CMakeLists.txt                |   1 +
+ src/Mod/Unified/CheckOnSave.py                |  28 ++++
+ src/Mod/Unified/DesignCheck.py                |  30 ++++
+ src/Mod/Unified/DesignMotion.py               | 158 ++++++++++++++++++
+ .../translations/UnifiedWording_ja.ts         |  36 ++++
+ src/Mod/Unified/JointTree.py                  |  52 +++++-
+ src/Mod/Unified/Requirements.py               |  42 +----
+ src/Mod/Unified/TestDesignCheck.py            |   2 +-
+ src/Mod/Unified/TestJointTree.py              |  58 +++++++
+ src/Mod/Unified/design-check.md               |  15 ++
+ src/Mod/Unified/requirements.md               |   2 +
+ 13 files changed, 400 insertions(+), 43 deletions(-)
+ create mode 100644 src/Mod/Unified/DesignMotion.py
+
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index f88379eff..7041aa5d4 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -579,9 +579,9 @@ const Topic topicList[] = {
+      "設計の検査（--design-check）",
+      "checks by rules: overlapping parts, broken shapes, joints that do not hold...",
+      "設計の検査: 重なり・壊れた形・成り立たないジョイントなどを規則で一括して調べる",
+-     R"~(  Checks the open .FCStd by rules, like the design rule check of a circuit board tool, and writes the issues as JSON. It finds: overlapping parts (interference), pairs whose overlap could not be measured (interference_unchecked), floating parts (floating), screws held by too short a thread (thread_short), shapes not read from the file (shape_not_loaded), failed steps (feature_error), empty bodies and unused steps, broken, split or non-solid shapes and very short edges, conflicting, redundant, malformed or free sketch constraints, drawing dimensions and views that lost their geometry, joints that do not hold, and what touches nothing (contact: --help contact). Severities: error, warning, info.
++     R"~(  Checks the open .FCStd by rules, like the design rule check of a circuit board tool, and writes the issues as JSON. It finds: overlapping parts (interference), pairs whose overlap could not be measured (interference_unchecked), floating parts (floating), screws held by too short a thread (thread_short), shapes not read from the file (shape_not_loaded), failed steps (feature_error), empty bodies and unused steps, broken, split or non-solid shapes and very short edges, conflicting, redundant, malformed or free sketch constraints, drawing dimensions and views that lost their geometry, joints that do not hold, what touches nothing (contact: --help contact), and what runs into each other when a joint goes from end to end (motion_overlap). Severities: error, warning, info.
+ )~",
+-     R"~(  開いた .FCStd を、基板の DRC のように規則で一括して調べ、指摘を JSON で出します。調べること: 部品の重なり（interference）、重なりを調べられなかった組（interference_unchecked）、浮いている部品（floating）、ねじのかかりが短い（thread_short）、ファイルから読めなかった形（shape_not_loaded）、失敗した手順（feature_error）、空のボディ・使われない手順、壊れた形・分かれた形・立体でない形・とても短い辺、スケッチの拘束の矛盾・重複・不正・自由度、図面の寸法・ビュー、成り立たないジョイント、どこにも触れていない物（contact。--help contact）。重さはエラー / 警告 / 情報。
++     R"~(  開いた .FCStd を、基板の DRC のように規則で一括して調べ、指摘を JSON で出します。調べること: 部品の重なり（interference）、重なりを調べられなかった組（interference_unchecked）、浮いている部品（floating）、ねじのかかりが短い（thread_short）、ファイルから読めなかった形（shape_not_loaded）、失敗した手順（feature_error）、空のボディ・使われない手順、壊れた形・分かれた形・立体でない形・とても短い辺、スケッチの拘束の矛盾・重複・不正・自由度、図面の寸法・ビュー、成り立たないジョイント、どこにも触れていない物（contact。--help contact）、関節を端から端まで動かすと当たる物（motion_overlap）。重さはエラー / 警告 / 情報。
+ )~",
+      R"~(  Output: JSON on stdout (--json is accepted and changes nothing). On stderr the counts, a table by pair of parts (count, total volume, the box where) and what exclusions hide, e.g. 0 overlaps (12 exclusions hide 83 overlaps, 4,500 mm³). In the JSON each overlap has "bbox"; the table is "groups", what is hidden "hidden" and "hidden_groups".
+   Allowed in a region: excluding a whole pair hides its real clashes too (a screw head in a motor). Allow only where the overlap belongs, a cylinder or a box; outside it is reported.
+diff --git a/src/Mod/Part/PartWebView.py b/src/Mod/Part/PartWebView.py
+index cf756e2a8..94b92b947 100644
+--- a/src/Mod/Part/PartWebView.py
++++ b/src/Mod/Part/PartWebView.py
+@@ -263,6 +263,19 @@ def _bom(bom, names):
+     return out
+ 
+ 
++def _check(source):
++    """The design check of what the page shows, as when a design is saved (Unified's CheckOnSave)"""
++    try:
++        import CheckOnSave
++    except ImportError:  # built without Unified
++        return
++    if source is None:
++        source = App.ActiveDocument
++    first = source[0] if isinstance(source, (list, tuple)) and source else source
++    CheckOnSave.check_exported(first if isinstance(first, App.Document) else getattr(first, "Document", None),
++                               _summary.get("path", ""))
++
++
+ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=None, deflection=0.0,
+            edges=True, exclude=(), simplify=(), colors=None, small=None, steps=None, bom=None, joints=None, lang=None, progress=None):  # fmt: skip
+     """Write the 3D view of `source` (a document, objects or shapes; see PartViews.scene_entries)
+@@ -387,4 +400,6 @@ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=
+                 "CommandLine", "{0} is {1:.0f} MB: some antivirus programs stop HTML files over about 30 MB (the page does not open). "
+             "Lighter: --web-simplify fasteners (bolts and nuts as cylinders), --web-exclude \"pattern\", a larger "
+             "--deflection. Heaviest groups: {2}").format(path, size / 1048576.0, ", ".join("%s %.1f MB" % (g, n / 1048576.0) for g, n in top)) + "\n")
++    _summary["path"] = path
++    _check(source)
+     return path
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 87709b234..6faad43b7 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -12,6 +12,7 @@ set(Unified_Scripts
+     DesignCheck.py
+     DesignCheckCli.py
+     DesignSweep.py
++    DesignMotion.py
+     MjcfExport.py
+     JointTree.py
+     PartStrength.py
+diff --git a/src/Mod/Unified/CheckOnSave.py b/src/Mod/Unified/CheckOnSave.py
+index 4b807f2b9..88cd84c52 100644
+--- a/src/Mod/Unified/CheckOnSave.py
++++ b/src/Mod/Unified/CheckOnSave.py
+@@ -183,9 +183,31 @@ def check_now(doc, filename=None, stream=None):
+     return rep
+ 
+ 
++_as_checked = set()  # names of the documents not changed since they were checked
++
++
++def check_exported(doc, path):
++    """A page of the 3D view is shown to people as a design is: checked as a save is, unless this
++    document was, as it stands (a sample whose piston went through its cylinder was handed over:
++    it was written as a page by a script and never saved; 2026-12-22)"""
++    if doc is None or _silent or not unattended() or doc.Name in _as_checked or App.ConfigGet("DesignCheck"):
++        return
++    _observer_or_new().slotFinishSaveDocument(doc, path)
++
++
+ class _Observer:
+     busy = False
+ 
++    def slotChangedObject(self, obj, prop):
++        if _as_checked and not self.busy:
++            _as_checked.discard(obj.Document.Name)
++
++    def slotDeletedObject(self, obj):
++        self.slotChangedObject(obj, "")
++
++    def slotDeletedDocument(self, doc):
++        _as_checked.discard(doc.Name)
++
+     def slotFinishSaveDocument(self, doc, filename):
+         if self.busy or _silent:
+             return
+@@ -195,6 +217,7 @@ class _Observer:
+             if unattended():
+                 if off is None:
+                     check_now(doc, filename)
++                    _as_checked.add(doc.Name)
+                 else:  # never a save that looks checked and is not
+                     from CliWords import translate
+ 
+@@ -216,6 +239,11 @@ class _Observer:
+ _observer = None
+ 
+ 
++def _observer_or_new():
++    install()
++    return _observer
++
++
+ def install():
+     global _observer
+     if _observer is None:
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index ae116f70d..01fdceaa3 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -74,6 +74,8 @@ RULES = {
+     "thread_engagement": QT_TRANSLATE_NOOP("DesignCheck", "Thread engagement"),
+     "overlap_allowed": QT_TRANSLATE_NOOP("DesignCheck", "Overlap allowed in a region"),
+     "contact_floating": QT_TRANSLATE_NOOP("DesignCheck", "Part touches nothing"),
++    "motion_overlap": QT_TRANSLATE_NOOP("DesignCheck", "Parts run into each other when a joint moves"),
++    "motion_unchecked": QT_TRANSLATE_NOOP("DesignCheck", "Joint not moved from end to end"),
+     "contact_island": QT_TRANSLATE_NOOP("DesignCheck", "Parts not joined to the ground"),
+     "thread_missing": QT_TRANSLATE_NOOP("DesignCheck", "Screw in no thread"),
+     "duplicate": QT_TRANSLATE_NOOP("DesignCheck", "Same part twice in the same place"),
+@@ -96,6 +98,7 @@ CHECK_RULES = {
+                      "thread_engagement",
+                      "overlap_allowed", "floating"],
+     "contact": ["contact_floating", "contact_island", "thread_missing"],
++    "motion": ["motion_overlap", "motion_unchecked"],
+ }
+ 
+ 
+@@ -778,6 +781,30 @@ def check_loaded(doc, issues, opt):
+                             names))  # fmt: skip
+ 
+ 
++def iter_motion(doc, issues, opt, shapes):
++    """What runs into each other when the joints move, though it is clear where it stands
++    (DesignMotion): a warning; a note for a joint without ends, which may not be meant to go so far"""
++    import DesignMotion
++
++    solid = {n: s for n, s in shapes.items() if s.countElement("Solid") and not is_reserved_space(doc.getObject(n))}
++    result = None
++    for result in DesignMotion.iter_collisions(doc, solid, opt.get("motion_seconds", DesignMotion.SECONDS)):
++        yield Progress(0, 0, translate("DesignCheck", "Moving the joints from end to end"))
++    found, left = result or ([], [])
++    allowed = pair_rule(doc, opt.get("ignore_pairs"), opt.get("no_ignore"))
++    for row in found:
++        at = App.Vector(*row["at"]) if row["at"] is not None else None
++        issue = Issue(WARNING if row["ends"] else INFO, "motion_overlap",
++                      DesignMotion.text(row, lambda n: doc.getObject(n).Label), list(row["pair"]), at)
++        issue.extra["motion"] = {"joint": row["name"], "at": DesignMotion.size(row["k"], row["where"]),
++                                 "volume": round(row["volume"], 3)}
++        issue.excluded = allowed(*row["pair"])
++        issues.append(issue)
++    for name, why in left:
++        issues.append(Issue(INFO, "motion_unchecked", translate(
++            "DesignCheck", "“{0}” was not moved from end to end: {1}").format(name, why), ()))  # fmt: skip
++
++
+ def check_requirements(doc, issues, opt, shapes=None):
+     """The conditions written in the document (Requirements.py): one not met is an error, one that
+     cannot be measured a warning, never passed over"""
+@@ -4841,6 +4868,9 @@ def iter_run(doc=None, **options):
+         checks.append({"check": "contact", "rules": CHECK_RULES["contact"],
+                        "seconds": round(time.perf_counter() - start, 3)})  # fmt: skip
+         issues, merged = merge_floating(issues)
++        start = time.perf_counter()
++        yield from iter_motion(doc, issues, opt, shapes)
++        checks.append({"check": "motion", "rules": CHECK_RULES["motion"], "seconds": round(time.perf_counter() - start, 3)})
+     else:
+         merged = []
+     memory.write({_digest(s) for s in shapes.values()}, _VALID_CACHE, _TOUCH_CACHE, time.perf_counter() - begin)
+diff --git a/src/Mod/Unified/DesignMotion.py b/src/Mod/Unified/DesignMotion.py
+new file mode 100644
+index 000000000..ffbf5791e
+--- /dev/null
++++ b/src/Mod/Unified/DesignMotion.py
+@@ -0,0 +1,158 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""What the parts of an assembly hit when its joints move, for the design check (rule "motion_overlap").
++
++A crank and its piston stood clear of each other, or not, and went through the cylinder as they
++turned: the check looked at the parts where they stand, and the condition moving(joint) >= 0 only
++where somebody had written it (2026-12-22). Every joint goes from one end to the other here, the
++gears in mesh and the loops closed (JointTree), and the parts are measured at each place.
++Pairs that are in each other where they stand are left to the rule of the overlaps.
++"""
++
++import math
++import time
++
++import FreeCAD as App
++import Part
++
++import JointTree
++from CliWords import translate
++
++PLACES = 36  # of one joint: 10 degrees of a whole turn
++SECONDS = 20.0  # for all the joints of one check; what is left is said
++LEAST = 0.01  # mm3: a pin turned in its hole of the same size gives less
++
++
++def _turns_whole(j, low, high):
++    return j["k"] == "r" and high - low > 2 * math.pi - 1e-6
++
++
++def _joints(tree):
++    """The joints to go through, those that lead a loop round first"""
++    return sorted(range(len(tree["joints"])), key=lambda k: (not JointTree.in_loop(tree, k), tree["joints"][k]["k"] != "r",
++                                                             tree["joints"][k].get("lo") is not None, k))  # fmt: skip
++
++
++def _box(shape):
++    b = shape.BoundBox
++    return b.XMin, b.YMin, b.ZMin, b.XMax, b.YMax, b.ZMax
++
++
++def _together(tree):
++    """The pairs of joints whose parts are in mesh: teeth that touch are no collision"""
++    return {frozenset((r["a"], r["b"])) for r in tree["ratios"]}
++
++
++def iter_collisions(doc, shapes, seconds=SECONDS, places=PLACES):
++    """yields None while at work, and at the end (found, left): found [{"joint": index, "name", "k", "pair": (name, name),
++    "volume", "at", "where", "free": (from, to), "ends": it has ends or a loop leads it}], the worst place of each pair;
++    left [(label of a joint, why it was not gone through)]"""
++    tree = JointTree.read(doc)
++    if tree is None:
++        yield [], []
++        return
++    begin, solids, owner = time.perf_counter(), [], []
++    for name, shape in shapes.items():
++        for x in shape.Solids:
++            solids.append(x)
++            owner.append(name)
++    mesh, of = _together(tree), tree["of"]
++    found, left, led = {}, [(n, translate("DesignCheck", "it is not followed")) for n in tree.get("left") or []], set()
++    at_rest = {}
++
++    boxes = [_box(s) for s in solids]
++
++    def overlaps(placed, moving):
++        """{pair: (volume, where)} of the solids that move, each with all others. Only those whose boxes touch are
++        handed on: most poses of an arm in a model of 600 parts touch nothing"""
++        now = dict.fromkeys(moving)
++        for i in moving:
++            now[i] = _box(placed[i])
++        near = set()
++        for i, (ax, ay, az, bx, by, bz) in now.items():
++            for n, still in enumerate(boxes):
++                cx, cy, cz, dx, dy, dz = now.get(n) or still
++                if n != i and ax <= dx and cx <= bx and ay <= dy and cy <= by and az <= dz and cz <= bz \
++                        and owner[n] != owner[i]:
++                    near.add(i)
++                    near.add(n)
++        few, out = sorted(near), {}
++        if not few:
++            return out
++        at_work = [x for x, i in enumerate(few) if i in now]
++        for i, j, volume, at in Part.findInterferences([placed[i] for i in few], minVolume=LEAST, centers=True,
++                                                       moving=at_work, background=bool(App.GuiUp)):  # fmt: skip
++            pair = tuple(sorted((owner[few[i]], owner[few[j]])))
++            if pair[0] == pair[1] or volume <= 0 or frozenset((of.get(pair[0], -1), of.get(pair[1], -1))) in mesh:
++                continue
++            if pair not in out or volume > out[pair][0]:
++                out[pair] = (volume, at)
++        return out
++
++    for k in _joints(tree):
++        j = tree["joints"][k]
++        if k in led:
++            continue  # (another joint of its loop, or a gear in mesh with it, has taken it all the way)
++        if time.perf_counter() - begin > seconds:
++            left.append((j["n"], translate("DesignCheck", "the check had no more time")))
++            continue
++        try:
++            low, high, gone = JointTree.way(tree, k, places)
++        except ValueError as e:
++            left.append((j["n"], str(e)))
++            continue
++        moved = JointTree.pose(tree, gone(low if low else high))
++        moving = [i for i, n in enumerate(owner) if n in moved]
++        if not moving:
++            continue
++        key = frozenset(moving)
++        if key not in at_rest:
++            at_rest[key] = set(overlaps(solids, moving))
++        yield None
++        stands, hits, cut_short = at_rest[key], {}, False
++        qs = [low + (high - low) * x / places for x in range(places + 1)]
++        if _turns_whole(j, low, high):
++            qs.pop()
++        for q in sorted(qs, key=abs):
++            if time.perf_counter() - begin > seconds:
++                cut_short = True
++                break
++            went, placed = JointTree.pose(tree, gone(q)), list(solids)
++            for i in moving:
++                placed[i] = solids[i].copy(False)
++                placed[i].Placement = went[owner[i]].multiply(solids[i].Placement)
++            for pair, (volume, at) in overlaps(placed, moving).items():
++                if pair not in stands:
++                    hits.setdefault(pair, []).append((q, volume, at))
++            yield None
++        if cut_short:
++            left.append((j["n"], translate("DesignCheck", "the check had no more time")))
++        elif _turns_whole(j, low, high):
++            led |= set(gone(high))  # (all that goes round with it has been everywhere)
++        for pair, places_of in hits.items():
++            below = max((q for q, _v, _a in places_of if q < 0), default=None)
++            above = min((q for q, _v, _a in places_of if q > 0), default=None)
++            if _turns_whole(j, low, high) and above is not None:  # (seen the other way round it is behind)
++                below = max(q for q, _v, _a in places_of) - 2 * math.pi
++            q, volume, at = max(places_of, key=lambda x: x[1])
++            row = {"joint": k, "name": j["n"], "k": j["k"], "pair": pair, "volume": volume, "at": at, "where": q,
++                   "free": (below, above), "ends": JointTree.in_loop(tree, k) or j.get("lo") is not None or j.get("hi") is not None}
++            if pair not in found or volume > found[pair]["volume"]:
++                found[pair] = row
++    yield list(found.values()), left
++
++
++def size(kind, q):
++    """How far a joint went, in words: 38° or 12.5 mm"""
++    return "%.4g°" % (math.degrees(q) + 0.0) if kind == "r" else "%.4g mm" % (q + 0.0)
++
++
++def text(row, label):
++    """What is said of one pair: which, at which angle, and from where to where it is clear"""
++    a, b = (label(n) for n in row["pair"])
++    out = translate("DesignCheck", "{0} and {1} run into each other when “{2}” moves: {3} mm³ at {4}").format(
++        a, b, row["name"], "{:,.1f}".format(row["volume"]), size(row["k"], row["where"]))  # fmt: skip
++    first = [size(row["k"], q) for q in row["free"] if q is not None]
++    out += translate("DesignCheck", " (first at {0} from where it stands)").format(" / ".join(first)) if first else ""
++    if not row["ends"]:
++        out += translate("DesignCheck", ". The joint has no ends: set them if it is not to go so far")
++    return out
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 0e95f096a..d2b5cf3bc 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -16529,6 +16529,42 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>the --ignore-pairs file of this run (not in the model)</source>
+         <translation>この実行の --ignore-pairs のファイル（モデルには無い）</translation>
+     </message>
++    <message>
++        <source>Parts run into each other when a joint moves</source>
++        <translation>動かすと部品どうしが重なる</translation>
++    </message>
++    <message>
++        <source>Joint not moved from end to end</source>
++        <translation>動かして調べていない関節</translation>
++    </message>
++    <message>
++        <source>Moving the joints from end to end</source>
++        <translation>関節を端から端まで動かしています</translation>
++    </message>
++    <message>
++        <source>it is not followed</source>
++        <translation>たどれない関節です</translation>
++    </message>
++    <message>
++        <source>the check had no more time</source>
++        <translation>時間が足りませんでした</translation>
++    </message>
++    <message>
++        <source>{0} and {1} run into each other when “{2}” moves: {3} mm³ at {4}</source>
++        <translation>「{2}」を動かすと、{0} と {1} が重なる（{4} で {3} mm³）</translation>
++    </message>
++    <message>
++        <source> (first at {0} from where it stands)</source>
++        <translation>。いまの位置から {0} で当たり始める</translation>
++    </message>
++    <message>
++        <source>. The joint has no ends: set them if it is not to go so far</source>
++        <translation>。この関節には端が無いので、そこまで動かさない物なら端を決める</translation>
++    </message>
++    <message>
++        <source>“{0}” was not moved from end to end: {1}</source>
++        <translation>「{0}」は動かして調べていない: {1}</translation>
++    </message>
+ </context>
+ <context>
+     <name>Gui::AutoSaver</name>
+diff --git a/src/Mod/Unified/JointTree.py b/src/Mod/Unified/JointTree.py
+index 4102c0fb9..b36070d8d 100644
+--- a/src/Mod/Unified/JointTree.py
++++ b/src/Mod/Unified/JointTree.py
+@@ -34,9 +34,11 @@ def _angle(a, b):
+ 
+ 
+ def read(doc):
+-    parts = MjcfExport._parts(doc)
+     asm = next((o for o in doc.Objects if o.isDerivedFrom("Assembly::AssemblyObject")), None)
+-    if asm is None or not parts:
++    if asm is None:
++        return None
++    parts = MjcfExport._parts(doc)
++    if not parts:
+         return None
+     grounded, edges = MjcfExport.joints_of(asm, parts)
+     if not edges:
+@@ -49,12 +51,16 @@ def read(doc):
+     of[WORLD] = -1
+     hinge, slide = {}, {}  # part name: the joint that turns it, that slides it
+     done, frontier = set(), [WORLD] + sorted(grounded)
++    touching = {}  # part name: the joints on it (all joints for each part: a second for 600 parts)
++    for edge in edges:
++        for n in {edge[1], edge[2]}:
++            touching.setdefault(n, []).append(edge)
+     while frontier:
+         following = []
+         for here in frontier:
+-            for j, a, b in edges:
++            for j, a, b in touching.get(here, ()):
+                 kind = getattr(j, "JointType", "")
+-                if j.Name in done or here not in (a, b) or kind in COUPLES:
++                if j.Name in done or kind in COUPLES:
+                     continue
+                 done.add(j.Name)
+                 other = b if here == a else a
+@@ -259,6 +265,44 @@ class Linkage:
+         return j.get("lo") is not None and q < j["lo"] - near or j.get("hi") is not None and q > j["hi"] + near
+ 
+ 
++def way(tree, k, places=24):
++    """How far joint k goes from where it stands, as (low, high, gone): gone(q) is {joint: how far it goes} with
++    joint k at q, the gears in mesh and the loops closed. ValueError when it has no ends or cannot move"""
++    j, tied = tree["joints"][k], moved_with(tree, k)
++    linkage = Linkage(tree, [k]) if in_loop(tree, k) else None
++    low, high = j.get("lo"), j.get("hi")
++    if low is None or high is None:
++        if j["k"] == "p" and linkage is not None:  # (the others end it: a piston on its crank)
++            low, high = (low if low is not None else -2 * linkage.size), (high if high is not None else 2 * linkage.size)
++        elif j["k"] == "p":
++            raise ValueError(translate("Requirements", "“{}” has no ends: say how far it slides").format(j["n"]))
++        low, high = (low if low is not None else 0.0), (high if high is not None else 2 * math.pi)
++    if linkage is None:
++        return low, high, lambda q: {x: q * by for x, by in tied.items()}
++    step = (high - low) / places
++    ways = {0.0: dict(linkage.now)}  # (as far as the loop lets it go, from here to each side)
++    for end in (low, high):
++        linkage.now, q = dict(ways[0.0]), 0.0
++        while q != end:
++            q = max(q - step, end) if end < 0 else min(q + step, end)
++            went = linkage.go({k: q})
++            if went is None:
++                break
++            ways[q] = went
++    if len(ways) == 1:
++        raise ValueError(translate("Requirements", "“{}” cannot move: the other joints of its loop hold it").format(j["n"]))
++
++    def gone(q):
++        near = min(ways, key=lambda x: abs(x - q))
++        if q == near:
++            return ways[near]
++        linkage.now = dict(ways[near])
++        went = linkage.go({k: q})
++        return went if went is not None else ways[near]
++
++    return min(ways), max(ways), gone
++
++
+ def move(doc, given):
+     """Put the joints of these names as far from where they stand ({name: degrees or mm}); what gears and the like
+     tie to them goes along. ValueError with the reason when one cannot go there"""
+diff --git a/src/Mod/Unified/Requirements.py b/src/Mod/Unified/Requirements.py
+index 2f35b08dd..c513567d4 100644
+--- a/src/Mod/Unified/Requirements.py
++++ b/src/Mod/Unified/Requirements.py
+@@ -313,43 +313,13 @@ def _over_the_way(model, tree, k, places=24):
+     """(distance, point, part, part, overlap, joint, how far it went) where the parts come nearest"""
+     import JointTree
+ 
+-    j = tree["joints"][k]
+-    tied = JointTree.moved_with(tree, k)
+-    linkage = JointTree.Linkage(tree, [k]) if JointTree.in_loop(tree, k) else None
+-    low, high = j.get("lo"), j.get("hi")
+-    if low is None or high is None:
+-        if j["k"] == "p" and linkage is not None:  # (the others end it: a piston on its crank)
+-            low, high = (low if low is not None else -2 * linkage.size), (high if high is not None else 2 * linkage.size)
+-        elif j["k"] == "p":
+-            raise Unknown(translate("Requirements", "“{}” has no ends: say how far it slides").format(j["n"]))
+-        low, high = (low if low is not None else 0.0), (high if high is not None else 2 * math.pi)
+-    solid = [n for n, s in model.shapes.items() if s.countElement("Solid")]
++    try:
++        low, high, gone = JointTree.way(tree, k, places)
++    except ValueError as e:
++        raise Unknown(str(e)) from None
+     step = (high - low) / places
+-    if linkage is not None:  # (as far as the loop lets it go, from here to each side)
+-        ways = {0.0: dict(linkage.now)}
+-        for end in (low, high):
+-            linkage.now, q = dict(ways[0.0]), 0.0
+-            while q != end:
+-                q = max(q - step, end) if end < 0 else min(q + step, end)
+-                went = linkage.go({k: q})
+-                if went is None:
+-                    break
+-                ways[q] = went
+-        low, high = min(ways), max(ways)
+-        if low == high:
+-            raise Unknown(translate("Requirements", "“{}” cannot move: the other joints of its loop hold it").format(j["n"]))
+-        tied = ways[low if low else high]
+-        step = (high - low) / places
+-
+-    def gone(q):
+-        if linkage is None:
+-            return {x: q * by for x, by in tied.items()}
+-        near = min(ways, key=lambda x: abs(x - q))
+-        linkage.now = dict(ways[near])
+-        went = linkage.go({k: q}) if q != near else ways[near]
+-        return went if went is not None else ways[near]
+-
+-    moves = [n for n in JointTree.pose(tree, dict(tied)) if n in solid]
++    solid = [n for n, s in model.shapes.items() if s.countElement("Solid")]
++    moves = [n for n in JointTree.pose(tree, gone(low if low else high)) if n in solid]
+     others = [n for n in solid if n not in moves]
+     boxes = {n: model.shapes[n].BoundBox for n in others}
+     best = None
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index b2663a086..315b4f5d1 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -2057,7 +2057,7 @@ class DesignCheckContactCommandLineTest(unittest.TestCase):
+     def test_all_has_contact_and_says_the_ground(self):
+         code, data, log = design_check(self.path)
+         self.assertEqual(code, 0, log)
+-        self.assertEqual(data["checks"][-1]["check"], "contact")
++        self.assertEqual([c["check"] for c in data["checks"]][-2:], ["contact", "motion"])
+         self.assertIn("contact_floating", [i["rule"] for i in data["issues"]])
+         self.assertIn("no --ground given", log)
+         self.assertEqual(data["contact"]["ground"]["given"], [])
+diff --git a/src/Mod/Unified/TestJointTree.py b/src/Mod/Unified/TestJointTree.py
+index e89a809be..2af328834 100644
+--- a/src/Mod/Unified/TestJointTree.py
++++ b/src/Mod/Unified/TestJointTree.py
+@@ -145,5 +145,63 @@ class JointTreeTest(unittest.TestCase):
+         self.assertIsNone(JointTree.read(doc))
+ 
+ 
++class MotionTest(unittest.TestCase):
++    """The design check moves the joints (DesignMotion.py): a crank went through its cylinder (2026-12-22)"""
++
++    TEXT = ("part 台\n  extrude rect(200, 40) 4\npart 腕\n  extrude slot(26, 6) 4\npart 柱\n  extrude rect(6, 6) 20\n"
++            "place 腕 at=(10, 0, 5)\nplace 柱 at=(-20, 0, 4)\na: joint turn 腕 台%s\n")
++
++    def tearDown(self):
++        for name in list(App.listDocuments()):
++            App.closeDocument(name)
++
++    def said(self, ends=""):
++        import DesignCheck
++        import DesignFile
++
++        self.doc = App.newDocument("Motion", hidden=True)
++        report = DesignFile.build(self.TEXT % ends, self.doc)
++        self.assertTrue(report.ok, report.rows)
++        issues = DesignCheck.run(self.doc)
++        self.assertNotIn("interference", [i.rule for i in issues])  # clear where it stands
++        return [i for i in issues if i.rule.startswith("motion")]
++
++    def test_what_is_hit_on_the_way(self):
++        import DesignCheck
++
++        (issue,) = self.said(" from=-180 to=180")
++        self.assertEqual((issue.rule, issue.severity), ("motion_overlap", DesignCheck.WARNING))
++        self.assertEqual({self.doc.getObject(n).Label for n in issue.objects}, {"腕", "柱"})
++        self.assertGreater(issue.extra["motion"]["volume"], 1)
++        DesignCheck.set_allowed_pairs(self.doc, [("腕", "柱")])  # meant to
++        self.assertEqual([i for i in DesignCheck.run(self.doc) if i.rule == "motion_overlap"], [])
++
++    def test_only_as_far_as_it_goes(self):
++        self.assertEqual(self.said(" from=-90 to=90"), [])
++
++    def test_without_ends_it_is_a_note(self):
++        import DesignCheck
++
++        (issue,) = self.said()
++        self.assertEqual(issue.severity, DesignCheck.INFO)
++
++    def test_a_page_is_checked_as_a_save_is(self):
++        import contextlib
++        import io
++
++        import PartWebView
++
++        self.said()
++        with tempfile.TemporaryDirectory() as folder:
++            for change, times in ((None, 1), (None, 0), ("柱", 1)):
++                if change:
++                    o = self.doc.getObjectsByLabel(change)[0]
++                    o.Placement.Base.x -= 1
++                    self.doc.recompute()
++                with contextlib.redirect_stderr(io.StringIO()) as err:
++                    PartWebView.export(self.doc, os.path.join(folder, "p.html"), joints=JointTree.read(self.doc))
++                self.assertEqual(err.getvalue().count("p.html"), times, err.getvalue())
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/Mod/Unified/design-check.md b/src/Mod/Unified/design-check.md
+index 904556069..4809b3d74 100644
+--- a/src/Mod/Unified/design-check.md
++++ b/src/Mod/Unified/design-check.md
+@@ -11,6 +11,7 @@
+ - 壊れた形・分かれた形・立体でない形・とても短い辺
+ - スケッチの拘束の矛盾・重複・不正、図面の寸法・ビューが形を見失った、成り立たないジョイント
+ - どこにも触れていない部品、土台につながっていない部品の島、ねじがかかっていないねじ（`contact`）
++- 関節を端から端まで動かすと、ほかの部品に当たる物（`motion_overlap`。下の「動かすと重なる」）
+ 
+ 重さはエラー・警告・情報の 3 つ。検査は、右下の「検査」を押したときに動きます（作業中に勝手には動きません）。
+ 押すと一覧が開き、結果は右下のボタンにも出ます。モデルを変えたあとは「検査（変更あり）」になるので、
+@@ -164,6 +165,20 @@ FreeCADCmd model.FCStd --design-check --ground "F1_*" --strict
+   2 回言わないよう、contact が出した部品の古い「浮いている部品」は出しません（JSON の `floating_merged` に名前）。
+   `--design-check interference` だけのときは、これまでどおり「浮いている部品」が出ます。
+ 
++## 動かすと重なる
++
++止まった姿勢では離れていても、動かすと当たる物があります（ピストンがシリンダーを通り抜ける、ふたが取っ手に当たる）。
++関節のある組立では、`all` の検査と保存のときの検査が、どの関節も 1 つずつ端から端まで動かして調べます。
++
++- 1 つの関節につき 37 か所（一回転なら 10° おき）で、動く部品と、ほかの全部の部品との重なりを測ります。そのあいだの一瞬は見ていません。
++- 歯車・ベルト・ラック・ねじでつながった物も一緒に動かし、閉じた輪（クランクとピストン、四節リンク）は閉じたまま動かします。
++- 当たる組ごとに、いちばん深く重なる所と体積、いまの位置からどこで当たり始めるかを言います（`motion_overlap`、警告）。
++- 端の決まっていない関節（端を付けていない丁番など）で当たるものは**情報**です。そこまで動かさない物なら、関節に端を付けてください。
++- いまの位置で既に重なっている組は、重なりの検査が言うので、ここでは言いません。重なってよいと決めた組は除きます。
++- 2 つの関節を同時に動かしたときの当たりは見ていません。端の無いすべり、時間（20 秒）が足りなかった関節は、
++  「動かして調べていない関節」（`motion_unchecked`、情報）として名前を出します。
++- 3D のページ（`--export-web`、`PartWebView.export`）を書き出したときも、保存と同じ検査が走ります。
++
+ JSON の `contact`:
+ 
+ | キー | 中身 |
+diff --git a/src/Mod/Unified/requirements.md b/src/Mod/Unified/requirements.md
+index f48b8cc73..07ccb5cb1 100644
+--- a/src/Mod/Unified/requirements.md
++++ b/src/Mod/Unified/requirements.md
+@@ -35,6 +35,8 @@ FreeCADCmd 箱.FCStd --require 条件.txt     # 1 行に 1 つ書いたファイ
+ | `sag(棚板, hold=棚板/side@-x, load=棚板/top, kg=20) <= 1` | 同じ荷重でのたわみ（mm） |
+ | `parts() = 12` | 部品の数。`parts(棚板*) = 3` なら、名前の合う部品の数 |
+ 
++（条件を書かなくても、デザインチェックは関節のあるモデルを動かして重なりを調べます。`moving` は、すきまの広さを決めたいときに書きます）
++
+ `moving` は端から端までを 25 か所と、いちばん近い所のまわりで測ります（そのあいだの一瞬は見ていません）。端の決まっていない
+ すべりは「分からない」になります。閉じた輪になった関節（クランクとピストン、四節リンク）は、輪が閉じたまま行ける所まで動かして調べます。
+ 
+-- 
+2.43.0
+
