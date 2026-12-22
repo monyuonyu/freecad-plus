@@ -1,0 +1,160 @@
+From 5f392e0a939113a09f3515153d75994fa44b6595 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 09:34:47 +0900
+Subject: [PATCH 1257/1271] A design file open in the window is made again when
+ it is saved
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignFile.py                 |  7 ++++++-
+ .../translations/UnifiedWording_ja.ts         |  4 ++++
+ src/Mod/Unified/LiveReload.py                 | 10 +++++++++
+ src/Mod/Unified/LiveReloadGui.py              | 21 ++++++++++++++++++-
+ src/Mod/Unified/TestLiveReloadGui.py          | 21 +++++++++++++++++++
+ src/Mod/Unified/design-file.md                |  1 +
+ 6 files changed, 62 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index 6d2504106..fdeb95c55 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -989,4 +989,9 @@ def insert(path, docname):
+ def open(path):  # noqa: A001 - (the name FreeCAD calls)
+     doc = App.newDocument(os.path.splitext(os.path.basename(path))[0])
+     doc.Label = os.path.splitext(os.path.basename(path))[0]
+-    return insert(path, doc.Name)
++    insert(path, doc.Name)
++    if App.GuiUp:
++        import LiveReloadGui
++
++        LiveReloadGui.follow_design(doc, path)
++    return doc
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 1e90c0cbe..e48c5ae43 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -14183,6 +14183,10 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+ </context>
+ <context>
+     <name>LiveReload</name>
++    <message>
++        <source>design files</source>
++        <translation>設計ファイル</translation>
++    </message>
+     <message>
+         <source>{0} changed on disk; not read again: the document has changes not saved</source>
+         <translation>{0} がディスクで変わりましたが、保存していない変更があるので読み直しませんでした</translation>
+diff --git a/src/Mod/Unified/LiveReload.py b/src/Mod/Unified/LiveReload.py
+index ccf6fa704..b193f6a70 100644
+--- a/src/Mod/Unified/LiveReload.py
++++ b/src/Mod/Unified/LiveReload.py
+@@ -116,6 +116,14 @@ def run_script(path, argv=None):
+     On an error the documents it made are closed and ScriptError says why, with the traceback"""
+     path = os.path.abspath(path)
+     before = set(App.listDocuments())
++    if path.lower().endswith(".fcdesign"):  # a design file: made again, as opening it does
++        import DesignFile
++
++        try:
++            return [DesignFile.open(path)]
++        except Exception as e:
++            _close_new(before)
++            raise ScriptError(str(e)) from None
+     with open(path, encoding="utf-8-sig") as f:
+         code = compile(f.read(), path, "exec")
+     saved_argv, saved_cwd = sys.argv, os.getcwd()
+@@ -201,6 +209,8 @@ def rebuild_from_script(path, old=None, view_of=None, select=None, selection=())
+ def remember_script(doc, path):
+     """The script kept in the document (doc.Meta, relative to its file when it has one) without
+     marking it changed when it is the same"""
++    if path.lower().endswith(".fcdesign") and not doc.FileName:
++        return  # (known to the window while it is open; no path of this computer in the file)
+     stored = path
+     if doc.FileName:
+         try:
+diff --git a/src/Mod/Unified/LiveReloadGui.py b/src/Mod/Unified/LiveReloadGui.py
+index e980ae38a..3f8383f8f 100644
+--- a/src/Mod/Unified/LiveReloadGui.py
++++ b/src/Mod/Unified/LiveReloadGui.py
+@@ -268,6 +268,25 @@ class _SaveObserver:
+ _watcher = None
+ 
+ 
++def follow_design(doc, path):
++    """A design file was opened: made again when it changes (it is written in another program, so
++    there is nothing to lose here; changes by hand in the window stop it)"""
++
++    def go():
++        if doc.Name not in App.listDocuments() or watcher().busy:
++            return
++        gd = Gui.getDocument(doc.Name)
++        if gd is not None:
++            gd.Modified = False
++        watcher().scripts[doc.Name] = os.path.abspath(path)
++        watcher().known[os.path.abspath(path)] = LiveReload.signature(path)
++        set_watching(True)
++        watcher().refresh()
++
++    if not watcher().busy:
++        QtCore.QTimer.singleShot(0, go)
++
++
+ def watcher():
+     global _watcher
+     if _watcher is None:
+@@ -340,7 +359,7 @@ class WatchScriptCommand:
+         doc = App.ActiveDocument
+         start = LiveReload.remembered_script(doc) or os.path.dirname(doc.FileName or "") or os.getcwd()
+         path, _ = QtWidgets.QFileDialog.getOpenFileName(Gui.getMainWindow(), tr("The script that builds the model"),
+-                                                        start, "Python (*.py *.FCMacro)")  # fmt: skip
++                                                        start, "Python, " + tr("design files") + " (*.py *.FCMacro *.fcdesign)")  # fmt: skip
+         if not path:
+             return
+         watcher().set_script(doc, path)
+diff --git a/src/Mod/Unified/TestLiveReloadGui.py b/src/Mod/Unified/TestLiveReloadGui.py
+index 32d0fff6c..ccbfedf82 100644
+--- a/src/Mod/Unified/TestLiveReloadGui.py
++++ b/src/Mod/Unified/TestLiveReloadGui.py
+@@ -78,6 +78,27 @@ class WatchGuiTest(unittest.TestCase):
+         if by_rename:
+             os.replace(tmp, self.path)  # as an editor that saves by rename
+ 
++    def test_a_design_file_is_made_again_when_it_changes(self):
++        path = os.path.join(self.tmp, "板.fcdesign")
++        text = "幅 = 40\npart 板\n  底: extrude rect(幅, 20) 5\n"
++        with open(path, "w", encoding="utf-8") as f:
++            f.write(text)
++        Gui.open(path)
++        volume = lambda: [round(o.Shape.Volume) for d in App.listDocuments().values() if d.Label == "板"
++                          for o in d.Objects if o.TypeId == "PartDesign::Body"]  # fmt: skip
++        self.assertEqual(volume(), [4000])
++        wait(500)
++        self.assertTrue(LiveReloadGui.watcher().active)
++        for width, wanted in ((60, 6000), (50, 5000)):
++            with open(path, "w", encoding="utf-8") as f:
++                f.write(text.replace("40", str(width)))
++            self.assertTrue(wait_for(lambda w=wanted: volume() == [w]), volume())
++            wait(200)
++        # a line that cannot be made: the rest stands and it goes on
++        with open(path, "w", encoding="utf-8") as f:
++            f.write(text + "  穴: hole 3 through on=底/topp\n")
++        self.assertTrue(wait_for(lambda: volume() == [4000]), volume())
++
+     def test_the_toggle_command(self):
+         self.assertIn("Unified_WatchChanges", Gui.listCommands())
+         self.assertIn("Unified_WatchScript", Gui.listCommands())
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index 4c2c49503..a78240d26 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -29,6 +29,7 @@ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ ```
+ 
+ 画面では「開く」で読めます。寸法は「寸法」という表に入り、画面で数字を変えると形が付いてきます（元の文字のファイルは変わりません）。
++文字のファイルを直して保存すると、画面のモデルもすぐ作り直されます（画面で手を加えたあとは、上書きせずに知らせるだけです）。
+ 
+ ## 決まり
+ 
+-- 
+2.43.0
+

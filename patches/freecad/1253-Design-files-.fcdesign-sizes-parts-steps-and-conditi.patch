@@ -1,0 +1,1699 @@
+From 7a61b4fd20f5861f0209e783b2f93b482a9a852f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 09:23:40 +0900
+Subject: [PATCH 1253/1271] Design files (*.fcdesign): sizes, parts, steps and
+ conditions in one text, made into an ordinary document; what cannot be made
+ is said and the rest goes on
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                       |   5 +
+ src/App/ProgramHelp.cpp                       |  34 +
+ src/Mod/Unified/CMakeLists.txt                |   4 +-
+ src/Mod/Unified/DesignFile.py                 | 991 ++++++++++++++++++
+ .../translations/UnifiedWording_ja.ts         | 255 +++++
+ src/Mod/Unified/HelpPages.py                  |   1 +
+ src/Mod/Unified/Init.py                       |   1 +
+ src/Mod/Unified/TestDesignFile.py             | 190 ++++
+ src/Mod/Unified/design-file.md                |  88 ++
+ src/Mod/Unified/help-index.md                 |   1 +
+ 10 files changed, 1568 insertions(+), 2 deletions(-)
+ create mode 100644 src/Mod/Unified/DesignFile.py
+ create mode 100644 src/Mod/Unified/TestDesignFile.py
+ create mode 100644 src/Mod/Unified/design-file.md
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 798b10876..2f22c87bd 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -4554,6 +4554,11 @@ void Application::processCmdLineFiles()
+ 
+     // When running non-interactively, a file that could not be processed must not end
+     // in exit code 0, otherwise scripts and CI cannot detect the failure.
++    // a step of a design file was not made (DesignFile.py has said which): what could be made was
++    // written, and the run says that it is not all of it
++    if (mConfig.contains("DesignFileFailed")) {
++        failed.emplace_back("DesignFile");
++    }
+     if (!failed.empty() && mConfig["RunMode"] == "Exit") {
+         exitFailed();
+     }
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index 678e4917c..50f297892 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -889,6 +889,40 @@ const Topic topicList[] = {
+     形と文字。点群は床から 0.3〜2.5 m と 2.5〜4.5 m の高さの帯ごとに上から見た輪郭、メッシュは輪郭、画像の面は隣にコピーした画像。グループごとに画層を作り、物の色を使います。隠した物は書きません。書かなかった物（図面のページ、空のメッシュ…）は名前を出します。設定は Mod/Unified/DwgPlan か importDWG.export（--help scripts）。DWG R2000（AutoCAD 2000 以降）、画層の名前が ASCII でない（日本語のグループ名）ときは R2018（AutoCAD 2018 以降）。版は設定 Mod/Draft/DWGExportVersion で固定できます。書くものが無ければ終了コード 1 でファイルを作りません。
+ )~"},
+ 
++    {"design-file",
++     "A design written as a text (*.fcdesign)",
++     "文字で書いた設計（*.fcdesign）",
++     "sizes, parts, steps and conditions in one text file, made into an ordinary model",
++     "寸法・部品・手順・条件を 1 つの文字のファイルに書き、ふつうのモデルにする",
++     R"~(  A text with the sizes, the parts, their steps and what they must meet. Read like any other format, it becomes an ordinary document: bodies with sketches and features, which follow the table of sizes.
++    width = 60
++    part Box
++      base: extrude rect(width, 40, r=5) 20
++      cut rect(width-6, 34) 17 on=base/top
++      hole M4 through on=base/bottom at=(20,10)(-20,10)
++    need wall(Box) >= 3   # why
++  Steps: extrude cut revolve groove hole fillet chamfer shell mirror repeat ring. For parts: part place copy need say buy. Places are in the axes of the part. A step that cannot be made is reported with its line and what would do; what builds on it is left out, the rest is made and written, and the exit code is 1.
++)~",
++     R"~(  寸法・部品・手順・満たすべき条件を書いた文字のファイルです。ほかの形式と同じように読めて、ふつうの文書（スケッチと手順を持つ部品。寸法の表に付いてくる）になります。
++    幅 = 60
++    part 箱
++      底: extrude rect(幅, 40, r=5) 20
++      cut rect(幅-6, 34) 17 on=底/top
++      hole M4 through on=底/bottom at=(20,10)(-20,10)
++    need wall(箱) >= 3   # 理由
++  手順: extrude cut revolve groove hole fillet chamfer shell mirror repeat ring。部品のこと: part place copy need say buy。位置は部品の軸で書きます。作れない手順は、行と、代わりに使える名前を出します。その上に作る手順は飛ばし、残りは作って書き出し、終了コードは 1 です。
++)~",
++     R"~(  Examples:
++    @P@ box.fcdesign -o box.FCStd                          the model
++    @P@ box.fcdesign --render box.png --design-check       looked at and checked, nothing else written
++  More in design-file.md (Help > How to use freecad-plus).
++)~",
++     R"~(  例:
++    @P@ 箱.fcdesign -o 箱.FCStd                             モデルにする
++    @P@ 箱.fcdesign --render 箱.png --design-check          絵にして、検査する
++  詳しくは design-file.md（ヘルプ > freecad-plus の使い方）。
++)~"},
++
+     {"requirements",
+      "Conditions of the design (--require) and names of faces (--faces)",
+      "設計の条件（--require）と面の名前（--faces）",
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 72a5f75b8..c206c9b46 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -120,7 +120,7 @@ list(APPEND Unified_Scripts Fastener.py FastenerData.json TestFastener.py)
+ # The parts list with the purchase fields kept on the parts (--bom, --bom-fields: part number,
+ # MPN, supplier, URL, unit price, totals by currency, missing fields; "FreeCADCmd -t TestBom") and
+ # the pages of the automatic drawings and of the parts list
+-list(APPEND Unified_Scripts Bom.py TestBom.py bom.md drawings.md requirements.md)
++list(APPEND Unified_Scripts Bom.py TestBom.py bom.md drawings.md requirements.md design-file.md)
+ 
+ # The assembly sequence check (組立順の確認, --assembly-sequence): each step's insertion path, the
+ # room for the tool of its screws, its support; the pictures and the video of the steps; the
+@@ -152,7 +152,7 @@ endif(BUILD_GUI)
+ # The "in effect up to here" line of a part's history (the body's Tip, never named so), what a
+ # pick is called in words, and the short task panels: the logic tested headless
+ # ("FreeCADCmd -t TestHistoryLine", "FreeCADCmd -t TestSelectionWords", "FreeCADCmd -t TestWording")
+-list(APPEND Unified_Scripts HistoryLine.py TestHistoryLine.py SelectionWords.py TestSelectionWords.py ShapeNames.py TestShapeNames.py TestCliWords.py TestJointTree.py Requirements.py TestRequirements.py TestLooseOutline.py AssemblyCopies.py TestAssemblyCopies.py TestRecompute.py TestAssemblySolve.py TestPartDesignFixes.py
++list(APPEND Unified_Scripts HistoryLine.py TestHistoryLine.py SelectionWords.py TestSelectionWords.py ShapeNames.py TestShapeNames.py TestCliWords.py TestJointTree.py Requirements.py TestRequirements.py DesignFile.py TestDesignFile.py TestLooseOutline.py AssemblyCopies.py TestAssemblyCopies.py TestRecompute.py TestAssemblySolve.py TestPartDesignFixes.py
+     TaskPanels.py TestTaskPanels.py Wording.py TestWording.py)
+ if(BUILD_GUI)
+     list(APPEND Unified_Scripts HistoryLineGui.py SelectionWordsGui.py TaskPanelsGui.py HoleMultiGui.py AssemblyCopiesGui.py FollowGui.py MotionVideoGui.py
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+new file mode 100644
+index 000000000..0b2e70978
+--- /dev/null
++++ b/src/Mod/Unified/DesignFile.py
+@@ -0,0 +1,991 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""A design as a text (*.fcdesign): sizes, parts, their steps and what they must meet. Read, it is an
++ordinary document: bodies with their sketches and features, the sizes in a table of sizes (VarSet) that
++the features follow, the conditions (Requirements.py), the words for the assembly.
++
++    幅 = 60                                        a size; later ones may use it: 幅/2 + 3
++    part 箱 material=SS400
++      底: extrude rect(幅, 40, r=5) 20             a step: its name, what it does, how
++      cut rect(幅-6, 34) 17 on=底/top
++      hole M4 through on=底/bottom at=(20,10)(-20,10)
++      fillet 1 底/top
++    part ふた
++      extrude rect(幅, 40, r=5) 3
++    place ふた at=(0, 0, 20)
++    need wall(箱) >= 3                             # why
++
++design-file.md has all of it. Lengths are mm, angles degrees. A place on a face or a plane is said in
++the axes of the part: on a face that looks along z it is (x, y), along y (x, z), along x (y, z).
++
++A step that cannot be made does not end the work: it is reported with its line and what would do
++instead, the steps that build on it are left out and say so, all others are made.
++
++    DesignFile.build(text, doc)   -> Report: .rows [{"line", "step", "part", "result", "why"}], .ok
++    DesignFile.insert(path, name)    as File > Open and the command line do
++"""
++
++import ast
++import difflib
++import math
++import os
++import re
++
++import FreeCAD as App
++import Part
++
++from CliWords import translate
++
++SIZES = "Sizes"
++_ASSIGN = re.compile(r"^([^\W\d]\w*)\s*=\s*([^=].*)$")
++_NAMED = re.compile(r"^([^\s:()=\"]+)\s*:\s+(.*)$")
++_AXES = {"x": App.Vector(1, 0, 0), "y": App.Vector(0, 1, 0), "z": App.Vector(0, 0, 1)}
++_PLANES = {"xy": ("XY_Plane", "z", "xy"), "xz": ("XZ_Plane", "y", "xz"), "yz": ("YZ_Plane", "x", "yz")}
++JAPANESE = {"部品": "part", "押し出す": "extrude", "切り抜く": "cut", "回す": "revolve", "回して削る": "groove", "穴": "hole",
++            "丸め": "fillet", "面取り": "chamfer", "厚み": "shell", "鏡に映す": "mirror", "並べる": "repeat",
++            "円に並べる": "ring", "置く": "place", "写す": "copy", "条件": "need", "一言": "say", "買う": "buy",
++            "貫通": "through"}  # fmt: skip
++
++
++def T(text, *args):
++    return translate("DesignFile", text).format(*args)
++
++
++class DesignError(ValueError):
++    """The step cannot be made; the reason, for whoever wrote the line"""
++
++
++class Skipped(DesignError):
++    """It builds on a step that was not made"""
++
++
++# ------------------------------------------------------------------ numbers that know how they came about
++
++
++class Num:
++    """A value, and the expression it follows when it is made of sizes (None: just a number)"""
++
++    def __init__(self, value, text=None):
++        self.value = float(value)
++        self.text = text
++
++    def __str__(self):
++        if self.text is not None:
++            return self.text
++        return ("%.10f" % self.value).rstrip("0").rstrip(".") if self.value >= 0 else "(%s)" % (
++            ("%.10f" % self.value).rstrip("0").rstrip("."))  # fmt: skip
++
++    def _with(self, other, op, value):
++        other = num(other)
++        return Num(value, None if self.text is None and other.text is None else "(%s %s %s)" % (self, op, other))
++
++    def __add__(self, o):
++        o = num(o)
++        return self if o.text is None and o.value == 0 else o if self.text is None and self.value == 0 else self._with(
++            o, "+", self.value + o.value)  # fmt: skip
++
++    def __sub__(self, o):
++        o = num(o)
++        return self if o.text is None and o.value == 0 else self._with(o, "-", self.value - o.value)
++
++    def __mul__(self, o):
++        o = num(o)
++        for a, b in ((self, o), (o, self)):
++            if a.text is None and a.value in (0, 1):
++                return b if a.value else Num(0)
++        return self._with(o, "*", self.value * o.value)
++
++    def __truediv__(self, o):
++        o = num(o)
++        if o.value == 0:
++            raise DesignError(T("divided by 0"))
++        return self._with(o, "/", self.value / o.value)
++
++    def __pow__(self, o):
++        o = num(o)
++        return self._with(o, "^", self.value**o.value)
++
++    def __neg__(self):
++        return Num(-self.value, None if self.text is None else "(0 - %s)" % self.text)
++
++
++def num(x):
++    return x if isinstance(x, Num) else Num(x)
++
++
++# in degrees, as the angles of the file; how FreeCAD's expressions say them
++_FUNCTIONS = {
++    "sin": (lambda v: math.sin(math.radians(v)), "sin({} * 1 deg)"),
++    "cos": (lambda v: math.cos(math.radians(v)), "cos({} * 1 deg)"),
++    "tan": (lambda v: math.tan(math.radians(v)), "tan({} * 1 deg)"),
++    "sqrt": (math.sqrt, "sqrt({})"), "abs": (abs, "abs({})"), "round": (round, "round({})"),
++    "floor": (math.floor, "floor({})"), "ceil": (math.ceil, "ceil({})"),
++    "min": (min, "min({})"), "max": (max, "max({})"),
++}  # fmt: skip
++
++
++def call(name, *args):
++    function, text = _FUNCTIONS[name]
++    args = [num(a) for a in args]
++    value = function(*(a.value for a in args))
++    many = "; ".join(map(str, args))
++    return Num(value, text.format(many) if any(a.text is not None for a in args) else None)
++
++
++def split(text, at=" ", keep_empty=False):
++    """Where `at` stands outside of brackets and quotes"""
++    out, now, depth, quote = [], "", 0, ""
++    for c in text:
++        if quote:
++            quote = "" if c == quote else quote
++        elif c in "\"'":
++            quote = c
++        elif c in "([":
++            depth += 1
++        elif c in ")]":
++            depth -= 1
++        if depth == 0 and not quote and (c.isspace() if at == " " else c == at):
++            out.append(now)
++            now = ""
++        else:
++            now += c
++    return [x.strip() for x in out + [now] if keep_empty or x.strip()]
++
++
++def bare(text):
++    """Without its quotes"""
++    return text[1:-1] if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'" else text
++
++
++# ------------------------------------------------------------------ the lines
++
++
++def statements(text):
++    """[(number of the line, statement, comment)]; one goes on to the next line while a bracket is open"""
++    out, first, now, why = [], 0, "", ""
++    for k, line in enumerate(text.lstrip("\ufeff").splitlines(), 1):
++        body, _, comment = (" " + line).partition(" #")
++        if not now:
++            first = k
++        now = (now + " " + body.strip()).strip()
++        why = why or comment.strip()
++        if now.count("(") > now.count(")"):
++            continue
++        if now:
++            out.append((first, now, why))
++        now, why = "", ""
++    if now:
++        out.append((first, now, why))
++    return out
++
++
++class Args:
++    """The words after the verb: those in order, and key=value"""
++
++    def __init__(self, words):
++        self.words, self.keys = [], {}
++        for w in words:
++            m = re.match(r"^([a-z_]+)=(.*)$", w, re.S)
++            if m:
++                self.keys[m.group(1)] = m.group(2)
++            else:
++                self.words.append(JAPANESE.get(w, w))
++
++    def next(self, what):
++        if not self.words:
++            raise DesignError(T("{} is missing", what))
++        return self.words.pop(0)
++
++    def flag(self, name):
++        if name in self.words:
++            self.words.remove(name)
++            return True
++        return False
++
++    def done(self, *known):
++        """Nothing is left that was not understood"""
++        left = [k + "=" for k in self.keys if k not in known]
++        if self.words or left:
++            near = difflib.get_close_matches(left[0][:-1], known, 1, 0.5) if left else []
++            raise DesignError(T("“{}” is not understood here", " ".join(self.words + left)) + (
++                T(" (did you mean {}=?)", near[0]) if near else T(". It takes: {}", ", ".join(k + "=" for k in known))
++                if known else ""))  # fmt: skip
++
++
++# ------------------------------------------------------------------ sketches
++
++
++class Outline:
++    """The lines and circles of a sketch, each point held where the file says it is"""
++
++    def __init__(self, sketch, normal):
++        self.sketch = sketch
++        turn = sketch.Placement.Rotation.inverted()
++        axis = next((k for k, v in _AXES.items() if abs(v.dot(normal)) > 0.999), None)
++        if axis is None:
++            self.way = ((1, 0), (0, 1))  # slanted: the axes of the sketch
++        else:
++            u, v = (turn.multVec(_AXES[a]) for a in "xyz" if a != axis)
++            self.way = ((round(u.x), round(v.x)), (round(u.y), round(v.y)))
++
++    def local(self, p):
++        return tuple(num(p[0]) * a + num(p[1]) * b for a, b in self.way)
++
++    def _hold(self, kind, *args):
++        """A dimension that follows its expression"""
++        import Sketcher
++
++        *where, value = args
++        k = self.sketch.addConstraint(Sketcher.Constraint(kind, *where, value.value))
++        if value.text is not None:
++            self.sketch.setExpression("Constraints[%d]" % k, "%s * 1 mm" % value.text)
++
++    def _point(self, geo, pos, p):
++        self._hold("DistanceX", -1, 1, geo, pos, p[0])
++        self._hold("DistanceY", -1, 1, geo, pos, p[1])
++
++    def circle(self, centre, d):
++        if d.value <= 0:
++            raise DesignError(T("a circle of {} mm", "%g" % d.value))
++        c = self.local(centre)
++        k = self.sketch.addGeometry(Part.Circle(_v(c), App.Vector(0, 0, 1), d.value / 2), False)
++        self._point(k, 3, c)
++        self._hold("Diameter", k, d)
++
++    def chain(self, points):
++        """A closed outline. points: (x, y), or (x, y, centre) where an arc about centre goes on from here"""
++        import Sketcher
++
++        n = len(points)
++        if n < 2 or (n == 2 and len(points[0]) + len(points[1]) < 6):
++            raise DesignError(T("an outline needs three points"))
++        at = [self.local(p) for p in points]
++        first = None
++        for k in range(n):
++            a, b = _v(at[k]), _v(at[(k + 1) % n])
++            if (a - b).Length < 1e-7:
++                raise DesignError(T("two points of the outline are in one place"))
++            if len(points[k]) > 2:
++                c = _v(self.local(points[k][2]))
++                r = (a - c).Length
++                out = (a + b) * 0.5 - c
++                if out.Length <= 1e-9 * r:  # (half a circle: it bulges away from where the outline came)
++                    came = _v(at[k - 1]) - a
++                    out = App.Vector(b.y - a.y, a.x - b.x, 0)
++                    # the outline comes along the end of the arc's diameter's normal: on it goes that way
++                    out = out if out.dot(came) < 0 else out * -1
++                ends = [math.atan2(p.y - c.y, p.x - c.x) for p in (a, b)]
++                middle = c + App.Vector(math.cos(sum(ends) / 2), math.sin(sum(ends) / 2), 0) * r
++                if ends[1] < ends[0]:
++                    middle = c * 2 - middle
++                if (middle - c).dot(out) < 0:  # (an arc runs to the left: from the other end then)
++                    ends.reverse()
++                circle = Part.ArcOfCircle(Part.Circle(c, App.Vector(0, 0, 1), r), *ends)
++                g = self.sketch.addGeometry(circle, False)
++            else:
++                g = self.sketch.addGeometry(Part.LineSegment(a, b), False)
++            first = g if first is None else first
++        for k in range(n):
++            g, before = first + k, first + (k - 1) % n
++            start, end = self._ends(g, at[k]), self._ends(before, at[k])
++            self.sketch.addConstraint(Sketcher.Constraint("Coincident", before, end, g, start))
++            self._point(g, start, at[k])
++            if len(points[k]) > 2:
++                # with its ends held, the middle of an arc can only go square to the line between them
++                c, chord = self.local(points[k][2]), _v(at[(k + 1) % n]) - _v(at[k])
++                if abs(chord.y) >= abs(chord.x):
++                    self._hold("DistanceX", -1, 1, g, 3, c[0])
++                else:
++                    self._hold("DistanceY", -1, 1, g, 3, c[1])
++
++    def _ends(self, geo, p):
++        """Which end of the line or arc (1 or 2; an arc always runs to the left) is at p"""
++        g = self.sketch.Geometry[geo]
++        a, b = g.StartPoint, g.EndPoint
++        return 1 if (a - _v(p)).Length <= (b - _v(p)).Length else 2
++
++
++def _v(p):
++    return App.Vector(p[0].value, p[1].value, 0)
++
++
++def draw(outline, name, args, keys, at, turn):
++    """A shape of the file (rect, circle...) into the sketch, its middle at `at`, turned by `turn`"""
++    def put(x, y):
++        x, y = num(x), num(y)
++        if turn.text is not None or turn.value:
++            c, s = call("cos", turn), call("sin", turn)
++            x, y = x * c - y * s, x * s + y * c
++        return (at[0] + x, at[1] + y)
++
++    def need(n, how):
++        if len(args) != n:
++            raise DesignError(T("{} is written {}", name, how))
++
++    if name == "circle":
++        need(1, "circle(d)")
++        outline.circle(at, args[0])
++    elif name == "pipe":
++        need(2, "pipe(D, d)")
++        if args[0].value <= args[1].value:
++            raise DesignError(T("the outer diameter {} is not more than the inner {}", "%g" % args[0].value, "%g" % args[1].value))
++        outline.circle(at, args[0])
++        outline.circle(at, args[1])
++    elif name in ("rect", "corner"):
++        need(2, name + "(w, h)" + (", rect(w, h, r=3)" if name == "rect" else ""))
++        w, h = args
++        if w.value <= 0 or h.value <= 0:
++            raise DesignError(T("a rectangle of {} × {} mm", "%g" % w.value, "%g" % h.value))
++        x0, y0, x1, y1 = (Num(0), Num(0), w, h) if name == "corner" else (-w / 2, -h / 2, w / 2, h / 2)
++        r = keys.get("r")
++        if r is None or r.value == 0:
++            outline.chain([put(x0, y0), put(x1, y0), put(x1, y1), put(x0, y1)])
++        else:
++            if 2 * r.value >= min(w.value, h.value) - 1e-6:
++                raise DesignError(T("corners of R{} do not fit {} × {} mm (slot(length, d) has round ends)",
++                                    "%g" % r.value, "%g" % w.value, "%g" % h.value))  # fmt: skip
++            outline.chain([put(x0 + r, y0), (*put(x1 - r, y0), put(x1 - r, y0 + r)),
++                           put(x1, y0 + r), (*put(x1, y1 - r), put(x1 - r, y1 - r)),
++                           put(x1 - r, y1), (*put(x0 + r, y1), put(x0 + r, y1 - r)),
++                           put(x0, y1 - r), (*put(x0, y0 + r), put(x0 + r, y0 + r))])  # fmt: skip
++    elif name == "slot":
++        need(2, "slot(length, d)")
++        length, d = args
++        half, r = (length - d) / 2, d / 2
++        if half.value <= 0 or r.value <= 0:
++            raise DesignError(T("a slot {} long and {} wide", "%g" % length.value, "%g" % d.value))
++        outline.chain([put(-half, -r), (*put(half, -r), put(half, 0)), put(half, r), (*put(-half, r), put(-half, 0))])
++    elif name == "ngon":
++        need(2, "ngon(6, across flats)")
++        n = int(args[0].value)
++        if n < 3 or args[1].value <= 0:
++            raise DesignError(T("{} is written {}", name, "ngon(6, across flats)"))
++        r = args[1] / (2 * math.cos(math.pi / n))
++        outline.chain([put(r * math.cos(math.pi * (2 * k + 1) / n), r * math.sin(math.pi * (2 * k + 1) / n)) for k in range(n)])
++    else:  # path
++        outline.chain([put(*p) for p in args])
++
++
++SHAPES = ("rect", "corner", "circle", "pipe", "slot", "ngon", "path")
++
++
++# ------------------------------------------------------------------ the document
++
++
++class Report:
++    def __init__(self):
++        self.rows = []
++
++    @property
++    def ok(self):
++        return all(r["result"] == "ok" for r in self.rows)
++
++    def lines(self):
++        """What was not made, a line each"""
++        said = {"failed": T("not made"), "skipped": T("left out")}
++        return [T("line {}: {} {}: {}", r["line"], r["step"], said[r["result"]], r["why"]) for r in self.rows if r["result"] != "ok"]
++
++
++class Builder:
++    def __init__(self, doc, folder=""):
++        self.doc = doc
++        self.folder = folder
++        self.sizes = {}  # name: Num
++        self.table = None
++        self.parts = {}  # name: object
++        self.steps = {}  # name of a step of the part being made: feature
++        self.lost = {}  # name of what was not made: its line
++        self.body = None
++        self.first_lost = None  # the first step of this part that was not made: (name, line)
++        self.needs = []
++        self.report = Report()
++
++    # -- the lines
++    def run(self, text):
++        for line, statement, why in statements(text):
++            row = {"line": line, "step": statement if len(statement) < 60 else statement[:57] + "...", "result": "ok"}
++            if self.body is not None:
++                row["part"] = self.body.Label
++            self.report.rows.append(row)
++            before = {o.Name for o in self.doc.Objects}
++            name = None
++            try:
++                name = self.statement(statement, why)
++            except DesignError as e:
++                row.update(result="skipped" if isinstance(e, Skipped) else "failed", why=str(e))
++            except Exception as e:  # noqa: BLE001 - what went wrong is said, the rest goes on
++                row.update(result="failed", why="%s: %s" % (type(e).__name__, e))
++            if row["result"] != "ok":
++                self._lose(statement, line)
++                self._take_away(before)
++            elif name:
++                row["name"] = name
++        import Requirements
++
++        if self.needs:
++            Requirements.write(self.doc, self.needs)
++        self.doc.recompute()
++        return self.report
++
++    def _lose(self, statement, line):
++        m = _ASSIGN.match(statement) or _NAMED.match(statement)
++        words = split(statement)
++        if m:
++            self.lost[m.group(1)] = line
++        if self.first_lost is None:
++            self.first_lost = (m.group(1) if m else words[0], line)
++        if words and JAPANESE.get(words[0], words[0]) == "part":
++            self.body = None
++            self.lost["part"] = line
++            if len(words) > 1:
++                self.lost[bare(words[1])] = line
++
++    def _take_away(self, before):
++        """What a step that failed left behind"""
++        new = [o for o in self.doc.Objects if o.Name not in before]
++        for o in reversed(new):
++            if self.doc.getObject(o.Name) is not None:
++                self.doc.removeObject(o.Name)
++        if self.body is not None and self.doc.getObject(self.body.Name) is not None:
++            solid = [o for o in self.body.Group if o.isDerivedFrom("PartDesign::Feature")]
++            self.body.Tip = solid[-1] if solid else None
++        self.doc.recompute()
++
++    def statement(self, text, why):
++        m = _ASSIGN.match(text)
++        if m:
++            return self.size(m.group(1), m.group(2), why)
++        name = None
++        m = _NAMED.match(text)
++        if m:
++            name, text = m.groups()
++        words = split(re.sub(r"\s*&\s*", "&", text))
++        verb = JAPANESE.get(words[0], words[0])
++        do = getattr(self, "do_" + verb, None)
++        if do is None:
++            known = sorted(k[3:] for k in dir(self) if k.startswith("do_"))
++            near = difflib.get_close_matches(verb, known, 1, 0.5)
++            raise DesignError(T("“{}” is no step", words[0]) + (T(" (did you mean {}?)", near[0]) if near else
++                                                               T(". There are: {}", ", ".join(known))))  # fmt: skip
++        if name in self.steps or (name and name in self.parts):
++            raise DesignError(T("there is a “{}” already", name))
++        if verb in STEPS and self.body is None:
++            if "part" in self.lost:
++                raise Skipped(T("its part was not made (line {})", self.lost["part"]))
++            raise DesignError(T("a step belongs to a part: write “part NAME” before it"))
++        args = Args(words[1:])
++        if verb == "need":
++            args = text.partition(" ")[2] + ("  # " + why if why else "")
++        return do(args, name)
++
++    # -- numbers
++    def number(self, text):
++        """A number of the file: 12, 幅/2, sin(30)*幅"""
++        try:
++            tree = ast.parse(text.strip(), mode="eval").body
++        except SyntaxError:
++            raise DesignError(T("“{}” is no number", text)) from None
++        return self._number(tree, text)
++
++    def _number(self, t, text):
++        ops = {ast.Add: "__add__", ast.Sub: "__sub__", ast.Mult: "__mul__", ast.Div: "__truediv__", ast.Pow: "__pow__"}
++        if isinstance(t, ast.Constant) and isinstance(t.value, (int, float)) and not isinstance(t.value, bool):
++            return Num(t.value)
++        if isinstance(t, ast.Name):
++            if t.id in self.sizes:
++                return self.sizes[t.id]
++            if t.id in self.lost:
++                raise Skipped(T("“{}” was not made (line {})", t.id, self.lost[t.id]))
++            near = difflib.get_close_matches(t.id, list(self.sizes), 1, 0.4)
++            raise DesignError(T("there is no size “{}”", t.id) + (T(" (did you mean {}?)", near[0]) if near else ""))
++        if isinstance(t, ast.BinOp) and type(t.op) in ops:
++            return getattr(self._number(t.left, text), ops[type(t.op)])(self._number(t.right, text))
++        if isinstance(t, ast.UnaryOp) and isinstance(t.op, (ast.USub, ast.UAdd)):
++            v = self._number(t.operand, text)
++            return -v if isinstance(t.op, ast.USub) else v
++        if isinstance(t, ast.Call) and isinstance(t.func, ast.Name) and t.func.id in _FUNCTIONS and not t.keywords:
++            return call(t.func.id, *(self._number(a, text) for a in t.args))
++        raise DesignError(T("“{}” is no number", text))
++
++    def numbers(self, text, n):
++        """The numbers of (a, b...)"""
++        text = text.strip()
++        inner = split(text[1:-1], ",") if text.startswith("(") and text.endswith(")") else []
++        if len(inner) != n:
++            raise DesignError(T("“{}”: {} numbers in brackets are needed", text, n))
++        return tuple(self.number(x) for x in inner)
++
++    def places(self, text):
++        """at=(10,5)(20,5): the points"""
++        if text is None:
++            return [(Num(0), Num(0))]
++        found = split(re.sub(r"\)\s*;?\s*\(", ") (", text))
++        return [self.numbers(x, 2) for x in found]
++
++    def size(self, name, text, why):
++        value = self.number(text)
++        if self.table is None:
++            self.table = self.doc.addObject("App::VarSet", SIZES)
++            self.table.Label = T("Sizes")
++        if name in self.sizes:
++            raise DesignError(T("there is a “{}” already", name))
++        if name in self.table.PropertiesList:
++            raise DesignError(T("“{}” cannot be the name of a size", name))
++        self.table.addProperty("App::PropertyFloat", name, "Sizes", why)
++        setattr(self.table, name, value.value)
++        if value.text is not None:
++            self.table.setExpression(name, value.text.replace("<<%s>>." % self.table.Label, ""))
++        self.doc.recompute()
++        self.sizes[name] = Num(value.value, "<<%s>>.%s" % (self.table.Label, name))
++        return name
++
++    def set(self, obj, prop, value, unit="mm"):
++        """A dimension of a feature, following its sizes"""
++        setattr(obj, prop, value.value)
++        if value.text is not None:
++            obj.setExpression(prop, "%s * 1 %s" % (value.text, unit) if unit else value.text)
++
++    # -- where a step is
++    def tip(self):
++        if self.body.Tip is None:
++            if self.first_lost:
++                raise Skipped(T("“{}” was not made (line {})", *self.first_lost))
++            raise DesignError(T("the part has no shape yet: begin with extrude or revolve"))
++        return self.body.Tip
++
++    def faces(self, names):
++        """The faces and edges of the part that go by the names"""
++        import ShapeNames
++
++        tip, out = self.tip(), []
++        for name in names:
++            step = name.split("/")[0].strip()
++            if step in self.lost and step not in self.steps:
++                raise Skipped(T("“{}” was not made (line {})", step, self.lost[step]))
++            try:
++                out += ShapeNames.find(self.body, bare(name))
++            except ShapeNames.ShapeNameError as e:
++                raise DesignError(str(e)) from None
++        return tip, list(dict.fromkeys(out))
++
++    def sketch_on(self, where, name):
++        """(an empty sketch on a face or a plane (xy, xz+10), whether it is a plane, the normal along which a
++        plane counts as up)"""
++        sketch = self.body.newObject("Sketcher::SketchObject", "Sketch")
++        sketch.Label = T("{} (sketch)", name) if name else sketch.Label
++        m = re.match(r"^(xy|xz|yz)\s*([+-].*)?$", where)
++        if m:
++            role, axis, _uv = _PLANES[m.group(1)]
++            origin = {o.Role: o for o in self.body.Origin.OriginFeatures}
++            sketch.AttachmentSupport = [(origin[role], "")]
++            sketch.MapMode = "FlatFace"
++            self.doc.recompute()
++            if m.group(2):
++                normal = sketch.Placement.Rotation.multVec(App.Vector(0, 0, 1))
++                z = self.number(m.group(2).lstrip("+")) * round(normal.dot(_AXES[axis]))
++                sketch.AttachmentOffset = App.Placement(App.Vector(0, 0, z.value), App.Rotation())
++                if z.text is not None:
++                    sketch.setExpression("AttachmentOffset.Base.z", z.text + " * 1 mm")
++            self.doc.recompute()
++            return sketch, True, _AXES[axis]
++        tip, found = self.faces([where])
++        if len(found) != 1 or not found[0].startswith("Face"):
++            import ShapeNames
++
++            try:
++                ShapeNames.one(self.body, bare(where))
++            except ShapeNames.ShapeNameError as e:
++                raise DesignError(str(e)) from None
++            raise DesignError(T("“{}” is no face", where))
++        if type(tip.Shape.getElement(found[0]).Surface).__name__ != "Plane":
++            raise DesignError(T("“{}” is not flat", where))
++        sketch.AttachmentSupport = [(tip, found[0])]
++        sketch.MapMode = "FlatFace"
++        self.doc.recompute()
++        return sketch, False, sketch.Placement.Rotation.multVec(App.Vector(0, 0, 1))
++
++    def shape(self, text):
++        """rect(60, 40, r=3) -> name, its numbers, its named numbers"""
++        m = re.match(r"^([a-z]+)\((.*)\)$", text, re.S)
++        if not m or m.group(1) not in SHAPES:
++            near = difflib.get_close_matches(m.group(1), SHAPES, 1, 0.5) if m else []
++            raise DesignError(T("“{}” is no shape", text) + (T(" (did you mean {}?)", near[0]) if near else
++                                                            T(". There are: {}", ", ".join(SHAPES))))  # fmt: skip
++        args, keys = [], {}
++        for a in split(m.group(2), ","):
++            k = re.match(r"^([a-z]+)=(.*)$", a)
++            if k:
++                keys[k.group(1)] = self.number(k.group(2))
++            else:
++                args.append(self.numbers(a, 2) if m.group(1) == "path" else self.number(a))
++        if set(keys) - ({"r"} if m.group(1) == "rect" else set()):
++            raise DesignError(T("“{}” is not understood here", ", ".join(k + "=" for k in keys)))
++        return m.group(1), args, keys
++
++    def _profile(self, args, name, on):
++        """The sketch of a step, its shape once at each place"""
++        shape = self.shape(args.next(T("the shape (rect(60, 40), circle(10)...)")))
++        sketch, plane, up = self.sketch_on(args.keys.get("on", on), name)
++        normal = sketch.Placement.Rotation.multVec(App.Vector(0, 0, 1))
++        outline = Outline(sketch, normal)
++        turn = self.number(args.keys.get("turn", "0"))
++        for at in self.places(args.keys.get("at")):
++            draw(outline, *shape, at, turn)
++        self.doc.recompute()
++        if "Invalid" in sketch.State or not sketch.Shape.Edges:
++            raise DesignError(T("the outline cannot be drawn: {}", " ".join(sketch.getStatusString().split())))
++        return sketch, plane, round(normal.dot(up)) or 1
++
++    def _volume(self):
++        return self.body.Shape.Volume if self.body.Tip is not None and not self.body.Shape.isNull() else 0.0
++
++    def _made(self, feature, name, before, grows=None):
++        """The step is there and did something"""
++        self.doc.recompute()
++        if "Invalid" in feature.State or not feature.isValid():
++            raise DesignError(T("the shape cannot be made: {}", " ".join(feature.getStatusString().split())))
++        after = self._volume()
++        least = 1e-9 * max(before, after, 1.0)
++        if grows and after <= before + least or grows is False and after >= before - least:
++            raise DesignError(T("nothing is added: it is inside of what is there") if grows else
++                              T("nothing is cut away: it does not reach the part"))  # fmt: skip
++        if grows is None and abs(after - before) <= least:
++            raise DesignError(T("it changes nothing"))
++        if len(self.body.Shape.Solids) != 1:
++            raise DesignError(T("the part would be in {} pieces", len(self.body.Shape.Solids)))
++        if name:
++            feature.Label = name
++        self.steps[feature.Label] = feature
++        return feature.Label
++
++    # -- the parts
++    def do_part(self, args, _name):
++        name = bare(args.next(T("the name of the part")))
++        if name in self.parts:
++            raise DesignError(T("there is a “{}” already", name))
++        source, material = args.keys.get("from"), args.keys.get("material")
++        args.done("from", "material")
++        self.lost.pop("part", None)
++        self.steps, self.body, self.first_lost = {}, None, None
++        if source:
++            path = os.path.join(self.folder, bare(source))
++            if not os.path.isfile(path):
++                raise DesignError(T("there is no file “{}”", bare(source)))
++            obj = self.doc.addObject("Part::Feature", "Part")
++            obj.Shape = Part.read(path)
++        else:
++            obj = self.body = self.doc.addObject("PartDesign::Body", "Body")
++        obj.Label = name
++        if material:
++            import MassReport
++
++            try:
++                MassReport.set_material(obj, bare(material))
++            except (ValueError, KeyError) as e:
++                raise DesignError(str(e)) from None
++        self.parts[name] = obj
++        return name
++
++    def _part(self, args):
++        name = bare(args.next(T("the name of the part")))
++        if name in self.parts:
++            return self.parts[name]
++        if name in self.lost:
++            raise Skipped(T("“{}” was not made (line {})", name, self.lost[name]))
++        near = difflib.get_close_matches(name, list(self.parts), 1, 0.4)
++        raise DesignError(T("there is no part “{}”", name) + (T(" (did you mean {}?)", near[0]) if near else ""))
++
++    def _put(self, obj, args):
++        at = self.numbers(args.keys.get("at", "(0,0,0)"), 3)
++        turn = App.Rotation()
++        for text in split(re.sub(r"\)\s*\(", ") (", args.keys.get("turn", ""))):
++            axis, _, angle = text.strip("()").partition(",")
++            if axis.strip() not in _AXES:
++                raise DesignError(T("turn=(z, 90): about x, y or z"))
++            turn = App.Rotation(_AXES[axis.strip()], self.number(angle).value) * turn
++        obj.Placement = App.Placement(App.Vector(*(a.value for a in at)), turn)
++        for a, v in zip("xyz", at):
++            if v.text is not None:
++                obj.setExpression("Placement.Base." + a, v.text + " * 1 mm")
++        args.done("at", "turn")
++
++    def do_place(self, args, _name):
++        self._put(self._part(args), args)
++
++    def do_copy(self, args, name):
++        source = self._part(args)
++        link = self.doc.addObject("App::Link", "Link")
++        link.LinkedObject = source
++        link.Label = name or link.Label
++        self._put(link, args)
++        self.parts[link.Label] = link
++        return link.Label
++
++    def do_need(self, text, _name):
++        import Requirements
++
++        for name, size in self.sizes.items():  # (a condition may name a size: need size_x(箱) <= 幅)
++            text = re.sub(r"(?<=[<>=])(\s*)%s(?!\w)" % re.escape(name), r"\g<1>%s" % (
++                ("%.6f" % size.value).rstrip("0").rstrip(".")), text)  # fmt: skip
++        try:
++            Requirements.parse(text)
++        except Requirements.ConditionError as e:
++            raise DesignError(str(e)) from None
++        self.needs.append(text)
++
++    def do_say(self, args, _name):
++        import AssemblySequence
++
++        part = self._part(args)
++        AssemblySequence.set_note([part], bare(args.next(T("the words, in quotes"))))
++        args.done()
++
++    def do_buy(self, args, _name):
++        import Bom
++
++        part = self._part(args)
++        keys = {"number": "part_number", "maker": "mpn", "shop": "supplier", "url": "url", "price": "unit_price"}
++        given = {keys[k]: bare(v) for k, v in args.keys.items() if k in keys}
++        args.done(*keys)
++        Bom.set_purchase(part, **given)
++
++    # -- the steps of a part
++    def _along(self, feature, args, what):
++        """How far a step goes: a number or through"""
++        if args.flag("through"):
++            feature.Type = "ThroughAll"
++            return True
++        value = self.number(args.next(what))
++        if value.value <= 0:
++            raise DesignError(T("{} is {}: it must be more than 0", what, "%g" % value.value))
++        self.set(feature, "Length", value)
++        return False
++
++    def do_extrude(self, args, name):
++        before = self._volume()
++        sketch, plane, up = self._profile(args, name, "xy")
++        pad = self.body.newObject("PartDesign::Pad", "Pad")
++        pad.Profile = sketch
++        self._along(pad, args, T("the height"))
++        down = args.flag("down")
++        if args.flag("both"):
++            pad.SideType = "Symmetric"
++        pad.Reversed = (up < 0) != down if plane else down
++        sketch.Visibility = False
++        args.done("on", "at", "turn")
++        return self._made(pad, name, before, True)
++
++    def do_cut(self, args, name):
++        self.tip()
++        before = self._volume()
++        sketch, plane, up = self._profile(args, name, "xy")
++        pocket = self.body.newObject("PartDesign::Pocket", "Pocket")
++        pocket.Profile = sketch
++        through = self._along(pocket, args, T("the depth"))
++        down = args.flag("down")
++        if args.flag("both") or (plane and through):
++            pocket.SideType = "Symmetric"
++        if plane:  # (a pocket goes against the normal: from a plane it goes up, as an extrusion does)
++            pocket.Reversed = (up > 0) != down
++        sketch.Visibility = False
++        args.done("on", "at", "turn")
++        return self._made(pocket, name, before, False)
++
++    def _turned(self, args, name, kind, grows):
++        before = self._volume()
++        sketch, _plane, _up = self._profile(args, name, "xz")
++        feature = self.body.newObject(kind, kind.split("::")[1])
++        feature.Profile = sketch
++        axis = args.keys.get("about", "z")
++        if axis not in _AXES:
++            raise DesignError(T("about= takes x, y or z"))
++        origin = {o.Role: o for o in self.body.Origin.OriginFeatures}
++        feature.ReferenceAxis = (origin[axis.upper() + "_Axis"], [""])
++        self.set(feature, "Angle", self.number(args.words.pop(0)) if args.words else Num(360), "deg")
++        sketch.Visibility = False
++        args.done("on", "at", "turn", "about")
++        return self._made(feature, name, before, grows)
++
++    def do_revolve(self, args, name):
++        return self._turned(args, name, "PartDesign::Revolution", True)
++
++    def do_groove(self, args, name):
++        self.tip()
++        return self._turned(args, name, "PartDesign::Groove", False)
++
++    def do_hole(self, args, name):
++        self.tip()
++        before = self._volume()
++        size = args.next(T("the diameter, or M4"))
++        if "on" not in args.keys:
++            raise DesignError(T("{} is missing", "on="))
++        sketch, plane, up = self.sketch_on(args.keys["on"], name)
++        outline = Outline(sketch, sketch.Placement.Rotation.multVec(App.Vector(0, 0, 1)))
++        thread = re.match(r"^M(\d+(?:\.\d+)?)$", size)
++        d = Num(thread.group(1)) if thread else self.number(size)
++        for at in self.places(args.keys.get("at")):
++            outline.circle(at, d)
++        hole = self.body.newObject("PartDesign::Hole", "Hole")
++        hole.Profile = sketch
++        self.doc.recompute()
++        if thread:
++            hole.ThreadType = "ISOMetricProfile"
++            sizes = [s for s in hole.getEnumerationsOfProperty("ThreadSize") if re.match(r"^%s(x|$)" % re.escape(size), s)]
++            if not sizes:
++                raise DesignError(T("there is no thread {}", size))
++            hole.ThreadSize = sizes[0]
++            hole.Threaded = not args.flag("clear")
++        else:
++            self.set(hole, "Diameter", d)
++        if args.flag("through"):
++            hole.DepthType = "ThroughAll"
++        else:
++            self.set(hole, "Depth", self.number(args.next(T("the depth, or through"))))
++            hole.DrillPoint = "Flat" if args.flag("flat") else "Angled"
++        for key, kind in (("head", "Counterbore"), ("sink", "Countersink")):
++            if key in args.keys:
++                wide, other = self.numbers(args.keys[key], 2)
++                hole.HoleCutType = kind
++                hole.HoleCutCustomValues = True
++                self.set(hole, "HoleCutDiameter", wide)
++                self.set(hole, *(("HoleCutDepth", other) if key == "head" else ("HoleCutCountersinkAngle", other, "deg")))
++        down = args.flag("down")
++        if plane:
++            hole.Reversed = (up > 0) != down
++        sketch.Visibility = False
++        args.done("on", "at", "head", "sink")
++        return self._made(hole, name, before, False)
++
++    def _dressed(self, args, name, kind, prop, what):
++        before = self._volume()
++        self.tip()
++        value = self.number(args.next(what))
++        names, args.words = args.words, []
++        if not names:
++            raise DesignError(T("say which edges: a face (all around it) or two faces that meet, 底/top&底/side@+x"))
++        tip, found = self.faces(names)
++        feature = self.body.newObject(kind, kind.split("::")[1])
++        feature.Base = (tip, found)
++        self.set(feature, prop, value)
++        tip.Visibility = False
++        args.done()
++        return self._made(feature, name, before)
++
++    def do_fillet(self, args, name):
++        return self._dressed(args, name, "PartDesign::Fillet", "Radius", T("the radius"))
++
++    def do_chamfer(self, args, name):
++        return self._dressed(args, name, "PartDesign::Chamfer", "Size", T("the size"))
++
++    def do_shell(self, args, name):
++        before = self._volume()
++        value = self.number(args.next(T("the thickness")))
++        tip, found = self.faces(split(args.keys.get("open", ""), ","))
++        if not found:
++            raise DesignError(T("{} is missing", "open="))
++        feature = self.body.newObject("PartDesign::Thickness", "Thickness")
++        feature.Base = (tip, found)
++        self.set(feature, "Value", value)
++        feature.Reversed = not args.flag("outside")
++        feature.Join = "Intersection"
++        tip.Visibility = False
++        args.done("open")
++        return self._made(feature, name, before)
++
++    def _again(self, args, kind):
++        """The features a pattern repeats"""
++        self.tip()
++        names = [bare(x) for x in split(args.next(T("the step to repeat")), ",")]
++        for n in names:
++            if n not in self.steps:
++                if n in self.lost:
++                    raise Skipped(T("“{}” was not made (line {})", n, self.lost[n]))
++                raise DesignError(T("there is no step “{}”. There are: {}", n, ", ".join(self.steps)))
++        feature = self.body.newObject(kind, kind.split("::")[1])
++        feature.Originals = [self.steps[n] for n in names]
++        self.body.Tip = feature
++        return feature, {o.Role: o for o in self.body.Origin.OriginFeatures}
++
++    def do_mirror(self, args, name):
++        before = self._volume()
++        feature, origin = self._again(args, "PartDesign::Mirrored")
++        plane = args.keys.get("across", "yz")
++        if plane not in _PLANES:
++            raise DesignError(T("across= takes xy, xz or yz"))
++        feature.MirrorPlane = (origin[_PLANES[plane][0]], [""])
++        args.done("across")
++        return self._made(feature, name, before)
++
++    def _count(self, args):
++        n = self.number(args.next(T("how many")))
++        if n.value < 2:
++            raise DesignError(T("{} is {}: it must be more than 1", T("how many"), "%g" % n.value))
++        return n
++
++    def do_repeat(self, args, name):
++        before = self._volume()
++        feature, origin = self._again(args, "PartDesign::LinearPattern")
++        axis = args.keys.get("along", "x")
++        if axis.lstrip("+-") not in _AXES:
++            raise DesignError(T("along= takes x, y or z (-x the other way)"))
++        feature.Direction = (origin[axis.lstrip("+-").upper() + "_Axis"], [""])
++        feature.Reversed = axis.startswith("-")
++        count = self._count(args)
++        if "step" not in args.keys:
++            raise DesignError(T("{} is missing", "step="))
++        feature.Mode = "Spacing"
++        self.set(feature, "Offset", self.number(args.keys["step"]))
++        feature.Occurrences = int(count.value)
++        if count.text is not None:
++            feature.setExpression("Occurrences", count.text)
++        args.done("along", "step")
++        return self._made(feature, name, before)
++
++    def do_ring(self, args, name):
++        before = self._volume()
++        feature, origin = self._again(args, "PartDesign::PolarPattern")
++        axis = args.keys.get("about", "z")
++        if axis not in _AXES:
++            raise DesignError(T("about= takes x, y or z"))
++        feature.Axis = (origin[axis.upper() + "_Axis"], [""])
++        feature.Mode = "Extent"
++        self.set(feature, "Angle", self.number(args.keys.get("angle", "360")), "deg")
++        count = self._count(args)
++        feature.Occurrences = int(count.value)
++        if count.text is not None:
++            feature.setExpression("Occurrences", count.text)
++        args.done("about", "angle")
++        return self._made(feature, name, before)
++
++
++STEPS = ("extrude", "cut", "revolve", "groove", "hole", "fillet", "chamfer", "shell", "mirror", "repeat", "ring")
++
++
++def build(text, doc, folder=""):
++    """Make the design in the document; the report says what was not made"""
++    return Builder(doc, folder).run(text)
++
++
++# ------------------------------------------------------------------ File > Open, the command line
++
++
++def insert(path, docname):
++    try:
++        doc = App.getDocument(docname)
++    except NameError:
++        doc = App.newDocument(docname)
++    with open(path, encoding="utf-8-sig") as f:
++        text = f.read()
++    report = build(text, doc, os.path.dirname(os.path.abspath(path)))
++    for line in report.lines():
++        App.Console.PrintError("%s: %s\n" % (os.path.basename(path), line))
++    if not report.ok:
++        App.ConfigSet("DesignFileFailed", os.path.basename(path))  # (the outputs are written; the run ends with 1)
++    if not any(o.isDerivedFrom("Part::Feature") for o in doc.Objects):
++        raise RuntimeError(T("{}: no part could be made", os.path.basename(path)))
++    return doc
++
++
++def open(path):  # noqa: A001 - (the name FreeCAD calls)
++    doc = App.newDocument(os.path.splitext(os.path.basename(path))[0])
++    doc.Label = os.path.splitext(os.path.basename(path))[0]
++    return insert(path, doc.Name)
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 0b4c851ac..e920ce168 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13041,6 +13041,261 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>モデルを平面で切ったり、部品をばらして見せたりします。画面の表示だけで、モデルは変わりません。もう一度押すと閉じます</translation>
+     </message>
+ </context>
++<context>
++    <name>DesignFile</name>
++    <message>
++        <source>not made</source>
++        <translation>作れませんでした</translation>
++    </message>
++    <message>
++        <source>left out</source>
++        <translation>飛ばしました</translation>
++    </message>
++    <message>
++        <source>line {}: {} {}: {}</source>
++        <translation>{} 行目: {} … {}: {}</translation>
++    </message>
++    <message>
++        <source>“{}” is no number</source>
++        <translation>「{}」は数ではありません</translation>
++    </message>
++    <message>
++        <source>Sizes</source>
++        <translation>寸法</translation>
++    </message>
++    <message>
++        <source>{} (sketch)</source>
++        <translation>{} の下絵</translation>
++    </message>
++    <message>
++        <source>the height</source>
++        <translation>高さ</translation>
++    </message>
++    <message>
++        <source>the depth</source>
++        <translation>深さ</translation>
++    </message>
++    <message>
++        <source>the diameter, or M4</source>
++        <translation>直径か M4 のような呼び</translation>
++    </message>
++    <message>
++        <source>the radius</source>
++        <translation>半径</translation>
++    </message>
++    <message>
++        <source>the size</source>
++        <translation>大きさ</translation>
++    </message>
++    <message>
++        <source>{}: no part could be made</source>
++        <translation>{}: 部品が 1 つも作れませんでした</translation>
++    </message>
++    <message>
++        <source>divided by 0</source>
++        <translation>0 で割っています</translation>
++    </message>
++    <message>
++        <source>{} is missing</source>
++        <translation>{} がありません</translation>
++    </message>
++    <message>
++        <source>a circle of {} mm</source>
++        <translation>{} mm の円は描けません</translation>
++    </message>
++    <message>
++        <source>an outline needs three points</source>
++        <translation>輪郭には点が 3 つ要ります</translation>
++    </message>
++    <message>
++        <source>{} is written {}</source>
++        <translation>{} は {} と書きます</translation>
++    </message>
++    <message>
++        <source>there is a “{}” already</source>
++        <translation>「{}」はもうあります</translation>
++    </message>
++    <message>
++        <source>a step belongs to a part: write “part NAME” before it</source>
++        <translation>手順は部品の中に書きます。前に「part 名前」が要ります</translation>
++    </message>
++    <message>
++        <source>“{}”: {} numbers in brackets are needed</source>
++        <translation>「{}」: かっこの中に数が {} 個要ります</translation>
++    </message>
++    <message>
++        <source>“{}” cannot be the name of a size</source>
++        <translation>「{}」は寸法の名前に使えません</translation>
++    </message>
++    <message>
++        <source>the part has no shape yet: begin with extrude or revolve</source>
++        <translation>この部品にはまだ形がありません。extrude か revolve から始めます</translation>
++    </message>
++    <message>
++        <source>“{}” is no face</source>
++        <translation>「{}」は面ではありません</translation>
++    </message>
++    <message>
++        <source>“{}” is not flat</source>
++        <translation>「{}」は平らではありません</translation>
++    </message>
++    <message>
++        <source>“{}” is not understood here</source>
++        <translation>「{}」は、ここでは分かりません</translation>
++    </message>
++    <message>
++        <source>the shape (rect(60, 40), circle(10)...)</source>
++        <translation>形（rect(60, 40)、circle(10) など）</translation>
++    </message>
++    <message>
++        <source>the outline cannot be drawn: {}</source>
++        <translation>輪郭を描けません: {}</translation>
++    </message>
++    <message>
++        <source>the shape cannot be made: {}</source>
++        <translation>形を作れません: {}</translation>
++    </message>
++    <message>
++        <source>it changes nothing</source>
++        <translation>何も変わりません</translation>
++    </message>
++    <message>
++        <source>the part would be in {} pieces</source>
++        <translation>部品が {} 個に分かれてしまいます</translation>
++    </message>
++    <message>
++        <source>the name of the part</source>
++        <translation>部品の名前</translation>
++    </message>
++    <message>
++        <source>“{}” was not made (line {})</source>
++        <translation>「{}」ができていないためです（{} 行目）</translation>
++    </message>
++    <message>
++        <source>there is no part “{}”</source>
++        <translation>「{}」という部品はありません</translation>
++    </message>
++    <message>
++        <source>{} is {}: it must be more than 0</source>
++        <translation>{}が {} です。0 より大きくします</translation>
++    </message>
++    <message>
++        <source>about= takes x, y or z</source>
++        <translation>about= は x・y・z のどれかです</translation>
++    </message>
++    <message>
++        <source>say which edges: a face (all around it) or two faces that meet, 底/top&amp;底/side@+x</source>
++        <translation>どの辺かを書いてください: 面（まわり全部）か、境目の 2 つの面（底/top&amp;底/side@+x）</translation>
++    </message>
++    <message>
++        <source>the thickness</source>
++        <translation>厚さ</translation>
++    </message>
++    <message>
++        <source>across= takes xy, xz or yz</source>
++        <translation>across= は xy・xz・yz のどれかです</translation>
++    </message>
++    <message>
++        <source>how many</source>
++        <translation>個数</translation>
++    </message>
++    <message>
++        <source>{} is {}: it must be more than 1</source>
++        <translation>{}が {} です。2 以上にします</translation>
++    </message>
++    <message>
++        <source>along= takes x, y or z (-x the other way)</source>
++        <translation>along= は x・y・z のどれかです（-x で逆向き）</translation>
++    </message>
++    <message>
++        <source>two points of the outline are in one place</source>
++        <translation>輪郭の点が 2 つ、同じ所にあります</translation>
++    </message>
++    <message>
++        <source>the outer diameter {} is not more than the inner {}</source>
++        <translation>外径 {} が内径 {} より大きくありません</translation>
++    </message>
++    <message>
++        <source>“{}” is no step</source>
++        <translation>「{}」という手順はありません</translation>
++    </message>
++    <message>
++        <source>its part was not made (line {})</source>
++        <translation>部品ができていないためです（{} 行目）</translation>
++    </message>
++    <message>
++        <source>there is no size “{}”</source>
++        <translation>「{}」という寸法はありません</translation>
++    </message>
++    <message>
++        <source>“{}” is no shape</source>
++        <translation>「{}」は形ではありません</translation>
++    </message>
++    <message>
++        <source>nothing is added: it is inside of what is there</source>
++        <translation>何も増えません（もうある形の中に入っています）</translation>
++    </message>
++    <message>
++        <source>nothing is cut away: it does not reach the part</source>
++        <translation>何も切れません（部品に届いていません）</translation>
++    </message>
++    <message>
++        <source>there is no file “{}”</source>
++        <translation>「{}」というファイルはありません</translation>
++    </message>
++    <message>
++        <source> (did you mean {}?)</source>
++        <translation>（{} のことですか？）</translation>
++    </message>
++    <message>
++        <source>turn=(z, 90): about x, y or z</source>
++        <translation>turn=(z, 90) のように、x・y・z のどれかのまわりで書きます</translation>
++    </message>
++    <message>
++        <source>the words, in quotes</source>
++        <translation>引用符で囲んだ言葉</translation>
++    </message>
++    <message>
++        <source>there is no thread {}</source>
++        <translation>{} のねじはありません</translation>
++    </message>
++    <message>
++        <source>there is no step “{}”. There are: {}</source>
++        <translation>「{}」という手順はありません。あるのは: {}</translation>
++    </message>
++    <message>
++        <source> (did you mean {}=?)</source>
++        <translation>（{}= のことですか？）</translation>
++    </message>
++    <message>
++        <source>a rectangle of {} × {} mm</source>
++        <translation>{} × {} mm の四角は描けません</translation>
++    </message>
++    <message>
++        <source>. There are: {}</source>
++        <translation>。使えるもの: {}</translation>
++    </message>
++    <message>
++        <source>the depth, or through</source>
++        <translation>深さか through（貫通）</translation>
++    </message>
++    <message>
++        <source>the step to repeat</source>
++        <translation>くり返す手順</translation>
++    </message>
++    <message>
++        <source>. It takes: {}</source>
++        <translation>。使えるもの: {}</translation>
++    </message>
++    <message>
++        <source>corners of R{} do not fit {} × {} mm (slot(length, d) has round ends)</source>
++        <translation>角の R{} は {} × {} mm に収まりません（端が丸い形は slot(長さ, 幅)）</translation>
++    </message>
++    <message>
++        <source>a slot {} long and {} wide</source>
++        <translation>長さ {}・幅 {} の長穴は描けません（長さは幅より大きく）</translation>
++    </message>
++</context>
+ <context>
+     <name>Requirements</name>
+     <message>
+diff --git a/src/Mod/Unified/HelpPages.py b/src/Mod/Unified/HelpPages.py
+index 6e591e618..523e2e6c4 100644
+--- a/src/Mod/Unified/HelpPages.py
++++ b/src/Mod/Unified/HelpPages.py
+@@ -22,6 +22,7 @@ URL = "https://github.com/monyuonyu/freecad-plus/blob/main/docs/"
+ PAGES = [
+     INDEX,
+     "design-check.md",
++    "design-file.md",
+     "requirements.md",
+     "assembly-sequence.md",
+     "cable-route.md",
+diff --git a/src/Mod/Unified/Init.py b/src/Mod/Unified/Init.py
+index 6e1c766bd..1adca7387 100644
+--- a/src/Mod/Unified/Init.py
++++ b/src/Mod/Unified/Init.py
+@@ -107,6 +107,7 @@ _install_expression_relink()
+ # Registered by its whole suffix: the dialogs look up "mech.json" before "json" (the FEM mesh
+ # importer's), so the two do not clash
+ FreeCAD.addImportType("KiCad mech JSON (*.mech.json)", "BoardMech")
++FreeCAD.addImportType("Design file (*.fcdesign *.FCDESIGN)", "DesignFile")
+ FreeCAD.addImportType("Additive Manufacturing Format (*.amf *.AMF)", "importMeshFormats")
+ FreeCAD.addImportType("VRML 2.0 (*.wrl *.WRL *.vrml *.wrz)", "importMeshFormats")
+ 
+diff --git a/src/Mod/Unified/TestDesignFile.py b/src/Mod/Unified/TestDesignFile.py
+new file mode 100644
+index 000000000..5c0d958ef
+--- /dev/null
++++ b/src/Mod/Unified/TestDesignFile.py
+@@ -0,0 +1,190 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The design written as a text (DesignFile.py):
++#   FreeCADCmd -t TestDesignFile
++
++import math
++import os
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++import FreeCAD as App
++
++import DesignFile
++import Requirements
++
++BOX = """
++幅 = 60            # 基板と両側の余裕
++高さ = 幅/3
++肉 = 2.5
++part 箱
++  底: extrude rect(幅, 40, r=5) 高さ
++  中: cut rect(幅-2*肉, 40-2*肉, r=5-肉) 高さ-肉 on=底/top
++  窓: cut slot(16, 6) 肉 on=底/side@+x at=(0, 高さ/2)
++  足穴: hole 4.5 through on=底/bottom at=(幅/2-10, 5)(10-幅/2, 5)
++part ふた
++  板: extrude rect(幅, 40, r=5) 3
++place ふた at=(0, 0, 高さ)
++need wall(箱) >= 2  # 樹脂が流れる
++need size_x() <= 幅
++"""
++
++
++def box_volume(w):
++    h, t = w / 3, 2.5
++
++    def rounded(a, b, r):
++        return a * b - (4 - math.pi) * r * r
++
++    outer, inner = rounded(w, 40, 5) * h, rounded(w - 5, 35, 2.5) * (h - t)
++    return outer - inner - (10 * 6 + math.pi * 9) * t - 2 * math.pi * 2.25**2 * t
++
++
++class DesignFileTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("Design", hidden=True)
++
++    def tearDown(self):
++        for name in list(App.listDocuments()):
++            App.closeDocument(name)
++
++    def build(self, text):
++        return DesignFile.build(text, self.doc)
++
++    def part(self, label):
++        (o,) = [o for o in self.doc.Objects if o.Label == label]
++        return o
++
++    def volume(self, steps, expected, places=2):
++        """The volume of a part of these steps"""
++        doc = App.newDocument("One", hidden=True)
++        report = DesignFile.build("part A\n" + steps, doc)
++        self.assertEqual(report.lines(), [])
++        (body,) = [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
++        self.assertTrue(body.Shape.isValid())
++        self.assertAlmostEqual(body.Shape.Volume, expected, places, steps)
++        for sketch in (o for o in doc.Objects if o.TypeId == "Sketcher::SketchObject"):
++            self.assertTrue(sketch.FullyConstrained, steps)
++        box = body.Shape.BoundBox
++        App.closeDocument(doc.Name)
++        return [round(v, 3) + 0.0 for v in (box.XMin, box.YMin, box.ZMin, box.XMax, box.YMax, box.ZMax)]
++
++    def test_a_box_and_its_lid(self):
++        report = self.build(BOX)
++        self.assertEqual(report.lines(), [])
++        self.assertTrue(report.ok)
++        box = self.part("箱")
++        self.assertAlmostEqual(box.Shape.Volume, box_volume(60), 2)
++        self.assertEqual([r["result"] for r in Requirements.check(self.doc)], ["pass", "pass"])
++        # the sizes are in a table, and all of it follows them: as if it had been written so
++        self.doc.getObject("Sizes").幅 = 90
++        self.doc.recompute()
++        self.assertAlmostEqual(box.Shape.Volume, box_volume(90), 2)
++        self.assertAlmostEqual(self.part("ふた").Placement.Base.z, 30)
++        self.assertFalse([o.Label for o in self.doc.Objects if "Invalid" in o.State])
++
++    def test_every_step(self):
++        c = math.pi / 4
++        self.assertEqual(self.volume("extrude corner(10, 20) 5 at=(1, 2)", 1000), [1, 2, 0, 11, 22, 5])
++        self.assertEqual(self.volume("extrude corner(10, 20) 5 on=xz+3", 1000), [0, 3, 0, 10, 8, 20])
++        self.assertEqual(self.volume("extrude corner(10, 20) 5 on=yz-3 down", 1000), [-8, 0, 0, -3, 10, 20])
++        self.assertEqual(self.volume("extrude rect(10, 20) 5 both turn=90", 1000), [-10, -5, -2.5, 10, 5, 2.5])
++        self.volume("extrude pipe(20, 16) 10", c * (400 - 256) * 10)
++        self.volume("extrude slot(30, 6) 2 turn=30", (24 * 6 + math.pi * 9) * 2)
++        self.volume("extrude ngon(6, 10) 4", 6 * 25 * math.tan(math.pi / 6) * 4)
++        self.volume("revolve path((5,0),(8,0),(8,4),(5,4))", math.pi * (64 - 25) * 4)
++        self.volume("revolve path((5,0),(8,0),(8,4),(5,4)) 90", math.pi * (64 - 25))
++        base = "a: extrude rect(40, 40) 10\n"
++        self.volume(base + "cut circle(5) through at=(10,10)(-10,10)", 16000 - 2 * c * 25 * 10)
++        self.volume(base + "cut circle(5) 4", 16000 - c * 25 * 4)
++        self.volume(base + "groove path((15,8),(19,8),(19,10),(15,10))", 16000 - math.pi * (361 - 225) * 2)
++        self.volume(base + "hole 5 6 flat on=a/top head=(9, 3) at=(5, 5)", 16000 - c * (25 * 3 + 81 * 3))
++        self.volume(base + "hole 5 through on=a/top sink=(9, 90)", 16000 - c * 25 * 10 - math.pi * (
++            (4.5**3 - 2.5**3) / 3 - 2.5**2 * 2), 1)  # fmt: skip
++        self.volume(base + "hole M6 through clear on=a/top", 16000 - c * 6.6**2 * 10)
++        self.volume(base + "fillet 2 a/top&a/side@+x", 16000 - (4 - math.pi) * 40)
++        self.volume(base + "chamfer 2 a/top&a/side@+x", 16000 - 2 * 40)
++        self.volume(base + "shell 2 open=a/top", 16000 - 36 * 36 * 8)
++        self.volume(base + "h: cut circle(4) through at=(10,5)\nmirror h across=yz", 16000 - 2 * c * 160)
++        self.volume(base + "h: cut circle(4) through at=(-15,5)\nrepeat h 4 step=9", 16000 - 4 * c * 160)
++        self.volume(base + "h: cut circle(4) through at=(12,0)\nring h 5", 16000 - 5 * c * 160)
++        # on every side the place is said in the axes of the part
++        for side, at, centre in (("+x", "(12, 3)", (20, 12, 3)), ("-x", "(12, 3)", (-20, 12, 3)), ("+y", "(12, 3)", (12, 20, 3)),
++                                 ("-y", "(12, 3)", (12, -20, 3))):  # fmt: skip
++            box = self.volume(base + "extrude circle(2) 5 on=a/side@%s at=%s" % (side, at), 16000 + math.pi * 5)
++            for k in range(3):
++                if abs(centre[k]) != 20:
++                    continue
++                self.assertEqual(max(abs(box[k]), abs(box[k + 3])), 25, side)
++
++    def test_what_cannot_be_made_is_said_and_the_rest_goes_on(self):
++        report = self.build("""
++part A
++  底: extrude rect(20, 20) 5
++  穴: cut circle(3) through at=(50, 0)
++  fillet 1 穴/inner
++  cut circle(3) 2 on=底/topp
++  extrud rect(3, 3) 5
++  cut circl(3) through
++  cut circle(3) through at=(1, なし)
++  cut circle(3) through color=red
++  棒: extrude circle(4) 5 on=底/top
++part B
++  cut circle(3) 5
++  extrude rect(5, 5) 5
++place C at=(0,0,0)
++need wal(A) >= 3
++""")
++        got = {r["line"]: r["result"] for r in report.rows}
++        self.assertEqual([k for k, v in got.items() if v == "ok"], [2, 3, 11, 12, 14])
++        self.assertEqual([k for k, v in got.items() if v == "skipped"], [5])
++        why = {r["line"]: r.get("why", "") for r in report.rows}
++        self.assertIn("底/top", why[6])
++        self.assertIn("extrude", why[7])
++        self.assertIn("circle", why[8])
++        self.assertIn("なし", why[9])
++        self.assertIn("color=", why[10])
++        self.assertFalse(report.ok)
++        self.assertAlmostEqual(self.part("A").Shape.Volume, 2000 + math.pi * 4 * 5, 3)
++        # nothing of the steps that were not made is left
++        self.assertEqual(len([o for o in self.doc.Objects if o.TypeId == "Sketcher::SketchObject"]), 3)
++
++    def test_a_part_that_was_not_made(self):
++        report = self.build('part A from="無い.step"\nextrude rect(5,5) 5\npart B\nextrude rect(5,5) 5\nplace A at=(1,2,3)')
++        self.assertEqual([r["result"] for r in report.rows], ["failed", "skipped", "ok", "ok", "skipped"])
++
++    def test_words_in_japanese_and_copies(self):
++        report = self.build("""部品 足
++柱: 押し出す circle(8) 10
++丸め 1 柱/上面
++足2: 写す 足 at=(20, 0, 0) turn=(x, 180)
++一言 足 "4 本とも"
++買う 足 number=F-8 shop="部品の店" price=120
++条件 parts() = 2""")
++        self.assertEqual(report.lines(), [])
++        self.assertEqual(self.part("足2").LinkedObject, self.part("足"))
++        self.assertEqual(self.part("足").BuildNote, "4 本とも")
++        self.assertEqual(self.part("足").UnitPrice, 120)
++        self.assertEqual([r["result"] for r in Requirements.check(self.doc)], ["pass"])
++
++    def test_from_the_command_line(self):
++        import DrawingPdf
++
++        folder = tempfile.mkdtemp(prefix="設計 ")
++        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
++        for text, code in ((BOX, 0), (BOX + "part 余り\nextrude rect(5,5) 0\n", 1)):
++            path, out = os.path.join(folder, "箱.fcdesign"), os.path.join(folder, "箱.FCStd")
++            with open(path, "w", encoding="utf-8") as f:
++                f.write(text)
++            if os.path.exists(out):
++                os.remove(out)
++            done = subprocess.run([DrawingPdf._freecadcmd(), path, "-o", out], capture_output=True, timeout=300, stdin=subprocess.DEVNULL)
++            said = (done.stdout + done.stderr).decode("utf-8", "replace")
++            self.assertEqual(done.returncode, code, said)
++            self.assertTrue(os.path.getsize(out) > 1000)
++        self.assertIn("箱.fcdesign: ", said)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+new file mode 100644
+index 000000000..eacf6948c
+--- /dev/null
++++ b/src/Mod/Unified/design-file.md
+@@ -0,0 +1,88 @@
++# 設計ファイル（*.fcdesign）
++
++寸法・部品・手順・満たすべき条件を、1 つの文字のファイルに書けます。開くと、ふつうの FreeCAD のモデル（スケッチと手順を持つ部品）になります。
++AI に書いてもらう・直してもらう、git で変わったところを見る、寸法だけ変えて作り直す、に向いています。
++
++```
++幅 = 60                    # 基板 50 と両側の余裕
++高さ = 幅/3
++肉 = 2.5
++
++part 箱 material=SS400
++  底: extrude rect(幅, 40, r=5) 高さ
++  中: cut rect(幅-2*肉, 40-2*肉, r=5-肉) 高さ-肉 on=底/top
++  足穴: hole M4 through clear on=底/bottom at=(幅/2-8, 0)(8-幅/2, 0)
++  fillet 0.8 底/bottom
++
++part ふた
++  板: extrude rect(幅, 40, r=5) 3
++place ふた at=(0, 0, 高さ)
++
++need wall(箱) >= 2         # 樹脂が流れる厚さ
++need gap(箱, ふた) >= 0
++say ふた "まっすぐ上からかぶせる"
++```
++
++```sh
++FreeCADCmd 箱.fcdesign -o 箱.FCStd
++FreeCADCmd 箱.fcdesign --render 箱.png --design-check
++```
++
++画面では「開く」で読めます。寸法は「寸法」という表に入り、画面で数字を変えると形が付いてきます（元の文字のファイルは変わりません）。
++
++## 決まり
++
++- 1 行に 1 つ。空白のあとの `#` から先は理由やメモです。かっこが開いているあいだは、次の行に続きます。
++- 長さは mm、角度は度。数の所には式が書けます: `幅/2 - 8`、`sqrt(2)*幅`、`max(3, 肉)`。
++- `名前: 手順` と書くと、その手順に名前が付きます。面は「手順/役」で呼びます: `底/top`、`底/side@+x`、`足穴/inner`（[面の名前](requirements.md)）。
++- **位置は部品の軸で書きます。** 上や下を向いた面では (x, y)、前後を向いた面では (x, z)、左右を向いた面では (y, z)。原点は部品の原点で、面の真ん中や角ではありません。
++- 手順の名前は日本語でも書けます: 部品・押し出す・切り抜く・回す・回して削る・穴・丸め・面取り・厚み・鏡に映す・並べる・円に並べる・置く・写す・条件・一言・買う・貫通。
++
++## 形
++
++| 書き方 | 形 |
++|---|---|
++| `rect(60, 40)`・`rect(60, 40, r=5)` | 四角（真ん中が `at`）。`r` は角の丸み |
++| `corner(60, 40)` | 四角（左下の角が `at`） |
++| `circle(10)`・`pipe(20, 16)` | 円（直径）・二重の円 |
++| `slot(30, 6)` | 両端の丸い長穴（全長と幅） |
++| `ngon(6, 10)` | 正多角形（角の数と、向かい合う辺の間） |
++| `path((0,0), (8,0), (0,12))` | 点を結んだ輪郭 |
++
++## 部品の手順
++
++どれも `on=` に面か平面（`xy`・`xz+10` など）、`at=(x,y)(x,y)` に場所（いくつでも）、`turn=30` に向きを書けます。
++
++| 書き方 | すること |
++|---|---|
++| `extrude 形 高さ` | 押し出す。`down` で逆向き、`both` で両側へ |
++| `cut 形 深さ`・`cut 形 through` | 切り抜く |
++| `revolve 形 [角度] about=z`・`groove 形` | 回して作る・回して削る（形は xz 平面に描く） |
++| `hole 4.5 through on=面 at=…` | 穴。`M4` でめねじ、`M4 … clear` で通し穴。`head=(8, 4)` で座ぐり、`sink=(9, 90)` で皿もみ、`flat` で底を平らに |
++| `fillet 2 底/top`・`chamfer 1 底/top&底/side@+x` | 丸め・面取り。面なら周り全部、`&` なら境目の辺 |
++| `shell 2 open=底/top` | 中を抜いて厚さ 2 mm に（`outside` で外側へ） |
++| `mirror 手順 across=yz` | 鏡に映す |
++| `repeat 手順 4 step=20 along=x`・`ring 手順 6 about=z` | まっすぐ・円に並べる |
++
++## 部品のこと
++
++| 書き方 | すること |
++|---|---|
++| `part 名前 material=SS400` | 部品を始める。`part モーター from="motor.step"` で読み込む |
++| `place 名前 at=(0, 0, 20) turn=(x, 180)` | 置く。`turn=(z,90)(x,30)` は順に回す |
++| `足2: copy 足 at=(20, 0, 0)` | 同じ部品をもう 1 つ（リンク） |
++| `need 条件  # 理由` | [満たすべき条件](requirements.md) |
++| `say 名前 "2人で持つ"` | 組み立ての手順に出る一言（[3D のページ](conversion.md)） |
++| `buy 名前 number=… maker=… shop=… url=… price=…` | 買う部品の情報（[部品表](bom.md)） |
++
++## 作れない手順があったとき
++
++止まらずに続けます。作れなかった手順は、行の番号・理由・使える名前を出します。その上に作るはずだった手順は「飛ばした」と言い、残りは作ります。
++形が何も変わらない手順（届いていない穴、もうある形の中の押し出し）も、作れなかったことにします。`-o` などの書き出しは行い、終了コードは 1 です。
++
++```
++箱.fcdesign: 13 行目: 窓: cut circle(5) 3 on=底/topp … 作れませんでした: 「底/topp」という面はありません。あるのは: 底/top, 底/side@+x, …
++箱.fcdesign: 14 行目: fillet 1 窓/floor … 飛ばしました: 「窓」ができていないためです（13 行目）
++```
++
++スクリプトからは `DesignFile.build(文字, 文書)`。戻り値の `.rows` に行ごとの結果、`.ok` に全部できたかが入ります。
+diff --git a/src/Mod/Unified/help-index.md b/src/Mod/Unified/help-index.md
+index c07fb9a58..1a0b5f661 100644
+--- a/src/Mod/Unified/help-index.md
++++ b/src/Mod/Unified/help-index.md
+@@ -12,6 +12,7 @@ freecad-plus が FreeCAD に足した機能の説明です。どのページも
+ | ページ | 何をするか | `--help` の話題 |
+ |---|---|---|
+ | [設計の検査と「除外」](design-check.md) | 重なり・浮き・壊れた形・成り立たないジョイントなどを規則で一括して調べる。わざと重ねている組の除外、直し方の提案、直線の動き | `design-check`・`contact` |
++| [設計ファイル](design-file.md) | 寸法・部品・手順・条件を文字で書いた 1 つのファイルから、ふつうのモデルを作る | `design-file` |
+ | [設計の条件と面の名前](requirements.md) | 壁の厚さ・すきま・大きさ・質量の条件を設計に書いておき、測って確かめる。番号が変わっても残る面の名前 | `requirements` |
+ | [組立順の確認](assembly-sequence.md) | 部品を順に置き、差し込む道筋・ねじの工具の空き・支えを調べる。手順の絵と動画 | `assembly` |
+ | [配線の経路](cable-route.md) | 部品をよけたケーブルの経路、長さ、曲げ半径、抜き差しの空き | `cables` |
+-- 
+2.43.0
+

@@ -1,0 +1,296 @@
+From 2c30f7ba404b2fd89996c5afef84b67780ad9e2a Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 08:28:58 +0900
+Subject: [PATCH 1241/1271] Conditions: names with * and ? for many parts at
+ once; the CLI says them in the language of the user
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/Requirements.py     | 106 +++++++++++++++++++++-------
+ src/Mod/Unified/ShapeNames.py       |   3 +-
+ src/Mod/Unified/TestRequirements.py |  30 ++++++++
+ src/Mod/Unified/requirements.md     |   8 ++-
+ 4 files changed, 120 insertions(+), 27 deletions(-)
+
+diff --git a/src/Mod/Unified/Requirements.py b/src/Mod/Unified/Requirements.py
+index 31ae36b19..2c6e0cf1b 100644
+--- a/src/Mod/Unified/Requirements.py
++++ b/src/Mod/Unified/Requirements.py
+@@ -9,7 +9,10 @@
+     volume(板) = 5834.5 +- 0.1      mm³
+     distance(板/side@-x, 板/side@+x) = 40 +- 0.05     two faces by name (ShapeNames.py)
+     diameter(Holes/inner(1)) = 4.5
+-    parts() = 12                    how many parts
++    parts() = 12                    how many parts; parts(板*) = 3
++
++A name with * or ? means every part it fits: wall(板*) is the thinnest of them, gap(板*, 板*) the
++smallest between any two, mass, volume and size are of all of them together.
+ 
+ After "#": why (kept with the condition and said when it is not met). They are kept in a text
+ object of the document (label "Requirements"), seen in the tree and saved in the .FCStd.
+@@ -29,7 +32,8 @@ import re
+ import FreeCAD as App
+ import Part
+ 
+-translate = App.Qt.translate
++import DesignCheck
++from DesignCheck import translate  # (the words of the user on the command line too)
+ 
+ NAME = "Requirements"
+ _LINE = re.compile(
+@@ -105,8 +109,6 @@ class _Model:
+     """The parts of the document, in the axes of the document"""
+ 
+     def __init__(self, doc, shapes=None):
+-        import DesignCheck
+-
+         self.doc = doc
+         self.shapes = {n: s for n, s in (shapes if shapes is not None else DesignCheck.parts(doc)).items()
+                        if not DesignCheck.is_reserved_space(doc.getObject(n))}  # fmt: skip
+@@ -120,21 +122,40 @@ class _Model:
+             import difflib
+ 
+             labels = [self.doc.getObject(n).Label for n in self.shapes]
+-            near = difflib.get_close_matches(name, labels, 5, 0.4) or labels[:8]
++            near = difflib.get_close_matches(name, labels, 5, 0.4) or sorted(set(labels))[:8]
+             raise Unknown(translate("Requirements", "there is no part “{}”. There are: {}").format(name, ", ".join(near)))
+         exact = [n for n in found if n == name]
+         if len(found) > 1 and not exact:
+             raise Unknown(translate("Requirements", "several parts are called “{}”: {}").format(name, ", ".join(found)))
+         return (exact or found)[0]
+ 
+-    def solid(self, name):
+-        n = self.part(name)
+-        if not self.shapes[n].countElement("Solid"):
+-            raise Unknown(translate("Requirements", "“{}” is no solid").format(name))
+-        return n, self.shapes[n]
++    def label(self, n):
++        return self.doc.getObject(n).Label
++
++    def named(self, name):
++        """All parts a name with * or ? fits (none: []); None when it is the name of one part"""
++        if not re.search(r"[*?]", name) or any(name in (n, self.label(n)) for n in self.shapes):
++            return None
++        fits = re.compile("".join({"*": ".*", "?": "."}.get(c, re.escape(c)) for c in name), re.DOTALL)
++        return [n for n in self.shapes if fits.fullmatch(n) or fits.fullmatch(self.label(n))]
++
++    def all_of(self, args):
++        """The parts of these names, each once"""
++        out = []
++        for a in args:
++            found = self.named(a)
++            out += [self.part(a)] if not found else found
++        return list(dict.fromkeys(out))
++
++    def solids(self, args):
++        names = self.all_of(args)
++        for n in names:
++            if not self.shapes[n].countElement("Solid"):
++                raise Unknown(translate("Requirements", "“{}” is no solid").format(self.label(n)))
++        return names
+ 
+     def box(self, args):
+-        shapes = [self.shapes[self.part(a)] for a in args] or list(self.shapes.values())
++        shapes = [self.shapes[n] for n in self.all_of(args)] or list(self.shapes.values())
+         if not shapes:
+             raise Unknown(translate("Requirements", "there are no parts"))
+         box = App.BoundBox()
+@@ -171,7 +192,7 @@ def _size(axis):
+ def _mass(model, args):
+     import MassReport
+ 
+-    names = [model.solid(a)[0] for a in args] or [n for n, s in model.shapes.items() if s.countElement("Solid")]
++    names = model.solids(args) or [n for n, s in model.shapes.items() if s.countElement("Solid")]
+     total = 0.0
+     for n in names:
+         obj = model.doc.getObject(n)
+@@ -186,21 +207,47 @@ def _mass(model, args):
+ 
+ 
+ def _volume(model, args):
+-    names = [model.solid(a)[0] for a in args] or list(model.shapes)
++    names = model.solids(args) or list(model.shapes)
+     return sum(model.shapes[n].Volume for n in names), {}
+ 
+ 
+-def _parts(model, _args):
+-    return len(model.shapes), {}
++def _parts(model, args):
++    if not args:
++        return len(model.shapes), {}
++    # (none that fits a name with * is a number too: 0)
++    return len({n for a in args for n in (model.all_of([a]) if model.named(a) is None else model.named(a))}), {}
+ 
+ 
+ def _gap(model, args):
+-    (a, sa), (b, sb) = model.solid(args[0]), model.solid(args[1])
+-    if a == b:
++    first, second = model.solids(args[:1]), model.solids(args[1:])
++    pairs = {tuple(sorted((a, b))): (a, b) for a in first for b in second if a != b}
++    if not pairs:
+         raise Unknown(translate("Requirements", "both are the same part"))
+-    distance, points, _ = sa.distToShape(sb)
++    boxes = {n: model.shapes[n].BoundBox for n in first + second}
++
++    def apart(pair):
++        """No less than this, from the boxes"""
++        a, b = boxes[pair[0]], boxes[pair[1]]
++        return math.hypot(*(max(0.0, getattr(a, x + "Min") - getattr(b, x + "Max"),
++                                getattr(b, x + "Min") - getattr(a, x + "Max")) for x in "XYZ"))  # fmt: skip
++
++    best = None
++    for a, b in sorted(pairs.values(), key=apart):
++        if best is not None and apart((a, b)) > best[0]:
++            break
++        sa, sb = model.shapes[a], model.shapes[b]
++        distance, points, _ = sa.distToShape(sb)
++        overlap = distance < 1e-7 and sa.common(sb).Volume > 1e-6
++        if best is None or distance < best[0]:
++            best = (distance, points, a, b, overlap)
++        if overlap:
++            best = (distance, points, a, b, overlap)
++            break
++    distance, points, a, b, overlap = best
+     more = {"at": points[0][0] if points else None}
+-    if distance < 1e-7 and sa.common(sb).Volume > 1e-6:
++    if len(pairs) > 1:
++        more["parts"] = [model.label(a), model.label(b)]
++    if overlap:
+         more["note"] = translate("Requirements", "they overlap")
+     return distance, more
+ 
+@@ -333,11 +380,18 @@ def _exact(best):
+ 
+ 
+ def _wall(model, args):
+-    n, shape = model.solid(args[0])
+-    found = thinnest(shape)
+-    if found is None:
++    best = None
++    names = model.solids(args)
++    for n in names:
++        found = thinnest(model.shapes[n])
++        if found is not None and (best is None or found[0] < best[0]):
++            best = (found[0], found[1], n)
++    if best is None:
+         raise Unknown(translate("Requirements", "no wall found in “{}”").format(args[0]))
+-    return found[0], {"at": found[1], "note": translate("Requirements", "measured at points of the skin")}
++    more = {"at": best[1], "note": translate("Requirements", "measured at points of the skin")}
++    if len(names) > 1:
++        more["parts"] = [model.label(best[2])]
++    return best[0], more
+ 
+ 
+ # name: (function, kind, (least, most) names)
+@@ -349,7 +403,7 @@ MEASURES = {
+     "size_z": (_size("Z"), "length", (0, 99)),
+     "mass": (_mass, "mass", (0, 99)),
+     "volume": (_volume, "volume", (0, 99)),
+-    "parts": (_parts, "count", (0, 0)),
++    "parts": (_parts, "count", (0, 99)),
+     "distance": (_distance, "length", (2, 2)),
+     "diameter": (_diameter, "length", (1, 1)),
+     "area": (_area, "area", (1, 1)),
+@@ -420,6 +474,8 @@ def check(doc, lines=None, shapes=None):
+             row["unit"] = c["unit"] or {"length": "mm", "volume": "mm³", "area": "mm²", "count": ""}[MEASURES[c["measure"]][1]]
+             if more.get("at") is not None:
+                 row["at"] = [round(v, 3) + 0.0 for v in more["at"]]
++            if more.get("parts"):
++                row["parts"] = more["parts"]
+             if more.get("note"):
+                 row["note"] = more["note"]
+         except (Unknown, ConditionError) as e:
+@@ -470,6 +526,8 @@ def text(row):
+     line = "%s: %s" % (row["condition"], said)
+     if "measured" in row:
+         line += translate("Requirements", ", it is {}").format(("%g %s" % (row["measured"], row["unit"])).strip())
++    if row.get("parts"):
++        line += " [%s]" % ", ".join(row["parts"])
+     if "at" in row:
+         line += translate("Requirements", " at ({})").format(", ".join("%g" % v for v in row["at"]))
+     if row.get("reason"):
+diff --git a/src/Mod/Unified/ShapeNames.py b/src/Mod/Unified/ShapeNames.py
+index 776ec070e..2fdf142b1 100644
+--- a/src/Mod/Unified/ShapeNames.py
++++ b/src/Mod/Unified/ShapeNames.py
+@@ -32,8 +32,7 @@ import FreeCAD as App
+ import Part
+ 
+ import SelectionWords as W
+-
+-translate = App.Qt.translate
++from DesignCheck import translate  # (the words of the user on the command line too)
+ 
+ ROLES = ("top", "bottom", "end", "start", "floor", "side", "slanted", "inner", "outer", "face", "curved", "cone",
+          "sphere")  # fmt: skip
+diff --git a/src/Mod/Unified/TestRequirements.py b/src/Mod/Unified/TestRequirements.py
+index af5f368a5..30439398a 100644
+--- a/src/Mod/Unified/TestRequirements.py
++++ b/src/Mod/Unified/TestRequirements.py
+@@ -74,6 +74,36 @@ class RequirementsTest(unittest.TestCase):
+         self.assertEqual((row["result"], row["measured"]), ("fail", 0))
+         self.assertIn("note", row)
+ 
++    def test_many_parts_by_one_name(self):
++        for i, (thick, z) in enumerate(((5, 0), (3, 20), (4, 60))):
++            self.add("棚板%d" % (i + 1), Part.makeBox(40, 30, thick, V(0, 0, z)))
++        self.add("柱[1]", Part.makeBox(2, 2, 100, V(100, 0, 0)))
++        row = self.one("wall(棚板*) >= 4")
++        self.assertEqual((row["result"], row["measured"], row["parts"]), ("fail", 3, ["棚板2"]))
++        row = self.one("gap(棚板*, 棚板?) >= 10")
++        self.assertEqual((row["result"], row["measured"]), ("pass", 15))
++        self.assertEqual(sorted(row["parts"]), ["棚板1", "棚板2"])
++        for line, value in (("volume(棚板*, 棚板1) = 14400", 14400), ("size_z(棚板*) = 64", 64), ("parts(棚板*) = 3", 3),
++                            ("parts(ねじ*) = 0", 0), ("parts(柱[1]) = 1", 1), ("wall(柱[*) >= 2", 2)):  # fmt: skip
++            row = self.one(line)
++            self.assertEqual(row["result"], "pass", row)
++            self.assertAlmostEqual(row["measured"], value, 3)
++        self.assertEqual(self.one("wall(ねじ*) >= 1")["result"], "unknown")
++        # two that only touch do not hide two that overlap
++        self.add("板A", Part.makeBox(5, 5, 5, V(200, 0, 0)))
++        self.add("板B", Part.makeBox(5, 5, 5, V(205, 0, 0)))
++        self.add("板C", Part.makeBox(5, 5, 5, V(208, 0, 0)))
++        row = self.one("gap(板?, 板?) >= 0")
++        self.assertEqual((row["parts"], "note" in row), (["板B", "板C"], True))
++        # a part whose name has a star is that part
++        self.add("*", Part.makeBox(7, 7, 7, V(300, 0, 0)))
++        self.assertEqual(self.one("size_x(*) = 7")["result"], "pass")
++
++    def test_the_words_of_the_user(self):
++        if not App.GuiUp and not DesignCheck._cli_translators():
++            self.skipTest("not in Japanese")
++        self.assertIn("満たしていません", R.text(self.one("size_x() <= -1") | {"result": "fail"}))
++
+     def test_what_is_not_known_is_no_pass(self):
+         self.add("A", Part.makeBox(10, 10, 10))
+         self.add("線", Part.makeLine(V(0, 0, 0), V(9, 9, 9)))
+diff --git a/src/Mod/Unified/requirements.md b/src/Mod/Unified/requirements.md
+index 14af841de..156728c5f 100644
+--- a/src/Mod/Unified/requirements.md
++++ b/src/Mod/Unified/requirements.md
+@@ -26,7 +26,7 @@ FreeCADCmd 箱.FCStd --require 条件.txt     # 1 行に 1 つ書いたファイ
+ | `distance(箱/side@-x, 箱/side@+x) = 40 +- 0.05` | 2 つの面のあいだ |
+ | `diameter(穴/inner(1)) = 4.5` | 丸い面の直径 |
+ | `area(箱/top) >= 100` | 面の広さ（mm²） |
+-| `parts() = 12` | 部品の数 |
++| `parts() = 12` | 部品の数。`parts(棚板*) = 3` なら、名前の合う部品の数 |
+ 
+ 比べ方は `>=`・`<=`・`>`・`<`・`=`（`+-` で許す差）。
+ 
+@@ -47,7 +47,13 @@ FreeCADCmd 箱.FCStd --faces 箱            # 面の一覧: 番号・名前・
+ | `押し出し/side@near(0,5,2)` | その点にいちばん近い面 |
+ | `押し出し/top & 押し出し/side@+x` | 2 つの面の境目の辺 |
+ 
++部品の名前に `*`（何文字でも）と `?`（1 文字）を使うと、合う部品を全部まとめて指せます。`wall(棚板*) >= 15` は
++その中でいちばん薄い壁、`gap(棚板*, 棚板*) >= 200` はどれか 2 枚のいちばん狭いすきま、`mass`・`volume`・`size_x` などは
++全部を合わせた値です。どの部品だったかも結果に出ます。
++
+ 1 つに決まらない名前はエラーになり、使える名前の候補を出します。どれか 1 つを勝手に選ぶことはありません。
+ 
+ スクリプトからは `Requirements.check(doc)`・`Requirements.write(doc, [...])`、`ShapeNames.one(部品, "押し出し/top")`（番号に）、
+ `ShapeNames.name(部品, "Face6")`（名前に）。
++
++[freecad-plus の使い方に戻る](help-index.md)
+-- 
+2.43.0
+

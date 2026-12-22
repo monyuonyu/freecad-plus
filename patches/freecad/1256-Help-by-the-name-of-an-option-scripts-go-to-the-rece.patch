@@ -1,0 +1,243 @@
+From 896d17e4e28cc5de4b9b6c3b1385968b1ab62393 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 09:31:27 +0900
+Subject: [PATCH 1256/1271] Help by the name of an option; scripts go to the
+ recent macros; the density as JSON itself; small fixes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                 |  2 +-
+ src/App/ProgramHelp.cpp                 | 19 +++++++++++++++++--
+ src/Gui/MainWindow.cpp                  | 10 ++++++++++
+ src/Mod/Part/parttests/TestPartViews.py |  2 +-
+ src/Mod/Unified/DesignFile.py           |  3 ++-
+ src/Mod/Unified/EstimateTools.py        |  3 +++
+ src/Mod/Unified/FootBarGui.py           |  4 ++--
+ src/Mod/Unified/MassReport.py           |  7 +++++--
+ src/Mod/Unified/RulerGui.py             |  6 ++++--
+ src/Mod/Unified/TestHelp.py             |  8 ++++++++
+ src/Mod/Unified/design-file.md          |  2 ++
+ 11 files changed, 55 insertions(+), 11 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 2f22c87bd..0ee6f3043 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2740,7 +2740,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("snap", boost::program_options::value<std::string>(), "Move until touching: the first part moved straight until it touches the second, and saved: \"Idler,Belt\" (the nearest way), \"Lid,Box,-Z\" or \"Lid,Box,0,0,-1\" (that way). Never into it (overlapping: out of it, stopped where they touch); ; for several")
+     ("fit-check", boost::program_options::value<std::string>(), "Does a part sit in its slot or hole as meant: \"TNut,Rail\" (the first against the second; ; for several). The gap or penetration of facing faces, the gap of round faces on one axis, the volume sunk in; exit code 1 on a penetration")
+     ("mass", boost::program_options::value<std::string>()->implicit_value("-"), "Material, density, mass and centre of gravity of each part; mass and centre of gravity of each group and of the whole (--mass mass.json: also a JSON file; --json: JSON on stdout)")
+-    ("mass-density", boost::program_options::value<std::string>(), "Materials or densities for --mass by name: JSON {\"Frame*\": \"A6063\", \"Plate_*\": 2700, \"Motor*\": {\"mass\": 1.2}}")
++    ("mass-density", boost::program_options::value<std::string>(), "Materials or densities for --mass by name: a JSON file or the JSON itself {\"Frame*\": \"A6063\", \"Plate_*\": 2700, \"Motor*\": {\"mass\": 1.2}}")
+     ("bom", boost::program_options::value<std::string>(), "Write the parts list (BOM) as CSV: a row for each part (the links of one original counted together), its part number, MPN, supplier, URL and unit price kept on the parts (Bom.set_purchase), the subtotals, a total for each currency and the fields each row lacks (also said at the end); .json for JSON. Shop pages are not read")
+     ("require", boost::program_options::value<std::string>()->implicit_value("-"), "Measure the conditions of the design: \"wall(Plate) >= 3; gap(Plate, Lid) >= 0.2\" or a text file with one a line. They are put in the document in place of those there (-o keeps them; the design check then looks at them too); alone: those the document has. What cannot be measured is \"not known\", never met. Exit code 1 when one is not met or not known; --json: JSON on stdout")
+     ("faces", boost::program_options::value<std::string>()->implicit_value("-"), "The faces of the parts (--faces Plate: of one part) with names that last when the numbers change (Pad/top, Hole/inner(2)), for the conditions and for scripts (ShapeNames.py); --json: JSON on stdout")
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index 50f297892..b858b51b4 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -461,7 +461,7 @@ const OptionText optionTexts[] = {
+      "部品ごとの材質・密度・質量・重心、まとまりごとと全体の質量と重心（--mass mass.json で JSON の"
+      "ファイルにも、--json で標準出力に JSON）"},
+     {"mass-density", "estimates",
+-     "--mass の材質・密度を名前で: JSON {\"Frame*\": \"A6063\", \"Plate_*\": 2700, \"Motor*\": "
++     "--mass の材質・密度を名前で: JSON のファイルか JSON そのもの {\"Frame*\": \"A6063\", \"Plate_*\": 2700, \"Motor*\": "
+      "{\"mass\": 1.2}}"},
+     {"require", "requirements",
+      "設計の条件を測る: \"wall(箱) >= 3; gap(箱, ふた) >= 0.2\" か、1 行に 1 つ書いたファイル。文書の中の"
+@@ -914,7 +914,7 @@ const Topic topicList[] = {
+ )~",
+      R"~(  Examples:
+     @P@ box.fcdesign -o box.FCStd                          the model
+-    @P@ box.fcdesign --render box.png --design-check       looked at and checked, nothing else written
++    @P@ box.fcdesign --render box.png --design-check       only a picture and the check
+   More in design-file.md (Help > How to use freecad-plus).
+ )~",
+      R"~(  例:
+@@ -1426,6 +1426,21 @@ std::string text(const std::string& topic,
+         }
+     }
+     if (!topic.empty() && topic != "all" && !found) {
++        // the name of an option (--help thermal, --help --thermal): the option, then its topic
++        const std::string name = topic.substr(std::min(topic.find_first_not_of('-'), topic.size()));
++        if (const OptionText* wanted = optionText(name)) {
++            for (const auto& option : list) {
++                if (option->long_name() == name) {
++                    std::string out = optionRow(*option, ja ? replaceAll(wanted->ja, "@E@", exe) : option->description());
++                    for (const auto& t : topicList) {
++                        if (std::string(wanted->topic) == t.name) {
++                            out += '\n' + topicText(t, list, ja, prog, exe);
++                        }
++                    }
++                    return out;
++                }
++            }
++        }
+         std::string names;
+         for (const auto& name : topics()) {
+             names += (names.empty() ? "" : ", ") + name;
+diff --git a/src/Gui/MainWindow.cpp b/src/Gui/MainWindow.cpp
+index 58ddfd51b..eb68be476 100644
+--- a/src/Gui/MainWindow.cpp
++++ b/src/Gui/MainWindow.cpp
+@@ -2136,6 +2136,16 @@ void MainWindow::registerQuickLookExtensions()
+ 
+ void MainWindow::appendRecentFile(const QString& filename)
+ {
++    // A script that was opened belongs to the recent macros, not beside the models
++    static const QStringList scripts {
++        QStringLiteral("py"),
++        QStringLiteral("fcmacro"),
++        QStringLiteral("fcscript"),
++    };
++    if (scripts.contains(QFileInfo(filename).suffix().toLower())) {
++        appendRecentMacro(filename);
++        return;
++    }
+     auto recent = this->findChild<RecentFilesAction*>(QStringLiteral("recentFiles"));
+     if (recent) {
+         recent->appendFile(filename);
+diff --git a/src/Mod/Part/parttests/TestPartViews.py b/src/Mod/Part/parttests/TestPartViews.py
+index 09a59c60b..9b62fa5b1 100644
+--- a/src/Mod/Part/parttests/TestPartViews.py
++++ b/src/Mod/Part/parttests/TestPartViews.py
+@@ -699,7 +699,7 @@ class TestPartViewOptions(unittest.TestCase):
+             self.assertEqual(labels("UHMW 40x6, バックル"), ["滑り材 UHMW 40×6", "バックル EA628RA-50"])
+             with self.assertRaises(ValueError) as ctx:
+                 labels("滑り材")  # in two
+-            self.assertIn("several", str(ctx.exception))
++            self.assertRegex(str(ctx.exception), "several|複数")
+             with self.assertRaises(ValueError) as ctx:
+                 labels("バックルX")
+             self.assertIn("near", str(ctx.exception))
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index 0b2e70978..6d2504106 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -26,6 +26,7 @@ instead, the steps that build on it are left out and say so, all others are made
+ 
+ import ast
+ import difflib
++import io
+ import math
+ import os
+ import re
+@@ -973,7 +974,7 @@ def insert(path, docname):
+         doc = App.getDocument(docname)
+     except NameError:
+         doc = App.newDocument(docname)
+-    with open(path, encoding="utf-8-sig") as f:
++    with io.open(path, encoding="utf-8-sig") as f:  # (open is the one below)
+         text = f.read()
+     report = build(text, doc, os.path.dirname(os.path.abspath(path)))
+     for line in report.lines():
+diff --git a/src/Mod/Unified/EstimateTools.py b/src/Mod/Unified/EstimateTools.py
+index ef2156ca1..02760fb92 100644
+--- a/src/Mod/Unified/EstimateTools.py
++++ b/src/Mod/Unified/EstimateTools.py
+@@ -25,6 +25,9 @@ def load_spec(value, option):
+     try:
+         with open(text, encoding="utf-8-sig") as f:
+             return json.load(f)
++    except FileNotFoundError:
++        raise ValueError("%s: %s という JSON のファイルはありません。JSON をそのまま書くこともできます（書き方は --help %s）"
++                         % (option, text, option.lstrip("-"))) from None  # fmt: skip
+     except OSError as e:
+         raise ValueError("%s: %s を読めません: %s" % (option, text, e.strerror or e)) from None
+     except ValueError as e:
+diff --git a/src/Mod/Unified/FootBarGui.py b/src/Mod/Unified/FootBarGui.py
+index c3474eae7..c52ed81b7 100644
+--- a/src/Mod/Unified/FootBarGui.py
++++ b/src/Mod/Unified/FootBarGui.py
+@@ -23,7 +23,7 @@ def view_widget(view):
+ 
+ 
+ class FootBar(QtWidgets.QFrame):
+-    WIDEST = 760
++    WIDEST = 760  # 0: as wide as what is on it
+ 
+     def __init__(self, name, doc, view):
+         super().__init__(Gui.getMainWindow())
+@@ -73,7 +73,7 @@ class FootBar(QtWidgets.QFrame):
+             return
+         room = self.viewport.width() - 24
+         self.adjustSize()
+-        self.resize(max(self.minimumSizeHint().width(), min(room, self.WIDEST)), self.sizeHint().height())
++        self.resize(max(self.minimumSizeHint().width(), min(room, self.WIDEST or self.sizeHint().width())), self.sizeHint().height())
+         below = 0
+         for bar in _open[: _open.index(self)] if self in _open else []:
+             if bar.viewport is self.viewport:
+diff --git a/src/Mod/Unified/MassReport.py b/src/Mod/Unified/MassReport.py
+index 5e3356101..993b86cf7 100644
+--- a/src/Mod/Unified/MassReport.py
++++ b/src/Mod/Unified/MassReport.py
+@@ -165,8 +165,11 @@ def set_material(obj, material):
+ def load_given(path):
+     """{pattern: material name | kg/m³ | {"mass": kg} | {"density": kg/m³}} from a JSON file;
+     MjcfExport's {"density": {...}, "mass": {...}} is read too"""
+-    with open(path, encoding="utf-8-sig") as f:
+-        data = json.load(f)
++    if path.lstrip().startswith("{"):  # the JSON itself, as with --thermal and --beam
++        data = json.loads(path)
++    else:
++        with open(path, encoding="utf-8-sig") as f:
++            data = json.load(f)
+     if not isinstance(data, dict):
+         raise ValueError(translate(
+             "CommandLine", "--mass-density: {0} is not a JSON object {{\"pattern\": material}}").format(
+diff --git a/src/Mod/Unified/RulerGui.py b/src/Mod/Unified/RulerGui.py
+index 0e9bb5a6c..d58d4cd2c 100644
+--- a/src/Mod/Unified/RulerGui.py
++++ b/src/Mod/Unified/RulerGui.py
+@@ -63,6 +63,8 @@ def snapped(view, shape, point):
+ 
+ 
+ class RulerBar(FootBar):
++    WIDEST = 0
++
+     def __init__(self, doc, view):
+         super().__init__("UnifiedRuler", doc, view)
+         self.points = False
+@@ -78,8 +80,8 @@ class RulerBar(FootBar):
+             self.kinds.addButton(b, k)
+             self.row.addWidget(b)
+         self.hint = QtWidgets.QLabel()
+-        self.hint.setMinimumWidth(self.fontMetrics().horizontalAdvance("0") * 34)
+-        self.row.addWidget(self.hint, 1)
++        self.hint.setContentsMargins(8, 0, 8, 0)
++        self.row.addWidget(self.hint)
+         self.values = []
+         self.keeper = QtWidgets.QToolButton()
+         self.keeper.setText(App.Qt.translate(Shown.CTX, "Keep the dimension"))
+diff --git a/src/Mod/Unified/TestHelp.py b/src/Mod/Unified/TestHelp.py
+index 7fb1c0fd3..0d6d06c24 100644
+--- a/src/Mod/Unified/TestHelp.py
++++ b/src/Mod/Unified/TestHelp.py
+@@ -87,6 +87,14 @@ class HelpTextTest(unittest.TestCase):
+             for name in names:
+                 self.assertRegex(text, r"--%s\b" % re.escape(name), (lang, name))
+ 
++    def test_the_name_of_an_option(self):
++        for lang in LOCALES:
++            code, out = help_text(lang, "thermal")
++            text = out.decode("utf-8")
++            self.assertEqual(code, 0)
++            self.assertTrue(text.lstrip().startswith("--thermal"), text[:200])
++            self.assertIn("estimates.md", text)  # its topic below
++
+     def test_unknown_topic(self):
+         code, out = help_text("en", "design")
+         self.assertEqual(code, 1)
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index eacf6948c..4c2c49503 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -86,3 +86,5 @@ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ ```
+ 
+ スクリプトからは `DesignFile.build(文字, 文書)`。戻り値の `.rows` に行ごとの結果、`.ok` に全部できたかが入ります。
++
++[freecad-plus の使い方に戻る](help-index.md)
+-- 
+2.43.0
+

@@ -1,0 +1,360 @@
+From 1e9725fc353b1b729b1516ec4d94f4197ad315bd Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 09:37:03 +0900
+Subject: [PATCH 1259/1271] A rack goes where the teeth push it, on either side
+ of its pinion; racks and screws move in the 3D page and in the MuJoCo file
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Assembly/App/AssemblyObject.cpp       |  8 +++
+ src/Mod/Part/PartWebViewer.html               |  2 +-
+ .../translations/UnifiedWording_ja.ts         |  4 +-
+ src/Mod/Unified/JointTree.py                  | 34 +++++-----
+ src/Mod/Unified/MjcfExport.py                 | 60 +++++++++++++++--
+ src/Mod/Unified/TestJointTree.py              | 64 +++++++++++++++++++
+ src/Mod/Unified/conversion.md                 |  2 +-
+ 7 files changed, 145 insertions(+), 29 deletions(-)
+
+diff --git a/src/Mod/Assembly/App/AssemblyObject.cpp b/src/Mod/Assembly/App/AssemblyObject.cpp
+index 949844e80..0b913c3e7 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.cpp
++++ b/src/Mod/Assembly/App/AssemblyObject.cpp
+@@ -2821,6 +2821,14 @@ void AssemblyObject::getRackPinionMarkers(
+     Base::Vector3d currentXAxis = rot.multVec(Base::Vector3d(1, 0, 0));
+     Base::Vector3d targetXAxis = plc1.getRotation().multVec(Base::Vector3d(0, 0, 1));
+ 
++    // The teeth decide which way the rack goes: the way the pinion moves where the two meet.
++    // The solver takes the rack to be on one side of the pinion; for a rack on the other side
++    // the sliding axis is turned round (it went the wrong way, unless the user reversed the joint)
++    const Base::Vector3d toRack = plc1.getPosition() - plc2.getPosition();
++    if (currentZAxis.Cross(toRack) * targetXAxis < -Precision::Confusion()) {
++        targetXAxis = -targetXAxis;
++    }
++
+     // Calculate the angle between the current X axis and the target X axis
+     double yawAdjustment = currentXAxis.GetAngle(targetXAxis);
+ 
+diff --git a/src/Mod/Part/PartWebViewer.html b/src/Mod/Part/PartWebViewer.html
+index 9d289afe2..80aedee3a 100644
+--- a/src/Mod/Part/PartWebViewer.html
++++ b/src/Mod/Part/PartWebViewer.html
+@@ -355,7 +355,7 @@ function jointsOf(D) {
+   B.poses = v => { const X = []; Js.forEach((j, i) => { const u = j.up >= 0 ? X[j.up] : I0; let q = Q1, t = [0, 0, 0]; if (j.k === "r") { const s = Math.sin(v[i] / 2); q = [j.d[0] * s, j.d[1] * s, j.d[2] * s, Math.cos(v[i] / 2)]; t = sub(j.o, qrot(q, j.o)); } else t = scl(j.d, v[i]); X.push({ q: qmul(u.q, q), t: add(qrot(u.q, t), u.t) }); }); return X; };
+   // 閉じた輪と歯車が合っていない分
+   const rest = v => { const X = B.poses(v), r = []; for (const l of D.loops) { const a = l.a >= 0 ? X[l.a] : I0, b = l.b >= 0 ? X[l.b] : I0, d = qrot(a.q, l.d); let e = scl(sub(at(a, l.p), at(b, l.p)), 1 / radius); if (l.k === "Slider" || l.k === "Cylindrical") e = sub(e, scl(d, dot(e, d))); r.push(...e); if (l.k !== "Ball") r.push(...sub(d, qrot(b.q, l.d))); if (l.k === "Slider" || l.k === "Fixed") { const x = xOf(l.d); r.push(...sub(qrot(a.q, x), qrot(b.q, x))); } }
+-    for (const c of D.ratios) r.push(v[c.a] - c.k * v[c.b]); return r; };
++    for (const c of D.ratios) r.push((v[c.a] - c.k * v[c.b]) / unit[c.a]); return r; };
+   const size = r => Math.sqrt(r.reduce((s, x) => s + x * x, 0)), inside = (v, i) => clamp(v, Js[i].lo ?? -Infinity, Js[i].hi ?? Infinity);
+   const linear = (A, y) => { const m = y.length; for (let i = 0; i < m; i++) { let p = i; for (let k = i + 1; k < m; k++) if (Math.abs(A[k][i]) > Math.abs(A[p][i])) p = k; [A[i], A[p]] = [A[p], A[i]]; [y[i], y[p]] = [y[p], y[i]]; if (Math.abs(A[i][i]) < 1e-15) return null; for (let k = i + 1; k < m; k++) { const f = A[k][i] / A[i][i]; if (!f) continue; for (let c = i; c < m; c++) A[k][c] -= f * A[i][c]; y[k] -= f * y[i]; } }
+     for (let i = m - 1; i >= 0; i--) { for (let k = i + 1; k < m; k++) y[i] -= A[i][k] * y[k]; y[i] /= A[i][i]; } return y; };
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index e48c5ae43..15e76aa88 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -1340,8 +1340,8 @@ so that self intersection is avoided.</source>
+         <translation>  輪になったつながりを &lt;equality connect&gt; で閉じた所: </translation>
+     </message>
+     <message>
+-        <source>  belts and gears as a ratio of two hinges: </source>
+-        <translation>  ベルトと歯車（2 つの回転の比にした）: </translation>
++        <source>  belts, gears, racks and screws as a ratio of two joints: </source>
++        <translation>  ベルト・歯車・ラック・送りねじ（2 つの動きの比にした）: </translation>
+     </message>
+     <message>
+         <source>  joints left out (no MuJoCo joint for them): </source>
+diff --git a/src/Mod/Unified/JointTree.py b/src/Mod/Unified/JointTree.py
+index 40c60aa96..530442ca7 100644
+--- a/src/Mod/Unified/JointTree.py
++++ b/src/Mod/Unified/JointTree.py
+@@ -6,7 +6,7 @@
+                      "lo", "hi": as far as it goes from here (radians, mm; not there: no end), "v": where it is now}],
+          "of": {part name: its joint},
+          "loops": [{"k": kind, "a": joint, "b": joint, "p": point, "d": axis}],
+-         "ratios": [{"a": joint, "b": joint, "k": a turns k times b}],
++         "ratios": [{"a": joint, "b": joint, "k": a goes k times b}],  (gears, belts, racks, screws)
+          "left": [labels of the joints that are not followed]}
+ 
+ All in the coordinates of the model as it stands. From the grounded parts the joints are followed
+@@ -20,22 +20,12 @@ import math
+ import FreeCAD as App
+ 
+ import MjcfExport
+-from MjcfExport import WORLD
++from MjcfExport import COUPLES, WORLD, joint_side
+ 
+ MOST = 150  # joints: more is slow to solve in the page
+ CLOSES = ("Revolute", "Ball", "Cylindrical", "Slider", "Fixed")
+ 
+ 
+-def _global(placement, ref, shape):
+-    """The placement of a joint's side in the model"""
+-    try:
+-        import UtilsAssembly
+-
+-        return UtilsAssembly.getJcsGlobalPlc(placement, ref)
+-    except Exception:  # noqa: BLE001 - (a reference of another kind: from the part itself)
+-        return shape.Placement.multiply(placement) if shape is not None else placement
+-
+-
+ def _angle(a, b):
+     """The turn from a to b about the axis of a, -pi to pi"""
+     x = a.Rotation.inverted().multVec(b.Rotation.multVec(App.Vector(1, 0, 0)))
+@@ -56,18 +46,18 @@ def read(doc):
+     joints, loops, left = [], [], []
+     of = {n: -1 for n in grounded}
+     of[WORLD] = -1
+-    hinge = {}
++    hinge, slide = {}, {}  # part name: the joint that turns it, that slides it
+     done, frontier = set(), [WORLD] + sorted(grounded)
+     while frontier:
+         following = []
+         for here in frontier:
+             for j, a, b in edges:
+                 kind = getattr(j, "JointType", "")
+-                if j.Name in done or here not in (a, b) or kind in ("Belt", "Gears"):
++                if j.Name in done or here not in (a, b) or kind in COUPLES:
+                     continue
+                 done.add(j.Name)
+                 other = b if here == a else a
+-                sides = [_global(p, r, parts[n][1] if n in parts else None) for p, r, n in (
++                sides = [joint_side(p, r, parts[n][1] if n in parts else None) for p, r, n in (
+                     (j.Placement1, j.Reference1, a), (j.Placement2, j.Reference2, b))]  # fmt: skip
+                 at = sides[1] if other == b else sides[0]
+                 point, axis = at.Base, at.Rotation.multVec(App.Vector(0, 0, 1))
+@@ -104,15 +94,23 @@ def read(doc):
+                             row[key] = (math.radians(value) if turns else value) - now
+                     joints.append(row)
+                     up = len(joints) - 1
+-                    if kind == "Revolute":
+-                        hinge[other] = up
++                    if kind in ("Revolute", "Cylindrical", "Slider"):
++                        (hinge if turns else slide)[other] = up
+                 of[other] = up
+                 following.append(other)
+         frontier = following
+     ratios = []
+     for j, a, b in edges:
+         kind = getattr(j, "JointType", "")
+-        if kind not in ("Belt", "Gears"):
++        if kind not in COUPLES:
++            continue
++        if kind in ("RackPinion", "Screw"):
++            axes = [{n: App.Vector(*joints[i]["d"]) for n, i in of.items()} for of in (slide, hinge)]
++            found = MjcfExport.slide_per_turn(j, kind, (a, b), parts, *axes)
++            if found:
++                ratios.append({"a": slide[found[0]], "b": hinge[found[1]], "k": found[2]})
++            else:
++                left.append(j.Label)
+             continue
+         k = MjcfExport.ratio(j, kind)
+         if a in hinge and b in hinge and k:
+diff --git a/src/Mod/Unified/MjcfExport.py b/src/Mod/Unified/MjcfExport.py
+index 6e32c4e5b..0c83b24cc 100644
+--- a/src/Mod/Unified/MjcfExport.py
++++ b/src/Mod/Unified/MjcfExport.py
+@@ -15,7 +15,8 @@ scales the part's inertia to it), a Mass or Density property of the part, its ma
+ report says which parts took the default.
+ The assembly's grounded parts are fixed to the world; from them the joints are followed:
+ Revolute → hinge, Slider → slide, Cylindrical → hinge + slide, Ball → ball, Belt and Gears →
+-a ratio of the two hinges (<equality joint>, teeth else radii), Fixed → the part
++a ratio of the two hinges (<equality joint>, teeth else radii), RackPinion and Screw → a ratio of
++the slide and the hinge, Fixed → the part
+ rides on the other with no joint. A joint that closes a loop (a crank, its rod and the piston's
+ slide) cannot be a tree's joint: it becomes an <equality connect> at the joint's point. Other
+ kinds of joints, and parts no joint reaches, are said in the report (the latter get a free
+@@ -185,6 +186,40 @@ def ratio(joint, kind):
+     return s2 / s1 * (1 if kind == "Belt" else -1) if s1 and s2 else 0
+ 
+ 
++COUPLES = ("Belt", "Gears", "RackPinion", "Screw")  # what one joint does to another: no joint of the tree
++
++
++def joint_side(placement, ref, shape):
++    """The placement of a joint's side in the model"""
++    try:
++        import UtilsAssembly
++
++        return UtilsAssembly.getJcsGlobalPlc(placement, ref)
++    except Exception:  # noqa: BLE001 - (a reference of another kind: from the part itself)
++        return shape.Placement.multiply(placement) if shape is not None else placement
++
++
++def slide_per_turn(joint, kind, names, parts, slides, turns):
++    """A rack on its pinion, a nut on its screw: (what slides, what turns, mm for each radian),
++    the same way as the solver has it. slides, turns: {part name: the axis in the model}.
++    None when the two are not one slide and one turn"""
++    size = getattr(getattr(joint, "Distance", None), "Value", 0)
++    sliding, turning = ([n for n in names if n in of] for of in (slides, turns))
++    if not size or len(sliding) != 1 or len(turning) != 1:
++        return None
++    rack, pinion = sliding[0], turning[0]
++    way, axis = slides[rack], turns[pinion]
++    if kind == "Screw":
++        # right-handed: the part that turns goes forward; the other one comes towards it
++        return rack, pinion, size / (2 * math.pi) * way.dot(axis) * (1 if rack == pinion else -1)
++    places = dict(zip(names, ((joint.Placement1, joint.Reference1), (joint.Placement2, joint.Reference2))))
++    at = {n: joint_side(*places[n], parts[n][1] if n in parts else None).Base for n in names}
++    side = axis.cross(at[rack] - at[pinion]).dot(way)
++    if rack == pinion or abs(side) < 1e-6:
++        return None  # (the rack through the axis: on neither side)
++    return rack, pinion, math.copysign(size, side)
++
++
+ def export(doc=None, path="model.xml", density=7850.0, mesh=False, given=None):
+     """Write the MJCF file. given: {"density": {pattern: kg/m³}, "mass": {pattern: kg}} (labels
+     or names, * and ?; see load_density_map). Returns a report {"bodies", "joints", "loops",
+@@ -268,7 +303,7 @@ def export(doc=None, path="model.xml", density=7850.0, mesh=False, given=None):
+         return body
+ 
+     placed[WORLD] = (world, App.Placement())
+-    hinge_of = {}  # part -> the name of the hinge it turns on
++    hinge_of, slide_of = {}, {}  # part -> (the name of the joint it turns on, slides on; its axis)
+     for name in sorted(grounded):
+         body_xml(world, name, App.Placement())
+     # follow the joints from the grounded parts (breadth first)
+@@ -282,7 +317,7 @@ def export(doc=None, path="model.xml", density=7850.0, mesh=False, given=None):
+                     continue
+                 other = b if here == a else a
+                 kind = getattr(j, "JointType", "")
+-                if kind in ("Belt", "Gears"):  # a ratio between two hinges: after the tree
++                if kind in COUPLES:  # a ratio between two joints: after the tree
+                     continue
+                 done.add(j.Name)
+                 jref, jplc = (j.Reference1, j.Placement1) if other == a else (j.Reference2, j.Placement2)
+@@ -321,15 +356,26 @@ def export(doc=None, path="model.xml", density=7850.0, mesh=False, given=None):
+                         if t == "slide" and getattr(j, "EnableLengthMin", False) and getattr(j, "EnableLengthMax", False):
+                             attrs["range"] = "%s %s" % (_f(j.LengthMin.Value * 0.001), _f(j.LengthMax.Value * 0.001))
+                         ET.SubElement(body, "joint", **attrs)
+-                    if kind == "Revolute":
+-                        hinge_of[other] = (j.Label, jcs.Rotation.multVec(App.Vector(0, 0, 1)))
++                        if kind in ("Revolute", "Cylindrical", "Slider"):
++                            (hinge_of if t == "hinge" else slide_of)[other] = (
++                                attrs["name"], jcs.Rotation.multVec(App.Vector(0, 0, 1)))  # fmt: skip
+                     report["joints"].append({"name": j.Label, "type": kind})
+                 nxt.append(other)
+         frontier = nxt
+     # belts and gears: the turn of one hinge a ratio of the other's (teeth, else radii)
+     for j, a, b in edges:
+         kind = getattr(j, "JointType", "")
+-        if kind not in ("Belt", "Gears"):
++        if kind not in COUPLES:
++            continue
++        if kind in ("RackPinion", "Screw"):
++            axes = [{n: axis for n, (_name, axis) in of.items()} for of in (slide_of, hinge_of)]
++            found = slide_per_turn(j, kind, (a, b), parts, *axes)
++            if found:
++                ET.SubElement(equality, "joint", joint1=slide_of[found[0]][0], joint2=hinge_of[found[1]][0],
++                              polycoef="0 %s 0 0 0" % _f(found[2] * 0.001))  # fmt: skip
++                report["coupled"].append("%s (%s, %g mm/rad)" % (j.Label, kind, found[2]))
++            else:
++                report["unsupported"].append("%s (%s: not one slide and one turn)" % (j.Label, kind))
+             continue
+         k = ratio(j, kind)
+         if a in hinge_of and b in hinge_of and k:
+@@ -368,7 +414,7 @@ def cli_main():
+     if rep["loops"]:
+         print(translate("CommandLine", "  loops closed with <equality connect>: ") + ", ".join(rep["loops"]))
+     if rep["coupled"]:
+-        print(translate("CommandLine", "  belts and gears as a ratio of two hinges: ") + ", ".join(rep["coupled"]))
++        print(translate("CommandLine", "  belts, gears, racks and screws as a ratio of two joints: ") + ", ".join(rep["coupled"]))
+     if rep["unsupported"]:
+         print(translate(
+             "CommandLine", "  joints left out (no MuJoCo joint for them): ") + ", ".join(rep["unsupported"]))
+diff --git a/src/Mod/Unified/TestJointTree.py b/src/Mod/Unified/TestJointTree.py
+index ac75fad69..e89a809be 100644
+--- a/src/Mod/Unified/TestJointTree.py
++++ b/src/Mod/Unified/TestJointTree.py
+@@ -2,6 +2,7 @@
+ # The joints for the 3D page (JointTree.py):
+ #   FreeCADCmd -t TestJointTree
+ 
++import itertools
+ import json
+ import math
+ import os
+@@ -62,6 +63,69 @@ class JointTreeTest(unittest.TestCase):
+             self.assertAlmostEqual(row["d"][2], -1 if swapped else 1, 6)
+             App.closeDocument(doc.Name)
+ 
++    def test_a_rack_and_a_screw_go_as_the_solver_moves_them(self):
++        """The slide for one radian of the turn, against a simulation of the assembly; the rack goes
++        where the teeth push it, on either side of the pinion"""
++        import JointObject
++
++        P, R, V = App.Placement, App.Rotation, App.Vector
++        along_x = R(V(0, 0, 1), V(1, 0, 0))
++        for kind, side, back, swapped in itertools.product(("RackPinion", "Screw"), (1, -1), (False, True), (False, True)):
++            doc = App.newDocument("Coupled", hidden=True)
++            asm = doc.addObject("Assembly::AssemblyObject", "Assembly")
++            group = asm.newObject("Assembly::JointGroup", "Joints")
++            base, wheel, rack = (asm.newObject("Part::Box", n) for n in ("Base", "Wheel", "Rack"))
++            JointObject.GroundedJoint(group.newObject("App::FeaturePython", "Ground"), base)
++            slides = along_x if kind == "RackPinion" else R()
++            if back:  # the sliding axis the other way round
++                slides = slides.multiply(R(V(1, 0, 0), 180))
++            at = V(0, 10 * side, 0) if kind == "RackPinion" else V()
++            rack.Placement.Base = at
++
++            def joint(name, how, first, second, **more):
++                j = group.newObject("App::FeaturePython", name)
++                JointObject.Joint(j, JointObject.JointTypes.index(how))
++                j.Detach1 = j.Detach2 = True
++                (a, j.Placement1), (b, j.Placement2) = first, second
++                j.Reference1, j.Reference2 = (a, ["", ""]), (b, ["", ""])
++                for key, value in more.items():
++                    setattr(j, key, value)
++                return j
++
++            turn = joint("Turn", "Revolute", (base, P()), (wheel, P()))
++            joint("Slide", "Slider", (base, P(at, slides)), (rack, P(V(), slides)))
++            two = [(rack, P(V(), slides)), (wheel, P())]
++            joint("Link", kind, *(two[::-1] if swapped else two), Distance=10 if kind == "RackPinion" else 4)
++            doc.recompute()
++            found = JointTree.read(doc)
++            self.assertEqual(found["left"], [])
++            (row,) = found["ratios"]
++            slide = App.Vector(*found["joints"][row["a"]]["d"])
++            sim = asm.newObject("App::FeaturePython", "Simulation")
++            sim.addExtension("App::GroupExtensionPython")
++            for t, name, value in (("Time", "aTimeStart", 0), ("Time", "bTimeEnd", 1), ("Time", "cTimeStepOutput", 0.1),
++                                   ("Float", "fGlobalErrorTolerance", 1e-6)):  # fmt: skip
++                sim.addProperty("App::Property" + t, name)
++                setattr(sim, name, value)
++            motion = asm.newObject("App::FeaturePython", "Motion")
++            motion.addProperty("App::PropertyXLinkSubHidden", "Joint")
++            motion.addProperty("App::PropertyString", "Formula")
++            motion.addProperty("App::PropertyEnumeration", "MotionType")
++            motion.MotionType = ["Angular", "Linear"]
++            motion.Joint, motion.Formula, motion.MotionType = (turn, [""]), "initialValue + 0.5*time", "Angular"
++            sim.Group = [motion]
++            asm.generateSimulation(sim)
++            asm.updateForFrame(asm.numberOfFrames() - 1)
++            turned = wheel.Placement.Rotation.Angle * wheel.Placement.Rotation.Axis.z
++            self.assertAlmostEqual(abs(turned), 0.5, 5)
++            axis = App.Vector(*found["joints"][row["b"]]["d"]).z
++            went = (rack.Placement.Base - at).dot(slide)
++            case = (kind, side, back, swapped)
++            self.assertAlmostEqual(went, row["k"] * turned * axis, 3, case)
++            if kind == "RackPinion":  # the teeth: a wheel that turns left takes the rack above it to the left
++                self.assertAlmostEqual((rack.Placement.Base - at).x, -10 * side * turned, 3, case)
++            App.closeDocument(doc.Name)
++
+     def test_the_page_has_them(self):
+         import UnifiedFiles
+ 
+diff --git a/src/Mod/Unified/conversion.md b/src/Mod/Unified/conversion.md
+index 71325ff65..2a8536d32 100644
+--- a/src/Mod/Unified/conversion.md
++++ b/src/Mod/Unified/conversion.md
+@@ -50,7 +50,7 @@
+ 
+ | オプション | 作るもの |
+ |---|---|
+-| `--export-web x.html` | ブラウザで回せる 3D のページ 1 つ（ネット不要、スマホでも）。分解・断面・計測ができ、組立のジョイントは部品をつかんで動かせ（クランクのような輪・歯車・ベルトも、動く範囲も）、`--assembly-sequence` と一緒なら組み立ての手順も見せる。`--web-exclude`・`--web-simplify`・`--web-small` で軽く。`--web-build list` で、ツリーの順の手順（検査なし）と、材料・要る道具・買う物・作る物の一覧（作る部品は「材料を切る→穴の印→穴を開ける→角を丸める」の作り方つき。寸法は形から読む）を付け、`--web-build files` で作る部品の STEP と板の DXF もページに入れる |
++| `--export-web x.html` | ブラウザで回せる 3D のページ 1 つ（ネット不要、スマホでも）。分解・断面・計測ができ、組立のジョイントは部品をつかんで動かせ（クランクのような輪・歯車・ベルト・ラックとピニオン・送りねじも、動く範囲も）、`--assembly-sequence` と一緒なら組み立ての手順も見せる。`--web-exclude`・`--web-simplify`・`--web-small` で軽く。`--web-build list` で、ツリーの順の手順（検査なし）と、材料・要る道具・買う物・作る物の一覧（作る部品は「材料を切る→穴の印→穴を開ける→角を丸める」の作り方つき。寸法は形から読む）を付け、`--web-build files` で作る部品の STEP と板の DXF もページに入れる |
+ | `--export-svg`・`--export-pptx`・`--export-polygons` | 隠れ線を消した 2D の図（SVG、PowerPoint のスライド 1 枚、面と線の JSON）。向きは `--view` |
+ | `--render x.png` | 絵（画面なしで描けます）。`--view iso,front` で向きごとに 1 枚 |
+ | `--export-drawings x.pdf` | 図面（TechDraw）のページを PDF に。2 ページ目からは `x_<ページ>.pdf`。`--check-layout` で枠からのはみ出しを警告 |
+-- 
+2.43.0
+

@@ -1,0 +1,229 @@
+From 3b3f5ecdc7ee4c4594f17ceaaf289d44c038dcec Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 08:53:42 +0900
+Subject: [PATCH 1250/1271] 3D page: a word for each step, written in the
+ window before the export and kept on the parts
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AssemblySequence.py           | 32 ++++++++++-
+ .../translations/UnifiedWording_ja.ts         | 34 ++++++++++++
+ src/Mod/Unified/TestUnifiedFiles.py           |  8 +++
+ src/Mod/Unified/UnifiedFiles.py               | 55 ++++++++++++++++++-
+ src/Mod/Unified/conversion.md                 |  2 +-
+ 5 files changed, 128 insertions(+), 3 deletions(-)
+
+diff --git a/src/Mod/Unified/AssemblySequence.py b/src/Mod/Unified/AssemblySequence.py
+index 49b46ecf6..1c8243ad5 100644
+--- a/src/Mod/Unified/AssemblySequence.py
++++ b/src/Mod/Unified/AssemblySequence.py
+@@ -77,6 +77,8 @@ import time
+ import FreeCAD as App
+ import Part
+ 
++from CliWords import translate
++
+ V = App.Vector
+ 
+ SCHEMA = "freecad-plus/assembly-sequence/1"
+@@ -178,6 +180,34 @@ def load_sequence(path):
+     return data
+ 
+ 
++NOTE = "BuildNote"
++
++
++def note_of(objs):
++    """What was written on the parts for the one who puts them together ("tighten it only later"):
++    of each its own, or that of the part it is a link to"""
++    out = []
++    for o in objs:
++        for x in (o, o.getLinkedObject(True)):
++            if x is not None and NOTE in x.PropertiesList:
++                out.append(str(getattr(x, NOTE)).strip())
++                break
++    return " / ".join(dict.fromkeys(t for t in out if t))
++
++
++def set_note(objs, text):
++    """Write it on them (no undo step of its own); nothing is touched where it says so already"""
++    text = " ".join(text.split())
++    if text == note_of(objs):
++        return False
++    for o in objs:
++        if NOTE not in o.PropertiesList:
++            o.addProperty("App::PropertyString", NOTE, "Assembly", translate(
++                "AssemblySequence", "A word for the one who puts it together, shown with its step in the 3D page"))  # fmt: skip
++        setattr(o, NOTE, text)
++    return True
++
++
+ def tree_sequence(doc):
+     """The parts in the order of the document's tree, each from above (-Z); a screw placed by
+     Fastener.place along its shank axis (its washer with it, a nut from the tip side)"""
+@@ -605,7 +635,7 @@ def build_steps(doc, spec):
+                           name, tool, support, screw))  # fmt: skip
+     for (first, note), (end, _next) in zip(notes, notes[1:] + [(len(steps), "")]):
+         for st in steps[first:end]:
+-            st.note = note
++            st.note = note or note_of(st.objs)
+     rest = [objs[n].Label for n in shapes if n not in taken]
+     return steps, shapes, rest
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 9b2a074bc..6857fb980 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -12972,6 +12972,40 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>設計が満たすべきこと（肉厚 3 mm 以上、すき間 0.2 mm 以上、200 g 未満など）を書いて、満たしているかを見ます。設計の検査も同じ条件を確かめます</translation>
+     </message>
+ </context>
++<context>
++    <name>UnifiedFiles</name>
++    <message>
++        <source>A Word for Each Step…</source>
++        <translation>手順ごとの一言を書く…</translation>
++    </message>
++    <message>
++        <source>What the shapes do not say: tighten it only later, two people, check the right angle</source>
++        <translation>形からは分からないこと（仮締めにする、2人で持つ、直角を確かめる など）</translation>
++    </message>
++    <message>
++        <source>Step</source>
++        <translation>手順</translation>
++    </message>
++    <message>
++        <source>What to say</source>
++        <translation>一言</translation>
++    </message>
++    <message>
++        <source>There are no parts to put together</source>
++        <translation>組み立てる部品がありません</translation>
++    </message>
++    <message>
++        <source>Words for the steps</source>
++        <translation>手順の一言</translation>
++    </message>
++</context>
++<context>
++    <name>AssemblySequence</name>
++    <message>
++        <source>A word for the one who puts it together, shown with its step in the 3D page</source>
++        <translation>組む人への一言。3D のページで、この部品の手順と一緒に出ます</translation>
++    </message>
++</context>
+ <context>
+     <name>Requirements</name>
+     <message>
+diff --git a/src/Mod/Unified/TestUnifiedFiles.py b/src/Mod/Unified/TestUnifiedFiles.py
+index 55f1cd82b..a78157809 100644
+--- a/src/Mod/Unified/TestUnifiedFiles.py
++++ b/src/Mod/Unified/TestUnifiedFiles.py
+@@ -83,6 +83,14 @@ class TestUnifiedFiles(unittest.TestCase):
+         self.assertEqual([s["name"] for s in data()["steps"]], ["Box", "Lid"])
+         self.assertEqual([(r["name"], r["files"]) for r in data()["bom"]], [("Box", []), ("Lid", [])])
+ 
++        # a word written on a part is said with its step
++        import AssemblySequence
++
++        self.assertTrue(AssemblySequence.set_note([lid], "二人で\nのせる"))
++        self.assertFalse(AssemblySequence.set_note([lid], "二人で のせる"))
++        F.write_web_page(self.doc, path)
++        self.assertEqual([s["note"] for s in data()["steps"]], ["", "二人で のせる"])
++
+         class Stopped(Exception):
+             pass
+ 
+diff --git a/src/Mod/Unified/UnifiedFiles.py b/src/Mod/Unified/UnifiedFiles.py
+index 5fb98a4cc..1a254069c 100644
+--- a/src/Mod/Unified/UnifiedFiles.py
++++ b/src/Mod/Unified/UnifiedFiles.py
+@@ -407,6 +407,19 @@ class ExportWebCommand:
+         d.files = QtWidgets.QCheckBox(translate("UnifiedFiles", "Put in the STEP and DXF files of the parts to make"))
+         d.files.setToolTip(translate("UnifiedFiles", "Whoever has the page can save the exact shapes from it"))
+         lay.addWidget(d.files)
++        d.steps = None
++        d.write_notes = QtWidgets.QPushButton(translate("UnifiedFiles", "A Word for Each Step…"))
++        d.write_notes.setToolTip(translate(
++            "UnifiedFiles", "What the shapes do not say: tighten it only later, two people, check the right angle"))
++        d.write_notes.clicked.connect(lambda: self.show_notes(d))
++        lay.addWidget(d.write_notes)
++        d.notes = QtWidgets.QTableWidget(0, 2)
++        d.notes.setHorizontalHeaderLabels([translate("UnifiedFiles", "Step"), translate("UnifiedFiles", "What to say")])
++        d.notes.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
++        d.notes.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
++        d.notes.setMinimumSize(560, 300)
++        d.notes.hide()
++        lay.addWidget(d.notes, 1)
+         buttons = QtWidgets.QHBoxLayout()
+         buttons.addStretch(1)
+         go = QtWidgets.QPushButton(translate("UnifiedFiles", "Export…"))
+@@ -419,11 +432,51 @@ class ExportWebCommand:
+         lay.addLayout(buttons)
+         return d
+ 
++    def show_notes(self, d):
++        """The steps with a line to write for each; they are kept on the parts"""
++        Gui, QtCore, QtGui, QtWidgets = _gui()
++        import AssemblySequence
++
++        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
++        try:
++            d.steps = AssemblySequence.steps_of_tree(App.ActiveDocument) or []
++        finally:
++            QtWidgets.QApplication.restoreOverrideCursor()
++        if not d.steps:
++            d.write_notes.setText(translate("UnifiedFiles", "There are no parts to put together"))
++            d.write_notes.setEnabled(False)
++            return
++        d.write_notes.hide()
++        d.notes.setRowCount(len(d.steps))
++        for k, step in enumerate(d.steps):
++            name = QtWidgets.QTableWidgetItem(step["name"])
++            name.setFlags(name.flags() & ~QtCore.Qt.ItemIsEditable)
++            d.notes.setItem(k, 0, name)
++            d.notes.setItem(k, 1, QtWidgets.QTableWidgetItem(step["note"]))
++        d.notes.show()
++        d.adjustSize()
++
++    def keep_notes(self, d, doc):
++        """What was written, on the parts of the steps, as one step of undo"""
++        import AssemblySequence
++
++        changed = [(step, d.notes.item(k, 1).text()) for k, step in enumerate(d.steps or [])
++                   if d.notes.item(k, 1).text() != step["note"]]  # fmt: skip
++        if not changed:
++            return
++        doc.openTransaction(translate("UnifiedFiles", "Words for the steps"))
++        for step, text in changed:
++            AssemblySequence.set_note([doc.getObject(n) for names in step["items"] for n in names], text)
++        doc.commitTransaction()
++
+     def ask(self, title):
+         """True or False: with the files of the parts or not; None: not at all"""
+         d = self.dialog(title)
+         try:
+-            return d.files.isChecked() if d.exec() else None
++            if not d.exec():
++                return None
++            self.keep_notes(d, App.ActiveDocument)
++            return d.files.isChecked()
+         finally:
+             d.deleteLater()
+ 
+diff --git a/src/Mod/Unified/conversion.md b/src/Mod/Unified/conversion.md
+index 2c17792ad..71325ff65 100644
+--- a/src/Mod/Unified/conversion.md
++++ b/src/Mod/Unified/conversion.md
+@@ -65,7 +65,7 @@
+ - 「**3D プリント用（3MF・STL）…**」: 選んだ部品（選んでいなければ全部）を、網を調べてから書き出します。「直してから書き出す…」もあります。
+ - 「**ほかの CAD へ（STEP）…**」: 選んだ部品（選んでいなければ全部）を STEP に。
+ - 「**2D（図面の DXF・PDF）…**」: 図面のページを DXF か PDF に（図面が無ければ先に作ります）。
+-- 「**ブラウザやスマホで見る 3D のページ…**」: 1 つの HTML ファイルに。FreeCAD が無くても、分解・断面・計測、組立のジョイントをつかんで動かすこと、組み立ての順番（ツリーの順）、材料・道具・買う物・作る物の一覧を見られます。作る部品の STEP・DXF を入れるかは、書き出す前の窓で選べます。
++- 「**ブラウザやスマホで見る 3D のページ…**」: 1 つの HTML ファイルに。FreeCAD が無くても、分解・断面・計測、組立のジョイントをつかんで動かすこと、組み立ての順番（ツリーの順）、材料・道具・買う物・作る物の一覧を見られます。作る部品の STEP・DXF を入れるかは、書き出す前の窓で選べます。同じ窓の「手順ごとの一言を書く…」で、「仮締めにする」「2人で持つ」のような一言を手順に付けられます（部品のプロパティ `BuildNote` に残る。スクリプトや AI からは `AssemblySequence.set_note([部品], "一言")`）。
+ - 「**書き出す…**」: どの形式でも。保存の窓でファイルの種類を選びます。
+ 
+ 検索（Ctrl+K）では「書き出す」「エクスポート」「保存の形式」「読み込む」などの言葉で出てきます。
+-- 
+2.43.0
+

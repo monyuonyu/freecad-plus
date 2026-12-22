@@ -1,0 +1,605 @@
+From 1fb86ebc1646a3c1c74b5c1170cdb005a727ef23 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 07:04:43 +0900
+Subject: [PATCH 1231/1271] Unified: faces and edges by a name that lasts
+ (ShapeNames), and the words for a pick on a turned part
+
+"Pad/top", "Pad/side@+x", "Holes/inner(2)", "Pad/top & Pad/side": the step that
+made the face and its role there. A name that means none or several is an error
+that lists the names there are. The ends of an extrusion were called side faces
+when the part was turned by 90 degrees.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt    |   2 +-
+ src/Mod/Unified/SelectionWords.py |  41 ++--
+ src/Mod/Unified/ShapeNames.py     | 308 ++++++++++++++++++++++++++++++
+ src/Mod/Unified/TestShapeNames.py | 133 +++++++++++++
+ 4 files changed, 472 insertions(+), 12 deletions(-)
+ create mode 100644 src/Mod/Unified/ShapeNames.py
+ create mode 100644 src/Mod/Unified/TestShapeNames.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index fb49b6017..decefa8fd 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -148,7 +148,7 @@ endif(BUILD_GUI)
+ # The "in effect up to here" line of a part's history (the body's Tip, never named so), what a
+ # pick is called in words, and the short task panels: the logic tested headless
+ # ("FreeCADCmd -t TestHistoryLine", "FreeCADCmd -t TestSelectionWords", "FreeCADCmd -t TestWording")
+-list(APPEND Unified_Scripts HistoryLine.py TestHistoryLine.py SelectionWords.py TestSelectionWords.py TestLooseOutline.py AssemblyCopies.py TestAssemblyCopies.py TestRecompute.py TestAssemblySolve.py TestPartDesignFixes.py
++list(APPEND Unified_Scripts HistoryLine.py TestHistoryLine.py SelectionWords.py TestSelectionWords.py ShapeNames.py TestShapeNames.py TestLooseOutline.py AssemblyCopies.py TestAssemblyCopies.py TestRecompute.py TestAssemblySolve.py TestPartDesignFixes.py
+     TaskPanels.py TestTaskPanels.py Wording.py TestWording.py)
+ if(BUILD_GUI)
+     list(APPEND Unified_Scripts HistoryLineGui.py SelectionWordsGui.py TaskPanelsGui.py HoleMultiGui.py AssemblyCopiesGui.py FollowGui.py MotionVideoGui.py
+diff --git a/src/Mod/Unified/SelectionWords.py b/src/Mod/Unified/SelectionWords.py
+index 1324b3cce..92eb24e4e 100644
+--- a/src/Mod/Unified/SelectionWords.py
++++ b/src/Mod/Unified/SelectionWords.py
+@@ -237,7 +237,7 @@ def _origin_step(step):
+ 
+ 
+ def _extrude_axis(step):
+-    """The direction a pad / pocket / extrusion went in (world), or None"""
++    """The direction a pad / pocket / extrusion went in (in the axes of its part), or None"""
+     if step.isDerivedFrom("Part::Extrusion"):
+         d = App.Vector(step.Dir)
+         return d.normalize() if d.Length > TOL else None
+@@ -248,7 +248,7 @@ def _extrude_axis(step):
+     if sk is None:
+         return None
+     try:
+-        n = sk.getGlobalPlacement().Rotation.multVec(UP)
++        n = _container_turn(step).inverted().multVec(sk.getGlobalPlacement().Rotation.multVec(UP))
+     except Exception:
+         return None
+     if getattr(step, "Reversed", False):
+@@ -258,6 +258,15 @@ def _extrude_axis(step):
+     return n
+ 
+ 
++def _container_turn(step):
++    """How what holds the step (its part, an assembly) is turned: shapes and sketches are in the
++    axes of the part, "top" is what is on top in the window"""
++    try:
++        return step.getGlobalPlacement().Rotation.multiply(step.Placement.Rotation.inverted())
++    except Exception:
++        return App.Rotation()
++
++
+ def _name(step, extra=""):
+     label = step.Label
+     return "{} {}".format(label, extra) if extra else label
+@@ -267,17 +276,22 @@ def _cut(step):
+     return _is(step, *CUT_TYPES)
+ 
+ 
+-def face_role(face, step, axis):
+-    """(role, size text) of a face"""
++def face_role(face, step, axis, turn=None):
++    """(role, size text) of a face; axis in the axes of the part, turn: how the part is turned
++    (None: top and bottom are those of the part itself, however it stands)"""
+     kind = type(face.Surface).__name__
+     p, n = _face_sample(face)
++    along = n.dot(axis) if axis is not None else 0.0
++    if turn is not None:
++        n = turn.multVec(n)
++        axis = turn.multVec(axis) if axis is not None else None
+     if kind == "Plane":
+-        if axis is not None and abs(n.dot(axis)) > 0.99:
++        if axis is not None and abs(along) > 0.99:
+             if _cut(step):
+                 return "floor", ""
+             if abs(axis.dot(UP)) > 0.9:
+                 return ("top" if n.z > 0 else "bottom"), ""
+-            return ("end" if n.dot(axis) > 0 else "start"), ""
++            return ("end" if along > 0 else "start"), ""
+         if axis is not None:
+             return ("inner" if _cut(step) else "side"), ""
+         if n.z > 0.99:
+@@ -292,6 +306,8 @@ def face_role(face, step, axis):
+         a = App.Vector(c.Axis)
+         v = p - c.Center
+         radial = v - a * v.dot(a)
++        if turn is not None:
++            radial = turn.multVec(radial)
+         inner = radial.Length > TOL and n.dot(radial) < 0
+         if step.isDerivedFrom("PartDesign::Fillet"):
+             return "face", "R" + num(c.Radius)
+@@ -305,10 +321,12 @@ def face_role(face, step, axis):
+     return "curved", ""
+ 
+ 
+-def edge_role(edge, step, axis, leaf_shape):
++def edge_role(edge, step, axis, leaf_shape, turn=None):
+     kind = type(edge.Curve).__name__
++    turn = turn or App.Rotation()
+     if kind == "Line":
+-        d = App.Vector(edge.Curve.Direction)
++        d = turn.multVec(App.Vector(edge.Curve.Direction))
++        axis = turn.multVec(axis) if axis is not None else None
+         if axis is not None and abs(d.dot(axis)) > 0.999 and abs(axis.dot(UP)) <= 0.9:
+             return "along edge", ""
+         if abs(d.z) > 0.999:
+@@ -321,7 +339,7 @@ def edge_role(edge, step, axis, leaf_shape):
+                     for f in leaf_shape.ancestorsOfType(edge, Part.Face):
+                         if type(f.Surface).__name__ == "Plane":
+                             p, n = _face_sample(f)
+-                            ups.append(n.z)
++                            ups.append(turn.multVec(n).z)
+                 except Exception:
+                     pass
+             if any(z > 0.99 for z in ups):
+@@ -372,13 +390,14 @@ def words(obj, sub=""):
+     origin = _origin_step(step)
+     axis = _extrude_axis(origin)
+     hole = _hole_name(origin)
++    turn = _container_turn(leaf)
+     if kind == "Face":
+-        role, size = face_role(shape, origin, axis)
++        role, size = face_role(shape, origin, axis, turn)
+         if hole and role in ("inner", "floor", "cone"):
+             return role, hole
+         return role, _name(origin, size)
+     if kind == "Edge":
+-        role, size = edge_role(shape, origin, axis, leaf_shape)
++        role, size = edge_role(shape, origin, axis, leaf_shape, turn)
+         if hole and role == "rim":
+             return role, hole
+         return role, _name(origin, size)
+diff --git a/src/Mod/Unified/ShapeNames.py b/src/Mod/Unified/ShapeNames.py
+new file mode 100644
+index 000000000..7a10cf944
+--- /dev/null
++++ b/src/Mod/Unified/ShapeNames.py
+@@ -0,0 +1,308 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++"""Faces and edges by a name that says what they are, not by their number.
++
++"Face6" is another face after a hole is added before it. "Pad/top" is the top of the step Pad as
++long as there is one:
++
++    Pad/top              the step that made the face, and its role there
++    Pad/side@+x          of several, the one looking along +x (in the axes of the part)
++    Hole/inner(2)        of several, the one made by the 2nd line or circle of the sketch
++    Hole/inner#3         of several, the 3rd counted along x, then y, then z
++    Pad/side@near(0,5,2) of several, the one nearest to the point
++    Pad/top & Pad/side   the edges where the two meet
++
++    押し出し/上面          the step by its label, the role in Japanese
++
++    ShapeNames.name(obj, "Face6")       -> "Pad/top": the shortest name that means this one alone
++    ShapeNames.find(obj, "Pad/side")    -> ["Face1", ...]: all that go by the name
++    ShapeNames.one(obj, "Pad/top")      -> "Face6"; ShapeNameError when none or several do, with
++                                          the names there are (.candidates)
++    ShapeNames.faces(obj)               -> [{"face", "name", "words", ...}] of all faces
++
++obj: a part (body), one of its steps or any shape. The step and the role are those of
++SelectionWords.py. Nothing is guessed: a name that has come to mean two faces is an error, never
++one of the two.
++"""
++
++import difflib
++import re
++
++import FreeCAD as App
++import Part
++
++import SelectionWords as W
++
++translate = App.Qt.translate
++
++ROLES = ("top", "bottom", "end", "start", "floor", "side", "slanted", "inner", "outer", "face", "curved", "cone",
++         "sphere")  # fmt: skip
++JAPANESE = {"上面": "top", "上": "top", "下面": "bottom", "底面": "bottom", "下": "bottom", "終わりの面": "end",
++            "端面": "end", "始まりの面": "start", "底": "floor", "側面": "side", "斜めの面": "slanted", "内側": "inner",
++            "内側の面": "inner", "外側": "outer", "外側の面": "outer", "面": "face", "曲面": "curved", "円すい": "cone",
++            "球面": "sphere"}  # fmt: skip
++AXES = {"x": App.Vector(1, 0, 0), "y": App.Vector(0, 1, 0), "z": App.Vector(0, 0, 1)}
++
++_NUMBER = r"\s*(-?\d+(?:\.\d+)?)\s*"
++_NAME = re.compile(
++    r"^(?P<step>[^/&]+)/(?P<role>[^/&(@#]+)(?:\((?P<line>\d+)\))?"
++    r"(?:@(?:(?P<dir>[+-][xyz])|near\(" + ",".join([_NUMBER] * 3) + r"\)))?(?:#(?P<nth>\d+))?$"
++)
++
++
++class ShapeNameError(ValueError):
++    """No element, or more than one, goes by the name; candidates: names that would do"""
++
++    def __init__(self, message, candidates=()):
++        self.candidates = list(candidates)
++        if self.candidates:
++            message += " " + translate("ShapeNames", "There are: {}").format(", ".join(self.candidates[:12]))
++            if len(self.candidates) > 12:
++                message += " …"
++        super().__init__(message)
++
++
++def _direction(face):
++    """"+x" of a flat face that looks along an axis of the part, else None"""
++    if type(face.Surface).__name__ != "Plane":
++        return None
++    _p, n = W._face_sample(face)
++    for name, axis in AXES.items():
++        if abs(n.dot(axis)) > 0.999:
++            return ("+" if n.dot(axis) > 0 else "-") + name
++    return None
++
++
++def _sketch_of(step):
++    profile = getattr(step, "Profile", None)
++    sketch = profile[0] if isinstance(profile, tuple) else profile
++    if sketch is None or not sketch.isDerivedFrom("Sketcher::SketchObject"):
++        return None
++    return sketch
++
++
++def _lines(step):
++    """[(number from 1, geometry)] of the sketch of the step, its construction lines left out, and
++    the way from the axes of the part into the sketch"""
++    sketch = _sketch_of(step)
++    if sketch is None:
++        return [], None
++    turn = App.Placement(App.Vector(), W._container_turn(sketch))
++    try:
++        # where the sketch is among the shapes of its part
++        into = sketch.Placement if sketch.getParentGeoFeatureGroup() else sketch.getGlobalPlacement()
++    except Exception:
++        into = turn.inverse().multiply(sketch.getGlobalPlacement())
++    lines = [(i + 1, g) for i, g in enumerate(sketch.Geometry) if not sketch.getConstruction(i)]
++    return lines, into.inverse()
++
++
++def _line_of(face, lines, into):
++    """The number of the sketch's line or circle that made the face, or None"""
++    if not lines:
++        return None
++    if type(face.Surface).__name__ in ("Cylinder", "Cone"):
++        surface = face.Surface
++        c = into.multVec(surface.Center)
++        axis = into.Rotation.multVec(surface.Axis)
++        if abs(axis.z) > 0.999:
++            round_ones = [(i, g) for i, g in lines if hasattr(g, "Center")]
++            same = [i for i, g in round_ones if (g.Center - App.Vector(c.x, c.y, g.Center.z)).Length < 1e-4]
++            if len(same) == 1:
++                return same[0]
++    p, n = W._face_sample(face)
++    if abs(into.Rotation.multVec(n).z) > 0.01:
++        return None  # the ends of the extrusion are made by the whole sketch
++    q = into.multVec(p)
++    v = Part.Vertex(App.Vector(q.x, q.y, 0))
++    for i, g in lines:
++        try:
++            if g.toShape().distToShape(v)[0] < 1e-4:
++                return i
++        except Exception:
++            continue
++    return None
++
++
++def _leaf(obj):
++    return W.resolve(obj, "Face1")[0]
++
++
++_ROWS = {}  # the last shapes looked at: {key: rows}
++
++
++def _rows(obj):
++    """What each face is: [{"face", "step", "role", "dir", "line", "at"}], in the axes of the part"""
++    leaf = _leaf(obj)
++    shape = Part.getShape(leaf)
++    steps = W._steps_until(leaf)
++    key = (leaf.Document.Name, leaf.Name, tuple((s.Name, s.Label, s.Shape.hashCode()) for s in steps if hasattr(s, "Shape")))
++    if key in _ROWS:
++        return _ROWS[key]
++    known, rows = {}, []
++    for i, face in enumerate(shape.Faces):
++        element = "Face%d" % (i + 1)
++        made = W.producer(leaf, element, face)
++        step = W._origin_step(made)
++        if step.Name not in known:
++            known[step.Name] = (W._extrude_axis(step), *_lines(step))
++        axis, lines, into = known[step.Name]
++        role, _size = W.face_role(face, step, axis)
++        rows.append({"face": element, "step": made, "role": role, "dir": _direction(face),
++                     # (a copy lies elsewhere than the line it comes from)
++                     "line": _line_of(face, lines, into) if made is step else None,
++                     "at": W._face_sample(face)[0]})  # fmt: skip
++    if len(_ROWS) > 20:
++        _ROWS.clear()
++    _ROWS[key] = rows
++    return rows
++
++
++def _plain(text):
++    return not re.search(r"[/&@#()]", text) and text == text.strip() and bool(text)
++
++
++def _step_name(step, rows):
++    """The label of the step when it means that step alone, else its internal name"""
++    labels = {r["step"].Name for r in rows if r["step"].Label == step.Label}
++    return step.Label if _plain(step.Label) and len(labels) == 1 else step.Name
++
++
++def _sorted(rows):
++    # (rounded: two holes of one row are not ordered by what is left of a calculation)
++    return sorted(rows, key=lambda r: tuple(round(v, 3) for v in r["at"]))
++
++
++def _name_of(row, rows):
++    same = [r for r in rows if r["step"] is row["step"] and r["role"] == row["role"]]
++    name = "%s/%s" % (_step_name(row["step"], rows), row["role"])
++    if len(same) == 1:
++        return name
++    for more in (("dir",), ("line",), ("line", "dir")):
++        if any(row[k] is None for k in more):
++            continue
++        if sum(1 for r in same if all(r[k] == row[k] for k in more)) == 1:
++            return name + "".join("(%d)" % row[k] if k == "line" else "@" + row[k] for k in more)
++    return name + "#%d" % (_sorted(same).index(row) + 1)
++
++
++def _names(rows):
++    return [_name_of(r, rows) for r in rows]
++
++
++def _faces_named(obj, text):
++    """The rows of the faces that go by one name (no "&")"""
++    rows = _rows(obj)
++    text = text.strip()
++    m = _NAME.match(text)
++    if m is None:
++        raise ShapeNameError(translate("ShapeNames", "“{}” is not a name of a face: it is written step/role.").format(text),
++                             _names(rows))  # fmt: skip
++    step, role = m.group("step").strip(), m.group("role").strip()
++    role = JAPANESE.get(role, role.lower())
++    of_step = [r for r in rows if step in (r["step"].Name, r["step"].Label)]
++    if len({r["step"].Name for r in of_step}) > 1:
++        # a label two steps have: the internal name says which
++        named = [r for r in of_step if r["step"].Name == step]
++        if not named:
++            raise ShapeNameError(translate("ShapeNames", "Several steps are called “{}”.").format(step),
++                                 sorted({r["step"].Name for r in of_step}))  # fmt: skip
++        of_step = named
++    if not of_step:
++        steps = sorted({_step_name(r["step"], rows) for r in rows})
++        raise ShapeNameError(translate("ShapeNames", "No face of the part was made by a step “{}”.").format(step),
++                             difflib.get_close_matches(step, steps, 3, 0.5) or steps)  # fmt: skip
++    found = [r for r in of_step if r["role"] == role]
++    if m.group("line"):
++        found = [r for r in found if r["line"] == int(m.group("line"))]
++    if m.group("dir"):
++        found = [r for r in found if r["dir"] == m.group("dir")]
++    near = [g for g in (m.group(5), m.group(6), m.group(7)) if g is not None]
++    if near and found:
++        v = Part.Vertex(App.Vector(*map(float, near)))
++        shape = Part.getShape(_leaf(obj))
++        found = [min(found, key=lambda r: shape.getElement(r["face"]).distToShape(v)[0])]
++    if m.group("nth"):
++        n = int(m.group("nth"))
++        found = _sorted(found)[n - 1:n] if n > 0 else []
++    if not found:
++        raise ShapeNameError(translate("ShapeNames", "No face goes by “{}”.").format(text),
++                             [_name_of(r, rows) for r in of_step])  # fmt: skip
++    return found
++
++
++def find(obj, text):
++    """The elements of obj that go by the name, at least one: ["Face6"], or ["Edge3", ...] of "a & b" """
++    parts = text.split("&")
++    if len(parts) == 1:
++        return [r["face"] for r in _faces_named(obj, text)]
++    if len(parts) != 2:
++        raise ShapeNameError(translate("ShapeNames", "“{}”: an edge is where two faces meet, a & b.").format(text))
++    a, b = ([r["face"] for r in _faces_named(obj, p)] for p in parts)
++    shape = Part.getShape(_leaf(obj))
++    edges = {i: e for i, e in enumerate(shape.Edges)}
++
++    def around(names):
++        by_hash = {}
++        for name in names:
++            for e in shape.getElement(name).Edges:
++                by_hash.setdefault(e.hashCode(), []).append((name, e))
++        return by_hash
++
++    of_a, of_b, out = around(a), around(b), []
++    for i, e in edges.items():
++        on_a = {n for n, x in of_a.get(e.hashCode(), []) if x.isSame(e)}
++        on_b = {n for n, x in of_b.get(e.hashCode(), []) if x.isSame(e)}
++        if any(x != y for x in on_a for y in on_b):
++            out.append("Edge%d" % (i + 1))
++    if not out:
++        raise ShapeNameError(translate("ShapeNames", "“{}”: the two do not meet in an edge.").format(text))
++    return out
++
++
++def one(obj, text):
++    """The one element that goes by the name"""
++    found = find(obj, text)
++    if len(found) > 1:
++        rows = {r["face"]: r for r in _rows(obj)}
++        names = [_name_of(rows[f], list(rows.values())) for f in found] if found[0] in rows else found
++        raise ShapeNameError(translate("ShapeNames", "{} go by “{}”.").format(len(found), text), names)
++    return found[0]
++
++
++def name(obj, sub):
++    """The shortest name that means this face alone, or that of the edges it belongs to"""
++    _leaf_, element = W.resolve(obj, sub)
++    rows = _rows(obj)
++    for r in rows:
++        if r["face"] == element:
++            return _name_of(r, rows)
++    shape = Part.getShape(_leaf(obj))
++    if not element.startswith("Edge"):
++        raise ShapeNameError(translate("ShapeNames", "“{}” is no face or edge of the part.").format(sub))
++    edge = shape.getElement(element)
++    beside = [r for r in rows if any(e.isSame(edge) for e in shape.getElement(r["face"]).Edges)]
++    if len(beside) != 2:
++        raise ShapeNameError(translate("ShapeNames", "“{}” has no name: it is not between two faces.").format(sub))
++    return " & ".join(_name_of(r, rows) for r in beside)
++
++
++def faces(obj):
++    """All faces, to choose from: number, name, words, kind, what it looks along, area, centre and box"""
++    leaf = _leaf(obj)
++    shape = Part.getShape(leaf)
++    out = []
++    rows = _rows(obj)
++    for r in rows:
++        face = shape.getElement(r["face"])
++        box, c = face.BoundBox, face.CenterOfMass
++        row = {"face": r["face"], "name": _name_of(r, rows), "words": W.describe(obj, r["face"]),
++               "kind": type(face.Surface).__name__, "area": round(face.Area, 4),
++               "center": [round(v, 4) + 0.0 for v in c],
++               "box": [round(v, 4) + 0.0 for v in (box.XMin, box.YMin, box.ZMin, box.XMax, box.YMax, box.ZMax)]}  # fmt: skip
++        if row["kind"] == "Plane":
++            row["normal"] = [round(v, 4) + 0.0 for v in W._face_sample(face)[1]]
++        elif hasattr(face.Surface, "Radius"):
++            row["radius"] = round(face.Surface.Radius, 4)
++        out.append(row)
++    return out
+diff --git a/src/Mod/Unified/TestShapeNames.py b/src/Mod/Unified/TestShapeNames.py
+new file mode 100644
+index 000000000..b01157cfc
+--- /dev/null
++++ b/src/Mod/Unified/TestShapeNames.py
+@@ -0,0 +1,133 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# Faces and edges by name (ShapeNames.py):
++#   FreeCADCmd -t TestShapeNames
++
++import unittest
++
++import FreeCAD as App
++import Part
++
++import SelectionWords
++import ShapeNames as N
++
++V = App.Vector
++
++
++def plate(doc, width=40.0, holes=((10, 15), (30, 15))):
++    """A plate with a pocket through it (circles of a sketch) and one edge rounded"""
++    body = doc.addObject("PartDesign::Body", "Body")
++    outline = body.newObject("Sketcher::SketchObject", "Outline")
++    p = [V(0, 0, 0), V(width, 0, 0), V(width, 30, 0), V(0, 30, 0)]
++    for i in range(4):
++        outline.addGeometry(Part.LineSegment(p[i], p[(i + 1) % 4]), False)
++    pad = body.newObject("PartDesign::Pad", "Pad")
++    pad.Label = "板"
++    pad.Profile, pad.Length = outline, 5
++    circles = body.newObject("Sketcher::SketchObject", "Circles")
++    for x, y in holes:
++        circles.addGeometry(Part.Circle(V(x, y, 0), V(0, 0, 1), 2.25), False)
++    cut = body.newObject("PartDesign::Pocket", "Holes")
++    cut.Profile, cut.Type, cut.Midplane = circles, "ThroughAll", True
++    doc.recompute()
++    return body
++
++
++class ShapeNamesTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("Names", hidden=True)
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def normal(self, body, face):
++        return Part.getShape(body.Tip).getElement(face).normalAt(0, 0)
++
++    def test_every_face_has_a_name_of_its_own(self):
++        body = plate(self.doc)
++        names = [r["name"] for r in N.faces(body)]
++        self.assertEqual(len(names), 8)
++        self.assertEqual(len(set(names)), 8)
++        for r in N.faces(body):
++            self.assertEqual(N.one(body, r["name"]), r["face"])
++            self.assertEqual(N.name(body, r["face"]), r["name"])
++        self.assertIn("板/top", names)
++        self.assertIn("板/side@-x", names)
++        self.assertIn("Holes/inner(2)", names)
++
++    def test_the_name_means_the_same_face_after_a_change(self):
++        body = plate(self.doc)
++
++        def check(width, wall_at):
++            shape = Part.getShape(body.Tip)
++            self.assertAlmostEqual(shape.getElement(N.one(body, "板/side@-x")).CenterOfMass.x, 0)
++            self.assertAlmostEqual(shape.getElement(N.one(body, "Pad/side@+x")).CenterOfMass.x, width)
++            self.assertAlmostEqual(shape.getElement(N.one(body, "Holes/inner(2)")).Surface.Center.x, wall_at)
++
++        check(40, 30)
++        outline, circles = self.doc.getObject("Outline"), self.doc.getObject("Circles")
++        p = [V(0, 0, 0), V(60, 0, 0), V(60, 30, 0), V(0, 30, 0)]
++        outline.Geometry = [Part.LineSegment(p[i], p[(i + 1) % 4]) for i in range(4)]
++        circles.addGeometry(Part.Circle(V(50, 15, 0), V(0, 0, 1), 2.25), False)
++        self.doc.recompute()
++        self.assertEqual(len(N.faces(body)), 9)
++        check(60, 30)
++        # a step after them: every number may be another, the names stay
++        base, edges = body.Tip, N.find(body, "板/side@-x & 板/side")
++        fillet = body.newObject("PartDesign::Fillet", "Round")
++        fillet.Base, fillet.Radius = (base, edges), 1
++        self.doc.recompute()
++        self.assertTrue(fillet.isValid())
++        check(60, 30)
++        self.assertEqual(len(N.find(body, "Round/face")), 2)
++
++    def test_the_part_moved_and_turned(self):
++        body = plate(self.doc)
++        before = [r["name"] for r in N.faces(body)]
++        body.Placement = App.Placement(V(5, 6, 7), App.Rotation(V(1, 0, 0), 90))
++        self.doc.recompute()
++        self.assertEqual([r["name"] for r in N.faces(body)], before)
++        # in words, the top is what is on top: the ends of the extrusion lie now
++        words = SelectionWords.words(body, N.one(body, "板/top"))[0]
++        self.assertEqual(words, "end")
++        body.Placement.Rotation = App.Rotation(V(1, 0, 0), 180)
++        self.doc.recompute()
++        self.assertEqual(SelectionWords.words(body, N.one(body, "板/top"))[0], "bottom")
++
++    def test_edges_where_two_faces_meet(self):
++        body = plate(self.doc)
++        shape = Part.getShape(body.Tip)
++        self.assertEqual(len(N.find(body, "板/top & 板/side")), 4)
++        self.assertEqual(len(N.find(body, "板/side & 板/side")), 4)
++        self.assertEqual(len(N.find(body, "板/top & Holes/inner")), 2)
++        edge = N.one(body, "板/top & 板/side@+x")
++        self.assertAlmostEqual(shape.getElement(edge).CenterOfMass.x, 40)
++        self.assertEqual(N.find(body, N.name(body, edge)), [edge])
++        with self.assertRaises(N.ShapeNameError):
++            N.find(body, "板/top & 板/bottom")
++
++    def test_nothing_is_guessed(self):
++        body = plate(self.doc)
++        with self.assertRaises(N.ShapeNameError) as several:
++            N.one(body, "板/side")
++        self.assertEqual(len(several.exception.candidates), 4)
++        for wrong, there in (("Hole/inner", "Holes"), ("板/inside", "板/top"), ("Face6", "板/top"),
++                             ("板/side@+z", "板/side@+x"), ("Holes/inner(3)", "Holes/inner(1)")):  # fmt: skip
++            with self.assertRaises(N.ShapeNameError) as e:
++                N.one(body, wrong)
++            self.assertIn(there, e.exception.candidates, wrong)
++
++    def test_the_other_ways_to_say_it(self):
++        body = plate(self.doc)
++        self.assertEqual(N.one(body, "板/上面"), N.one(body, "Pad/top"))
++        self.assertEqual(N.one(body, "Holes/内側#1"), N.one(body, "Holes/inner(1)"))
++        self.assertEqual(N.one(body, "Holes/inner@near(31, 15, 2)"), N.one(body, "Holes/inner(2)"))
++
++    def test_a_shape_without_steps(self):
++        o = self.doc.addObject("Part::Feature", "Read")
++        o.Shape = Part.makeBox(10, 20, 30).cut(Part.makeCylinder(2, 30, V(5, 5, 0)))
++        self.assertEqual(len({r["name"] for r in N.faces(o)}), 7)
++        self.assertEqual(o.Shape.getElement(N.one(o, "Read/side@-y")).CenterOfMass.y, 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

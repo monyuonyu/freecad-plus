@@ -1,0 +1,261 @@
+From 65945de715980cec1810e9a2bdaa7c3fc9ddccd2 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 08:37:19 +0900
+Subject: [PATCH 1246/1271] FreeCADCmd: the errors of the files given are said
+ in the language of the user
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp | 107 +++++++++++++++++++++++++++++-----------
+ 1 file changed, 79 insertions(+), 28 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 415b23e2d..1bf273c87 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -224,6 +224,28 @@ namespace fs = std::filesystem;
+ namespace
+ {
+ 
++// An error of the command line in the language of the user (as --help: ProgramHelp::japanese)
++template<typename... Args>
++void sayError(const char* english, const char* japanese, const Args&... args)
++{
++    Base::Console().error("{}", std::vformat(App::ProgramHelp::japanese() ? japanese : english,
++                                             std::make_format_args(args...)));
++}
++
++// Why a file cannot be opened (whyNotADocument, damagedDocumentReason) in the language of the user
++std::string sayReason(const std::string& why)
++{
++    static const std::map<std::string, std::string> japanese {
++        {"no permission to read it", "読む権限がありません"},
++        {"the file is empty", "ファイルが空です"},
++        {"not a FreeCAD document (a .FCStd is a zip archive; this file is not one)",
++         "FreeCAD の文書ではありません（.FCStd は zip の書庫ですが、このファイルは違います）"},
++        {App::damagedDocumentReason(), "ファイルが途中で切れているか壊れています（中の zip を読めません）"},
++    };
++    const auto found = App::ProgramHelp::japanese() ? japanese.find(why) : japanese.end();
++    return found == japanese.end() ? why : found->second;
++}
++
+ RecomputeRequest takeNextRecomputeRequest(std::deque<RecomputeRequest>& requests)
+ {
+     RecomputeRequest request = std::move(requests.front());
+@@ -2846,9 +2868,10 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+         // Load the file and tokenize it
+         std::ifstream ifs(vm["response-file"].as<std::string>().c_str());
+         if (!ifs) {
+-            Base::Console().error("Could no open the response file\n");
++            sayError("Could not open the response file\n",
++                     "引数のファイルを開けません\n");
+             std::stringstream str;
+-            str << "Could no open the response file: '"
++            str << "Could not open the response file: '"
+                 << vm["response-file"].as<std::string>() << "'" << '\n';
+             throw Base::UnknownProgramOption(str.str());
+         }
+@@ -3684,7 +3707,8 @@ void reportScriptError(const std::string& source, const Base::PyException& e)
+     if (type.starts_with("<class '") && type.ends_with("'>")) {
+         type = type.substr(8, type.size() - 10);
+     }
+-    Base::Console().error("Exception while processing file: {}\n{}{}: {}\n",
++    sayError("Exception while processing file: {}\n{}{}: {}\n",
++                     "実行中に誤りが起きました: {}\n{}{}: {}\n",
+                           source, e.getStackTrace(), type, e.what());
+ }
+ 
+@@ -3895,15 +3919,19 @@ bool writeOutput(const std::string& given)
+     }
+     const bool isFolder = fs::is_directory(target, ec);
+     if (!GetApplication().getActiveDocument()) {
+-        Base::Console().error("Cannot export to {}: no document is open\n", given);
++        sayError("Cannot export to {}: no document is open\n",
++                     "{} に書き出せません: 開いている文書がありません\n", given);
+     }
+     else if (isFolder) {
+-        Base::Console().error("Cannot export to {}: it is a directory (give a file name, "
+-                              "e.g. -o {}/model.step)\n", given,
++        sayError("Cannot export to {}: it is a directory (give a file name, "
++                              "e.g. -o {}/model.step)\n",
++                     "{} に書き出せません: フォルダです（ファイルの名前まで書いてください。"
++                     "例 -o {}/model.step）\n", given,
+                               target.has_filename() ? given : target.parent_path().string());
+     }
+     else if (mods.empty()) {
+-        Base::Console().error("File format not supported: {}\n", output);
++        sayError("File format not supported: {}\n",
++                     "この形式には対応していません: {}\n", output);
+     }
+     // The folders above the file made when missing, as --render, --export-web and the other
+     // outputs do; removed again if nothing was written (trial report 2026-12, O1)
+@@ -3998,7 +4026,8 @@ bool writeOutput(const std::string& given)
+         }
+     }
+     if (!exported && !reasons.empty()) {
+-        Base::Console().error("Export failed: {} was not written{}\n", given, reasons);
++        sayError("Export failed: {} was not written{}\n",
++                     "書き出せませんでした: {} は書いていません{}\n", given, reasons);
+     }
+     if (chosen) {
+         try {
+@@ -4010,7 +4039,8 @@ bool writeOutput(const std::string& given)
+             // the file was written but lost what was given (CliExport says what)
+             const std::string type = e.getErrorType();
+             if (type.find("RuntimeError") != std::string::npos) {
+-                Base::Console().error("Export failed: {}\n", e.what());
++                sayError("Export failed: {}\n",
++                     "書き出せませんでした: {}\n", e.what());
+             }
+             else {
+                 reportScriptError("CliExport", e);
+@@ -4062,7 +4092,8 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+             if (auto cannonicalPath = file.getCannonicalPath()) {
+                 file = Base::FileInfo(*cannonicalPath);
+             } else {
+-                Base::Console().error("Failed to process symlink file: {}\n", file.filePath());
++                sayError("Failed to process symlink file: {}\n",
++                     "リンクの先をたどれません: {}\n", file.filePath());
+             }
+         }
+ 
+@@ -4071,12 +4102,15 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+         if (!file.exists()) {
+             if (sawScript) {
+                 // 'FreeCADCmd script.py value': arguments for the script go after '--'
+-                Base::Console().error("No such file: {} (to pass it to the script use: "
+-                                      "script.py -- {})\n", it, it);
++                sayError("No such file: {} (to pass it to the script use: "
++                                      "script.py -- {})\n",
++                     "{} というファイルはありません（スクリプトに渡す値なら "
++                     "script.py -- {} と書いてください）\n", it, it);
+             }
+             else {
+                 // the path as typed, not the absolute one made above
+-                Base::Console().error("No such file: {}\n", it);
++                sayError("No such file: {}\n",
++                     "{} というファイルはありません\n", it);
+             }
+             continue;
+         }
+@@ -4086,7 +4120,8 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+         if (file.isDir()) {
+             // a folder is not a file of an unknown format ("File format not supported: /tmp ";
+             // trial report 2026-12, P4)
+-            Base::Console().error("Could not open {}: it is a directory (give a model file in it)\n", it);
++            sayError("Could not open {}: it is a directory (give a model file in it)\n",
++                     "{} を開けません: フォルダです（中のモデルのファイルを渡してください）\n", it);
+             continue;
+         }
+ 
+@@ -4095,7 +4130,7 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+                 || file.hasExtension("std")) {
+                 const std::string why = whyNotADocument(file.filePath());
+                 if (!why.empty()) {
+-                    Base::Console().error("Could not open {}: {}\n", it, why);
++                    sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, sayReason(why));
+                     continue;
+                 }
+                 // try to open
+@@ -4136,7 +4171,7 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+                     Base::Console().log("Command line open: {}.open({})\n", mods.front(), file.filePath());
+                 }
+                 else if (file.exists()) {
+-                    Base::Console().warning("File format not supported: {}\n", file.filePath());
++                    Base::Console().warning("{}", (App::ProgramHelp::japanese() ? "この形式には対応していません: " : "File format not supported: ") + file.filePath() + "\n");
+                 }
+             }
+         }
+@@ -4148,20 +4183,29 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+                 reportScriptError(file.filePath(), e);
+             }
+             else {  // a document or a file to import: the reason, not the importer's traceback
+-                Base::Console().error("Could not open {}: {}\n", it, e.what());
++                sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, e.what());
+             }
+         }
+         catch (const Base::Exception& e) {
+             if (isScriptFile(file)) {
+-                Base::Console().error("Exception while processing file: {} [{}]\n", file.filePath(), e.what());
++                sayError("Exception while processing file: {} [{}]\n",
++                     "{} の実行中に誤りが起きました [{}]\n", file.filePath(), e.what());
+             }
+             else if (std::string(e.what()).starts_with("Could not open ")) {
+                 if (!e.getReported()) {
+-                    Base::Console().error("{}\n", e.what());  // already says which file and why
++                    // already says which file and why
++                    const std::string text = e.what();
++                    const std::string damaged = App::damagedDocumentReason();
++                    if (text.ends_with(damaged)) {
++                        sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, sayReason(damaged));
++                    }
++                    else {
++                        Base::Console().error("{}\n", text);
++                    }
+                 }
+             }
+             else {
+-                Base::Console().error("Could not open {}: {}\n", it, e.what());
++                sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, e.what());
+             }
+         }
+         catch (const Py::Exception&) {
+@@ -4172,22 +4216,25 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
+                 reportScriptError(file.filePath(), e);
+             }
+             else {
+-                Base::Console().error("Could not open {}: {}\n", it, e.what());
++                sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, e.what());
+             }
+         }
+         catch (const std::exception& e) {
+             if (isScriptFile(file)) {
+-                Base::Console().error("Exception while processing file: {} [{}]\n", file.filePath(), e.what());
++                sayError("Exception while processing file: {} [{}]\n",
++                     "{} の実行中に誤りが起きました [{}]\n", file.filePath(), e.what());
+             }
+             else if (std::string(e.what()).find("iostream") != std::string::npos) {
+-                Base::Console().error("Could not open {}: the file is damaged or cut short ({})\n", it, e.what());
++                sayError("Could not open {}: the file is damaged or cut short ({})\n",
++                     "{} を開けません: ファイルが壊れているか、途中で切れています（{}）\n", it, e.what());
+             }
+             else {
+-                Base::Console().error("Could not open {}: {}\n", it, e.what());
++                sayError("Could not open {}: {}\n", "{} を開けません: {}\n", it, e.what());
+             }
+         }
+         catch (...) {
+-            Base::Console().error("Unknown exception while processing file: {} \n", file.filePath());
++            sayError("Unknown exception while processing file: {} \n",
++                     "{} を読む途中で、分からない誤りが起きました\n", file.filePath());
+         }
+     }
+ 
+@@ -4200,8 +4247,10 @@ void Application::processCmdLineFiles()
+     std::list<std::string> failed;
+ 
+     if (mConfig.contains("Watch") && mConfig["RunMode"] != "Gui") {
+-        Base::Console().error("--watch shows a model again in the window when its file changes: "
+-                              "use freecad-plus, not the command line program\n");
++        sayError("--watch shows a model again in the window when its file changes: "
++                              "use freecad-plus, not the command line program\n",
++                     "--watch は、ファイルが変わるたびに画面のモデルを出し直します。"
++                     "コマンドラインのプログラムではなく freecad-plus で使ってください\n");
+         mConfig["RunMode"] = "Exit";
+         exitFailed();
+     }
+@@ -4312,8 +4361,10 @@ void Application::processCmdLineFiles()
+             for (const auto& m : models) {
+                 names += (names.empty() ? "" : ", ") + m;
+             }
+-            Base::Console().error("One model at a time: {} files were given ({}); run the command once for "
++            sayError("One model at a time: {} files were given ({}); run the command once for "
+                                   "each file (a shell loop: for f in *.FCStd; do ...; done)\n",
++                     "モデルは 1 回に 1 つです。{} 個渡されました（{}）。ファイルごとに 1 回ずつ"
++                     "実行してください（例 for f in *.FCStd; do ...; done）\n",
+                                   models.size(), names);
+             exitFailed();
+         }
+-- 
+2.43.0
+

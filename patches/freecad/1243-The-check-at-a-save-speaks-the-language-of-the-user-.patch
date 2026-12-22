@@ -1,0 +1,275 @@
+From 40a49dcb63d6b5a06f7848520b5c515ddd0cb0b0 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 08:35:25 +0900
+Subject: [PATCH 1243/1271] The check at a save speaks the language of the
+ user; parts in each other do not meet gap(A, B) >= 0
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CheckOnSave.py                | 46 +++++++++------
+ .../translations/UnifiedWording_ja.ts         | 59 +++++++++++++++++++
+ src/Mod/Unified/Requirements.py               | 12 +++-
+ src/Mod/Unified/TestRequirements.py           |  4 +-
+ src/Mod/Unified/requirements.md               |  2 +-
+ 5 files changed, 99 insertions(+), 24 deletions(-)
+
+diff --git a/src/Mod/Unified/CheckOnSave.py b/src/Mod/Unified/CheckOnSave.py
+index 1ff00c937..ce8a519bb 100644
+--- a/src/Mod/Unified/CheckOnSave.py
++++ b/src/Mod/Unified/CheckOnSave.py
+@@ -83,10 +83,6 @@ def unattended():
+         return False
+ 
+ 
+-HINT = ("design-check: (correct these, or allow what is meant to overlap with DesignCheck.allow_overlap_in; "
+-        "where each is and the move that corrects it: FreeCADCmd %s --design-check)")
+-
+-
+ def whole_check(doc):
+     """Every rule of the design check, as the dict of DesignCheck.interference_report with the
+     other issues ("others") and the counts ("summary")"""
+@@ -112,33 +108,39 @@ def report_lines(doc, filename, rep):
+     """The lines said on standard error after a save"""
+     import DesignCheck
+ 
++    translate = DesignCheck.translate
+     name = os.path.basename(filename or doc.FileName or doc.Name)
+-    lines = ["design-check: %d overlap%s in %s" % (rep["count"], "" if rep["count"] == 1 else "s", name)]
++    one = rep["count"] == 1
++    lines = ["design-check: " + (translate("CheckOnSave", "1 overlap in {1}") if one
++                                  else translate("CheckOnSave", "{0} overlaps in {1}")).format(rep["count"], name)]  # fmt: skip
+     counts = rep.get("summary")
+     if counts is not None:
+-        lines[0] += " (the whole check: %d errors, %d warnings, %d notes)" % (
++        lines[0] += translate("CheckOnSave", " (the whole check: {0} errors, {1} warnings, {2} notes)").format(
+             counts[DesignCheck.ERROR], counts[DesignCheck.WARNING], counts[DesignCheck.INFO])  # fmt: skip
+     for f in rep["interferences"][:MOST_LINES]:
+         if f["volume"] is None:
+-            lines.append("design-check:   %s x %s could not be measured" % (f["a"], f["b"]))
++            lines.append("design-check:   " + translate("CheckOnSave", "{0} x {1} could not be measured").format(
++                f["a"], f["b"]))  # fmt: skip
+             continue
+         c = f.get("center")
+         at = " at (%.1f, %.1f, %.1f)" % tuple(c) if c is not None else ""
+         lines.append("design-check:   %s x %s %.1f mm3%s" % (f["a"], f["b"], f["volume"], at))
+         if f.get("allowed_volume"):
+-            lines[-1] += " (besides %.1f mm3 allowed: a thread, a region)" % f["allowed_volume"]
++            lines[-1] += translate("CheckOnSave", " (besides {0} mm3 allowed: a thread, a region)").format(
++                "%.1f" % f["allowed_volume"])  # fmt: skip
+     more = len(rep["interferences"]) - MOST_LINES
+     if more > 0:
+-        lines.append("design-check:   ... and %d more overlaps" % more)
++        lines.append("design-check:   " + translate("CheckOnSave", "... and {0} more overlaps").format(more))
+     lines += ["design-check:   " + l for l in DesignCheck.issue_lines(rep.get("others") or [], doc)]
+     for s in rep["skipped"]:
+-        lines.append("design-check:   not checked: %s (%s)" % (s["label"], s["why"]))
++        lines.append("design-check:   " + translate("CheckOnSave", "not checked: {0} ({1})").format(s["label"], s["why"]))
+     if rep.get("cut_tools"):
+         lines.append("design-check:   " + rep["cut_tools"])
+     excluded = rep.get("ignored") or []
+     if excluded:  # never silent about what is excluded (2026-12-09)
+-        lines.append("design-check:   %d excluded as intended, not counted (%s; --design-check --no-ignore "
+-                     "checks them)" % (len(excluded), ", ".join(sorted({" x ".join(i["objects"]) for i in excluded}))))
++        lines.append("design-check:   " + translate(
++            "CheckOnSave", "{0} excluded as intended, not counted ({1}; --design-check --no-ignore checks them)").format(
++            len(excluded), ", ".join(sorted({" x ".join(i["objects"]) for i in excluded}))))  # fmt: skip
+     hidden = rep.get("hidden") or {}
+     if hidden.get("overlaps"):  # what they hide, by count and volume: "0 overlaps" alone reassured
+         lines.append("design-check:   " + DesignCheck.hidden_text(hidden))
+@@ -146,13 +148,15 @@ def report_lines(doc, filename, rep):
+             lines.append("design-check:   " + DesignCheck.translate("DesignCheck", DesignCheck.SCOPED_HINT))
+     threads = [a for a in rep.get("allowed") or [] if a["kind"] == "thread"]
+     if threads:
+-        lines.append("design-check:   thread engagement of %d screws allowed (%s mm)" % (
++        lines.append("design-check:   " + translate("CheckOnSave", "thread engagement of {0} screws allowed ({1} mm)").format(
+             len(threads), ", ".join(sorted({"%.1f" % a["length"] for a in threads}))))
+     global _hint_said
+     wrong = rep["count"] or (counts and (counts[DesignCheck.ERROR] or counts[DesignCheck.WARNING]))
+     if wrong and not _hint_said:  # what to do about it, once a run
+         _hint_said = True
+-        lines.append(HINT % name)
++        lines.append("design-check: " + translate(
++            "CheckOnSave", "(correct these, or allow what is meant to overlap with DesignCheck.allow_overlap_in; "
++            "where each is and the move that corrects it: FreeCADCmd {0} --design-check)").format(name))
+     return lines
+ 
+ 
+@@ -169,8 +173,8 @@ def check_now(doc, filename=None, stream=None):
+ 
+     count = DesignCheck.count_parts(doc)
+     if count > 100:  # the first check of a large model takes a minute: it is at work, not stuck
+-        out.write("design-check: checking the %d parts of %s...\n"
+-                  % (count, os.path.basename(filename or doc.FileName or doc.Name)))  # fmt: skip
++        out.write("design-check: " + DesignCheck.translate("CheckOnSave", "checking the {0} parts of {1}...").format(
++            count, os.path.basename(filename or doc.FileName or doc.Name)) + "\n")  # fmt: skip
+         out.flush()
+     rep = whole_check(doc)
+     for line in report_lines(doc, filename, rep):
+@@ -192,15 +196,19 @@ class _Observer:
+                 if off is None:
+                     check_now(doc, filename)
+                 else:  # never a save that looks checked and is not
+-                    sys.stderr.write("design-check: %s saved, NOT checked (off by %s)\n"
+-                                     % (os.path.basename(filename or doc.Name), off))  # fmt: skip
++                    from DesignCheck import translate
++
++                    sys.stderr.write("design-check: " + translate("CheckOnSave", "{0} saved, NOT checked (off by {1})").format(
++                        os.path.basename(filename or doc.Name), off) + "\n")  # fmt: skip
+                     sys.stderr.flush()
+             elif off is None:
+                 import DesignCheckGui
+ 
+                 DesignCheckGui.indicator.check_after_save(doc)
+         except Exception as e:  # the save is never undone by the check
+-            App.Console.PrintWarning("design-check after saving: NOT checked: %s\n" % e)
++            from DesignCheck import translate
++
++            App.Console.PrintWarning("design-check: " + translate("CheckOnSave", "NOT checked after saving: {0}").format(e) + "\n")
+         finally:
+             self.busy = False
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 789ab1468..f665a418e 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -531,6 +531,61 @@ so that self intersection is avoided.</source>
+         <translation>合成の結果の部品は、合成する側には使えません。</translation>
+     </message>
+ </context>
++<context>
++    <name>CheckOnSave</name>
++    <message>
++        <source>1 overlap in {1}</source>
++        <translation>{1} の重なり: 1 件</translation>
++    </message>
++    <message>
++        <source>{0} overlaps in {1}</source>
++        <translation>{1} の重なり: {0} 件</translation>
++    </message>
++    <message>
++        <source> (the whole check: {0} errors, {1} warnings, {2} notes)</source>
++        <translation>（検査の全体: エラー {0} 件・警告 {1} 件・情報 {2} 件）</translation>
++    </message>
++    <message>
++        <source>{0} x {1} could not be measured</source>
++        <translation>{0} x {1} は測れませんでした</translation>
++    </message>
++    <message>
++        <source> (besides {0} mm3 allowed: a thread, a region)</source>
++        <translation>（ほかに、ねじや決めた範囲として許した重なり {0} mm3）</translation>
++    </message>
++    <message>
++        <source>... and {0} more overlaps</source>
++        <translation>…重なりがほか {0} 件</translation>
++    </message>
++    <message>
++        <source>not checked: {0} ({1})</source>
++        <translation>検査していない: {0}（{1}）</translation>
++    </message>
++    <message>
++        <source>{0} excluded as intended, not counted ({1}; --design-check --no-ignore checks them)</source>
++        <translation>わざと重ねた物として外した {0} 件は数えていません（{1}。--design-check --no-ignore で調べます）</translation>
++    </message>
++    <message>
++        <source>thread engagement of {0} screws allowed ({1} mm)</source>
++        <translation>ねじ {0} 本のかみ合いは許しています（{1} mm）</translation>
++    </message>
++    <message>
++        <source>(correct these, or allow what is meant to overlap with DesignCheck.allow_overlap_in; where each is and the move that corrects it: FreeCADCmd {0} --design-check)</source>
++        <translation>（直すか、わざと重ねた物は DesignCheck.allow_overlap_in で許す。場所と直し方の案: FreeCADCmd {0} --design-check）</translation>
++    </message>
++    <message>
++        <source>checking the {0} parts of {1}...</source>
++        <translation>{1} の {0} 部品を調べています…</translation>
++    </message>
++    <message>
++        <source>{0} saved, NOT checked (off by {1})</source>
++        <translation>{0} を保存しましたが、検査していません（{1} で切ってある）</translation>
++    </message>
++    <message>
++        <source>NOT checked after saving: {0}</source>
++        <translation>保存したあとの検査ができませんでした: {0}</translation>
++    </message>
++</context>
+ <context>
+     <name>CmdCheckGeometry</name>
+     <message>
+@@ -11689,6 +11744,10 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+ </context>
+ <context>
+     <name>Requirements</name>
++    <message>
++        <source>there is no part “{0}”. “{0}*” means all of these: {1}</source>
++        <translation>「{0}」という部品はありません。「{0}*」と書くと、この全部を指します: {1}</translation>
++    </message>
+     <message>
+         <source>they overlap</source>
+         <translation>重なっています</translation>
+diff --git a/src/Mod/Unified/Requirements.py b/src/Mod/Unified/Requirements.py
+index 2a4aebcd5..b4ef625a4 100644
+--- a/src/Mod/Unified/Requirements.py
++++ b/src/Mod/Unified/Requirements.py
+@@ -122,7 +122,11 @@ class _Model:
+             import difflib
+ 
+             labels = [self.doc.getObject(n).Label for n in self.shapes]
+-            near = difflib.get_close_matches(name, labels, 5, 0.4) or sorted(set(labels))[:8]
++            more = sorted({x for x in labels if name and x.startswith(name)})
++            if len(more) > 1:
++                raise Unknown(translate("Requirements", "there is no part “{0}”. “{0}*” means all of these: {1}").format(
++                    name, ", ".join(more[:8]) + (", ..." if len(more) > 8 else "")))  # fmt: skip
++            near = sorted(set(difflib.get_close_matches(name, labels, 5, 0.4)) or set(labels))[:8]
+             raise Unknown(translate("Requirements", "there is no part “{}”. There are: {}").format(name, ", ".join(near)))
+         exact = [n for n in found if n == name]
+         if len(found) > 1 and not exact:
+@@ -252,7 +256,7 @@ def _gap(model, args):
+     if len(pairs) > 1:
+         more["parts"] = [model.label(a), model.label(b)]
+     if overlap:
+-        more["note"] = translate("Requirements", "they overlap")
++        more["note"], more["overlap"] = translate("Requirements", "they overlap"), True
+     return distance, more
+ 
+ 
+@@ -473,7 +477,9 @@ def check(doc, lines=None, shapes=None):
+             value, more = MEASURES[c["measure"]][0](model, c["args"])
+             if not math.isfinite(value):
+                 raise Unknown(translate("Requirements", "the size is not a number (a broken shape)"))
+-            row["result"] = "pass" if _met(value, c) else "fail"
++            # (parts in each other are not "0 or more apart")
++            met = _met(value, c) and not (more.get("overlap") and c["op"] in (">=", ">", "="))
++            row["result"] = "pass" if met else "fail"
+             row["measured"] = round(value / c["factor"], 4)
+             row["unit"] = c["unit"] or {"length": "mm", "volume": "mm³", "area": "mm²", "count": ""}[MEASURES[c["measure"]][1]]
+             if more.get("at") is not None:
+diff --git a/src/Mod/Unified/TestRequirements.py b/src/Mod/Unified/TestRequirements.py
+index 30439398a..6d6fd3d43 100644
+--- a/src/Mod/Unified/TestRequirements.py
++++ b/src/Mod/Unified/TestRequirements.py
+@@ -94,7 +94,9 @@ class RequirementsTest(unittest.TestCase):
+         self.add("板B", Part.makeBox(5, 5, 5, V(205, 0, 0)))
+         self.add("板C", Part.makeBox(5, 5, 5, V(208, 0, 0)))
+         row = self.one("gap(板?, 板?) >= 0")
+-        self.assertEqual((row["parts"], "note" in row), (["板B", "板C"], True))
++        self.assertEqual((row["result"], row["parts"], "note" in row), ("fail", ["板B", "板C"], True))
++        self.assertEqual(self.one("gap(板A, 板B) >= 0")["result"], "pass")
++        self.assertIn("棚板1, 棚板2", self.one("wall(棚板) >= 1")["reason"])
+         # a part whose name has a star is that part
+         self.add("*", Part.makeBox(7, 7, 7, V(300, 0, 0)))
+         self.assertEqual(self.one("size_x(*) = 7")["result"], "pass")
+diff --git a/src/Mod/Unified/requirements.md b/src/Mod/Unified/requirements.md
+index 156728c5f..c5f68d028 100644
+--- a/src/Mod/Unified/requirements.md
++++ b/src/Mod/Unified/requirements.md
+@@ -19,7 +19,7 @@ FreeCADCmd 箱.FCStd --require 条件.txt     # 1 行に 1 つ書いたファイ
+ | 書き方 | 測るもの |
+ |---|---|
+ | `wall(箱) >= 3` | いちばん薄い壁（mm）。表面の点々から内側へ測る |
+-| `gap(箱, ふた) >= 0.2` | 2 つの部品のいちばん狭いすきま |
++| `gap(箱, ふた) >= 0.2` | 2 つの部品のいちばん狭いすきま。重なっていれば、`>= 0` でも満たしません |
+ | `size_x(箱) <= 60` | 外形の大きさ（`size_y`・`size_z` も）。`size_x()` は全体 |
+ | `mass(箱) < 200 g` | 質量。g か kg を書く。`mass()` は全体。材質が要る |
+ | `volume(箱) = 5834.5 +- 0.1` | 体積（mm³） |
+-- 
+2.43.0
+

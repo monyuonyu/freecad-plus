@@ -1,0 +1,372 @@
+From 73f987499e6d76dfff8fd6cf01601963be880c86 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 10:08:33 +0900
+Subject: [PATCH 1271/1271] What the system says of a file, and the notes of
+ the pictures, in the language of the user
+
+"No such file or directory" stayed English on Windows, and on a Linux without the locale.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/PartViews.py                     | 14 +++--
+ src/Mod/Unified/BoardMech.py                  |  4 +-
+ src/Mod/Unified/CliWords.py                   | 18 ++++++
+ src/Mod/Unified/DesignCheck.py                |  8 +--
+ src/Mod/Unified/EstimateTools.py              |  4 +-
+ .../translations/UnifiedWording_ja.ts         | 63 +++++++++++++++++++
+ src/Mod/Unified/MassReport.py                 |  4 +-
+ src/Mod/Unified/MatePlace.py                  |  4 +-
+ src/Mod/Unified/TestCliWords.py               |  8 ++-
+ src/Mod/Unified/TestLookInsideGui.py          |  5 +-
+ 10 files changed, 112 insertions(+), 20 deletions(-)
+
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index ce0ff45a0..55db6c9d9 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -48,7 +48,7 @@ import os
+ import FreeCAD as App
+ import Part
+ 
+-from CliWords import translate
++from CliWords import reason, translate
+ 
+ __all__ = [
+     "scene_objects",
+@@ -1509,7 +1509,7 @@ def render_many(doc, spec, cache=None, cache_options=None, **base):
+                 entries = json.load(f)
+         except OSError as e:  # said "cannot write" (trial report 2026-12, P7)
+             raise RuntimeError(translate("CommandLine", "--render-list: cannot read {0}: {1}").format(
+-                spec, e.strerror or e)) from None
++                spec, reason(e))) from None
+         except ValueError as e:
+             raise ValueError(translate("CommandLine", "{0} is not valid JSON: {1}").format(spec, e)) from None
+         here = os.path.dirname(os.path.abspath(spec))
+@@ -1592,7 +1592,7 @@ def _check_extensions():
+ def _wrote(path, replaced, detail=""):
+     """The "Wrote x.png" line; it says when a file was there before and is written over: the
+     run goes on as CLI tools do, but not without a word (trial report 2026-12, P9)"""
+-    notes = ([detail] if detail else []) + (["replaced the file that was there"] if path in replaced else [])
++    notes = ([detail] if detail else []) + ([translate("CommandLine", "replaced the file that was there")] if path in replaced else [])
+     return "Wrote %s%s" % (path, " (%s)" % "; ".join(notes) if notes else "")
+ 
+ 
+@@ -1610,7 +1610,7 @@ class _OptionErrors:
+         if e is None or not isinstance(e, (OSError, ValueError, RuntimeError)):
+             return False
+         if isinstance(e, OSError) and e.strerror:
+-            msg = "cannot write %s: %s" % (e.filename or self.path, e.strerror)
++            msg = translate("CommandLine", "cannot write {0}: {1}").format(e.filename or self.path, reason(e))
+         else:
+             msg = str(e).strip() or type(e).__name__
+         raise RuntimeError(msg if msg.startswith("--") else "%s: %s" % (self.option, msg)) from None
+@@ -1707,7 +1707,8 @@ def cli_main():
+ 
+         found = DesignCheck.clash_shapes(doc, no_ignore=_config("DesignCheckNoIgnore") == "1")
+         view_kw["highlight"] = [s for _, shapes in found for s in shapes]
+-        detail = "%d overlaps in red" % len(found) if found else "no overlaps to paint red"
++        detail = (translate("CommandLine", "{0} overlaps in red").format(len(found)) if found else
++                  translate("CommandLine", "no overlaps to paint red"))
+     if render_list:
+         with _OptionErrors("--render-list", render_list), _step("絵 %s" % render_list):
+             for out in render_many(doc, render_list, view=view, size=size, style=style, deflection=deflection,
+@@ -1748,7 +1749,8 @@ def cli_main():
+             App.Console.PrintWarning("Warning: %s\n" % data.get("warning", "incomplete"))
+ 
+         def counts(mode):
+-            return "%d faces, %d edges" % (len(data["faces"]), len(data["edges"]) if mode == "all" else 0)
++            return translate("CommandLine", "{0} faces, {1} edges").format(
++                len(data["faces"]), len(data["edges"]) if mode == "all" else 0)
+ 
+         replaced += [p for p in (svg, poly, pptx) if p and os.path.exists(p)]
+         if svg:
+diff --git a/src/Mod/Unified/BoardMech.py b/src/Mod/Unified/BoardMech.py
+index 07b88f633..be158bbae 100644
+--- a/src/Mod/Unified/BoardMech.py
++++ b/src/Mod/Unified/BoardMech.py
+@@ -26,7 +26,7 @@ import os
+ 
+ import FreeCAD as App
+ 
+-from CliWords import translate
++from CliWords import reason, translate
+ 
+ SCHEMA = "kicad-plus/mech-bridge/1"
+ BOARD_PROP = "BoardMechSource"
+@@ -50,7 +50,7 @@ def load(path):
+         with builtins.open(path, encoding="utf-8-sig") as f:
+             data = json.load(f)
+     except OSError as e:
+-        raise ValueError(translate("CommandLine", "cannot read {0}: {1}").format(path, e.strerror or e)) from None
++        raise ValueError(translate("CommandLine", "cannot read {0}: {1}").format(path, reason(e))) from None
+     except ValueError as e:
+         raise ValueError(translate("CommandLine", "{0} is not valid JSON: {1}").format(path, e)) from None
+     check(data, path)
+diff --git a/src/Mod/Unified/CliWords.py b/src/Mod/Unified/CliWords.py
+index 8f385688e..f23ce8040 100644
+--- a/src/Mod/Unified/CliWords.py
++++ b/src/Mod/Unified/CliWords.py
+@@ -8,6 +8,10 @@
+ import FreeCAD as App
+ 
+ 
++def QT_TRANSLATE_NOOP(context, text):
++    return text
++
++
+ def translate(context, text):
+     """GUI では Qt の訳。GUI の無い FreeCADCmd では Qt の訳が読み込まれないので、
+     Mod/Unified/translations の .qm（ビルドで作られる）を直接読む"""
+@@ -21,6 +25,20 @@ def translate(context, text):
+     return r
+ 
+ 
++# what the system says of a file: in English on Windows, and on a Linux without the language
++_ = (QT_TRANSLATE_NOOP("OSError", "No such file or directory"), QT_TRANSLATE_NOOP("OSError", "Permission denied"),
++     QT_TRANSLATE_NOOP("OSError", "Is a directory"), QT_TRANSLATE_NOOP("OSError", "Not a directory"),
++     QT_TRANSLATE_NOOP("OSError", "File exists"), QT_TRANSLATE_NOOP("OSError", "No space left on device"),
++     QT_TRANSLATE_NOOP("OSError", "Read-only file system"), QT_TRANSLATE_NOOP("OSError", "Invalid argument"),
++     QT_TRANSLATE_NOOP("OSError", "File name too long"), QT_TRANSLATE_NOOP("OSError", "Input/output error"))  # fmt: skip
++
++
++def reason(error):
++    """Why the file could not be used (an OSError), in the language of the user"""
++    said = getattr(error, "strerror", None)
++    return translate("OSError", said) if said else str(error)
++
++
+ _translators = None
+ 
+ 
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 47a049ac1..0a5e56d99 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -8,7 +8,7 @@ GUI の一覧は DesignCheckGui.py。結果は Issue のリストで、重さは
+ import FreeCAD as App
+ import Part
+ 
+-from CliWords import translate
++from CliWords import reason, translate
+ 
+ QT_TRANSLATE_NOOP = App.Qt.QT_TRANSLATE_NOOP
+ 
+@@ -5886,7 +5886,7 @@ def _read_json(path, option):
+             return json.load(f)
+     except OSError as e:
+         raise RuntimeError(translate("CommandLine", "{0}: cannot read {1}: {2}").format(
+-            option, path, e.strerror or e)) from None
++            option, path, reason(e))) from None
+     except ValueError as e:
+         raise RuntimeError(translate("CommandLine", "{0}: {1} is not valid JSON: {2}").format(
+             option, path, e)) from None
+@@ -6017,7 +6017,7 @@ def cli_main():
+             pairs, regions = load_pair_lines(pairs_file)
+         except OSError as e:
+             raise RuntimeError(translate("CommandLine", "--ignore-pairs: cannot read {0}: {1}").format(
+-                pairs_file, e.strerror or e)) from None
++                pairs_file, reason(e))) from None
+         except ValueError as e:
+             raise RuntimeError("--ignore-pairs: %s" % e) from None
+         if pairs:
+@@ -6294,7 +6294,7 @@ def cli_main():
+                 f.write(text + "\n")
+         except OSError as e:
+             raise RuntimeError(translate("CommandLine", "--design-check-out: cannot write {0}: {1}").format(
+-                out_file, e.strerror or e)) from None
++                out_file, reason(e))) from None
+         print("Wrote %s (%s)" % (out_file, "; ".join(lines)))
+         for line in said:
+             print(line)
+diff --git a/src/Mod/Unified/EstimateTools.py b/src/Mod/Unified/EstimateTools.py
+index 02760fb92..573e0f6dc 100644
+--- a/src/Mod/Unified/EstimateTools.py
++++ b/src/Mod/Unified/EstimateTools.py
+@@ -9,6 +9,8 @@ import os
+ 
+ import FreeCAD as App
+ 
++from CliWords import reason
++
+ V = App.Vector
+ 
+ 
+@@ -29,7 +31,7 @@ def load_spec(value, option):
+         raise ValueError("%s: %s という JSON のファイルはありません。JSON をそのまま書くこともできます（書き方は --help %s）"
+                          % (option, text, option.lstrip("-"))) from None  # fmt: skip
+     except OSError as e:
+-        raise ValueError("%s: %s を読めません: %s" % (option, text, e.strerror or e)) from None
++        raise ValueError("%s: %s を読めません: %s" % (option, text, reason(e))) from None
+     except ValueError as e:
+         raise ValueError("%s: %s は JSON として読めません: %s" % (option, text, e)) from None
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index b9eaa969a..b640fb520 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -2,6 +2,49 @@
+ <!DOCTYPE TS>
+ <TS version="2.1" language="ja">
+ <!-- 統合環境が上流の訳と違う言い回しにしたもの（上流の *_ja.ts は変えない）。Gui::Translator::addOverride で、あとから読んだ訳より優先される -->
++<context>
++    <name>OSError</name>
++    <message>
++      <source>No such file or directory</source>
++      <translation>そのファイルかフォルダはありません</translation>
++    </message>
++    <message>
++      <source>Permission denied</source>
++      <translation>許可がありません</translation>
++    </message>
++    <message>
++      <source>Is a directory</source>
++      <translation>フォルダです</translation>
++    </message>
++    <message>
++      <source>Not a directory</source>
++      <translation>フォルダではありません</translation>
++    </message>
++    <message>
++      <source>File exists</source>
++      <translation>もうあります</translation>
++    </message>
++    <message>
++      <source>No space left on device</source>
++      <translation>ディスクの空きがありません</translation>
++    </message>
++    <message>
++      <source>Read-only file system</source>
++      <translation>書き込めない場所です</translation>
++    </message>
++    <message>
++      <source>Invalid argument</source>
++      <translation>使えない名前か値です</translation>
++    </message>
++    <message>
++      <source>File name too long</source>
++      <translation>名前が長すぎます</translation>
++    </message>
++    <message>
++      <source>Input/output error</source>
++      <translation>読み書きのエラーです</translation>
++    </message>
++</context>
+ <context>
+     <name>ASMELineTypeEnum</name>
+     <message>
+@@ -599,6 +642,26 @@ so that self intersection is avoided.</source>
+ </context>
+ <context>
+     <name>CommandLine</name>
++    <message>
++      <source>replaced the file that was there</source>
++      <translation>前のファイルを置き換えました</translation>
++    </message>
++    <message>
++      <source>cannot write {0}: {1}</source>
++      <translation>{0} に書けません: {1}</translation>
++    </message>
++    <message>
++      <source>{0} overlaps in red</source>
++      <translation>重なり {0} 件を赤で</translation>
++    </message>
++    <message>
++      <source>no overlaps to paint red</source>
++      <translation>赤く塗る重なりはありません</translation>
++    </message>
++    <message>
++      <source>{0} faces, {1} edges</source>
++      <translation>面 {0}・線 {1}</translation>
++    </message>
+     <message>
+       <source>the view “four” is for pictures (--render): give one view here</source>
+       <translation>向き「four」は絵（--render）だけに使えます。ここでは向きを 1 つ書いてください</translation>
+diff --git a/src/Mod/Unified/MassReport.py b/src/Mod/Unified/MassReport.py
+index 993b86cf7..b13d0788d 100644
+--- a/src/Mod/Unified/MassReport.py
++++ b/src/Mod/Unified/MassReport.py
+@@ -29,7 +29,7 @@ import unicodedata
+ 
+ import FreeCAD as App
+ 
+-from CliWords import translate
++from CliWords import reason, translate
+ 
+ V = App.Vector
+ 
+@@ -394,7 +394,7 @@ def cli_main():
+         given = load_given(dmap) if dmap else None
+     except OSError as e:
+         raise RuntimeError(translate("CommandLine", "--mass-density: cannot read {0}: {1}").format(
+-            dmap, e.strerror or e)) from None
++            dmap, reason(e))) from None
+     import CliExport
+ 
+     CliExport.finite([o for o in doc.Objects if o.isDerivedFrom("Part::Feature")], "weighed")
+diff --git a/src/Mod/Unified/MatePlace.py b/src/Mod/Unified/MatePlace.py
+index 0f74a437c..e87e0bfce 100644
+--- a/src/Mod/Unified/MatePlace.py
++++ b/src/Mod/Unified/MatePlace.py
+@@ -45,7 +45,7 @@ import re
+ 
+ import FreeCAD as App
+ 
+-from CliWords import translate
++from CliWords import reason, translate
+ 
+ V = App.Vector
+ ELEMENT = re.compile(r"^(Face|Edge|Vertex)\d+$")
+@@ -801,7 +801,7 @@ def _entries(path):
+             data = json.load(f)
+     except OSError as e:
+         raise RuntimeError(translate("CommandLine", "--place: cannot read {0}: {1}").format(
+-            path, e.strerror or e)) from None
++            path, reason(e))) from None
+     except ValueError as e:
+         raise ValueError(translate("CommandLine", "--place: {0} is not valid JSON: {1}").format(path, e)) from None
+     if isinstance(data, dict):
+diff --git a/src/Mod/Unified/TestCliWords.py b/src/Mod/Unified/TestCliWords.py
+index 9c11af0ef..1a92f74c8 100644
+--- a/src/Mod/Unified/TestCliWords.py
++++ b/src/Mod/Unified/TestCliWords.py
+@@ -44,7 +44,9 @@ class CliWordsTest(unittest.TestCase):
+                      [self.box, "--require", "wall(棚) >= 1"], [self.box, "--faces", "棚"], ["--step-info", "無い.step"],
+                      [self.box, "--design-check", "sweep"], [self.box, "--sweep-linear", "箱:+Q:0:1"],
+                      [self.box, "--place", "無い.json"], [self.box, "--snap", "箱"], [self.box, "--render", "絵.png", "--size", "大"],
+-                     [self.box, "--render", "絵.png", "--section", "ななめ"]):  # fmt: skip
++                     [self.box, "--render", "絵.png", "--section", "ななめ"],
++                     [self.box, "--render", os.path.join(empty, "絵.png")], [self.box, "--export-web", os.path.join(empty, "絵.html")],
++                     [self.box, "--mass", "--mass-density", "無い.json"], [self.box, "--render-list", "無い.json"]):  # fmt: skip
+             code, said = self.say(*args)
+             with self.subTest(args=args[-2:]):
+                 self.assertNotEqual(code, 0, said)
+@@ -53,7 +55,9 @@ class CliWordsTest(unittest.TestCase):
+ 
+     def test_what_was_done_is_said_in_japanese(self):
+         for args in (["-o", "写し.FCStd"], ["-o", "箱.step"], ["-o", "箱.pdf"], ["-o", "箱.svg"], ["--bom", "表.csv"],
+-                     ["--design-check"], ["--mass"], ["--require", "size_x(箱) >= 5; gap(箱, ふた) >= 1"], ["--faces"]):  # fmt: skip
++                     ["--design-check"], ["--mass"], ["--require", "size_x(箱) >= 5; gap(箱, ふた) >= 1"], ["--faces"], ["--render", "絵.png"],
++                     ["--render", "絵.png"], ["--export-svg", "絵.svg"], ["--export-svg", "絵.svg"], ["--export-web", "絵.html"],
++                     ["--render", "赤.png", "--highlight-interference"]):  # fmt: skip
+             _code, said = self.say(self.box, *args)
+             with self.subTest(args=args):
+                 self.assertIsNone(SENTENCE.search(said), said)
+diff --git a/src/Mod/Unified/TestLookInsideGui.py b/src/Mod/Unified/TestLookInsideGui.py
+index 151a23d68..12e5f298e 100644
+--- a/src/Mod/Unified/TestLookInsideGui.py
++++ b/src/Mod/Unified/TestLookInsideGui.py
+@@ -62,7 +62,10 @@ class LookInsideTest(unittest.TestCase):
+         self.bar.turn()
+         self.assertNotEqual(look.keep_high, high)
+         self.bar.number.setValue(0)
+-        wait(500)
++        for _ in range(50):  # (a slow machine)
++            wait(100)
++            if look.caps.getNumChildren() > look.hold:
++                break
+         self.assertEqual(look.caps.getNumChildren() - look.hold, 1)  # the pipe, not the block
+         self.bar.axes.button(0).click()
+         self.assertFalse(look.clip.on.getValue())
+-- 
+2.43.0
+

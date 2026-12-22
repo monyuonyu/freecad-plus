@@ -1,0 +1,1300 @@
+From 4efb4280c484ab2cfa849c7155d3a864fd9a0ccc Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 09:28:03 +0900
+Subject: [PATCH 1255/1271] Measure by clicking: a bar over the 3D view for
+ edges, faces and points; the distance is drawn on the model
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt                |   2 +-
+ src/Mod/Unified/CommandAliases.py             |   3 +-
+ src/Mod/Unified/ContextRules.py               |   5 +
+ src/Mod/Unified/FootBarGui.py                 | 246 +++++++++++++++++
+ .../translations/UnifiedWording_ja.ts         |  51 +++-
+ src/Mod/Unified/Gui/Workbench.cpp             |   4 +-
+ src/Mod/Unified/InitGui.py                    |   2 +
+ src/Mod/Unified/LookInsideGui.py              |  98 ++-----
+ src/Mod/Unified/MeasureBarGui.py              |  28 +-
+ src/Mod/Unified/MeasureMath.py                |  98 ++++++-
+ src/Mod/Unified/RulerGui.py                   | 258 ++++++++++++++++++
+ src/Mod/Unified/TestMeasureMath.py            |  18 ++
+ src/Mod/Unified/TestRulerGui.py               | 125 +++++++++
+ src/Mod/Unified/TestWording.py                |   2 +-
+ src/Mod/Unified/UnifiedChrome.py              |   2 +-
+ src/Mod/Unified/Wording.py                    |   2 +-
+ 16 files changed, 843 insertions(+), 101 deletions(-)
+ create mode 100644 src/Mod/Unified/FootBarGui.py
+ create mode 100644 src/Mod/Unified/RulerGui.py
+ create mode 100644 src/Mod/Unified/TestRulerGui.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index c206c9b46..61444fdf2 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -130,7 +130,7 @@ list(APPEND Unified_Scripts AssemblySequence.py TestAssemblySequence.py assembly
+ # cable as a tube for the design check, the room to plug and unplug ("FreeCADCmd -t TestCableRoute")
+ list(APPEND Unified_Scripts CableRoute.py TestCableRoute.py cable-route.md)
+ if(BUILD_GUI)
+-    list(APPEND Unified_Scripts CableRouteGui.py RequirementsGui.py TestRequirementsGui.py LookInsideGui.py TestLookInsideGui.py)
++    list(APPEND Unified_Scripts CableRouteGui.py RequirementsGui.py TestRequirementsGui.py FootBarGui.py LookInsideGui.py TestLookInsideGui.py RulerGui.py TestRulerGui.py)
+ endif(BUILD_GUI)
+ # The frames of a motion made into a video (the design check's sweeps, the assembly sequence)
+ list(APPEND Unified_Scripts RenderFrames.py)
+diff --git a/src/Mod/Unified/CommandAliases.py b/src/Mod/Unified/CommandAliases.py
+index 537ff7e98..e285a80a8 100644
+--- a/src/Mod/Unified/CommandAliases.py
++++ b/src/Mod/Unified/CommandAliases.py
+@@ -61,7 +61,8 @@ ALIASES = {
+     "Part_CrossSections": ["輪切り", "等間隔の断面", "スライス", "Slice", "Cross sections"],
+     "Part_RefineShape": ["形を整える", "継ぎ目を消す", "Refine"],
+     "Part_CheckGeometry": ["形を調べる", "形状チェック", "Check geometry"],
+-    "Std_Measure": ["測る", "測定", "寸法を測る", "距離", "長さ", "Measure", "Distance"],
++    "Unified_Ruler": ["測る", "計測", "距離", "長さ", "寸法を測る", "定規", "ものさし", "点と点の距離", "Measure", "Ruler", "Distance"],
++    "Std_Measure": ["くわしく測る", "測る", "測定", "寸法を測る", "距離", "長さ", "Measure", "Distance"],
+     "Std_MassProperties": ["重さ", "質量", "重心", "体積", "Mass", "Weight", "Center of gravity"],
+     "Std_TransformManip": ["動かす", "移動", "回す", "Move", "Transform"],
+     "Std_Placement": ["配置", "位置を数値で", "Placement"],
+diff --git a/src/Mod/Unified/ContextRules.py b/src/Mod/Unified/ContextRules.py
+index b19a259ef..e50373d46 100644
+--- a/src/Mod/Unified/ContextRules.py
++++ b/src/Mod/Unified/ContextRules.py
+@@ -11,6 +11,8 @@ No Qt here: the rules are tested without the GUI (TestContextRules.py). The bar
+ asks actions_for_selection() and runs a tool with run() / run_with_value().
+ """
+ 
++import sys
++
+ import FreeCAD as App
+ 
+ from CliWords import translate  # (the words of the user on the command line too)
+@@ -362,6 +364,9 @@ def _linked_from_elsewhere():
+ 
+ def actions_for_selection():
+     """For the bar: [(command, translated label, field unit or "")]"""
++    ruler = sys.modules.get("RulerGui")
++    if ruler is not None and ruler.is_open():
++        return []  # (the clicks are for the measuring)
+     picks = selection_picks()
+     kind = classify(picks)
+     if kind not in ("two picks", "two parts", "parts") and _linked_from_elsewhere():
+diff --git a/src/Mod/Unified/FootBarGui.py b/src/Mod/Unified/FootBarGui.py
+new file mode 100644
+index 000000000..c3474eae7
+--- /dev/null
++++ b/src/Mod/Unified/FootBarGui.py
+@@ -0,0 +1,246 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The bars at the foot of the 3D view (断面・分解, 測る): a tool that only looks, so it needs no
++panel. A bar follows the size of its view, goes with it and with its document, and closes with
++Esc. Several stand one above the other. Marks draws lines and numbers on the model for them.
++"""
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtGui, QtWidgets
++
++_open = []  # the bars, the lowest first
++TAG = ("QLabel { background: #1f5fe0; color: white; border-radius: 6px; padding: 2px 7px; font-weight: bold; }")
++
++
++def view3d():
++    gdoc = Gui.ActiveDocument
++    view = gdoc.ActiveView if gdoc else None
++    return view if view is not None and hasattr(view, "getSceneGraph") and hasattr(view, "graphicsView") else None
++
++
++def view_widget(view):
++    return view.graphicsView()
++
++
++class FootBar(QtWidgets.QFrame):
++    WIDEST = 760
++
++    def __init__(self, name, doc, view):
++        super().__init__(Gui.getMainWindow())
++        self.setObjectName(name)
++        self.setStyleSheet("QFrame#%s { background: palette(window); border: 1px solid palette(mid);"
++                           " border-radius: 10px; }" % name)  # fmt: skip
++        self.setAutoFillBackground(False)
++        self.doc = doc
++        self.view = view
++        self.closed = False
++        self.viewport = view.graphicsView().viewport()
++        self.row = QtWidgets.QHBoxLayout(self)
++        self.row.setContentsMargins(12, 6, 8, 6)
++        self.row.setSpacing(6)
++
++    def begin(self, close_tip):
++        """The bar is filled: its ✕, and show it"""
++        end = QtWidgets.QToolButton()
++        end.setText("✕")
++        end.setAutoRaise(True)
++        end.setToolTip(close_tip)
++        end.clicked.connect(self.end)
++        self.row.addWidget(end)
++        esc = QtGui.QShortcut(QtGui.QKeySequence(QtCore.Qt.Key_Escape), self)
++        esc.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
++        esc.activated.connect(self.escape)
++        for w in (self.viewport, view_widget(self.view)):
++            w.installEventFilter(self)
++        App.addDocumentObserver(self)
++        _open.append(self)
++        self.settle()
++        self.show()
++        self.raise_()
++
++    def add_line(self):
++        line = QtWidgets.QFrame()
++        line.setFrameShape(QtWidgets.QFrame.VLine)
++        line.setStyleSheet("color: palette(mid);")
++        self.row.addWidget(line)
++
++    def escape(self):
++        self.end()
++
++    def settle(self):
++        """At the foot of the view, in its middle, above the bars that were there"""
++        if self.closed:
++            return
++        room = self.viewport.width() - 24
++        self.adjustSize()
++        self.resize(max(self.minimumSizeHint().width(), min(room, self.WIDEST)), self.sizeHint().height())
++        below = 0
++        for bar in _open[: _open.index(self)] if self in _open else []:
++            if bar.viewport is self.viewport:
++                below += bar.height() + 8
++        at = self.viewport.mapTo(self.parentWidget(), QtCore.QPoint(
++            max(12, (self.viewport.width() - self.width()) // 2),
++            self.viewport.height() - self.height() - 14 - below))  # fmt: skip
++        self.move(at)
++
++    def eventFilter(self, obj, event):
++        kind = event.type()
++        if not self.closed:
++            if kind == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Escape and _open and _open[-1] is self:
++                self.escape()  # (the keys go to the view after a click in it)
++                return True
++            if obj is not self.viewport:
++                return False
++            if kind == QtCore.QEvent.Resize:
++                QtCore.QTimer.singleShot(0, self.settle)
++            elif kind == QtCore.QEvent.Hide:
++                self.hide()
++            elif kind == QtCore.QEvent.Show:
++                self.show()
++                QtCore.QTimer.singleShot(0, self.settle)
++        return False
++
++    def slotDeletedDocument(self, doc):
++        if doc == self.doc:
++            self.end()
++
++    def leave(self):
++        """What the tool put in the view goes (a subclass)"""
++
++    def end(self):
++        if self.closed:
++            return
++        self.closed = True
++        App.removeDocumentObserver(self)
++        if self in _open:
++            _open.remove(self)
++        try:
++            for w in (self.viewport, view_widget(self.view)):
++                w.removeEventFilter(self)
++        except (RuntimeError, ReferenceError):
++            pass  # the view is gone already
++        try:
++            self.leave()
++        except (RuntimeError, ReferenceError):
++            pass
++        self.hide()
++        self.deleteLater()
++        for bar in list(_open):
++            bar.settle()
++
++
++class Marks(QtCore.QObject):
++    """Lines and dots over the model, and numbers beside them that stay where they are on the
++    screen while the view turns. [MeasureMath.Mark]"""
++
++    def __init__(self, view):
++        super().__init__()
++        from pivy import coin
++
++        self.coin = coin
++        self.view = view
++        self.viewport = view.graphicsView().viewport()
++        self.scene = view.getSceneGraph()
++        self.marks, self.tags = [], []
++        self.camera = None
++        self.root = coin.SoSeparator()
++        for kind, field, value in (("SoPickStyle", "style", coin.SoPickStyle.UNPICKABLE),
++                                   ("SoLightModel", "model", coin.SoLightModel.BASE_COLOR),
++                                   ("SoDepthBuffer", "test", False)):  # fmt: skip
++            node = getattr(coin, kind)()
++            getattr(node, field).setValue(value)
++            self.root.addChild(node)
++        self.drawn = coin.SoSeparator()
++        self.root.addChild(self.drawn)
++        self.scene.addChild(self.root)
++        self.follow = QtCore.QTimer(self)
++        self.follow.setInterval(40)
++        self.follow.timeout.connect(self.place)
++
++    def show(self, marks):
++        self.drawn.removeAllChildren()
++        self.marks = [m for m in marks if m.points]
++        for m in self.marks:
++            for color, wide in (((1, 1, 1), 5.0), ((0.12, 0.37, 0.88), 2.5)):
++                self._line(m, color, wide)
++        while len(self.tags) < len(self.marks):
++            tag = QtWidgets.QLabel(self.viewport)
++            tag.setObjectName("UnifiedMarkTag")
++            tag.setStyleSheet(TAG)
++            tag.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
++            self.tags.append(tag)
++        for tag in self.tags:
++            tag.hide()
++        self.camera = None
++        if self.marks:
++            self.place()
++            self.follow.start()
++        else:
++            self.follow.stop()
++
++    def _line(self, mark, color, wide):
++        coin = self.coin
++        part = coin.SoSeparator()
++        rgb, style, coords = coin.SoBaseColor(), coin.SoDrawStyle(), coin.SoCoordinate3()
++        rgb.rgb = color
++        style.lineWidth = wide if not mark.dashed else wide / 2
++        style.pointSize = wide + 5
++        if mark.dashed:
++            style.linePattern = 0x0F0F
++        coords.point.setValues(0, len(mark.points), [tuple(p) for p in mark.points])
++        for node in (rgb, style, coords):
++            part.addChild(node)
++        if len(mark.points) > 1:
++            lines = coin.SoLineSet()
++            lines.numVertices = len(mark.points)
++            part.addChild(lines)
++        if mark.dots:
++            part.addChild(coin.SoPointSet())
++        self.drawn.addChild(part)
++
++    def _key(self):
++        cam = self.view.getCameraNode()
++        key = [tuple(cam.position.getValue().getValue()), tuple(cam.orientation.getValue().getValue())]
++        key += [getattr(cam, f).getValue() for f in ("height", "heightAngle") if hasattr(cam, f)]
++        return (*key, self.viewport.width(), self.viewport.height())
++
++    def place(self):
++        """Each number beside the middle of its line, not one over another"""
++        try:
++            key = self._key()
++            if key == self.camera:
++                return
++            self.camera = key
++            ratio = self.viewport.devicePixelRatioF()
++            high = self.viewport.height() * ratio
++            taken = []
++            for tag, m in zip(self.tags, self.marks):
++                if not m.text:
++                    continue
++                x, y = self.view.getPointOnViewport(m.middle())
++                tag.setText(m.text)
++                tag.adjustSize()
++                rect = QtCore.QRect(QtCore.QPoint(int(x / ratio) - tag.width() // 2, int((high - y) / ratio) - tag.height() - 8),
++                                    tag.size())  # fmt: skip
++                for _ in range(6):
++                    if not any(rect.intersects(r) for r in taken):
++                        break
++                    rect.translate(0, tag.height() + 3)
++                taken.append(rect)
++                tag.move(rect.topLeft())
++                tag.setVisible(self.viewport.rect().intersects(rect))
++        except (RuntimeError, ReferenceError):
++            self.follow.stop()  # the view is gone
++
++    def close(self):
++        self.follow.stop()
++        try:
++            for tag in self.tags:
++                tag.hide()
++                tag.deleteLater()
++            k = self.scene.findChild(self.root)
++            if k >= 0:
++                self.scene.removeChild(k)
++        except (RuntimeError, ReferenceError):
++            pass
++        self.tags, self.marks = [], []
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index e920ce168..1e90c0cbe 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -8157,11 +8157,11 @@ Select the method to attach this sketch to selected objects.</source>
+     <name>StdCmdMeasure</name>
+     <message>
+         <source>Measures a feature</source>
+-        <translation>選んだ物の長さ・距離・角度・面積を測ります</translation>
++        <translation>選んだ物の長さ・距離・角度・面積を、測り方や単位を選んで測ります</translation>
+     </message>
+     <message>
+         <source>&amp;Measure</source>
+-        <translation>測る</translation>
++        <translation>くわしく測る</translation>
+     </message>
+ </context>
+ <context>
+@@ -13006,6 +13006,53 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>組む人への一言。3D のページで、この部品の手順と一緒に出ます</translation>
+     </message>
+ </context>
++<context>
++    <name>Unified_Ruler</name>
++    <message>
++        <source>Measure</source>
++        <translation>測る</translation>
++    </message>
++    <message>
++        <source>Click an edge or a face for its size, another for the distance between them, or two points. Again to close</source>
++        <translation>縁か面を押すとその大きさ、もう 1 つ押すと間の距離。2 つの点の間も測れます。もう一度押すと閉じます</translation>
++    </message>
++    <message>
++        <source>Edges, faces</source>
++        <translation>縁・面</translation>
++    </message>
++    <message>
++        <source>Points</source>
++        <translation>点</translation>
++    </message>
++    <message>
++        <source>More…</source>
++        <translation>くわしく…</translation>
++    </message>
++    <message>
++        <source>The panel with all kinds of measurement, units and the sum of several</source>
++        <translation>測り方や単位を選ぶ窓。いくつかの合計も出せます</translation>
++    </message>
++    <message>
++        <source>Close (Esc)</source>
++        <translation>閉じる（Esc）</translation>
++    </message>
++    <message>
++        <source>Click a point</source>
++        <translation>点を押す</translation>
++    </message>
++    <message>
++        <source>Click an edge or a face</source>
++        <translation>縁か面を押す</translation>
++    </message>
++    <message>
++        <source>Another one: the distance</source>
++        <translation>もう 1 つ押すと間の距離</translation>
++    </message>
++    <message>
++        <source>These two cannot be measured</source>
++        <translation>この 2 つの間は測れません</translation>
++    </message>
++</context>
+ <context>
+     <name>Unified_LookInside</name>
+     <message>
+diff --git a/src/Mod/Unified/Gui/Workbench.cpp b/src/Mod/Unified/Gui/Workbench.cpp
+index 960c5b46a..d45feda2a 100644
+--- a/src/Mod/Unified/Gui/Workbench.cpp
++++ b/src/Mod/Unified/Gui/Workbench.cpp
+@@ -367,7 +367,7 @@ Gui::ToolBarItem* Workbench::classicToolBars() const
+     check->textUnderIcons = true;
+     check->hiddenWhileEditing = true;
+     check->setCommand("Unified Check");
+-    *check << "Std_Measure"
++    *check << "Unified_Ruler"
+            << "Unified_LookInside"
+            << "Unified_DesignCheck"
+            << "Unified_CableRoute"
+@@ -438,7 +438,7 @@ void addToolStrip(Gui::ToolBarItem& strip)
+           << "Std_TransformManip"
+           << "Unified_SnapFaces"
+           << "Unified_SnapContact"
+-          << "Std_Measure"
++          << "Unified_Ruler"
+           << "Unified_LookInside"
+           << "Separator"
+           << "Unified_NewDrawing"
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index 3d17864c0..15c1acacc 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -70,6 +70,8 @@ class UnifiedWorkbench(Workbench):
+         load_optional("RequirementsGui")
+         # 断面・分解で見る: 3D 画面の下の帯。画面だけで、文書は変わらない
+         load_optional("LookInsideGui")
++        # 測る: 縁・面・点を押すだけ。画面の下の帯
++        load_optional("RulerGui")
+         # 変更を見張る: ファイルやモデルを作るスクリプトが変わったら開き直す（--watch・--watch-script）
+         if load_optional("LiveReloadGui"):
+             import LiveReloadGui
+diff --git a/src/Mod/Unified/LookInsideGui.py b/src/Mod/Unified/LookInsideGui.py
+index a79bb446d..9bb5295ac 100644
+--- a/src/Mod/Unified/LookInsideGui.py
++++ b/src/Mod/Unified/LookInsideGui.py
+@@ -10,9 +10,10 @@ work together, and both are gone when the bar is closed. The page of --export-we
+ 
+ import FreeCAD as App
+ import FreeCADGui as Gui
+-from PySide import QtCore, QtGui, QtWidgets
++from PySide import QtCore, QtWidgets
+ 
+ import DesignCheck
++from FootBarGui import FootBar, view3d
+ 
+ translate = App.Qt.translate
+ CONTEXT = "Unified_LookInside"
+@@ -229,23 +230,13 @@ def _color(obj):
+     return (0.8, 0.8, 0.8)
+ 
+ 
+-class LookBar(QtWidgets.QFrame):
++class LookBar(FootBar):
+     """The bar at the foot of the 3D view"""
+ 
+     def __init__(self, doc, view):
+-        super().__init__(Gui.getMainWindow())
+-        self.setObjectName("UnifiedLookInside")
+-        self.setStyleSheet("QFrame#UnifiedLookInside { background: palette(window); border: 1px solid palette(mid);"
+-                           " border-radius: 10px; }")  # fmt: skip
+-        self.setAutoFillBackground(False)
+-        self.doc = doc
+-        self.closed = False
++        super().__init__("UnifiedLookInside", doc, view)
+         self.look = Look(doc, view)
+-        self.viewport = view.graphicsView().viewport()
+-        self.viewport.installEventFilter(self)
+-        lay = QtWidgets.QHBoxLayout(self)
+-        lay.setContentsMargins(12, 6, 8, 6)
+-        lay.setSpacing(6)
++        lay = self.row
+         lay.addWidget(QtWidgets.QLabel(tr("Cut")))
+         self.axes = QtWidgets.QButtonGroup(self)
+         self.axes.setExclusive(False)
+@@ -277,22 +268,13 @@ class LookBar(QtWidgets.QFrame):
+         self.middle.setText(tr("Middle"))
+         self.middle.clicked.connect(self.to_middle)
+         lay.addWidget(self.middle)
+-        line = QtWidgets.QFrame()
+-        line.setFrameShape(QtWidgets.QFrame.VLine)
+-        line.setStyleSheet("color: palette(mid);")
+-        lay.addWidget(line)
++        self.add_line()
+         lay.addWidget(QtWidgets.QLabel(tr("Pull apart")))
+         self.pull = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+         self.pull.setRange(0, STEPS)
+         self.pull.setMinimumWidth(110)
+         self.pull.valueChanged.connect(self.pulled)
+         lay.addWidget(self.pull, 1)
+-        end = QtWidgets.QToolButton()
+-        end.setText("✕")
+-        end.setAutoRaise(True)
+-        end.setToolTip(tr("Close: the model as it was (Esc)"))
+-        end.clicked.connect(self.end)
+-        lay.addWidget(end)
+         self.several = len(self.look.shapes) > 1
+         self.pull.setEnabled(self.several)
+         self.rest = QtCore.QTimer(self)
+@@ -307,36 +289,8 @@ class LookBar(QtWidgets.QFrame):
+         self.again.setSingleShot(True)
+         self.again.setInterval(300)
+         self.again.timeout.connect(self.read_again)
+-        esc = QtGui.QShortcut(QtGui.QKeySequence(QtCore.Qt.Key_Escape), self)
+-        esc.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+-        esc.activated.connect(self.end)
+-        App.addDocumentObserver(self)
+         self.usable()
+-        self.settle()
+-        self.show()
+-        self.raise_()
+-
+-    # -- where it is
+-    def settle(self):
+-        """At the foot of the view, in its middle"""
+-        room = self.viewport.width() - 24
+-        self.adjustSize()
+-        self.resize(max(self.minimumSizeHint().width(), min(room, 760)), self.sizeHint().height())
+-        at = self.viewport.mapTo(self.parentWidget(), QtCore.QPoint(
+-            max(12, (self.viewport.width() - self.width()) // 2), self.viewport.height() - self.height() - 14))  # fmt: skip
+-        self.move(at)
+-
+-    def eventFilter(self, _obj, event):
+-        kind = event.type()
+-        if not self.closed:
+-            if kind == QtCore.QEvent.Resize:
+-                QtCore.QTimer.singleShot(0, self.settle)
+-            elif kind == QtCore.QEvent.Hide:
+-                self.hide()
+-            elif kind == QtCore.QEvent.Show:
+-                self.show()
+-                QtCore.QTimer.singleShot(0, self.settle)
+-        return False
++        self.begin(tr("Close: the model as it was (Esc)"))
+ 
+     # -- the cut
+     def usable(self):
+@@ -401,6 +355,10 @@ class LookBar(QtWidgets.QFrame):
+ 
+     # -- pulled apart
+     def pulled(self, value):
++        if value:
++            import RulerGui
++
++            RulerGui.close()  # (its lines are where the parts really are)
+         self.look.pull(value / STEPS)
+         if self.look.axis is not None:
+             self.look.clear_caps()
+@@ -418,33 +376,13 @@ class LookBar(QtWidgets.QFrame):
+         if doc == self.doc and not self.closed:
+             self.again.start()
+ 
+-    def slotDeletedDocument(self, doc):
+-        if doc == self.doc:
+-            self.end()
+-
+-    def end(self):
++    def leave(self):
+         global _bar
+-        if self.closed:
+-            return
+-        self.closed = True
+-        for t in (self.rest, self.next, self.again):
+-            t.stop()
+-        App.removeDocumentObserver(self)
+-        try:
+-            self.viewport.removeEventFilter(self)
+-            self.look.close()
+-        except (RuntimeError, ReferenceError):
+-            pass  # the view is gone already
+-        self.hide()
+-        self.deleteLater()
+         if _bar is self:
+             _bar = None
+-
+-
+-def _view():
+-    gdoc = Gui.ActiveDocument
+-    view = gdoc.ActiveView if gdoc else None
+-    return view if view is not None and hasattr(view, "getSceneGraph") and hasattr(view, "graphicsView") else None
++        for t in (self.rest, self.next, self.again):
++            t.stop()
++        self.look.close()
+ 
+ 
+ class LookInsideCommand:
+@@ -460,18 +398,18 @@ class LookInsideCommand:
+         }
+ 
+     def IsActive(self):
+-        return _bar is not None or _view() is not None
++        return _bar is not None or view3d() is not None
+ 
+     def Activated(self):
+         global _bar
+         if _bar is not None:
+-            same = _bar.viewport is _view().graphicsView().viewport() if _view() else True
++            same = _bar.viewport is view3d().graphicsView().viewport() if view3d() else True
+             _bar.end()
+             if same:
+                 return
+         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+         try:
+-            _bar = LookBar(App.ActiveDocument, _view())
++            _bar = LookBar(App.ActiveDocument, view3d())
+         finally:
+             QtWidgets.QApplication.restoreOverrideCursor()
+ 
+diff --git a/src/Mod/Unified/MeasureBarGui.py b/src/Mod/Unified/MeasureBarGui.py
+index 1e0759c49..051fdfc83 100644
+--- a/src/Mod/Unified/MeasureBarGui.py
++++ b/src/Mod/Unified/MeasureBarGui.py
+@@ -64,13 +64,13 @@ def copy(item):
+     _status(translate(CTX, "Copied {}").format(item.number()))
+ 
+ 
+-def keep(result, picked, button=None):
++def keep(result, picked, button=None, doc=None):
+     try:
+         import MeasureGui  # noqa: F401  (how the Measure objects are drawn)
+     except Exception:
+         pass
+     try:
+-        obj = M.keep(result, picked)
++        obj = M.keep(result, picked, doc)
+     except Exception as e:
+         App.Console.PrintWarning(translate("CommandLine", "Keep the dimension: {0}").format(e) + "\n")
+         return None
+@@ -88,6 +88,26 @@ TAG_STYLE = ("QToolButton { background: white; border: 1px solid #3a6fd8; border
+              " QToolButton:hover { background: #eaf1ff; }")
+ 
+ 
++class _Tags(QtWidgets.QWidget):
++    """The numbers above the bar, and as long as they are shown the line on the model"""
++
++    marks = None
++
++    def draw(self, marks):
++        from FootBarGui import Marks, view3d
++
++        view = view3d()
++        if view is not None and marks:
++            self.marks = Marks(view)
++            self.marks.show([M.Mark(m.points, "", m.dashed, m.dots) for m in marks])
++
++    def hideEvent(self, event):
++        super().hideEvent(event)
++        if self.marks is not None:
++            self.marks.close()
++            self.marks = None
++
++
+ def _measure_tags(mw, result):
+     """The numbers as tags above the bar's left end, like the length tags on the model (the bar
+     places them and takes them away: ContextBar.cpp)"""
+@@ -95,8 +115,10 @@ def _measure_tags(mw, result):
+         old.hide()
+         old.setObjectName("")
+         old.deleteLater()
+-    box = QtWidgets.QWidget(mw)
++    box = _Tags(mw)
+     box.hide()
++    if not result.single:  # (one pick is lit up already)
++        box.draw(result.marks)
+     box.setObjectName("UnifiedContextTags")
+     lay = QtWidgets.QHBoxLayout(box)
+     lay.setContentsMargins(0, 0, 0, 0)
+diff --git a/src/Mod/Unified/MeasureMath.py b/src/Mod/Unified/MeasureMath.py
+index 5099b9072..604762c51 100644
+--- a/src/Mod/Unified/MeasureMath.py
++++ b/src/Mod/Unified/MeasureMath.py
+@@ -86,8 +86,22 @@ class Keep:
+         return "Keep({}, {})".format(self.kind, self.picks)
+ 
+ 
++class Mark:
++    """What shows the measurement on the model: a line through the points (one: a dot) and a number"""
++
++    def __init__(self, points, text="", dashed=False, dots=True):
++        self.points = [App.Vector(p) for p in points]
++        self.text = text
++        self.dashed = dashed
++        self.dots = dots
++
++    def middle(self):
++        return (self.points[0] + self.points[-1]) * 0.5
++
++
+ class Result:
+-    def __init__(self, items=(), keep=None, single=False):
++    def __init__(self, items=(), keep=None, single=False, marks=()):
++        self.marks = list(marks)
+         self.items = list(items)
+         self.keep = keep
+         # One pick: a small hint (length, area), not the main thing of the bar
+@@ -207,9 +221,9 @@ def _min_distance(a, b):
+ # --- measuring ----------------------------------------------------------------------------
+ 
+ 
+-def face_sides(face, normal):
+-    """(long, short): the two sizes of a flat face, rounded corners and holes and all, along its
+-    longest straight edge and across it. None for a face with no straight edge (a disc: its
++def _face_box(face, normal):
++    """(along, across, lowest, highest): how far a flat face goes, rounded corners and holes and all,
++    along its longest straight edge and across it. None for a face with no straight edge (a disc: its
+     diameter says it). The edges of a lid with rounded corners give the lengths up to where the
+     rounding starts; this is the size of the lid."""
+     import Part
+@@ -245,33 +259,90 @@ def face_sides(face, normal):
+                 hi[k] = t if hi[k] is None else max(hi[k], t)
+     if lo[0] is None:
+         return None
++    return along, across, lo, hi
++
++
++def face_sides(face, normal):
++    """(long, short): the two sizes of a flat face, see _face_box. None without a straight edge"""
++    box = _face_box(face, normal)
++    if box is None:
++        return None
++    _along, _across, lo, hi = box
+     sizes = sorted((hi[0] - lo[0], hi[1] - lo[1]), reverse=True)
+     return sizes[0], sizes[1]
+ 
+ 
++def _side_lines(face, normal):
++    """The two sizes of a flat face as lines along two of its sides"""
++    box = _face_box(face, normal)
++    if box is None:
++        return []
++    along, across, lo, hi = box
++    base = normal * App.Vector(face.Vertexes[0].Point).dot(normal)
++    at = lambda u, v: base + along * u + across * v
++    out = []
++    for p, q in ((at(lo[0], lo[1]), at(hi[0], lo[1])), (at(hi[0], lo[1]), at(hi[0], hi[1]))):
++        out.append(Mark([p, q], Item("span", (q - p).Length).text(), dots=False))
++    return out
++
++
+ def measure_one(e, pick=0):
+     if e.kind == "line" or e.kind == "curve":
+-        return Result([Item("length", e.shape.Length)], Keep("length", [pick]), single=True)
++        item = Item("length", e.shape.Length)
++        middle = e.shape.valueAt(e.shape.getParameterByLength(e.shape.Length / 2))
++        return Result([item], Keep("length", [pick]), single=True, marks=[Mark([middle], item.text(), dots=False)])
+     if e.kind == "circle":
+         items = [Item("diameter", 2 * e.radius), Item("radius", e.radius)]
+-        return Result(items, Keep("diameter", [pick]), single=True)
++        return Result(items, Keep("diameter", [pick]), single=True, marks=[Mark([e.origin], "⌀" + items[0].text())])
+     if e.kind == "cylinder":
+         items = [Item("diameter", 2 * e.radius), Item("radius", e.radius)]
+-        return Result(items, Keep("diameter", [pick]), single=True)
++        return Result(items, Keep("diameter", [pick]), single=True, marks=[Mark([e.origin], "⌀" + items[0].text())])
+     if e.kind in ("plane", "surface"):
+         items = [Item("area", e.shape.Area, "area")]
++        marks = []
+         if e.kind == "plane":
+             try:
+                 sides = face_sides(e.shape, e.direction)
++                marks = _side_lines(e.shape, e.direction)
+             except Exception:
+                 sides = None
+             if sides is not None:
+                 items += [Item("span", sides[0]), Item("span2", sides[1])]
+-        return Result(items, Keep("area", [pick]), single=True)
++        if not marks:
++            marks = [Mark([e.shape.CenterOfMass], items[0].text(), dots=False)]
++        return Result(items, Keep("area", [pick]), single=True, marks=marks)
+     return Result()
+ 
+ 
+ def measure_two(a, b):
++    """The measurement of two elements, with the line that shows it on the model"""
++    result = _measure_two(a, b)
++    if result and not result.marks:
++        first = result.items[0].text()
++        points = result.keep.points if result.keep is not None else None
++        if points is None:
++            points = (a.origin, b.origin) if a.kind == "point" and b.kind == "point" else _min_distance(a, b)[1]
++        if points is not None:
++            result.marks = [Mark(points, first)]
++            # the gap to a face can end beside the face: from there to its middle, dashed
++            for e in (a, b):
++                if e.kind == "plane" and result.items[0].key in ("gap", "distance"):
++                    on = min(points, key=lambda p: abs((p - e.origin).dot(e.direction)))
++                    if _off_face(e, on):
++                        result.marks.append(Mark([on, e.origin], dashed=True, dots=False))
++    return result
++
++
++def _off_face(e, point):
++    import Part
++
++    try:
++        return e.shape.distToShape(Part.Vertex(point))[0] > 1e-6
++    except Exception:
++        return False
++
++
++def _measure_two(a, b):
+     # Point and point
+     if a.kind == "point" and b.kind == "point":
+         d = b.origin - a.origin
+@@ -284,7 +355,7 @@ def measure_two(a, b):
+         return Result(items, Keep("distance", [0, 1]))
+     # A point and something else: the point first
+     if b.kind == "point":
+-        r = measure_two(b, a)
++        r = _measure_two(b, a)
+         if r.keep is not None:
+             r.keep.picks = tuple(1 - i for i in r.keep.picks)
+         return r
+@@ -390,6 +461,15 @@ def measure_shapes(shapes):
+         return Result()
+ 
+ 
++def measure_points(p, q):
++    """Two points anywhere on the model"""
++    import Part
++
++    result = measure_two(Element(Part.Vertex(p)), Element(Part.Vertex(q)))
++    result.keep = Keep("points", points=(App.Vector(p), App.Vector(q)))
++    return result
++
++
+ def element_shape(root, sub):
+     """The picked element in global coordinates, or None (a whole object, not a vertex/edge/face)."""
+     element = sub.split(".")[-1] if sub else ""
+diff --git a/src/Mod/Unified/RulerGui.py b/src/Mod/Unified/RulerGui.py
+new file mode 100644
+index 000000000..0e9bb5a6c
+--- /dev/null
++++ b/src/Mod/Unified/RulerGui.py
+@@ -0,0 +1,258 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Measure (測る): a bar at the foot of the 3D view. Click an edge or a face: its size. Click
++another: the distance between them, drawn on the model with its number. Or click two points
++anywhere; a click near a corner or an edge takes it. The third click starts again.
++
++The same words and the same two kinds as in the page of --export-web. The panel with all kinds
++and units (Std_Measure) is one button away. What is measured: MeasureMath.py.
++"""
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtWidgets
++
++import MeasureBarGui as Shown
++import MeasureMath as M
++from FootBarGui import FootBar, Marks, view3d
++
++CONTEXT = "Unified_Ruler"
++NEAR = 14  # px: a corner this near takes the click; an edge 0.6 of it
++MANY = 400  # edges of a face looked at for that
++
++_bar = None
++
++
++def QT_TRANSLATE_NOOP(context, text):
++    return text
++
++
++def tr(text):
++    return App.Qt.translate(CONTEXT, text)
++
++
++def close():
++    if _bar is not None:
++        _bar.end()
++
++
++def is_open():
++    return _bar is not None
++
++
++def snapped(view, shape, point):
++    """The corner or the place on an edge of the picked element that is near the click on the
++    screen, or the place itself"""
++    import Part
++
++    at = view.getPointOnViewport(point)
++    far = lambda p: ((q := view.getPointOnViewport(p))[0] - at[0]) ** 2 + (q[1] - at[1]) ** 2
++    near = (NEAR * view.graphicsView().viewport().devicePixelRatioF()) ** 2
++    corners = [v.Point for v in shape.Vertexes[: 2 * MANY]]
++    if corners:
++        best = min(corners, key=far)
++        if far(best) < near:
++            return App.Vector(best)
++    if shape.ShapeType != "Vertex":
++        dot = Part.Vertex(point)
++        places = [App.Vector(e.distToShape(dot)[1][0][0]) for e in shape.Edges[:MANY]]
++        if places:
++            best = min(places, key=far)
++            if far(best) < near * 0.36 or shape.ShapeType == "Edge":
++                return best
++    return App.Vector(point)
++
++
++class RulerBar(FootBar):
++    def __init__(self, doc, view):
++        super().__init__("UnifiedRuler", doc, view)
++        self.points = False
++        self.picks = []  # edges and faces: (object, sub name); points: places
++        self.result = M.Result()
++        self.kinds = QtWidgets.QButtonGroup(self)
++        for k, text in enumerate((tr("Edges, faces"), tr("Points"))):
++            b = QtWidgets.QToolButton()
++            b.setText(text)
++            b.setCheckable(True)
++            b.setChecked(k == 0)
++            b.clicked.connect(lambda _on, i=k: self.choose(bool(i)))
++            self.kinds.addButton(b, k)
++            self.row.addWidget(b)
++        self.hint = QtWidgets.QLabel()
++        self.hint.setMinimumWidth(self.fontMetrics().horizontalAdvance("0") * 34)
++        self.row.addWidget(self.hint, 1)
++        self.values = []
++        self.keeper = QtWidgets.QToolButton()
++        self.keeper.setText(App.Qt.translate(Shown.CTX, "Keep the dimension"))
++        self.keeper.setToolTip(App.Qt.translate(Shown.CTX, "Leaves this measurement in the model, as a dimension that stays."))  # fmt: skip
++        self.keeper.clicked.connect(self.keep)
++        self.row.addWidget(self.keeper)
++        more = QtWidgets.QToolButton()
++        more.setText(tr("More…"))
++        more.setAutoRaise(True)
++        more.setToolTip(tr("The panel with all kinds of measurement, units and the sum of several"))
++        more.clicked.connect(self.more)
++        self.row.addWidget(more)
++        self.marks = Marks(view)
++        self.later = QtCore.QTimer(self)
++        self.later.setSingleShot(True)
++        self.later.setInterval(0)
++        self.later.timeout.connect(self.settle_selection)
++        self.mine = False  # the selection is changed by this bar
++        start = [(o, s) for o, s in Shown.picks() if M.element_shape(o, s) is not None]
++        self.picks = start if len(start) <= 2 else []
++        Gui.Selection.setSelectionStyle(1)  # (a click adds: no Ctrl to hold)
++        Gui.Selection.addObserver(self, 0)
++        self.measure()
++        self.begin(tr("Close (Esc)"))
++        self.select_picks()
++
++    # -- what is clicked
++    def choose(self, points):
++        self.points = points
++        self.start_again()
++
++    def start_again(self):
++        self.picks = []
++        self.select_picks()
++        self.measure()
++
++    def addSelection(self, doc, name, sub, point):
++        if self.mine or self.closed or doc != self.doc.Name:
++            return
++        obj = self.doc.getObject(name)
++        shape = M.element_shape(obj, sub) if obj is not None else None
++        if shape is None:
++            return
++        if len(self.picks) == 2:
++            self.picks = []
++        self.picks.append(snapped(self.view, shape, App.Vector(*point)) if self.points else (obj, sub))
++        self.measure()
++        self.later.start()
++
++    def removeSelection(self, doc, name, sub):
++        if self.mine or self.closed or self.points or doc != self.doc.Name:
++            return
++        self.picks = [(o, s) for o, s in self.picks if (o.Name, s) != (name, sub)]
++        self.measure()
++
++    def clearSelection(self, _doc):
++        if self.mine or self.closed or self.points:
++            return
++        self.picks = []
++        self.measure()
++
++    def settle_selection(self):
++        if not self.closed:
++            self.select_picks()
++
++    def select_picks(self):
++        """Lit up in the view: the edges and faces of this measurement and nothing else"""
++        self.mine = True
++        try:
++            Gui.Selection.clearSelection()
++            if not self.points:
++                for obj, sub in self.picks:
++                    Gui.Selection.addSelection(self.doc.Name, obj.Name, sub)
++        finally:
++            self.mine = False
++
++    # -- what comes out
++    def measure(self):
++        n = len(self.picks)
++        if self.points:
++            self.result = M.measure_points(*self.picks) if n == 2 else M.Result()
++            marks = self.result.marks or [M.Mark([p]) for p in self.picks]
++        else:
++            self.result = M.measure_picks(self.picks) if n else M.Result()
++            marks = self.result.marks
++        self.marks.show(marks)
++        if n == 0:
++            hint = tr("Click a point") if self.points else tr("Click an edge or a face")
++        elif n == 1:
++            hint = tr("Another one: the distance")
++        else:
++            hint = "" if self.result else tr("These two cannot be measured")
++        self.hint.setText(hint)
++        self.hint.setVisible(bool(hint))
++        for b in self.values:
++            b.hide()
++            b.deleteLater()
++        self.values = []
++        for item in self.result.items if n else []:
++            b = QtWidgets.QToolButton()
++            b.setAutoRaise(True)
++            b.setText(Shown.item_text(item))
++            b.setToolTip(App.Qt.translate(Shown.CTX, "Click to copy the number"))
++            b.clicked.connect(lambda _on=False, it=item: Shown.copy(it))
++            self.row.insertWidget(self.row.indexOf(self.keeper), b)
++            self.values.append(b)
++        self.keeper.setEnabled(bool(self.result) and self.result.keep is not None)
++        self.keeper.setText(App.Qt.translate(Shown.CTX, "Keep the dimension"))
++        if self.isVisible():
++            self.settle()
++
++    def keep(self):
++        picked = self.picks if not self.points else [(None, "")]
++        Shown.keep(self.result, picked, self.keeper, self.doc)
++
++    def more(self):
++        self.end()
++        Gui.runCommand("Std_Measure")
++
++    # -- the end
++    def escape(self):
++        """First the picks, then the bar"""
++        if self.picks:
++            self.start_again()
++        else:
++            self.end()
++
++    def slotRecomputedDocument(self, doc):
++        if doc == self.doc and not self.points and self.picks:
++            QtCore.QTimer.singleShot(0, lambda: None if self.closed else self.measure())
++
++    def slotDeletedObject(self, obj):
++        if any(not self.points and p[0] is obj for p in self.picks):
++            self.picks = []
++            QtCore.QTimer.singleShot(0, lambda: None if self.closed else self.measure())
++
++    def leave(self):
++        global _bar
++        if _bar is self:
++            _bar = None
++        self.later.stop()
++        Gui.Selection.removeObserver(self)
++        Gui.Selection.setSelectionStyle(0)
++        self.marks.close()
++
++
++class RulerCommand:
++    def GetResources(self):
++        return {
++            "Pixmap": "umf-measurement",
++            "MenuText": QT_TRANSLATE_NOOP("Unified_Ruler", "Measure"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Unified_Ruler",
++                "Click an edge or a face for its size, another for the distance between them, or two points. "
++                "Again to close",
++            ),
++        }
++
++    def IsActive(self):
++        return _bar is not None or (view3d() is not None and not Gui.Control.activeDialog())
++
++    def Activated(self):
++        global _bar
++        if _bar is not None:
++            same = view3d() is None or _bar.viewport is view3d().graphicsView().viewport()
++            _bar.end()
++            if same:
++                return
++        import LookInsideGui
++
++        if LookInsideGui._bar is not None:
++            LookInsideGui._bar.pull.setValue(0)
++        _bar = RulerBar(App.ActiveDocument, view3d())
++
++
++Gui.addCommand("Unified_Ruler", RulerCommand())
+diff --git a/src/Mod/Unified/TestMeasureMath.py b/src/Mod/Unified/TestMeasureMath.py
+index 6c4a91932..53c6eb34a 100644
+--- a/src/Mod/Unified/TestMeasureMath.py
++++ b/src/Mod/Unified/TestMeasureMath.py
+@@ -287,6 +287,24 @@ class TestMeasureMath(unittest.TestCase):
+         self.assertIn(obj, doc.getObject("Measurements").Group)
+         self.assertEqual(len(doc.Objects), before + 4)  # 3 measures + the group
+ 
++    def test_the_line_on_the_model_is_as_long_as_the_number_says(self):
++        shapes = [o.getSubObject(n) for o, n in (
++            (self.plate, "Face1"), (self.plate, face_with_normal(self.plate.Shape, V(0, 0, 1))), (self.plate, "Edge1"),
++            (self.plate, "Vertex3"), (self.plate, cylinder_faces(self.plate.Shape)[0]),
++            (self.plate, cylinder_faces(self.plate.Shape)[1]), (self.lid, "Face5"), (self.lid, "Edge3"),
++            (self.lid, "Vertex2"), (self.wedge, "Face1"), (self.wedge, "Vertex1"))]  # fmt: skip
++        for i, a in enumerate(shapes):
++            self.assertTrue(M.measure_shapes([a]).marks or a.ShapeType == "Vertex", i)
++            for j, b in enumerate(shapes):
++                r = M.measure_shapes([a, b]) if i != j else None
++                if not r or r.items[0].kind != "length":
++                    continue
++                self.assertTrue(r.marks, (i, j))
++                p, q = r.marks[0].points
++                self.assertAlmostEqual((q - p).Length, r.items[0].value, 5, (i, j, r))
++                self.assertEqual(r.marks[0].text, r.items[0].text())
++                self.assertEqual([m.dashed for m in r.marks[1:]], [True] * (len(r.marks) - 1))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/Mod/Unified/TestRulerGui.py b/src/Mod/Unified/TestRulerGui.py
+new file mode 100644
+index 000000000..0721659f5
+--- /dev/null
++++ b/src/Mod/Unified/TestRulerGui.py
+@@ -0,0 +1,125 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# Measuring with clicks in the 3D view (RulerGui.py):
++#   FreeCAD -t TestRulerGui
++
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtWidgets
++
++import ContextRules
++import FootBarGui
++import RulerGui
++
++
++def wait(ms=150):
++    timer = QtCore.QElapsedTimer()
++    timer.start()
++    while timer.elapsed() < ms:
++        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
++
++
++class RulerTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("Ruler")
++        self.a = self.doc.addObject("Part::Box", "A")
++        self.b = self.doc.addObject("Part::Box", "B")
++        self.b.Placement.Base = App.Vector(35, 50, 0)
++        self.doc.recompute()
++        self.view = Gui.getDocument(self.doc.Name).ActiveView
++        self.view.viewIsometric()
++        self.view.fitAll()
++        wait()
++        self.children = self.view.getSceneGraph().getNumChildren()
++
++    def tearDown(self):
++        RulerGui.close()
++        if self.doc is not None:
++            App.closeDocument(self.doc.Name)
++        wait(50)
++
++    def open(self):
++        Gui.runCommand("Unified_Ruler")
++        return RulerGui._bar
++
++    def click(self, obj, sub, point=(0, 0, 0)):
++        Gui.Selection.addSelection(self.doc.Name, obj.Name, sub, *point)
++        wait(60)
++
++    def tags(self, bar):
++        return [t.text() for t in bar.marks.tags if t.isVisible()]
++
++    def test_a_face_an_edge_and_the_gap(self):
++        bar = self.open()
++        self.click(self.a, "Face1")  # x = 0
++        self.assertEqual(self.tags(bar), ["10 mm", "10 mm"])
++        self.click(self.b, "Face1")  # x = 35
++        self.assertAlmostEqual(bar.result.items[0].value, 35)
++        self.assertEqual(self.tags(bar), ["35 mm"])
++        line = bar.marks.marks[0].points
++        self.assertAlmostEqual((line[0] - line[1]).Length, 35)
++        # the third click starts again, and only what it is about is lit up
++        self.click(self.a, "Edge1")
++        self.assertEqual(len(bar.picks), 1)
++        self.assertEqual(self.tags(bar), ["10 mm"])
++        self.assertEqual([s.SubElementNames for s in Gui.Selection.getSelectionEx()], [("Edge1",)])
++        # the tools beside a pick are not in the way meanwhile
++        self.assertEqual(ContextRules.actions_for_selection(), [])
++
++    def test_two_points_take_the_corners(self):
++        bar = self.open()
++        bar.kinds.button(1).click()
++        self.click(self.a, "Face6", (0.02, 0.01, 10))
++        self.assertEqual(tuple(bar.picks[0]), (0, 0, 10))
++        self.click(self.a, "Face6", (9.99, 9.98, 10))  # the same face again
++        self.assertAlmostEqual(bar.result.items[0].value, 200**0.5, 6)
++        self.assertEqual(Gui.Selection.getSelectionEx(), [])
++        bar.keep()
++        kept = [o for o in self.doc.Objects if o.isDerivedFrom("Measure::MeasureBase")]
++        self.assertEqual(len(kept), 1)
++        self.assertAlmostEqual(kept[0].Distance.Value, 200**0.5, 5)
++        # far from the corners and edges: the place itself
++        self.click(self.a, "Face6", (4, 5, 10))
++        self.assertEqual(tuple(bar.picks[0]), (4, 5, 10))
++
++    def test_what_was_picked_before_counts(self):
++        Gui.Selection.addSelection(self.doc.Name, "A", "Face1")
++        Gui.Selection.addSelection(self.doc.Name, "B", "Face1")
++        self.assertAlmostEqual(self.open().result.items[0].value, 35)
++
++    def test_nothing_stays(self):
++        bar = self.open()
++        self.click(self.a, "Face1")
++        bar.escape()
++        self.assertFalse(bar.closed)
++        self.assertEqual(bar.picks, [])
++        bar.escape()
++        self.assertTrue(bar.closed)
++        self.assertEqual(self.view.getSceneGraph().getNumChildren(), self.children)
++        self.assertEqual(FootBarGui._open, [])
++        wait(50)
++        self.click(self.a, "Face1")  # (nobody listens any more)
++
++    def test_the_part_goes_and_the_document_goes(self):
++        bar = self.open()
++        self.click(self.a, "Face1")
++        self.doc.removeObject("A")
++        wait(50)
++        self.assertEqual(bar.picks, [])
++        App.closeDocument(self.doc.Name)
++        self.doc = None
++        self.assertTrue(bar.closed)
++
++    def test_beside_the_cut(self):
++        import LookInsideGui
++
++        Gui.runCommand("Unified_LookInside")
++        look = LookInsideGui._bar
++        look.pull.setValue(500)
++        bar = self.open()
++        self.assertEqual(look.pull.value(), 0)
++        self.assertLess(bar.geometry().bottom(), look.geometry().top())
++        look.pull.setValue(300)
++        self.assertTrue(bar.closed)
++        look.end()
+diff --git a/src/Mod/Unified/TestWording.py b/src/Mod/Unified/TestWording.py
+index 01edbf8c3..1e0b78b0d 100644
+--- a/src/Mod/Unified/TestWording.py
++++ b/src/Mod/Unified/TestWording.py
+@@ -33,7 +33,7 @@ class WordingTest(unittest.TestCase):
+         self.assertEqual(names["PartDesign_Pocket"], "切り抜く")
+         self.assertEqual(names["PartDesign_Revolution"], "回す")
+         self.assertEqual(names["PartDesign_Mirrored"], "鏡に映す")
+-        self.assertEqual(names["Std_Measure"], "測る")
++        self.assertEqual(names["Std_Measure"], "くわしく測る")
+         self.assertEqual(names["Std_TransformManip"], "動かす")
+         self.assertEqual(names["Sketcher_CreateCircle"], "円（中心から）")
+         self.assertEqual(names["Sketcher_ConstrainCoincidentUnified"], "点をつなぐ")
+diff --git a/src/Mod/Unified/UnifiedChrome.py b/src/Mod/Unified/UnifiedChrome.py
+index 0a2dd91ef..e6ef833ca 100644
+--- a/src/Mod/Unified/UnifiedChrome.py
++++ b/src/Mod/Unified/UnifiedChrome.py
+@@ -698,7 +698,7 @@ KEYS = {
+     "H": "Unified_Hole",
+     "F": "PartDesign_Fillet",
+     "M": "Std_TransformManip",
+-    "D": "Std_Measure",
++    "D": "Unified_Ruler",
+ }
+ 
+ TEXT_WIDGETS = (
+diff --git a/src/Mod/Unified/Wording.py b/src/Mod/Unified/Wording.py
+index e98a95a91..6bb210022 100644
+--- a/src/Mod/Unified/Wording.py
++++ b/src/Mod/Unified/Wording.py
+@@ -27,7 +27,7 @@ TOOLS = {
+     "PartDesign_MultiTransform": ("並べ方を組み合わせる", "鏡に映す・並べるを組み合わせて、選んだ手順の形を写します"),
+     "PartDesign_Hole": ("穴", "選んだスケッチの円や点の位置に穴をあけます（ねじ穴・ざぐりも）"),
+     "Std_TransformManip": ("動かす", "選んだ物を、3D 画面の矢印と輪をドラッグして動かし・回します"),
+-    "Std_Measure": ("測る", "選んだ物の長さ・距離・角度・面積を測ります"),
++    "Std_Measure": ("くわしく測る", "選んだ物の長さ・距離・角度・面積を、測り方や単位を選んで測ります"),
+     # -- the bar next to the picks and the tool search
+     "Part_Mirror": ("鏡に映す", "選んだ形を、面を境に鏡に映した位置にもう 1 つ作ります"),
+     "Part_Boolean": ("足し合わせ・引き算・重なり", "2 つの形を足し合わせる・引き算する・重なりだけ残す、を選んで行います"),
+-- 
+2.43.0
+

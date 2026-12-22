@@ -1,0 +1,249 @@
+From ed46b7fdc9105c1a9e5977819c42950a9e6ba5a5 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 09:45:02 +0900
+Subject: [PATCH 1263/1271] The AI chat makes parts from a design file
+
+make_design builds the text in the open document, one undo step, and says what came out. It runs no
+code, so nothing has to be approved. What a person changed since is left, and the design goes
+into a new document.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AIAgentBridge.py              | 12 +++-
+ src/Mod/Unified/AIChatGui.py                  | 10 ++-
+ src/Mod/Unified/AITools.py                    | 44 ++++++++++++-
+ src/Mod/Unified/CMakeLists.txt                |  2 +-
+ .../Gui/Resources/translations/Unified_ja.ts  | 12 ++++
+ src/Mod/Unified/TestAITools.py                | 66 +++++++++++++++++++
+ 6 files changed, 140 insertions(+), 6 deletions(-)
+ create mode 100644 src/Mod/Unified/TestAITools.py
+
+diff --git a/src/Mod/Unified/AIAgentBridge.py b/src/Mod/Unified/AIAgentBridge.py
+index 527014760..f58ad3a5b 100644
+--- a/src/Mod/Unified/AIAgentBridge.py
++++ b/src/Mod/Unified/AIAgentBridge.py
+@@ -167,6 +167,7 @@ SYSTEM = """あなたは FreeCAD（日本語の統合環境）に組み込まれ
+ 
+ 道具（mcp__freecad__*）:
+ - get_document: 開いている文書の物の一覧（名前・ラベル・種類・親・妥当性・大きさ）と、今の選択
++- make_design: 部品や組み合わせを、短い設計の文（寸法・部品・手順・条件）から作る。design を空にして呼ぶと書き方が返る
+ - run_python: FreeCAD の中で Python を実行する。App/FreeCAD, Gui/FreeCADGui, Part, Sketcher, doc（開いている文書）が使える。
+   1 回の実行が「元に戻す」の 1 段になり、エラーが起きたらその回の変更は取り消される。最後に doc.recompute() は自動で行う
+ - screenshot: 3D の画面を撮って見る（向きを指定できる。利用者の視点は元に戻す）
+@@ -174,7 +175,11 @@ SYSTEM = """あなたは FreeCAD（日本語の統合環境）に組み込まれ
+ 
+ 進め方:
+ - 変える前に get_document で今の状態を見る。物は Name（内部名）で指し、利用者にはラベルで伝える
+-- 部品は PartDesign の Body の中で、スケッチ→押し出し…の手順で作るのが基本（後から直せるように）。
++- **新しく形を作るときは make_design を使う**（最初の 1 回は design を空にして書き方を読む）。Python より短く、
++  何も切れていない穴や外れた場所も失敗として返る。直すときは、直した全文をもう一度渡す（前の形は作り直される）。
++  返ってきた大きさ・体積・条件の値を、意図と比べる。寸法には名前を付け、満たすべき条件は need で書く
++- run_python は、今あるモデルを直すとき、文で書けない形（ロフト・スイープ・曲面など）、調べものに使う
++- Python で作る部品は PartDesign の Body の中で、スケッチ→押し出し…の手順で作るのが基本（後から直せるように）。
+   新しい物のラベルは日本語で付ける
+ - 手順の取り付け先は AttachmentSupport（古い名前の Support は今の FreeCAD では使えない）
+ - パターン（Mirrored・LinearPattern・PolarPattern・MultiTransform）を Python で作ったら、Originals などを
+@@ -190,6 +195,11 @@ SYSTEM = """あなたは FreeCAD（日本語の統合環境）に組み込まれ
+ 
+ TOOLS = [
+     ("get_document", "開いている文書の物の一覧と、今の選択を返す", {}, []),
++    ("make_design", "設計の文から部品を作る（1 回が元に戻すの 1 段）。できなかった手順と理由、部品の大きさ・体積、条件の値を返す。"
++                    "design を空にすると書き方の説明を返す",
++     {"design": {"type": "string", "description": "設計の全文"},
++      "description": {"type": "string", "description": "何を作るか（元に戻すの一覧に出る。日本語で短く）"}},
++     ["design", "description"]),
+     ("run_python", "FreeCAD の中で Python を実行する（1 回が元に戻すの 1 段。エラーなら取り消す）。"
+                    "print の出力と、最後の式の値を返す",
+      {"code": {"type": "string", "description": "実行する Python"},
+diff --git a/src/Mod/Unified/AIChatGui.py b/src/Mod/Unified/AIChatGui.py
+index 7f472a868..b71faf217 100644
+--- a/src/Mod/Unified/AIChatGui.py
++++ b/src/Mod/Unified/AIChatGui.py
+@@ -415,14 +415,18 @@ class ChatPanel(QtWidgets.QWidget):
+         labels = {
+             "get_document": translate("AIChat", "Looking at the model"),
+             "run_python": translate("AIChat", "Changing: {0}"),
++            "make_design": translate("AIChat", "Making: {0}") if args.get("design", "").strip()
++            else translate("AIChat", "Reading how a design is written"),
+             "screenshot": translate("AIChat", "Taking a look at the view"),
+             "design_check": translate("AIChat", "Running the design check"),
+         }
+         text = labels.get(name, name)
+-        if name == "run_python":
++        written = args.get("code" if name == "run_python" else "design", "")
++        if name == "run_python" or name == "make_design" and written.strip():
+             text = text.format(args.get("description", ""))
+-            self.codes.append(args.get("code", ""))
+-            link = ' <a href="code:%d">%s</a>' % (len(self.codes) - 1, html.escape(translate("AIChat", "code")))
++            self.codes.append(written)
++            word = translate("AIChat", "code") if name == "run_python" else translate("AIChat", "design")
++            link = ' <a href="code:%d">%s</a>' % (len(self.codes) - 1, html.escape(word))
+         else:
+             link = ""
+         self._append_html('<span style="color:#888">🔧 %s%s</span>' % (html.escape(text), link))
+diff --git a/src/Mod/Unified/AITools.py b/src/Mod/Unified/AITools.py
+index e5f2986e5..d85607001 100644
+--- a/src/Mod/Unified/AITools.py
++++ b/src/Mod/Unified/AITools.py
+@@ -442,7 +442,49 @@ def design_check(args):
+                              "issues": [i.as_dict(doc) for i in issues]}, ensure_ascii=False))
+ 
+ 
+-TOOLS = {"get_document": get_document, "run_python": run_python, "screenshot": screenshot,
++_designs = {}  # 文書の名前: make_design で作った直後の様子（_state）
++
++
++def _state(doc):
++    return [o.Name for o in doc.Objects], list(doc.UndoNames), doc.UndoCount
++
++
++def make_design(args):
++    """設計ファイルの文字から作る。前に作ったものは、だれも手を加えていなければ作り直す"""
++    import DesignFile
++
++    text = args.get("design", "")
++    if not text.strip():
++        with open(os.path.join(os.path.dirname(os.path.abspath(DesignFile.__file__)), "design-file.md"), encoding="utf-8") as f:
++            return _text(f.read())
++    desc = (args.get("description") or "AI").strip()[:60]
++    doc, said = App.ActiveDocument, []
++    again = doc is not None and doc.Name in _designs and _designs[doc.Name] == _state(doc)
++    if doc is None or (doc.Objects and not again):
++        if doc is not None and doc.Name in _designs:
++            said.append("（前に作った文書には手が加わっているので、残して新しい文書に作った）")
++        doc = App.newDocument("Design")
++    _log_run(desc, text, "（実行中）", False)
++    doc.UndoMode = 1
++    doc.openTransaction("AI: " + desc)
++    try:
++        for name in [o.Name for o in reversed(doc.Objects)]:
++            if doc.getObject(name) is not None:
++                doc.removeObject(name)
++        report = DesignFile.build(text, doc)
++        said += report.lines() + report.results(doc)
++    except Exception as e:  # noqa: BLE001 - AI に理由を返す
++        doc.abortTransaction()
++        return _text("作れなかった。変更は取り消した: %s: %s" % (type(e).__name__, e), True)
++    doc.commitTransaction()
++    _designs[doc.Name] = _state(doc)
++    if _gui() is not None:
++        _activate(doc.Name)
++    said.append("（文書 %s。%s）" % (doc.Name, "全部の手順ができた" if report.ok else "できなかった手順がある。直して、全文をもう一度渡す"))
++    return _text("\n".join(said), not report.ok)
++
++
++TOOLS = {"get_document": get_document, "make_design": make_design, "run_python": run_python, "screenshot": screenshot,
+          "design_check": design_check}
+ 
+ 
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 61444fdf2..b80e3fe40 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -152,7 +152,7 @@ endif(BUILD_GUI)
+ # The "in effect up to here" line of a part's history (the body's Tip, never named so), what a
+ # pick is called in words, and the short task panels: the logic tested headless
+ # ("FreeCADCmd -t TestHistoryLine", "FreeCADCmd -t TestSelectionWords", "FreeCADCmd -t TestWording")
+-list(APPEND Unified_Scripts HistoryLine.py TestHistoryLine.py SelectionWords.py TestSelectionWords.py ShapeNames.py TestShapeNames.py TestCliWords.py TestJointTree.py Requirements.py TestRequirements.py DesignFile.py TestDesignFile.py TestLooseOutline.py AssemblyCopies.py TestAssemblyCopies.py TestRecompute.py TestAssemblySolve.py TestPartDesignFixes.py
++list(APPEND Unified_Scripts HistoryLine.py TestHistoryLine.py SelectionWords.py TestSelectionWords.py ShapeNames.py TestShapeNames.py TestCliWords.py TestJointTree.py Requirements.py TestRequirements.py DesignFile.py TestDesignFile.py TestAITools.py TestLooseOutline.py AssemblyCopies.py TestAssemblyCopies.py TestRecompute.py TestAssemblySolve.py TestPartDesignFixes.py
+     TaskPanels.py TestTaskPanels.py Wording.py TestWording.py)
+ if(BUILD_GUI)
+     list(APPEND Unified_Scripts HistoryLineGui.py SelectionWordsGui.py TaskPanelsGui.py HoleMultiGui.py AssemblyCopiesGui.py FollowGui.py MotionVideoGui.py
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 0732112b5..462db1263 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1295,6 +1295,18 @@
+ </context>
+ <context>
+     <name>AIChat</name>
++    <message>
++      <source>Making: {0}</source>
++      <translation>作っています: {0}</translation>
++    </message>
++    <message>
++      <source>Reading how a design is written</source>
++      <translation>設計の書き方を読んでいます</translation>
++    </message>
++    <message>
++      <source>design</source>
++      <translation>設計の文</translation>
++    </message>
+     <message>
+         <source>Run the AI's code without asking (until FreeCAD closes)</source>
+         <translation>AI のコードをたずねずに実行する（FreeCAD を閉じるまで）</translation>
+diff --git a/src/Mod/Unified/TestAITools.py b/src/Mod/Unified/TestAITools.py
+new file mode 100644
+index 000000000..2b1baf5c8
+--- /dev/null
++++ b/src/Mod/Unified/TestAITools.py
+@@ -0,0 +1,66 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The tools of the AI chat that need no window (AITools.py):
++#   FreeCADCmd -t TestAITools
++
++import unittest
++
++import FreeCAD as App
++
++import AITools
++
++PLATE = "幅 = %d\npart 板\n  底: extrude rect(幅, 20) 5\nneed size_x() <= 50\n"
++
++
++class MakeDesignTest(unittest.TestCase):
++    def setUp(self):
++        for name in list(App.listDocuments()):
++            App.closeDocument(name)
++
++    tearDown = setUp
++
++    def make(self, text):
++        r = AITools.call("make_design", {"design": text, "description": "試し"})
++        return r["is_error"], r["content"][0]["text"]
++
++    def test_how_it_is_written(self):
++        wrong, text = self.make(" ")
++        self.assertFalse(wrong)
++        self.assertIn("extrude", text)
++        self.assertEqual(App.listDocuments(), {})
++
++    def test_made_and_made_again(self):
++        wrong, text = self.make(PLATE % 40)
++        self.assertFalse(wrong, text)
++        self.assertIn("40 × 20 × 5", text)
++        doc = App.ActiveDocument
++        n = len(doc.Objects)
++        # again, in its place
++        wrong, text = self.make(PLATE % 45)
++        self.assertFalse(wrong, text)
++        self.assertEqual(list(App.listDocuments()), [doc.Name])
++        self.assertEqual(len(doc.Objects), n)
++        self.assertAlmostEqual(doc.getObjectsByLabel("板")[0].Shape.Volume, 45 * 20 * 5)
++        # one undo is the first one back
++        doc.undo()
++        doc.recompute()
++        self.assertAlmostEqual(doc.getObjectsByLabel("板")[0].Shape.Volume, 40 * 20 * 5)
++
++    def test_what_a_person_changed_is_left(self):
++        self.make(PLATE % 40)
++        doc = App.ActiveDocument
++        doc.addObject("Part::Box", "Mine")
++        wrong, text = self.make(PLATE % 45)
++        self.assertFalse(wrong, text)
++        self.assertEqual(len(App.listDocuments()), 2)
++        self.assertIsNotNone(doc.getObject("Mine"))
++        self.assertAlmostEqual(doc.getObjectsByLabel("板")[0].Shape.Volume, 40 * 20 * 5)
++
++    def test_what_was_not_made_is_said(self):
++        wrong, text = self.make(PLATE % 40 + "part 棒\n  extrude rect(5, 5) 0\n")
++        self.assertTrue(wrong)
++        self.assertIn("6 行目", text)
++        self.assertIn("40 × 20 × 5", text)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

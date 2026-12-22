@@ -12,6 +12,8 @@ freecad-plus が FreeCAD に足した機能の説明です。どのページも�
 | ページ | 何をするか | `--help` の話題 |
 |---|---|---|
 | [設計の検査と「除外」](design-check.md) | 重なり・浮き・壊れた形・成り立たないジョイントなどを規則で一括して調べる。わざと重ねている組の除外、直し方の提案、直線の動き | `design-check`・`contact` |
+| [設計ファイル](design-file.md) | 寸法・部品・手順・条件を文字で書いた 1 つのファイルから、ふつうのモデルを作る | `design-file` |
+| [設計の条件と面の名前](requirements.md) | 壁の厚さ・すきま・大きさ・質量の条件を設計に書いておき、測って確かめる。番号が変わっても残る面の名前 | `requirements` |
 | [組立順の確認](assembly-sequence.md) | 部品を順に置き、差し込む道筋・ねじの工具の空き・支えを調べる。手順の絵と動画 | `assembly` |
 | [配線の経路](cable-route.md) | 部品をよけたケーブルの経路、長さ、曲げ半径、抜き差しの空き | `cables` |
 | [基板を箱に入れて調べる](board.md) | kicad-plus の基板を入れて、部品と箱の重なり、取付穴のずれを見る | `board` |
@@ -57,6 +59,7 @@ FreeCADCmd part.step -o part.pdf
 # 部品表（品番・購入先・URL・単価と足りない欄）
 FreeCADCmd model.FCStd --bom-fields buy.json --bom 部品表.csv
 FreeCADCmd model.FCStd --render iso.png --view iso
+FreeCADCmd model.FCStd --render four.png --view four      # 上・斜め・正面・右を 1 枚に
 ```
 
 `FreeCADCmd` は、AppImage のランチャーでは `freecadcmd-plus` です（[更新とランチャー](update.md)）。

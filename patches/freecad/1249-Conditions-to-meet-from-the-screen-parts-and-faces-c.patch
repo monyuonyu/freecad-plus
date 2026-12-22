@@ -1,0 +1,1118 @@
+From 707275314fdc5dd0c558fd49ac58b0dd0916ffe1 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 08:52:47 +0900
+Subject: [PATCH 1249/1271] Conditions to meet, from the screen: parts and
+ faces clicked, measured at once, each change one step of undo; mistakes in
+ the options are said in Japanese
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                       |  69 ++-
+ src/Mod/Unified/CMakeLists.txt                |   2 +-
+ src/Mod/Unified/CommandAliases.py             |   1 +
+ src/Mod/Unified/DesignCheck.py                |   4 +-
+ .../translations/UnifiedWording_ja.ts         | 255 ++++++++++
+ src/Mod/Unified/Gui/Workbench.cpp             |   1 +
+ src/Mod/Unified/InitGui.py                    |   2 +
+ src/Mod/Unified/RequirementsGui.py            | 472 ++++++++++++++++++
+ src/Mod/Unified/TestFieldReport.py            |   2 +-
+ src/Mod/Unified/TestJointTree.py              |   1 +
+ src/Mod/Unified/TestRequirementsGui.py        | 118 +++++
+ src/Mod/Unified/requirements.md               |   3 +
+ 12 files changed, 917 insertions(+), 13 deletions(-)
+ create mode 100644 src/Mod/Unified/RequirementsGui.py
+ create mode 100644 src/Mod/Unified/TestRequirementsGui.py
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 1bf273c87..798b10876 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2541,6 +2541,47 @@ bool stdinIsTerminal()
+ // Arguments following '--' on the command line; they are handed to scripts via sys.argv
+ std::vector<std::string> dashDashArgs;
+ 
++// The last line of an error about the options
++std::string seeHelp(const std::string& prog)
++{
++    return std::vformat(App::ProgramHelp::japanese() ? "オプションの説明は {} --help で出ます。\n"
++                                                     : "See '{} --help' for the options.\n",
++                        std::make_format_args(prog));
++}
++
++// What boost says about the options, in the language of the user
++std::string sayOptionError(const std::exception& e)
++{
++    namespace po = boost::program_options;
++    if (!App::ProgramHelp::japanese()) {
++        return e.what();
++    }
++    if (const auto* named = dynamic_cast<const po::error_with_option_name*>(&e)) {
++        const std::string option = named->get_option_name();
++        if (const auto* syntax = dynamic_cast<const po::invalid_syntax*>(&e)) {
++            if (syntax->kind() == po::invalid_syntax::missing_parameter) {
++                return option + " には値が要ります";
++            }
++            if (syntax->kind() == po::invalid_syntax::extra_parameter) {
++                return option + " に値は付けられません";
++            }
++        }
++        if (dynamic_cast<const po::multiple_occurrences*>(&e)) {
++            return option + " は 1 回だけ書けます";
++        }
++        if (dynamic_cast<const po::validation_error*>(&e)) {
++            return option + " の値が正しくありません";
++        }
++        if (dynamic_cast<const po::ambiguous_option*>(&e)) {
++            return option + " だけでは、どのオプションか決まりません";
++        }
++        if (!option.empty()) {
++            return option + " の書き方が正しくありません";
++        }
++    }
++    return std::string("オプションの書き方が正しくありません: ") + e.what();
++}
++
+ // The option of `options` nearest to `name` (a typing mistake: two letters at most, or three for
+ // a long name), or "" if none is that near
+ std::string nearestOption(const std::string& name, const boost::program_options::options_description& options)
+@@ -2824,22 +2865,29 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+         std::string name = e.get_option_name();
+         name.erase(0, name.find_first_not_of('-'));
+         std::stringstream str;
+-        str << "unknown option " << (name.size() == 1 ? "-" : "--") << name;
++        const bool japanese = App::ProgramHelp::japanese();
++        const std::string option = (name.size() == 1 ? "-" : "--") + name;
++        if (japanese) {
++            str << option << " というオプションはありません";
++        }
++        else {
++            str << "unknown option " << option;
++        }
+         const std::string closest = name.size() == 1 ? std::string() : nearestOption(name, visible);
+         if (!closest.empty()) {
+-            str << " (did you mean --" << closest << "?)";
++            str << (japanese ? "（--" : " (did you mean --") << closest << (japanese ? " のことですか？）" : "?)");
+         }
+-        str << '\n' << "See '" << prog << " --help' for the options." << '\n';
++        str << '\n' << seeHelp(prog);
+         throw Base::UnknownProgramOption(str.str());
+     }
+     catch (const std::exception& e) {
+         std::stringstream str;
+-        str << e.what() << '\n' << "See '" << prog << " --help' for the options." << '\n';
++        str << sayOptionError(e) << '\n' << seeHelp(prog);
+         throw Base::UnknownProgramOption(str.str());
+     }
+     catch (...) {
+         std::stringstream str;
+-        str << "Wrong or unknown option. See '" << prog << " --help' for the options." << '\n';
++        str << (App::ProgramHelp::japanese() ? "オプションが正しくありません。" : "Wrong or unknown option. ") << seeHelp(prog);
+         throw Base::UnknownProgramOption(str.str());
+     }
+ 
+@@ -2957,13 +3005,16 @@ void checkOptionsWithoutTheirs(const boost::program_options::variables_map& vm)
+         }
+         constexpr std::size_t named = 3;
+         std::stringstream str;
+-        str << "--" << *given << " does nothing without ";
++        const bool japanese = App::ProgramHelp::japanese();
++        str << "--" << *given << (japanese ? " だけでは何も起きません。一緒に要るもの: " : " does nothing without ");
+         for (std::size_t i = 0; i < std::min(named, rule.need.size()); ++i) {
+             const std::string need = rule.need[i];
+-            str << (i ? " or " : "") << (need == "output" ? "-o" : "--" + need);
++            str << (i ? (japanese ? " か " : " or ") : "") << (need == "output" ? "-o" : "--" + need);
++        }
++        if (rule.need.size() > named) {
++            str << (japanese ? "（ほかの出力でもよい）" : " (or another output)");
+         }
+-        str << (rule.need.size() > named ? " (or another output)" : "")
+-            << "\nSee '--help' for the options.\n";
++        str << (japanese ? "\nオプションの説明は --help で出ます。\n" : "\nSee '--help' for the options.\n");
+         throw Base::UnknownProgramOption(str.str());
+     }
+ }
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index fa24dc41a..0dad03244 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -130,7 +130,7 @@ list(APPEND Unified_Scripts AssemblySequence.py TestAssemblySequence.py assembly
+ # cable as a tube for the design check, the room to plug and unplug ("FreeCADCmd -t TestCableRoute")
+ list(APPEND Unified_Scripts CableRoute.py TestCableRoute.py cable-route.md)
+ if(BUILD_GUI)
+-    list(APPEND Unified_Scripts CableRouteGui.py)
++    list(APPEND Unified_Scripts CableRouteGui.py RequirementsGui.py TestRequirementsGui.py)
+ endif(BUILD_GUI)
+ # The frames of a motion made into a video (the design check's sweeps, the assembly sequence)
+ list(APPEND Unified_Scripts RenderFrames.py)
+diff --git a/src/Mod/Unified/CommandAliases.py b/src/Mod/Unified/CommandAliases.py
+index 77279b1ed..6fc6baf9d 100644
+--- a/src/Mod/Unified/CommandAliases.py
++++ b/src/Mod/Unified/CommandAliases.py
+@@ -174,5 +174,6 @@ ALIASES = {
+     "Unified_ImportBoard": ["基板を読み込む", "基板", "プリント基板", "KiCad", "kicad-plus", "mech", "基板と箱",
+                             "ケースと基板", "筐体", "Board", "PCB"],
+     "Unified_BoardHoles": ["基板の取付穴", "取付穴", "穴の位置合わせ", "ボス", "基板の穴", "Mounting holes"],
++    "Unified_Requirements": ["条件", "満たすべき条件", "要件", "仕様", "肉厚", "すき間", "重さの上限", "Requirements", "Conditions"],
+     "Unified_DesignCheckOneItem": ["1 つの品物", "ひとつの品物", "干渉を調べない", "重なりを除く", "One item"],
+ }
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 3467166c5..641bbbaa3 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -2801,12 +2801,12 @@ def contact_summary(report):
+     """The contact check in the line of the counts: 2 touching nothing, 1 island, 0 screws in no thread"""
+     if not report:
+         return ""
+-    text = "%d touching nothing, %d islands, %d screws in no thread" % (
++    text = translate("DesignCheck", "{0} touching nothing, {1} islands, {2} screws in no thread").format(
+         len([f for f in report["floating"] if not f.get("excluded")]),
+         len([i for i in report["islands"] if not i.get("excluded")]),
+         len([s for s in report["screws"] if not s["ok"] and not s.get("excluded")]))
+     if report.get("screws_unsure"):
+-        text += ", %d screws not judged" % len(report["screws_unsure"])
++        text += translate("DesignCheck", ", {0} screws not judged").format(len(report["screws_unsure"]))
+     return text
+ 
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 1b9ecd780..9b2a074bc 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -12725,6 +12725,253 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>このファイルの図面を DXF か PDF で（図面が無ければ先に作ります）</translation>
+     </message>
+ </context>
++<context>
++    <name>Unified_Requirements</name>
++    <message>
++        <source>Thinnest wall</source>
++        <translation>いちばん薄い肉厚</translation>
++    </message>
++    <message>
++        <source>Thinnest wall of {}</source>
++        <translation>{} のいちばん薄い肉厚</translation>
++    </message>
++    <message>
++        <source>Gap between two parts</source>
++        <translation>2つの部品のすき間</translation>
++    </message>
++    <message>
++        <source>Gap between {}</source>
++        <translation>{} のすき間</translation>
++    </message>
++    <message>
++        <source>Size along X</source>
++        <translation>大きさ（X 方向）</translation>
++    </message>
++    <message>
++        <source>Size of {} along X</source>
++        <translation>{} の大きさ（X 方向）</translation>
++    </message>
++    <message>
++        <source>Size along Y</source>
++        <translation>大きさ（Y 方向）</translation>
++    </message>
++    <message>
++        <source>Size of {} along Y</source>
++        <translation>{} の大きさ（Y 方向）</translation>
++    </message>
++    <message>
++        <source>Size along Z</source>
++        <translation>大きさ（Z 方向）</translation>
++    </message>
++    <message>
++        <source>Size of {} along Z</source>
++        <translation>{} の大きさ（Z 方向）</translation>
++    </message>
++    <message>
++        <source>Mass</source>
++        <translation>重さ</translation>
++    </message>
++    <message>
++        <source>Mass of {}</source>
++        <translation>{} の重さ</translation>
++    </message>
++    <message>
++        <source>Volume</source>
++        <translation>体積</translation>
++    </message>
++    <message>
++        <source>Volume of {}</source>
++        <translation>{} の体積</translation>
++    </message>
++    <message>
++        <source>Number of parts</source>
++        <translation>部品の数</translation>
++    </message>
++    <message>
++        <source>Number of {}</source>
++        <translation>{} の数</translation>
++    </message>
++    <message>
++        <source>Distance of two faces</source>
++        <translation>2つの面の距離</translation>
++    </message>
++    <message>
++        <source>Distance between {}</source>
++        <translation>{} の距離</translation>
++    </message>
++    <message>
++        <source>Diameter</source>
++        <translation>直径</translation>
++    </message>
++    <message>
++        <source>Diameter of {}</source>
++        <translation>{} の直径</translation>
++    </message>
++    <message>
++        <source>Area of a face</source>
++        <translation>面の面積</translation>
++    </message>
++    <message>
++        <source>Area of {}</source>
++        <translation>{} の面積</translation>
++    </message>
++    <message>
++        <source>{} or more</source>
++        <translation>{} 以上</translation>
++    </message>
++    <message>
++        <source>{} or less</source>
++        <translation>{} 以下</translation>
++    </message>
++    <message>
++        <source>just {}</source>
++        <translation>ちょうど {}</translation>
++    </message>
++    <message>
++        <source>more than {}</source>
++        <translation>{} より大きい</translation>
++    </message>
++    <message>
++        <source>less than {}</source>
++        <translation>{} より小さい</translation>
++    </message>
++    <message>
++        <source> and </source>
++        <translation> と </translation>
++    </message>
++    <message>
++        <source>everything</source>
++        <translation>全体</translation>
++    </message>
++    <message>
++        <source>What the Design Has to Meet</source>
++        <translation>満たすべき条件</translation>
++    </message>
++    <message>
++        <source>Condition</source>
++        <translation>条件</translation>
++    </message>
++    <message>
++        <source>Now</source>
++        <translation>いま</translation>
++    </message>
++    <message>
++        <source>Measure all</source>
++        <translation>全部はかる</translation>
++    </message>
++    <message>
++        <source>Remove</source>
++        <translation>消す</translation>
++    </message>
++    <message>
++        <source>What</source>
++        <translation>何を</translation>
++    </message>
++    <message>
++        <source>Of</source>
++        <translation>どこの</translation>
++    </message>
++    <message>
++        <source>Value</source>
++        <translation>値</translation>
++    </message>
++    <message>
++        <source>Allowed</source>
++        <translation>許す差</translation>
++    </message>
++    <message>
++        <source>Why</source>
++        <translation>理由</translation>
++    </message>
++    <message>
++        <source>Said when it is not met (may be left empty)</source>
++        <translation>満たさないときに出ます（空でもよい）</translation>
++    </message>
++    <message>
++        <source>Take the size it has now</source>
++        <translation>いまの値を入れる</translation>
++    </message>
++    <message>
++        <source>Not measured yet: {}</source>
++        <translation>まだはかっていない条件: {}</translation>
++    </message>
++    <message>
++        <source>{} not met or not known</source>
++        <translation>満たしていない・わからない条件: {}</translation>
++    </message>
++    <message>
++        <source>All are met.</source>
++        <translation>全部満たしています。</translation>
++    </message>
++    <message>
++        <source>Write down what must hold: how thick, how far apart, how heavy. The design check says when it no longer does.</source>
++        <translation>守りたいこと（厚さ・すき間・重さなど）を書いておくと、満たさなくなったときに設計の検査が知らせます。</translation>
++    </message>
++    <message>
++        <source>Change</source>
++        <translation>直す</translation>
++    </message>
++    <message>
++        <source>Add</source>
++        <translation>足す</translation>
++    </message>
++    <message>
++        <source>The chosen condition</source>
++        <translation>選んだ条件</translation>
++    </message>
++    <message>
++        <source>A new condition</source>
++        <translation>新しい条件</translation>
++    </message>
++    <message>
++        <source>Click two faces</source>
++        <translation>面を2つクリック</translation>
++    </message>
++    <message>
++        <source>Click a face</source>
++        <translation>面をクリック</translation>
++    </message>
++    <message>
++        <source>Click two parts, or names (Shelf*)</source>
++        <translation>部品を2つクリック、または名前（棚*）</translation>
++    </message>
++    <message>
++        <source>Click a part, or a name (Shelf*)</source>
++        <translation>部品をクリック、または名前（棚*）</translation>
++    </message>
++    <message>
++        <source>Click parts; empty: everything</source>
++        <translation>部品をクリック。空なら全体</translation>
++    </message>
++    <message>
++        <source>It is {} now.</source>
++        <translation>いま {} です。</translation>
++    </message>
++    <message>
++        <source>This condition is there already.</source>
++        <translation>この条件はもうあります。</translation>
++    </message>
++    <message>
++        <source>Condition of the design</source>
++        <translation>条件を書く</translation>
++    </message>
++    <message>
++        <source>Remove a condition</source>
++        <translation>条件を消す</translation>
++    </message>
++    <message>
++        <source>Stop</source>
++        <translation>止める</translation>
++    </message>
++    <message>
++        <source>Conditions to Meet</source>
++        <translation>満たすべき条件…</translation>
++    </message>
++    <message>
++        <source>Write down what the design has to meet (walls of 3 mm or more, 0.2 mm between two parts, under 200 g) and see whether it does; the design check looks at it too</source>
++        <translation>設計が満たすべきこと（肉厚 3 mm 以上、すき間 0.2 mm 以上、200 g 未満など）を書いて、満たしているかを見ます。設計の検査も同じ条件を確かめます</translation>
++    </message>
++</context>
+ <context>
+     <name>Requirements</name>
+     <message>
+@@ -14649,6 +14896,14 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+ <context>
+     <name>DesignCheck</name>
+     <!-- the exclusions of the design check (2026-12-09); the module's other words are in Unified_ja.ts -->
++    <message>
++        <source>{0} touching nothing, {1} islands, {2} screws in no thread</source>
++        <translation>どこにも触れない部品 {0}・離れたかたまり {1}・ねじ山に入っていないねじ {2}</translation>
++    </message>
++    <message>
++        <source>, {0} screws not judged</source>
++        <translation>・判定できないねじ {0}</translation>
++    </message>
+     <message>
+         <source>Excluded {0}</source>
+         <translation>除外 {0}</translation>
+diff --git a/src/Mod/Unified/Gui/Workbench.cpp b/src/Mod/Unified/Gui/Workbench.cpp
+index 559bdf0b2..d00004c9a 100644
+--- a/src/Mod/Unified/Gui/Workbench.cpp
++++ b/src/Mod/Unified/Gui/Workbench.cpp
+@@ -161,6 +161,7 @@ Gui::MenuItem* Workbench::classicMenuBar() const
+           << "Separator"
+           << "Unified_DesignCheck"
+           << "Unified_DesignCheckOneItem"
++          << "Unified_Requirements"
+           << "Unified_ImportBoard"
+           << "Unified_BoardHoles"
+           << "Unified_AIChat"
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index a6e58357a..05004adfa 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -66,6 +66,8 @@ class UnifiedWorkbench(Workbench):
+         load_optional("BoardMechGui")
+         # 配線の通り道: 2 つのコネクタの間を部品をよけて通す経路・長さ・抜き差しの空き（CableRoute.py）
+         load_optional("CableRouteGui")
++        # 満たすべき条件: 肉厚・すき間・重さなどを書いて確かめる（Requirements.py）
++        load_optional("RequirementsGui")
+         # 変更を見張る: ファイルやモデルを作るスクリプトが変わったら開き直す（--watch・--watch-script）
+         if load_optional("LiveReloadGui"):
+             import LiveReloadGui
+diff --git a/src/Mod/Unified/RequirementsGui.py b/src/Mod/Unified/RequirementsGui.py
+new file mode 100644
+index 000000000..3a5e6b8f2
+--- /dev/null
++++ b/src/Mod/Unified/RequirementsGui.py
+@@ -0,0 +1,472 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""What the design has to meet, from the screen: the conditions of the document (Requirements.py)
++with what they measure now, and a line to add or change one. The parts or faces it is about are
++clicked in the 3D view, or named (with * for several). Each change is one step of Undo; the design
++check looks at the same conditions.
++"""
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtGui, QtWidgets
++
++import DesignCheck
++import Requirements
++
++translate = App.Qt.translate
++CONTEXT = "Unified_Requirements"
++BY_ITSELF = 60  # parts: with more the conditions are measured when asked
++
++
++def QT_TRANSLATE_NOOP(context, text):
++    return text
++
++
++def T(text):
++    return text
++
++
++# measure: (what it is called, the condition in words, is it about faces, the usual comparison)
++WORDS = {
++    "wall": (T("Thinnest wall"), T("Thinnest wall of {}"), False, ">="),
++    "gap": (T("Gap between two parts"), T("Gap between {}"), False, ">="),
++    "size_x": (T("Size along X"), T("Size of {} along X"), False, "<="),
++    "size_y": (T("Size along Y"), T("Size of {} along Y"), False, "<="),
++    "size_z": (T("Size along Z"), T("Size of {} along Z"), False, "<="),
++    "mass": (T("Mass"), T("Mass of {}"), False, "<="),
++    "volume": (T("Volume"), T("Volume of {}"), False, "<="),
++    "parts": (T("Number of parts"), T("Number of {}"), False, "="),
++    "distance": (T("Distance of two faces"), T("Distance between {}"), True, "="),
++    "diameter": (T("Diameter"), T("Diameter of {}"), True, "="),
++    "area": (T("Area of a face"), T("Area of {}"), True, ">="),
++}
++OPS = {">=": T("{} or more"), "<=": T("{} or less"), "=": T("just {}"), ">": T("more than {}"), "<": T("less than {}")}
++MARKS = {"pass": ("✓", "#2e9e5b"), "fail": ("✕", "#d64545"), "unknown": ("?", "#c98a1b")}
++UNIT = {"length": "mm", "volume": "mm³", "area": "mm²", "mass": "g", "count": ""}
++
++
++def words(text):
++    return translate(CONTEXT, text)
++
++
++def number(value):
++    return ("%.4f" % value).rstrip("0").rstrip(".")
++
++
++def sentence(c):
++    """A condition (Requirements.parse) as one reads it"""
++    names = c["args"]
++    what = words(T(" and ")).join(names) if names else words(T("everything"))
++    value = (number(c["value"] / c["factor"]) + " " + (c["unit"] or UNIT[Requirements.MEASURES[c["measure"]][1]])).strip()
++    if c["tol"]:
++        value += " ± " + number(c["tol"] / c["factor"])
++    return words(WORDS[c["measure"]][1]).format(what) + ": " + words(OPS[c["op"]]).format(value)
++
++
++def line_of(measure, args, op, value, unit="", tol=0.0, why=""):
++    """The condition as it is kept"""
++    text = "%s(%s) %s %s" % (measure, ", ".join(args), op, number(value))
++    if unit:
++        text += " " + unit
++    if tol and op == "=":
++        text += " +- " + number(tol)
++    why = " ".join(why.split())
++    return text + ("  # " + why if why else "")
++
++
++def name_of_part(obj):
++    """What a condition calls the part: its label, or its name when the label would be misread"""
++    label = obj.Label
++    odd = any(c in label for c in ",()*?;") or " #" in label or label != label.strip() or not label
++    same = [o for o in obj.Document.Objects if o.Label == label]
++    return obj.Name if odd or len(same) > 1 else label
++
++
++def picked(faces):
++    """The names of what is selected: of the parts, or of the faces and edges; and why one has none"""
++    import ShapeNames
++
++    out, why = [], ""
++    known = {}
++    for sel in Gui.Selection.getSelectionEx("", 0):
++        doc = sel.Object.Document
++        if doc.Name not in known:
++            known[doc.Name] = {o.Name for o in DesignCheck._part_candidates(doc)}
++        for sub in sel.SubElementNames or [""]:
++            steps = sub.split(".")
++            for k in range(len(steps)):
++                path = "".join(s + "." for s in steps[:k])
++                obj = sel.Object.getSubObject(path, retType=1) if path else sel.Object
++                if obj is None or obj.Name not in known[doc.Name]:
++                    continue
++                rest = ".".join(steps[k:])
++                if not faces:
++                    out.append(name_of_part(obj))
++                elif rest.split(".")[-1]:
++                    try:
++                        out.append(ShapeNames.name(obj, rest))
++                    except ShapeNames.ShapeNameError as e:
++                        why = str(e)
++                break
++    return list(dict.fromkeys(out)), why
++
++
++class RequirementsPanel:
++    def __init__(self, doc):
++        self.doc = doc
++        self.lines = Requirements.read(doc)
++        self.rows = {}  # {line: what was measured}
++        self.waiting = []
++        self.closed = False
++        self.form = QtWidgets.QWidget()
++        self.form.setObjectName("UnifiedRequirements")
++        self.form.setWindowTitle(words(T("What the Design Has to Meet")))
++        lay = QtWidgets.QVBoxLayout(self.form)
++        self.intro = QtWidgets.QLabel()
++        self.intro.setWordWrap(True)
++        lay.addWidget(self.intro)
++        self.tree = QtWidgets.QTreeWidget()
++        self.tree.setColumnCount(3)
++        self.tree.setHeaderLabels(["", words(T("Condition")), words(T("Now"))])
++        self.tree.setRootIsDecorated(False)
++        self.tree.setWordWrap(True)
++        self.tree.setTextElideMode(QtCore.Qt.ElideNone)
++        head = self.tree.header()
++        head.setStretchLastSection(False)
++        head.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
++        head.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
++        head.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
++        self.tree.itemSelectionChanged.connect(self.show_row)
++        lay.addWidget(self.tree, 1)
++        self.reason = QtWidgets.QLabel()
++        self.reason.setWordWrap(True)
++        self.reason.hide()
++        lay.addWidget(self.reason)
++        row = QtWidgets.QHBoxLayout()
++        self.measure_btn = QtWidgets.QPushButton(words(T("Measure all")))
++        self.measure_btn.clicked.connect(self.measure_all)
++        self.delete_btn = QtWidgets.QPushButton(words(T("Remove")))
++        self.delete_btn.clicked.connect(self.remove)
++        row.addWidget(self.measure_btn)
++        row.addWidget(self.delete_btn)
++        lay.addLayout(row)
++
++        box = QtWidgets.QGroupBox()
++        self.box = box
++        grid = QtWidgets.QFormLayout(box)
++        self.measure = QtWidgets.QComboBox()
++        for name, (label, _sentence, _faces, _op) in WORDS.items():
++            self.measure.addItem(words(label), name)
++        self.measure.currentIndexChanged.connect(self.measure_changed)
++        grid.addRow(words(T("What")), self.measure)
++        self.where = QtWidgets.QLineEdit()
++        self.where.setClearButtonEnabled(True)
++        grid.addRow(words(T("Of")), self.where)
++        value = QtWidgets.QHBoxLayout()
++        self.op = QtWidgets.QComboBox()
++        for op, label in OPS.items():
++            self.op.addItem(words(label).format("").strip(), op)
++        self.op.currentIndexChanged.connect(self.op_changed)
++        self.value = QtWidgets.QDoubleSpinBox()
++        self.value.setRange(-1e12, 1e12)
++        self.value.setDecimals(4)
++        self.value.setLocale(QtCore.QLocale.c())
++        self.value.textFromValue = number
++        self.value.setMinimumWidth(90)
++        value.addWidget(self.value, 1)
++        value.addWidget(self.op)
++        grid.addRow(words(T("Value")), value)
++        self.tol = QtWidgets.QDoubleSpinBox()
++        self.tol.setRange(0, 1e9)
++        self.tol.setDecimals(4)
++        self.tol.setPrefix("± ")
++        self.tol_label = QtWidgets.QLabel(words(T("Allowed")))
++        grid.addRow(self.tol_label, self.tol)
++        self.why = QtWidgets.QLineEdit()
++        self.why.setPlaceholderText(words(T("Said when it is not met (may be left empty)")))
++        grid.addRow(words(T("Why")), self.why)
++        row = QtWidgets.QHBoxLayout()
++        self.now_btn = QtWidgets.QPushButton(words(T("Take the size it has now")))
++        self.now_btn.clicked.connect(self.take_now)
++        self.add_btn = QtWidgets.QPushButton()
++        self.add_btn.clicked.connect(self.add)
++        row.addWidget(self.now_btn)
++        row.addWidget(self.add_btn)
++        grid.addRow(row)
++        lay.addWidget(box)
++        self.status = QtWidgets.QLabel()
++        self.status.setWordWrap(True)
++        lay.addWidget(self.status)
++
++        self.timer = QtCore.QTimer(self.form)
++        self.timer.setInterval(10)
++        self.timer.timeout.connect(self.measure_next)
++        self.unit = ""
++        picks, _why = picked(False)
++        self.measure.setCurrentIndex(self.measure.findData("gap" if len(picks) == 2 else "wall"))
++        self.measure_changed()
++        self.where.setText(", ".join(picks[:2]))
++        self.fill()
++        if self.lines and len(DesignCheck._part_candidates(doc)) <= BY_ITSELF:
++            self.measure_all()
++        Gui.Selection.addObserver(self)
++        App.addDocumentObserver(self)
++
++    # -- the list
++    def fill(self, chosen=None):
++        self.tree.blockSignals(True)
++        self.tree.clear()
++        for line in self.lines:
++            try:
++                c = Requirements.parse(line)
++                said = sentence(c) if c else ""
++            except Requirements.ConditionError:
++                said = line
++            if not said:
++                continue  # (a comment between the conditions: kept, not shown)
++            row = self.rows.get(line)
++            mark, color = MARKS[row["result"]] if row else ("·", "#8a9099")
++            now = ("%s %s" % (number(row["measured"]), row["unit"])).strip() if row and "measured" in row else ""
++            item = QtWidgets.QTreeWidgetItem([mark, said, now])
++            item.setForeground(0, QtGui.QBrush(QtGui.QColor(color)))
++            item.setData(0, QtCore.Qt.UserRole, line)
++            item.setToolTip(1, line)
++            self.tree.addTopLevelItem(item)
++            if line == chosen:
++                item.setSelected(True)
++        self.tree.blockSignals(False)
++        some = self.tree.topLevelItemCount() > 0
++        self.tree.setVisible(some)
++        self.measure_btn.setVisible(some)
++        self.delete_btn.setVisible(some)
++        if not some:
++            self.intro.setText(words(T("Write down what must hold: how thick, how far apart, how heavy. The design check "
++                                       "says when it no longer does.")))  # fmt: skip
++        else:
++            bad = sum(1 for x in self.lines if self.rows.get(x, {}).get("result") in ("fail", "unknown"))
++            left = sum(1 for x in self.lines if x not in self.rows and not x.strip().startswith("#"))
++            self.intro.setText(words(T("Not measured yet: {}")).format(left) if left else
++                               words(T("{} not met or not known")).format(bad) if bad else words(T("All are met.")))  # fmt: skip
++        self.chosen_changed()
++
++    def chosen(self):
++        items = self.tree.selectedItems()
++        return items[0].data(0, QtCore.Qt.UserRole) if items else None
++
++    def chosen_changed(self):
++        line = self.chosen()
++        self.delete_btn.setEnabled(line is not None)
++        self.add_btn.setText(words(T("Change")) if line is not None else words(T("Add")))
++        self.box.setTitle(words(T("The chosen condition")) if line is not None else words(T("A new condition")))
++        row = self.rows.get(line) or {}
++        said = row.get("reason") or (row.get("note") if row.get("result") != "pass" else "") or ""
++        if row.get("parts") and row.get("result") != "pass":
++            said = (", ".join(row["parts"]) + " " + said).strip()
++        self.reason.setText(said)
++        self.reason.setVisible(bool(said))
++
++    def show_row(self):
++        """The chosen condition into the fields below, and where it was measured into the 3D view"""
++        import DesignCheckGui
++
++        self.chosen_changed()
++        self.status.clear()
++        DesignCheckGui.marker.clear()
++        line = self.chosen()
++        if line is None:
++            return
++        row = self.rows.get(line) or {}
++        view = Gui.getDocument(self.doc.Name).activeView() if row.get("at") else None
++        if view is not None and hasattr(view, "getSceneGraph"):
++            box = App.BoundBox()
++            for s in DesignCheck.parts(self.doc).values():
++                box.add(s.BoundBox)
++            DesignCheckGui.marker.show(view, App.Vector(*row["at"]), max(box.DiagonalLength * 0.008, 0.3))
++        try:
++            c = Requirements.parse(line)
++        except Requirements.ConditionError as e:
++            self.status.setText(str(e))
++            return
++        self.measure.setCurrentIndex(self.measure.findData(c["measure"]))
++        self.unit = c["unit"] or ""
++        self.show_unit()
++        self.where.setText(", ".join(c["args"]))
++        self.op.setCurrentIndex(self.op.findData(c["op"]))
++        self.value.setValue(c["value"] / c["factor"])
++        self.tol.setValue(c["tol"] / c["factor"])
++        self.why.setText(c["why"])
++
++    # -- the fields
++    def show_unit(self):
++        kind = Requirements.MEASURES[self.measure.currentData()][1]
++        suffix = " " + (self.unit or UNIT[kind]) if self.unit or UNIT[kind] else ""
++        self.value.setSuffix(suffix)
++        self.tol.setSuffix(suffix)
++
++    def measure_changed(self, _index=0):
++        name = self.measure.currentData()
++        kind, (least, _most) = Requirements.MEASURES[name][1:]
++        self.unit = "g" if kind == "mass" else ""
++        self.show_unit()
++        self.where.clear()
++        self.where.setPlaceholderText(
++            words(T("Click two faces")) if WORDS[name][2] and least == 2
++            else words(T("Click a face")) if WORDS[name][2]
++            else words(T("Click two parts, or names (Shelf*)")) if least == 2
++            else words(T("Click a part, or a name (Shelf*)")) if least == 1
++            else words(T("Click parts; empty: everything")))  # fmt: skip
++        self.op.setCurrentIndex(self.op.findData(WORDS[name][3]))
++        self.op_changed()
++
++    def op_changed(self, _index=0):
++        exact = self.op.currentData() == "="
++        self.tol.setVisible(exact)
++        self.tol_label.setVisible(exact)
++
++    def addSelection(self, doc, _obj, _sub, _pos):
++        if doc == self.doc.Name:
++            QtCore.QTimer.singleShot(0, self.take_picks)  # (once all of the pick is there)
++
++    def take_picks(self):
++        if self.closed:
++            return
++        measure = self.measure.currentData()
++        names, why = picked(WORDS[measure][2])
++        if why:
++            self.status.setText(why)
++        if not names:
++            return
++        most = Requirements.MEASURES[measure][2][1]
++        if most == 2 and len(names) == 1:
++            # one after the other, without holding Ctrl
++            names = [n for n in Requirements._split(self.where.text()) if n != names[0]][-1:] + names
++        self.where.setText(", ".join(names[-most:]))
++        if not why:
++            self.status.clear()
++
++    def line(self):
++        return line_of(self.measure.currentData(), Requirements._split(self.where.text()), self.op.currentData(),
++                       self.value.value(), self.unit, self.tol.value(), self.why.text())  # fmt: skip
++
++    def busy(self, work):
++        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
++        try:
++            return work()
++        finally:
++            QtWidgets.QApplication.restoreOverrideCursor()
++
++    def take_now(self):
++        line = self.line()
++        (row,) = self.busy(lambda: Requirements.check(self.doc, [line]))
++        if "measured" in row:
++            self.value.setValue(row["measured"])
++            self.status.setText(words(T("It is {} now.")).format(("%s %s" % (number(row["measured"]), row["unit"])).strip()))
++        else:
++            self.status.setText(row.get("reason", ""))
++
++    # -- changes
++    def keep(self, lines, what):
++        self.doc.openTransaction(what)
++        Requirements.write(self.doc, lines)
++        self.doc.commitTransaction()
++        self.lines = list(lines)
++
++    def add(self):
++        line, old = self.line(), self.chosen()
++        try:
++            Requirements.parse(line)
++        except Requirements.ConditionError as e:
++            self.status.setText(str(e))
++            return
++        if old is None and line in self.lines:
++            self.status.setText(words(T("This condition is there already.")))
++            return
++        lines = [line if x == old else x for x in self.lines] if old is not None else self.lines + [line]
++        self.keep(lines, words(T("Condition of the design")))
++        self.rows[line] = self.busy(lambda: Requirements.check(self.doc, [line]))[0]
++        self.status.clear()
++        self.where.clear()
++        self.why.clear()
++        self.fill()
++
++    def remove(self):
++        old = self.chosen()
++        if old is not None:
++            self.keep([x for x in self.lines if x != old], words(T("Remove a condition")))
++            self.fill()
++
++    # -- measuring, one condition at a time so that the window answers in between
++    def measure_all(self):
++        if self.timer.isActive():
++            self.timer.stop()
++            self.measure_btn.setText(words(T("Measure all")))
++            return
++        self.waiting = list(dict.fromkeys(self.lines))
++        self.rows = {}
++        self.fill(self.chosen())
++        self.measure_btn.setText(words(T("Stop")))
++        self.timer.start()
++
++    def measure_next(self):
++        if self.closed or not self.waiting:
++            self.timer.stop()
++            self.measure_btn.setText(words(T("Measure all")))
++            return
++        line = self.waiting.pop(0)
++        self.timer.stop()  # (a condition may take longer than the interval)
++        found = Requirements.check(self.doc, [line])
++        if found:
++            self.rows[line] = found[0]
++        self.fill(self.chosen())
++        self.timer.start()
++
++    def slotDeletedDocument(self, doc):
++        if doc == self.doc and not self.closed:
++            self.stop()
++            QtCore.QTimer.singleShot(0, Gui.Control.closeDialog)
++
++    def slotUndoDocument(self, doc):
++        if doc == self.doc and not self.closed:
++            self.lines = Requirements.read(doc)
++            self.fill()
++
++    slotRedoDocument = slotUndoDocument
++
++    def getStandardButtons(self):
++        return QtWidgets.QDialogButtonBox.Close
++
++    def stop(self):
++        import DesignCheckGui
++
++        if not self.closed:
++            self.closed = True
++            self.timer.stop()
++            Gui.Selection.removeObserver(self)
++            App.removeDocumentObserver(self)
++            DesignCheckGui.marker.clear()
++
++    def reject(self):
++        self.stop()
++        Gui.Control.closeDialog()
++        return True
++
++
++class RequirementsCommand:
++    def GetResources(self):
++        return {
++            "Pixmap": "button_valid",
++            "MenuText": QT_TRANSLATE_NOOP("Unified_Requirements", "Conditions to Meet"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Unified_Requirements",
++                "Write down what the design has to meet (walls of 3 mm or more, 0.2 mm between two parts, "
++                "under 200 g) and see whether it does; the design check looks at it too",
++            ),
++        }
++
++    def IsActive(self):
++        return App.ActiveDocument is not None and not Gui.Control.activeDialog()
++
++    def Activated(self):
++        Gui.Control.showDialog(RequirementsPanel(App.ActiveDocument))
++
++
++Gui.addCommand("Unified_Requirements", RequirementsCommand())
+diff --git a/src/Mod/Unified/TestFieldReport.py b/src/Mod/Unified/TestFieldReport.py
+index 58d4c2a91..199b6b2af 100644
+--- a/src/Mod/Unified/TestFieldReport.py
++++ b/src/Mod/Unified/TestFieldReport.py
+@@ -503,7 +503,7 @@ class BackupTest(unittest.TestCase):
+ 
+ class HelpTest(unittest.TestCase):
+     def test_common_flows(self):
+-        code, out, err = run("--help", env={"LANG": "ja_JP.UTF-8", "LC_ALL": ""})
++        code, out, err = run("--help", env={"LANG": "ja_JP.UTF-8", "LC_ALL": "", "LC_MESSAGES": ""})
+         self.assertEqual(code, 0)
+         self.assertIn("よくある使い方", out)
+         self.assertIn("--design-check は JSON", out)
+diff --git a/src/Mod/Unified/TestJointTree.py b/src/Mod/Unified/TestJointTree.py
+index 20df65bef..ac75fad69 100644
+--- a/src/Mod/Unified/TestJointTree.py
++++ b/src/Mod/Unified/TestJointTree.py
+@@ -53,6 +53,7 @@ class JointTreeTest(unittest.TestCase):
+             j.Reference1, j.Reference2 = (a, ["", ""]), (b, ["", ""])
+             j.Placement1 = j.Placement2 = P()
+             j.EnableAngleMin, j.EnableAngleMax, j.AngleMin, j.AngleMax = True, True, -60, 90
++            doc.recompute()
+             (row,) = JointTree.read(doc)["joints"]
+             now = -30 if swapped else 30
+             self.assertAlmostEqual(math.degrees(row["v"]), now, 4)
+diff --git a/src/Mod/Unified/TestRequirementsGui.py b/src/Mod/Unified/TestRequirementsGui.py
+new file mode 100644
+index 000000000..cc51bd1ff
+--- /dev/null
++++ b/src/Mod/Unified/TestRequirementsGui.py
+@@ -0,0 +1,118 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The conditions of the design from the screen (RequirementsGui.py):
++#   FreeCAD -t TestRequirementsGui
++
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtWidgets
++
++import Requirements
++import RequirementsGui
++
++
++def wait(ms=200):
++    timer = QtCore.QElapsedTimer()
++    timer.start()
++    while timer.elapsed() < ms:
++        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
++
++
++class RequirementsGuiTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("Conditions")
++        self.doc.UndoMode = 1
++        for name, label, x in (("Box", "箱", 0), ("Lid", "ふた", 12)):
++            o = self.doc.addObject("Part::Box", name)
++            o.Label = label
++            o.Placement.Base.x = x
++        self.doc.recompute()
++        Gui.Selection.clearSelection()
++        self.panel = RequirementsGui.RequirementsPanel(self.doc)
++        Gui.Control.showDialog(self.panel)
++
++    def tearDown(self):
++        if not self.panel.closed:
++            self.panel.reject()
++        if self.doc is not None:
++            App.closeDocument(self.doc.Name)
++        wait()
++
++    def choose(self, measure):
++        self.panel.measure.setCurrentIndex(self.panel.measure.findData(measure))
++
++    def click(self, *args):
++        Gui.Selection.clearSelection()
++        Gui.Selection.addSelection(self.doc.Name, *args)
++        wait(50)
++
++    def test_two_parts_clicked_one_after_the_other(self):
++        p = self.panel
++        self.choose("gap")
++        self.click("Box", "Face1")
++        self.click("Lid", "Face2")
++        self.assertEqual(p.where.text(), "箱, ふた")
++        p.take_now()
++        self.assertAlmostEqual(p.value.value(), 2)
++        p.value.setValue(3)
++        p.why.setText("指が入る")
++        p.add()
++        self.assertEqual(Requirements.read(self.doc), ["gap(箱, ふた) >= 3  # 指が入る"])
++        item = p.tree.topLevelItem(0)
++        self.assertEqual((item.text(0), item.text(2)), ("✕", "2 mm"))
++        self.assertIn("箱", item.text(1))
++        # chosen, it goes back into the fields and is changed in its place
++        item.setSelected(True)
++        self.assertEqual((p.where.text(), p.value.value(), p.why.text()), ("箱, ふた", 3, "指が入る"))
++        p.value.setValue(1.5)
++        p.add()
++        self.assertEqual(Requirements.read(self.doc), ["gap(箱, ふた) >= 1.5  # 指が入る"])
++        self.assertEqual(p.tree.topLevelItem(0).text(0), "✓")
++        self.doc.undo()
++        self.assertEqual(p.lines, ["gap(箱, ふた) >= 3  # 指が入る"])
++
++    def test_faces_and_everything(self):
++        p = self.panel
++        self.choose("distance")
++        self.click("Box", "Face1")
++        self.click("Box", "Face2")
++        self.assertEqual(len(Requirements._split(p.where.text())), 2, p.where.text() + p.status.text())
++        p.take_now()
++        self.assertAlmostEqual(p.value.value(), 10, msg=p.status.text())
++        p.tol.setValue(0.1)
++        p.add()
++        self.choose("size_x")
++        p.value.setValue(22)
++        p.add()
++        self.assertEqual(Requirements.read(self.doc)[1], "size_x() <= 22")
++        self.assertEqual([p.tree.topLevelItem(k).text(0) for k in range(2)], ["✓", "✓"])
++        # measured again after a change of the model
++        self.doc.Lid.Placement.Base.x = 20
++        self.doc.recompute()
++        p.measure_all()
++        wait(400)
++        self.assertEqual([p.tree.topLevelItem(k).text(0) for k in range(2)], ["✓", "✕"])
++        p.tree.topLevelItem(1).setSelected(True)
++        p.remove()
++        self.assertEqual(len(Requirements.read(self.doc)), 1)
++
++    def test_a_line_is_read_back_as_it_was(self):
++        for line in ("wall(棚*) >= 3", "mass() < 200 g  # 軽く", "distance(Pad/top, Pad/side@near(0,5,2)) = 40 +- 0.05",
++                     "volume(箱) > 1.5 cm³", "parts(棚?) = 3"):  # fmt: skip
++            c = Requirements.parse(line)
++            f = c["factor"]
++            self.assertEqual(RequirementsGui.line_of(c["measure"], c["args"], c["op"], c["value"] / f, c["unit"] or "",
++                                                     c["tol"] / f, c["why"]), line)  # fmt: skip
++            self.assertNotIn("{", RequirementsGui.sentence(c))
++
++    def test_the_document_closed_under_it(self):
++        App.closeDocument(self.doc.Name)
++        self.doc = None
++        wait()
++        self.assertTrue(self.panel.closed)
++        self.assertFalse(Gui.Control.activeDialog())
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/requirements.md b/src/Mod/Unified/requirements.md
+index c5f68d028..c4bfea9b8 100644
+--- a/src/Mod/Unified/requirements.md
++++ b/src/Mod/Unified/requirements.md
+@@ -9,6 +9,9 @@ FreeCADCmd 箱.FCStd --require              # 入っている条件を測る
+ FreeCADCmd 箱.FCStd --require 条件.txt     # 1 行に 1 つ書いたファイルから
+ ```
+ 
++画面では、メニューの「部品 → 満たすべき条件…」です。測るものを選び、部品や面をクリックして、値を入れて「足す」を押します。
++「いまの値を入れる」で、いまの形を測った値が入ります。
++
+ - 1 行に 1 つ、`測り方(部品) 比べ方 数` で書きます。空白のあとの `#` から先は理由です。満たさないときに一緒に出ます。
+ - 条件は文書の中の「条件」（文字の物）に入り、.FCStd に残ります。画面のツリーからも読めて、書き直せます。
+ - 結果は **満たしている・満たしていない・分からない** の 3 つ。測れなかったもの（部品が無い、材質が無くて質量が出ない、
+-- 
+2.43.0
+

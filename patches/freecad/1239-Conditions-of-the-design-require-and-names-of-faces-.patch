@@ -1,0 +1,615 @@
+From 37310f46298587a65cd822e6f43881b05afaa5c4 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 08:22:46 +0900
+Subject: [PATCH 1239/1271] Conditions of the design (--require) and names of
+ faces (--faces), in Japanese and with a page; the thinnest wall found faster;
+ the 3D page sums up the stock
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                       |  16 +-
+ src/Mod/Part/PartWebViewer.html               |  14 +-
+ src/Mod/Unified/Bom.py                        |   1 +
+ src/Mod/Unified/CMakeLists.txt                |   2 +-
+ .../translations/UnifiedWording_ja.ts         | 158 ++++++++++++++++++
+ .../Gui/Resources/translations/Unified_ja.ts  |   4 +
+ src/Mod/Unified/HelpPages.py                  |   1 +
+ src/Mod/Unified/Requirements.py               | 113 ++++++++++---
+ src/Mod/Unified/ShapeNames.py                 |  28 ++++
+ src/Mod/Unified/help-index.md                 |   1 +
+ src/Mod/Unified/requirements.md               |  53 ++++++
+ 11 files changed, 360 insertions(+), 31 deletions(-)
+ create mode 100644 src/Mod/Unified/requirements.md
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index f536b9783..415b23e2d 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2617,7 +2617,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("colors", boost::program_options::value<std::string>(), "Colours of parts for --render/--export-svg/--export-polygons/--export-pptx/--export-web: 'Frame*=#808080;Screw*=200,40,40' or a JSON file {\"pattern\": \"#rrggbb\"} (labels or names; * and ? match any characters; a later pattern wins)")
+     ("progress", "Progress of --render/--export-*/--design-check on stderr, with the seconds of each step (on by default since 0.10.1; --quiet turns it off)")
+     ("quiet", "No progress and seconds of each step on stderr (--render, --export-web, --export-drawings, --design-check, --mass and others print them by default)")
+-    ("json", "The result of --step-info, --mass, --place and --fit-check as JSON on stdout; --design-check writes JSON anyway (given, it changes nothing)")
++    ("json", "The result of --step-info, --mass, --place, --fit-check, --require and --faces as JSON on stdout; --design-check writes JSON anyway (given, it changes nothing)")
+     ("highlight-interference", "With --render: paint only the volumes where parts overlap red (as the design check reports them: what is excluded or allowed is not), the other parts faded")
+     ("export-svg", boost::program_options::value<std::string>(), "Write an SVG of the view with hidden lines removed (filled visible faces and visible edges)")
+     ("export-polygons", boost::program_options::value<std::string>(), "Write the visible face polygons and edges of the view as JSON (hidden parts removed, sorted far to near)")
+@@ -2679,6 +2679,8 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("mass", boost::program_options::value<std::string>()->implicit_value("-"), "Material, density, mass and centre of gravity of each part; mass and centre of gravity of each group and of the whole (--mass mass.json: also a JSON file; --json: JSON on stdout)")
+     ("mass-density", boost::program_options::value<std::string>(), "Materials or densities for --mass by name: JSON {\"Frame*\": \"A6063\", \"Plate_*\": 2700, \"Motor*\": {\"mass\": 1.2}}")
+     ("bom", boost::program_options::value<std::string>(), "Write the parts list (BOM) as CSV: a row for each part (the links of one original counted together), its part number, MPN, supplier, URL and unit price kept on the parts (Bom.set_purchase), the subtotals, a total for each currency and the fields each row lacks (also said at the end); .json for JSON. Shop pages are not read")
++    ("require", boost::program_options::value<std::string>()->implicit_value("-"), "Measure the conditions of the design: \"wall(Plate) >= 3; gap(Plate, Lid) >= 0.2\" or a text file with one a line. They are put in the document in place of those there (-o keeps them; the design check then looks at them too); alone: those the document has. What cannot be measured is \"not known\", never met. Exit code 1 when one is not met or not known; --json: JSON on stdout")
++    ("faces", boost::program_options::value<std::string>()->implicit_value("-"), "The faces of the parts (--faces Plate: of one part) with names that last when the numbers change (Pad/top, Hole/inner(2)), for the conditions and for scripts (ShapeNames.py); --json: JSON on stdout")
+     ("bom-fields", boost::program_options::value<std::string>(), "Put the purchase fields on the parts from a JSON {\"part\": {\"PartNumber\", \"MPN\", \"Supplier\", \"URL\", \"UnitPrice\", \"Currency\"}} or a CSV with a column of part names (the CSV of --bom, filled in, will do); names or labels, * and ? match. Before -o, which then keeps them in the file");
+     boost::program_options::options_description unified_estimates("Rough estimates (freecad-plus; formulas and assumptions in the output)");
+     unified_estimates.add_options()
+@@ -3074,6 +3076,8 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+         {"mass", "MassReport"},
+         {"bom", "BomFile"},
+         {"bom-fields", "BomFields"},
++        {"require", "Require"},
++        {"faces", "ShapeFaces"},
+         {"mass-density", "MassDensity"},
+         {"thermal", "ThermalSpec"},
+         {"beam", "BeamSpec"},
+@@ -4292,7 +4296,7 @@ void Application::processCmdLineFiles()
+         static const char* oneModelKeys[] = {"DesignCheck", "RenderFile", "RenderList", "InterferenceReport",
+                                              "ExportSvg", "ExportPolygons", "ExportPptx", "ExportWeb",
+                                              "ExportDrawings", "ExportPlates", "ExportMjcf", "SaveFile",
+-                                             "PlaceSpec", "FitCheck", "MassReport", "AssemblySequence", "BomFile", "BomFields",
++                                             "PlaceSpec", "FitCheck", "MassReport", "AssemblySequence", "BomFile", "BomFields", "Require", "ShapeFaces",
+                                              "SnapSpec"};
+         const bool asked = std::any_of(std::begin(oneModelKeys), std::end(oneModelKeys),
+                                        [](const char* key) { return mConfig.contains(key); })
+@@ -4373,6 +4377,14 @@ void Application::processCmdLineFiles()
+         runCliStep("Bom", cfg.contains("BomFile") ? "--bom" : "--bom-fields", failed);
+     }
+ 
++    // --require: before -o too, which keeps the conditions
++    if (cfg.contains("Require")) {
++        runCliStep("Requirements", "--require", failed);
++    }
++    if (cfg.contains("ShapeFaces")) {
++        runCliStep("ShapeNames", "--faces", failed);
++    }
++
+     const auto it = cfg.find("SaveFile");
+     if (it != cfg.end() && !writeOutput(it->second)) {
+         failed.push_back(it->second);
+diff --git a/src/Mod/Part/PartWebViewer.html b/src/Mod/Part/PartWebViewer.html
+index f2f80abb6..f292732b4 100644
+--- a/src/Mod/Part/PartWebViewer.html
++++ b/src/Mod/Part/PartWebViewer.html
+@@ -68,7 +68,7 @@
+   body.dark .tag rect { fill: #2a6fcc; }
+   .icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+   .sect { padding: 10px 8px 2px; color: var(--sub); font-size: 12px; } .top { display: flex; align-items: center; gap: 10px; padding: 2px 8px 6px 4px; } .top span { margin-left: auto; text-align: right; } .top small { display: block; color: var(--sub); font-size: 11px; line-height: 1.2; }
+-  .far { text-align: right; } .row.done b { opacity: 0.45; } .links { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
++  .far { text-align: right; } .row small.wrap { white-space: normal; } .row.done b { opacity: 0.45; } .links { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+   .links a, .links button { height: 26px; padding: 0 10px; border-radius: 13px; background: var(--fill); color: var(--on); font-size: 12px; font-weight: 400; text-decoration: none; display: inline-flex; align-items: center; }
+   @media (max-width: 1150px) { #help { display: none; } }
+   @media (max-width: 760px) {
+@@ -328,7 +328,7 @@ function makeMaking(row) { const mk = row.make, P = parts[mk.ix], [LN, WD, TH] =
+ const dot4 = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3];
+ function startMaking(row) { whole = whole || build; build = makeMaking(row); parts.forEach(p => p.show = p === build.P); swapBuild("steps"); goTo({ yaw: 0.5, pitch: 0.72, ...home() }, 600); }
+ function endMaking() { if (!whole) return; props = []; parts.forEach(p => { p.show = true; p.glow = 0; }); build = whole; whole = null; build.playing = false; }
+-function swapBuild(tab) { hot = -1; touched = false; sideTab = tab; shownStep = -2; setTrack(); renderList(); followStep(); refresh(); }
++function swapBuild(tab) { hot = -1; parts.forEach(p => p.glow2 = false); touched = false; sideTab = tab; shownStep = -2; setTrack(); renderList(); followStep(); refresh(); }
+ function pose() {
+   poseDirty = false; shadowDirty = true;
+   if (mode === "build" && build.making) { build.pose(); return; }
+@@ -378,7 +378,7 @@ function draw(moving) { const radius = scale();
+   const e = camE = eyeOf(), up = Math.abs(Math.cos(pitch)) < 1e-3 ? [-Math.sin(yaw), Math.cos(yaw), 0] : [0, 0, 1], far = dist + radius * (mode === "build" ? 14 : 9), near = Math.max(dist / 60, far / 6000, Math.min(len(sub(e, mode === "build" ? build.mid : center)) - (mode === "build" ? build.r : radius * (1 + explode * 1.3)) * 1.1, e[2] > FLOOR ? (e[2] - FLOOR) * 0.6 : Infinity)), pj = persp(fov, w / h, near, far), sh = shift(); pj[8] = -sh[0]; pj[9] = -sh[1]; const m = camM = mul(pj, lookAt(e, target, up));
+   const vis = parts.concat(props).filter(visible), opaque = vis.filter(p => p.alpha >= 1), clear = vis.filter(p => p.alpha < 1), P = section.on && mode === "view" ? P_CUT : P_FACE, ink = lin(dark ? [0.42, 0.66, 1.0] : [0.16, 0.46, 0.9]);
+   const setFace = () => { gl.useProgram(P.p); gl.uniformMatrix4fv(P.u.m, false, m); gl.uniform3fv(P.u.eye, e); gl.uniform3fv(P.u.sun, SUN); gl.uniform3fv(P.u.ink, ink); gl.uniform1f(P.u.dark, dark ? 1 : 0); gl.uniform1f(P.u.noff, sunR * 0.0022); if (P === P_CUT) gl.uniform4fv(P.u.cut, cut); useShadow(P, taps); };
+-  const face = p => { if (!p.nt) return; gl.uniformMatrix4fv(P.u.M, false, p.M); gl.uniform3fv(P.u.col, p.lin); gl.uniform1f(P.u.a, p.alpha); gl.uniform1f(P.u.glow, Math.max(p.glow * (mode === "build" ? 1 : 0), p.index === hot ? 0.35 : 0)); gl.bindVertexArray(p.vt); gl.drawArrays(gl.TRIANGLES, 0, p.nt); };
++  const face = p => { if (!p.nt) return; gl.uniformMatrix4fv(P.u.M, false, p.M); gl.uniform3fv(P.u.col, p.lin); gl.uniform1f(P.u.a, p.alpha); gl.uniform1f(P.u.glow, Math.max(p.glow * (mode === "build" ? 1 : 0), p.index === hot || p.glow2 ? 0.35 : 0)); gl.bindVertexArray(p.vt); gl.drawArrays(gl.TRIANGLES, 0, p.nt); };
+   setFace(); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1); opaque.forEach(face);
+   const clouds = vis.filter(p => p.np);
+   if (clouds.length) { gl.useProgram(P_POINT.p); gl.uniformMatrix4fv(P_POINT.u.m, false, m); gl.uniform1f(P_POINT.u.sz, 2 * dpr); gl.uniform4fv(P_POINT.u.cut, cut); for (const p of clouds) { gl.uniformMatrix4fv(P_POINT.u.M, false, p.M); gl.bindVertexArray(p.vp); gl.drawArrays(gl.POINTS, 0, p.np); } }
+@@ -486,6 +486,7 @@ function renderList() { const box = $("list"), B = mode === "build"; box.textCon
+   const all = listed(), sum = sums(all), head = t => { const d = document.createElement("div"); d.className = "sect"; d.textContent = t; box.append(d); }, top = document.createElement("div"); top.className = "top"; box.append(top);
+   const save = document.createElement("button"); save.className = "on"; save.textContent = "⤓ " + L("一覧を保存（CSV）", "Save the list (CSV)"); save.onclick = saveList; top.append(save);
+   if (sum) { const d = document.createElement("span"); d.innerHTML = `<b>${esc(sum)}</b>${all.some(o => o.buy && o.price == null) ? "<small>" + L("値段が分かる物だけ", "priced ones only") + "</small>" : ""}`; top.append(d); }
++  const need = stocks(all); if (need.length) { head(L("材料", "Material")); for (const s of need) { const ix = s.of.flatMap(o => o.ix); row(`<b>${esc(s.name)}<br><small class="wrap">${esc(s.cuts)}</small></b><small class="far">${esc(s.sum)}</small>`, false, () => { const on = !parts.some(p => p.glow2); parts.forEach(p => p.glow2 = on && ix.includes(p.index)); kick(); }); } }
+   for (const buy of [true, false]) { const some = all.filter(o => o.buy === buy); if (!some.length) continue; if (all.some(o => o.buy)) head(buy ? L("買う物", "To buy") : L("作る物", "To make"));
+     for (const o of some) { const facts = [o.pn, o.mpn, o.size, o.standard, o.from].filter(Boolean).map(esc), dims = buy && facts.length ? "" : sizeOf(o.dims) + " mm";
+       const r = row(`<input type="checkbox" aria-label="${L("そろった", "Have it")}" ${ready.has(o.name) ? "checked" : ""}><span class="sw" style="background:${hex(o.color)}"></span><b>${esc(o.name)}<br><small>${[dims, ...facts].filter(Boolean).join(" · ")}</small></b><small class="far">× ${o.n}${o.price != null ? "<br>" + esc(money(o.price * o.n, o.cur)) : ""}</small>`, false, e => { if (e.target.closest("input,a,button")) return; hot = o.ix.includes(hot) ? -1 : o.ix[0]; kick(); });
+@@ -495,6 +496,11 @@ function renderList() { const box = $("list"), B = mode === "build"; box.textCon
+         if (o.make && o.make.free) { const u = document.createElement("small"); u.textContent = L("曲面が多い形（3D プリンタや機械加工向き）", "Many curved faces: 3D print or machine it"); l.append(u); }
+         else if (o.make) { const u = document.createElement("button"); u.textContent = L("作り方", "How to make") + " ▸"; u.onclick = () => startMaking(o); l.append(u); }
+         o.files.forEach(f => { const u = document.createElement("button"); u.textContent = "⤓ " + f.name.split(".").pop().toUpperCase(); u.title = f.name; u.onclick = () => saveFile(f); l.append(u); }); } } } }
++// 同じ材料から切る物をまとめる: 角材・パイプは長さの合計、板は面積の合計（切りしろは入れない）
++function stocks(all) { const m = new Map(); for (const o of all) { const k = o.make; if (!k || !k.size) continue; const [l, w, t] = k.size, b = k.stock === "board"; if (k.stock === "block") continue;
++    const name = b ? L(`厚さ ${num(t)} mm の板`, `Board, ${num(t)} mm thick`) : k.stock === "round" ? L(`${dia(w)} mm の丸棒`, `Round bar ${dia(w)} mm`) : k.stock === "pipe" ? L(`外径 ${dia(w)} mm のパイプ`, `Pipe ${dia(w)} mm`) : k.stock === "profile" ? L(`断面 ${num(w)} × ${num(t)} mm の材料`, `Section ${num(w)} × ${num(t)} mm`) : L(`${num(w)} × ${num(t)} mm の角材`, `Bar ${num(w)} × ${num(t)} mm`);
++    if (!m.has(name)) m.set(name, { name, b, of: [], total: 0, sizes: new Map() }); const s = m.get(name), key = b ? num(l) + " × " + num(w) : num(l); s.of.push(o); s.total += o.n * (b ? l * w / 1e6 : l / 1000); s.sizes.set(key, (s.sizes.get(key) || 0) + o.n); }
++  return [...m.values()].map(s => ({ ...s, sum: s.b ? s.total.toFixed(2) + " m²" : s.total.toFixed(2) + " m", cuts: [...s.sizes].sort((a, b) => parseFloat(b[0]) - parseFloat(a[0])).map(([k, n]) => n > 1 ? (s.b ? `(${k}) × ${n}` : `${k} × ${n}`) : k).join(L("、", ", ")) + " mm" })); }
+ // 部品表（Bom.py）が付いていればそれを、無ければ名前で数えたものを
+ function listed() { if (!DATA.bom) return counted().map(o => ({ ...o, dims: o.size, size: "", standard: "", pn: "", mpn: "", from: "", url: "", price: null, cur: "", buy: false, files: [] }));
+   return DATA.bom.map(o => ({ ...o, color: parts[o.ix[0]].color, url: /^https?:\/\//i.test(o.url) ? o.url : "" })); }
+@@ -545,7 +551,7 @@ function openMenu() { const m = $("menu"); m.textContent = ""; const item = (t,
+   item(L("輪郭の線", "Edge lines"), edgesOn, () => edgesOn = !edgesOn, true); item(L("影", "Shadows"), shadowsOn, () => shadowsOn = !shadowsOn, true); item(L("床の格子", "Floor grid"), floorOn, () => floorOn = !floorOn, true); item(L("暗い画面", "Dark"), dark, () => { dark = !dark; store.set("fcp-dark", dark ? "1" : "0"); }, true);
+   if (parts.some(p => p.wall)) item([L("壁: 手前を消す", "Walls: hide the near ones"), L("壁: 全部", "Walls: all"), L("壁: なし", "Walls: none")][wallMode], null, () => wallMode = (wallMode + 1) % 3, true); }
+ $("more").onclick = () => { const m = $("menu"); if (m.hidden) { openMenu(); m.hidden = false; } else m.hidden = true; };
+-function setMode(m) { if (m === mode) return; if (whole) { endMaking(); setTrack(); } mode = m; if (m === "build") setTool("main"); hot = -1; touched = false; parts.forEach(p => p.show = true); sideTab = "steps"; $("menu").hidden = true; $("side").hidden = m !== "build"; document.body.classList.toggle("build", m === "build"); shownStep = -2;
++function setMode(m) { if (m === mode) return; if (whole) { endMaking(); setTrack(); } mode = m; if (m === "build") setTool("main"); hot = -1; touched = false; parts.forEach(p => { p.show = true; p.glow2 = false; }); sideTab = "steps"; $("menu").hidden = true; $("side").hidden = m !== "build"; document.body.classList.toggle("build", m === "build"); shownStep = -2;
+   if (m === "build") { build.t = 0; build.playing = true; explode = explodeTo = 0; section.on = false; renderList(); followStep(); goTo({ yaw: 0.5, pitch: 0.72, target: build.views[stepAt()].target, dist: fit(build.views[stepAt()].r) }, 600); } else goTo({ yaw: VIEWS.iso[0], pitch: VIEWS.iso[1], target: center.slice(), dist: fit(radius) }); refresh(); }
+ $("tabView").onclick = () => setMode("view"); $("tabBuild").onclick = () => setMode("build"); $("sSteps").onclick = () => { sideTab = "steps"; renderList(); }; $("sParts").onclick = () => { sideTab = "parts"; renderList(); };
+ function setTrack() { $("track").innerHTML = "<u><i></i></u>".repeat(Math.min(build.n, 60)) + '<div id="knob"></div>'; }
+diff --git a/src/Mod/Unified/Bom.py b/src/Mod/Unified/Bom.py
+index 2d8dc2532..c8f1b191a 100644
+--- a/src/Mod/Unified/Bom.py
++++ b/src/Mod/Unified/Bom.py
+@@ -397,6 +397,7 @@ def page_rows(doc, files=False):
+                 row["make"] = MakingSteps.read(shapes[g["names"][0]])
+                 if row["make"]:
+                     row["make"]["name"] = g["names"][0]
++                    row["dims"] = row["make"].get("size", row["dims"])  # (a brace that lies slanted)
+             if files and not buy and total < FILES_MAX:
+                 row["files"] = _files_of(name, shape, folder)
+                 total += sum(len(f["z"]) for f in row["files"])
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 812fd971d..916239a07 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -118,7 +118,7 @@ list(APPEND Unified_Scripts Fastener.py FastenerData.json TestFastener.py)
+ # The parts list with the purchase fields kept on the parts (--bom, --bom-fields: part number,
+ # MPN, supplier, URL, unit price, totals by currency, missing fields; "FreeCADCmd -t TestBom") and
+ # the pages of the automatic drawings and of the parts list
+-list(APPEND Unified_Scripts Bom.py TestBom.py bom.md drawings.md)
++list(APPEND Unified_Scripts Bom.py TestBom.py bom.md drawings.md requirements.md)
+ 
+ # The assembly sequence check (組立順の確認, --assembly-sequence): each step's insertion path, the
+ # room for the tool of its screws, its support; the pictures and the video of the steps; the
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 5df3a67a8..789ab1468 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -11687,6 +11687,164 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>このファイルの図面を DXF か PDF で（図面が無ければ先に作ります）</translation>
+     </message>
+ </context>
++<context>
++    <name>Requirements</name>
++    <message>
++        <source>they overlap</source>
++        <translation>重なっています</translation>
++    </message>
++    <message>
++        <source>Requirements</source>
++        <translation>条件</translation>
++    </message>
++    <message>
++        <source>both are the same part</source>
++        <translation>どちらも同じ部品です</translation>
++    </message>
++    <message>
++        <source>measured at points of the skin</source>
++        <translation>表面の点々で測った値</translation>
++    </message>
++    <message>
++        <source>met</source>
++        <translation>満たしています</translation>
++    </message>
++    <message>
++        <source>NOT met</source>
++        <translation>満たしていません</translation>
++    </message>
++    <message>
++        <source>not known</source>
++        <translation>分かりません</translation>
++    </message>
++    <message>
++        <source>there are no parts</source>
++        <translation>部品がありません</translation>
++    </message>
++    <message>
++        <source>the document has no conditions</source>
++        <translation>この文書には条件がありません</translation>
++    </message>
++    <message>
++        <source>, it is {}</source>
++        <translation>、いまは {}</translation>
++    </message>
++    <message>
++        <source> at ({})</source>
++        <translation>（場所 {}）</translation>
++    </message>
++    <message>
++        <source>. Why: {}</source>
++        <translation>。理由: {}</translation>
++    </message>
++    <message>
++        <source>“{}” is no condition: it is written like wall(Part) &gt;= 3</source>
++        <translation>「{}」は条件として読めません。wall(部品) &gt;= 3 のように書きます</translation>
++    </message>
++    <message>
++        <source>“{}” is not measured here. There are: {}</source>
++        <translation>「{}」という測り方はありません。使えるのは: {}</translation>
++    </message>
++    <message>
++        <source>“{}”: {} names are given, {} are needed</source>
++        <translation>「{}」: 名前が {} 個ありますが、要るのは {} 個です</translation>
++    </message>
++    <message>
++        <source>“{}”: say g or kg</source>
++        <translation>「{}」: g か kg を書いてください</translation>
++    </message>
++    <message>
++        <source>“{}”: +- goes with =</source>
++        <translation>「{}」: +- は = と一緒に使います</translation>
++    </message>
++    <message>
++        <source>“{}” is not a round face</source>
++        <translation>「{}」は丸い面ではありません</translation>
++    </message>
++    <message>
++        <source>no wall found in “{}”</source>
++        <translation>「{}」に壁が見つかりません</translation>
++    </message>
++    <message>
++        <source>the size is not a number (a broken shape)</source>
++        <translation>大きさが数になりません（形が壊れています）</translation>
++    </message>
++    <message>
++        <source>“{}”: the unit “{}” does not fit ({})</source>
++        <translation>「{}」: 単位「{}」は合いません（使えるのは {}）</translation>
++    </message>
++    <message>
++        <source>there is no part “{}”. There are: {}</source>
++        <translation>「{}」という部品はありません。あるのは: {}</translation>
++    </message>
++    <message>
++        <source>several parts are called “{}”: {}</source>
++        <translation>「{}」という部品が複数あります: {}</translation>
++    </message>
++    <message>
++        <source>“{}” is no solid</source>
++        <translation>「{}」は中身のある立体ではありません</translation>
++    </message>
++    <message>
++        <source>“{}” has no material: its mass is not known</source>
++        <translation>「{}」に材質が無いので、質量は分かりません</translation>
++    </message>
++    <message>
++        <source>{} of {} conditions are not met or not known</source>
++        <translation>条件 {1} 個のうち {0} 個が、満たしていないか分かりません</translation>
++    </message>
++    <message>
++        <source>“{}” is not among the visible parts</source>
++        <translation>「{}」は、見えている部品の中にありません</translation>
++    </message>
++    <message>
++        <source>several parts have a face “{}”</source>
++        <translation>「{}」という面を持つ部品が複数あります</translation>
++    </message>
++</context>
++<context>
++    <name>ShapeNames</name>
++    <message>
++        <source>“{}” is not a name of a face: it is written step/role.</source>
++        <translation>「{}」は面の名前として読めません。「手順/役」の形で書きます。</translation>
++    </message>
++    <message>
++        <source>No face of the part was made by a step “{}”.</source>
++        <translation>「{}」という手順で作られた面はありません。</translation>
++    </message>
++    <message>
++        <source>No face goes by “{}”.</source>
++        <translation>「{}」という面はありません。</translation>
++    </message>
++    <message>
++        <source>“{}”: an edge is where two faces meet, a &amp; b.</source>
++        <translation>「{}」: 辺は 2 つの面の境目なので、a &amp; b と書きます。</translation>
++    </message>
++    <message>
++        <source>“{}”: the two do not meet in an edge.</source>
++        <translation>「{}」: この 2 つの面は、辺で接していません。</translation>
++    </message>
++    <message>
++        <source>{} go by “{}”.</source>
++        <translation>「{1}」に当てはまる物が {0} 個あります。</translation>
++    </message>
++    <message>
++        <source>“{}” is no face or edge of the part.</source>
++        <translation>「{}」は、この部品の面でも辺でもありません。</translation>
++    </message>
++    <message>
++        <source>“{}” has no name: it is not between two faces.</source>
++        <translation>「{}」は 2 つの面の境目ではないので、名前がありません。</translation>
++    </message>
++    <message>
++        <source>There are: {}</source>
++        <translation>あるのは: {}</translation>
++    </message>
++    <message>
++        <source>Several steps are called “{}”.</source>
++        <translation>「{}」という手順が複数あります。</translation>
++    </message>
++</context>
+ <context>
+     <name>Unified_ExportWeb</name>
+     <message>
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index c16a08224..f63780f1d 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -455,6 +455,10 @@
+ </context>
+ <context>
+     <name>DesignCheck</name>
++    <message>
++        <source>Requirement not met</source>
++        <translation>条件を満たしていない</translation>
++    </message>
+     <message>
+         <source>Shape not read from the file</source>
+         <translation>ファイルから読めなかった形</translation>
+diff --git a/src/Mod/Unified/HelpPages.py b/src/Mod/Unified/HelpPages.py
+index a05a1e546..6e591e618 100644
+--- a/src/Mod/Unified/HelpPages.py
++++ b/src/Mod/Unified/HelpPages.py
+@@ -22,6 +22,7 @@ URL = "https://github.com/monyuonyu/freecad-plus/blob/main/docs/"
+ PAGES = [
+     INDEX,
+     "design-check.md",
++    "requirements.md",
+     "assembly-sequence.md",
+     "cable-route.md",
+     "board.md",
+diff --git a/src/Mod/Unified/Requirements.py b/src/Mod/Unified/Requirements.py
+index cb718ee1a..31ae36b19 100644
+--- a/src/Mod/Unified/Requirements.py
++++ b/src/Mod/Unified/Requirements.py
+@@ -236,7 +236,7 @@ def thinnest(shape, step=None):
+ 
+     best = None
+     for solid in solids:
+-        points, tris = solid.tessellate(min(0.1, step / 3.0))
++        points, tris = solid.tessellate(max(0.02, min(0.25, step / 12.0)))
+         pts, tri = np.array([tuple(p) for p in points]), np.array(tris)
+         a, ab, ac = pts[tri[:, 0]], pts[tri[:, 1]] - pts[tri[:, 0]], pts[tri[:, 2]] - pts[tri[:, 0]]
+         normal = np.cross(ab, ac)
+@@ -245,37 +245,69 @@ def thinnest(shape, step=None):
+         a, ab, ac, normal = a[good], ab[good], ac[good], normal[good] / length[good][:, None]
+         longest = np.sqrt(np.maximum(np.maximum((ab**2).sum(1), (ac**2).sum(1)), ((ac - ab) ** 2).sum(1)))
+         # points all over the skin: the big triangles divided, of many small ones one in each cell
+-        rough = {}
+-        for i, k in enumerate(np.clip(np.ceil(longest / step), 1, 40).astype(int)):
+-            for u in range(k):
+-                for v in range(k - u):
+-                    p = a[i] + ab[i] * ((u + 1 / 3.0) / k) + ac[i] * ((v + 1 / 3.0) / k)
+-                    cell = (*np.floor(p / step).astype(int), *np.round(normal[i] * 4).astype(int))
+-                    rough.setdefault(cell, (p, i))
+-        start = np.array([p for p, _ in rough.values()])
+-        n = normal[[i for _, i in rough.values()]]
+-        rows = max(1, 2000000 // len(a))
+-        for first in range(0, len(start), rows):
+-            # (Moeller and Trumbore: where each line straight in meets each triangle)
+-            p, way = start[first:first + rows], -n[first:first + rows]
+-            h = np.cross(way[:, None, :], ac[None, :, :])
+-            det = (h * ab[None, :, :]).sum(2)
++        many = np.clip(np.ceil(longest / step), 1, 40).astype(int)
++        points, owner = [], []
++        for k in np.unique(many):
++            of = np.nonzero(many == k)[0]
++            uv = np.array([((u + 1 / 3.0) / k, (v + 1 / 3.0) / k) for u in range(k) for v in range(k - u)])
++            for some in np.array_split(of, len(of) * len(uv) // 500000 + 1):
++                p = a[some, None, :] + ab[some, None, :] * uv[None, :, :1] + ac[some, None, :] * uv[None, :, 1:]
++                points.append(p.reshape(-1, 3))
++                owner.append(np.repeat(some, len(uv)))
++                cells = np.hstack([np.floor(points[-1] / step), np.round(normal[owner[-1]] * 4)]).astype(int)
++                keep = np.unique(cells, axis=0, return_index=True)[1]
++                points[-1], owner[-1] = points[-1][keep], owner[-1][keep]
++        start, owner = np.vstack(points), np.concatenate(owner)
++        cells = np.hstack([np.floor(start / step), np.round(normal[owner] * 4)]).astype(int)
++        keep = np.sort(np.unique(cells, axis=0, return_index=True)[1])
++        start, n = start[keep], normal[owner[keep]]
++        low, high = np.minimum(np.minimum(a, a + ab), a + ac), np.maximum(np.maximum(a, a + ab), a + ac)
++
++        def nearest(p, way, use):
++            """The thinnest of these points among these triangles: (thickness, which point) or None
++            (Moeller and Trumbore: where each line straight in meets each triangle)"""
++            h = np.cross(way[:, None, :], ac[None, use, :])
++            det = np.einsum("ijk,jk->ij", h, ab[use])
+             with np.errstate(divide="ignore", invalid="ignore"):
+                 f = 1.0 / det
+-                to = p[:, None, :] - a[None, :, :]
+-                u = f * (to * h).sum(2)
+-                q = np.cross(to, ab[None, :, :])
+-                v = f * (way[:, None, :] * q).sum(2)
+-                d = f * (ac[None, :, :] * q).sum(2)
++                to = p[:, None, :] - a[None, use, :]
++                u = f * np.einsum("ijk,ijk->ij", to, h)
++                q = np.cross(to, ab[None, use, :])
++                v = f * np.einsum("ik,ijk->ij", way, q)
++                d = f * np.einsum("jk,ijk->ij", ac[use], q)
+                 hit = (np.abs(det) > 1e-12) & (u > -1e-9) & (v > -1e-9) & (u + v < 1 + 1e-9) & (d > 1e-3)
+             d = np.where(hit, d, np.inf)
+             to_face = d.argmin(1)  # where the line comes out of the solid again
+             out = d[np.arange(len(p)), to_face]
+-            facing = (normal[to_face] * way).sum(1) >= 0.5
++            facing = (normal[use][to_face] * way).sum(1) >= 0.5
+             out = np.where(facing, out, np.inf)
+             i = int(out.argmin())
+-            if np.isfinite(out[i]) and (best is None or out[i] < best[0]):
+-                best = (float(out[i]), App.Vector(*p[i]), App.Vector(*-way[i]), solid)
++            return (float(out[i]), i) if np.isfinite(out[i]) else None
++
++        def look(which):
++            """These points in turn, only at the triangles nearer than the thinnest found so far"""
++            nonlocal best
++            p = start[which]
++            use = np.arange(len(a))
++            if best is not None:
++                near = best[0] * 1.001
++                use = np.nonzero(((low <= p.max(0) + near) & (high >= p.min(0) - near)).all(1))[0]
++            rows = max(1, 1000000 // max(1, len(use)))
++            for first in range(0, len(which) if len(use) else 0, rows):
++                part = which[first:first + rows]
++                found = nearest(start[part], -n[part], use)
++                if found and (best is None or found[0] < best[0]):
++                    k = part[found[1]]
++                    best = (found[0], App.Vector(*start[k]), App.Vector(*n[k]), solid)
++
++        look(np.arange(0, len(start), max(1, len(start) // 200)))  # a first idea of how thin it is
++        # the points in blocks, each block with the triangles around it
++        size = max(4 * step, (best[0] if best else 0.0))
++        blocks = {}
++        for i, cell in enumerate(map(tuple, np.floor(start / size).astype(int))):
++            blocks.setdefault(cell, []).append(i)
++        for which in blocks.values():
++            look(np.array(which))
+     if best is None:
+         return None
+     return _exact(best)
+@@ -398,6 +430,39 @@ def check(doc, lines=None, shapes=None):
+     return out
+ 
+ 
++def cli_main():
++    """--require ["conditions; ..." | file.txt]: put them in the document (kept by -o) and measure them;
++    alone, those the document has. One that is not met, or not known, fails the run"""
++    import os
++
++    doc = App.ActiveDocument
++    if doc is None:
++        raise RuntimeError("--require: no document is open (give a .FCStd or .step file)")
++    doc.recompute()
++    given = App.ConfigGet("Require")
++    if given and given != "-":
++        if os.path.isfile(given):
++            with open(given, encoding="utf-8-sig") as f:
++                lines = f.read().splitlines()
++        else:
++            lines = given.split(";")
++        write(doc, [x.strip() for x in lines if x.strip()])
++    rows = check(doc)
++    if not rows:
++        raise RuntimeError("--require: " + translate("Requirements", "the document has no conditions"))
++    if App.ConfigGet("CliJson") == "1":
++        import json
++
++        print(json.dumps({"requirements": rows}, ensure_ascii=False, indent=1))
++    else:
++        for row in rows:
++            print({"pass": "✓ ", "fail": "✕ ", "unknown": "? "}[row["result"]] + text(row))
++    bad = [r for r in rows if r["result"] != "pass"]
++    if bad:
++        raise RuntimeError("--require: " + translate("Requirements", "{} of {} conditions are not met or not known").format(
++            len(bad), len(rows)))  # fmt: skip
++
++
+ def text(row):
+     """A result in a line"""
+     said = {"pass": translate("Requirements", "met"), "fail": translate("Requirements", "NOT met"),
+diff --git a/src/Mod/Unified/ShapeNames.py b/src/Mod/Unified/ShapeNames.py
+index 7a10cf944..776ec070e 100644
+--- a/src/Mod/Unified/ShapeNames.py
++++ b/src/Mod/Unified/ShapeNames.py
+@@ -306,3 +306,31 @@ def faces(obj):
+             row["radius"] = round(face.Surface.Radius, 4)
+         out.append(row)
+     return out
++
++
++def cli_main():
++    """--faces [part]: the faces of the parts (of one: its name or label) with the names to call them by"""
++    import json
++
++    import DesignCheck
++
++    doc = App.ActiveDocument
++    if doc is None:
++        raise RuntimeError("--faces: no document is open (give a .FCStd or .step file)")
++    wanted = App.ConfigGet("ShapeFaces")
++    parts = [doc.getObject(n) for n in DesignCheck.parts(doc)]
++    if wanted and wanted != "-":
++        labels = [o.Label for o in parts]
++        parts = [o for o in parts if wanted in (o.Name, o.Label)]
++        if not parts:
++            near = difflib.get_close_matches(wanted, labels, 5, 0.4) or labels[:8]
++            raise RuntimeError("--faces: " + translate("Requirements", "there is no part “{}”. There are: {}").format(
++                wanted, ", ".join(near)))  # fmt: skip
++    out = [{"part": o.Name, "label": o.Label, "faces": faces(o)} for o in parts]
++    if App.ConfigGet("CliJson") == "1":
++        print(json.dumps({"parts": out}, ensure_ascii=False, indent=1))
++        return
++    for part in out:
++        print(part["label"])
++        for f in part["faces"]:
++            print("  %-8s %-28s %10.2f mm²  (%s)" % (f["face"], f["name"], f["area"], ", ".join("%g" % round(v, 2) for v in f["center"])))
+diff --git a/src/Mod/Unified/help-index.md b/src/Mod/Unified/help-index.md
+index 7b9f24df7..c07fb9a58 100644
+--- a/src/Mod/Unified/help-index.md
++++ b/src/Mod/Unified/help-index.md
+@@ -12,6 +12,7 @@ freecad-plus が FreeCAD に足した機能の説明です。どのページも
+ | ページ | 何をするか | `--help` の話題 |
+ |---|---|---|
+ | [設計の検査と「除外」](design-check.md) | 重なり・浮き・壊れた形・成り立たないジョイントなどを規則で一括して調べる。わざと重ねている組の除外、直し方の提案、直線の動き | `design-check`・`contact` |
++| [設計の条件と面の名前](requirements.md) | 壁の厚さ・すきま・大きさ・質量の条件を設計に書いておき、測って確かめる。番号が変わっても残る面の名前 | `requirements` |
+ | [組立順の確認](assembly-sequence.md) | 部品を順に置き、差し込む道筋・ねじの工具の空き・支えを調べる。手順の絵と動画 | `assembly` |
+ | [配線の経路](cable-route.md) | 部品をよけたケーブルの経路、長さ、曲げ半径、抜き差しの空き | `cables` |
+ | [基板を箱に入れて調べる](board.md) | kicad-plus の基板を入れて、部品と箱の重なり、取付穴のずれを見る | `board` |
+diff --git a/src/Mod/Unified/requirements.md b/src/Mod/Unified/requirements.md
+new file mode 100644
+index 000000000..14af841de
+--- /dev/null
++++ b/src/Mod/Unified/requirements.md
+@@ -0,0 +1,53 @@
++# 設計の条件（--require）と、面の名前（--faces）
++
++「この壁は 3 mm より薄くしない」「ふたとのすきまは 0.2 mm 以上」のような条件を、設計の中に書いておけます。
++形を変えるたびに測り直すので、直したつもりで別の所を薄くした、に気づけます。
++
++```sh
++FreeCADCmd 箱.FCStd --require "wall(箱) >= 3  # ねじの力がかかる; gap(箱, ふた) >= 0.2" -o 箱.FCStd
++FreeCADCmd 箱.FCStd --require              # 入っている条件を測る
++FreeCADCmd 箱.FCStd --require 条件.txt     # 1 行に 1 つ書いたファイルから
++```
++
++- 1 行に 1 つ、`測り方(部品) 比べ方 数` で書きます。空白のあとの `#` から先は理由です。満たさないときに一緒に出ます。
++- 条件は文書の中の「条件」（文字の物）に入り、.FCStd に残ります。画面のツリーからも読めて、書き直せます。
++- 結果は **満たしている・満たしていない・分からない** の 3 つ。測れなかったもの（部品が無い、材質が無くて質量が出ない、
++  名前が 2 つの面に当てはまる…）は「分からない」で、理由を出します。満たしたことにはしません。
++- どれかが満たしていないか分からないと、終了コードは 1 です。`--json` で JSON になります（測った値と場所つき）。
++- 設計の検査（`--design-check`、画面の「検査」、保存のときの検査）も、入っている条件を一緒に測ります。
++
++| 書き方 | 測るもの |
++|---|---|
++| `wall(箱) >= 3` | いちばん薄い壁（mm）。表面の点々から内側へ測る |
++| `gap(箱, ふた) >= 0.2` | 2 つの部品のいちばん狭いすきま |
++| `size_x(箱) <= 60` | 外形の大きさ（`size_y`・`size_z` も）。`size_x()` は全体 |
++| `mass(箱) < 200 g` | 質量。g か kg を書く。`mass()` は全体。材質が要る |
++| `volume(箱) = 5834.5 +- 0.1` | 体積（mm³） |
++| `distance(箱/side@-x, 箱/side@+x) = 40 +- 0.05` | 2 つの面のあいだ |
++| `diameter(穴/inner(1)) = 4.5` | 丸い面の直径 |
++| `area(箱/top) >= 100` | 面の広さ（mm²） |
++| `parts() = 12` | 部品の数 |
++
++比べ方は `>=`・`<=`・`>`・`<`・`=`（`+-` で許す差）。
++
++## 面の名前
++
++`Face6` のような番号は、手前に穴を 1 つ足すだけで別の面に変わります。そこで、「どの手順が作った、どういう面か」で呼びます。
++
++```sh
++FreeCADCmd 箱.FCStd --faces 箱            # 面の一覧: 番号・名前・広さ・中心
++```
++
++| 名前 | 意味 |
++|---|---|
++| `押し出し/top`（`押し出し/上面` でも） | 手順「押し出し」が作った上の面 |
++| `押し出し/side@+x` | 横の面のうち、+x を向く面 |
++| `穴/inner(2)` | スケッチの 2 番めの線や円から出来た内側の面 |
++| `穴/inner#3` | x・y・z の順に数えて 3 番め |
++| `押し出し/side@near(0,5,2)` | その点にいちばん近い面 |
++| `押し出し/top & 押し出し/side@+x` | 2 つの面の境目の辺 |
++
++1 つに決まらない名前はエラーになり、使える名前の候補を出します。どれか 1 つを勝手に選ぶことはありません。
++
++スクリプトからは `Requirements.check(doc)`・`Requirements.write(doc, [...])`、`ShapeNames.one(部品, "押し出し/top")`（番号に）、
++`ShapeNames.name(部品, "Face6")`（名前に）。
+-- 
+2.43.0
+

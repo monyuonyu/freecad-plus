@@ -1,0 +1,534 @@
+From 08111f6ab4f77a1af12261f4c30172306c168617 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 08:11:45 +0900
+Subject: [PATCH 1237/1271] The 3D page lists what to buy and what to make,
+ with the files of the parts (--web-build)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                       |  4 +-
+ src/App/ProgramHelp.cpp                       |  4 +
+ src/Mod/Part/PartViews.py                     | 17 ++++-
+ src/Mod/Part/PartWebView.py                   | 17 ++++-
+ src/Mod/Part/PartWebViewer.html               | 31 +++++++-
+ src/Mod/Unified/AssemblySequence.py           | 10 +++
+ src/Mod/Unified/Bom.py                        | 75 ++++++++++++++++++-
+ .../translations/UnifiedWording_ja.ts         | 12 +++
+ src/Mod/Unified/TestUnifiedFiles.py           | 26 +++++++
+ src/Mod/Unified/UnifiedFiles.py               | 64 ++++++++++++----
+ src/Mod/Unified/conversion.md                 |  4 +-
+ 11 files changed, 238 insertions(+), 26 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 12f6a3f30..f536b9783 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2630,6 +2630,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("web-exclude", boost::program_options::value<std::string>(), "With --export-web: leave out these parts (labels or names of parts or of their groups, comma separated; * and ?)")
+     ("web-simplify", boost::program_options::value<std::string>(), "With --export-web: draw these parts as cylinders or boxes, without edges (patterns as --web-exclude; fasteners: bolts, nuts, washers, screws). A page over 30 MB is warned of (some antivirus programs stop it)")
+     ("web-small", boost::program_options::value<std::string>(), "With --export-web: small parts (screws and the like) in coarser triangles: the largest size in mm (the diagonal of the outline)[,how many times coarser]; default auto (3 % of the model's diagonal, 6 times), 0 turns it off; e.g. --web-small 40,8")
++    ("web-build", boost::program_options::value<std::string>(), "With --export-web: the page also shows how the parts go together, in the order of the tree (nothing is checked; --assembly-sequence gives another order and checks it), and the parts to buy and to make (with the fields of --bom). list: that; files: the page also holds the STEP file of each part that is made and the DXF of the plates, to save from it")
+     ("export-drawings", boost::program_options::value<std::string>(), "Write the drawing pages (TechDraw) as PDF: one page to this file, more to <name>_<page>.pdf")
+     ("check-layout", "With --export-drawings: warn of views, texts and dimensions out of the sheet's frame or on its title block")
+     ("no-dimensions", "With -o x.pdf or --export-drawings of a 3D model without drawing pages: leave out the automatic sizes of the drawing made for it (overall sizes, hole positions and sizes, steps, slots); the center lines, the hole table with its symbols and the title block stay")
+@@ -2898,7 +2899,7 @@ void checkOptionsWithoutTheirs(const boost::program_options::variables_map& vm)
+          pictures},
+         {{"highlight-interference"}, {"render", "render-list"}},
+         {{"export-edges"}, {"export-svg", "export-polygons", "export-pptx"}},
+-        {{"web-exclude", "web-simplify", "web-small"}, {"export-web"}},
++        {{"web-exclude", "web-simplify", "web-small", "web-build"}, {"export-web"}},
+         {{"check-layout", "line-width"}, {"export-drawings", "output"}},
+         {{"no-dimensions"}, {"output", "export-drawings"}},
+         {{"with-2d", "wrl-units", "jww-paper", "jww-scale"}, {"output"}},
+@@ -3066,6 +3067,7 @@ void processProgramOptions(const boost::program_options::variables_map& vm, std:
+         {"snap", "SnapSpec"},
+         {"design-check-out", "DesignCheckOut"},
+         {"web-small", "WebSmall"},
++        {"web-build", "WebBuild"},
+         {"step-info", "StepInfo"},
+         {"place", "PlaceSpec"},
+         {"fit-check", "FitCheck"},
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index 9f6c761b9..481cb26d6 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -266,6 +266,10 @@ const OptionText optionTexts[] = {
+     {"web-small", "export",
+      "--export-web で小さい部品（ねじなど）を粗い三角形で書く: 大きさの上限 mm（外形の対角）[,粗さの"
+      "倍率]。既定は auto（模型の対角の 3 %、倍率 6）、0 で切る。例: --web-small 40,8"},
++    {"web-build", "export",
++     "--export-web のページに「作る」を付ける: 組み立ての手順（ツリーの順。検査はしない。順番を変える・"
++     "検査するなら --assembly-sequence）と、買う物・作る物の一覧（--bom の欄つき）。list: それだけ、"
++     "files: 作る部品の STEP と板の DXF もページに入れて、そこから保存できるようにする"},
+     {"export-svg", "export",
+      "隠れ線を消した図を SVG に書く（見える面を塗り、見える辺を線に）"},
+     {"export-polygons", "export",
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index 9cd352e94..9829622f5 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -1563,7 +1563,7 @@ _RENDER_KEYS = ("RenderView", "RenderSize", "RenderStyle", "RenderUp", "RenderRe
+                 "RenderHighlightInterference", "DesignCheckNoIgnore")  # fmt: skip
+ _PROJECT_KEYS = ("RenderView", "RenderUp", "RenderRegion", "RenderFocus", "RenderSection", "RenderSectionColor",
+                  "RenderColors", "RenderDeflection", "RenderMaxSeconds", "ExportEdges")  # fmt: skip
+-_WEB_KEYS = ("RenderDeflection", "RenderColors", "WebExclude", "WebSimplify", "WebSmall")
++_WEB_KEYS = ("RenderDeflection", "RenderColors", "WebExclude", "WebSimplify", "WebSmall", "WebBuild")
+ _DRAWING_KEYS = ("DrawingLineWidth", "DrawingCheckLayout", "DrawingNoDimensions")
+ 
+ 
+@@ -1703,17 +1703,28 @@ def cli_main():
+         split = lambda v: [x.strip() for x in (v or "").split(",") if x.strip()]  # noqa: E731
+         if os.path.exists(web):
+             replaced.append(web)
+-        steps = None
++        steps = bom = None
++        build = _config("WebBuild")
++        if build and build not in ("list", "files"):
++            raise ValueError("--web-build: list or files, not %r" % build)
+         if _config("AssemblySequence"):  # the page then shows how it goes together too
+             import AssemblySequence
+ 
+             last = AssemblySequence.last_result
+             if last is not None and last.doc is doc:
+                 steps = AssemblySequence.web_steps(last)
++        if build and not steps:  # in the order of the tree, nothing checked
++            import AssemblySequence
++
++            steps = AssemblySequence.steps_of_tree(doc)
++        if steps:
++            import Bom
++
++            bom = Bom.page_rows(doc, files=build == "files")
+         with _OptionErrors("--export-web", web), _step("3D のページ %s" % web):
+             PartWebView.export(doc, web, deflection=deflection, exclude=split(_config("WebExclude")),
+                                simplify=split(_config("WebSimplify")), colors=colors,
+-                               small=PartWebView.parse_small(_config("WebSmall")), steps=steps)  # fmt: skip
++                               small=PartWebView.parse_small(_config("WebSmall")), steps=steps, bom=bom)  # fmt: skip
+         print(_wrote(web, replaced, PartWebView.last_summary()))
+         cache.record(web, web_key)
+     drawings = _config("ExportDrawings")
+diff --git a/src/Mod/Part/PartWebView.py b/src/Mod/Part/PartWebView.py
+index b03fe4ee7..94d5d3549 100644
+--- a/src/Mod/Part/PartWebView.py
++++ b/src/Mod/Part/PartWebView.py
+@@ -244,8 +244,20 @@ def _steps(steps, names, count):
+     return out
+ 
+ 
++def _bom(bom, names):
++    """The rows of the parts list with the numbers of their parts in the page"""
++    out = []
++    for row in bom:
++        wanted = set(row["names"])
++        r = {k: v for k, v in row.items() if k != "names"}
++        r["ix"] = [i for i, n in enumerate(names) if n & wanted]
++        if r["ix"]:
++            out.append(r)
++    return out
++
++
+ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=None, deflection=0.0,
+-           edges=True, exclude=(), simplify=(), colors=None, small=None, steps=None, lang=None, progress=None):  # fmt: skip
++           edges=True, exclude=(), simplify=(), colors=None, small=None, steps=None, bom=None, lang=None, progress=None):  # fmt: skip
+     """Write the 3D view of `source` (a document, objects or shapes; see PartViews.scene_entries)
+     to the HTML file `path`. walls: {label or name: (x, y, z)} the outward side of a wall,
+     hidden when looked at from that side; alpha: {label or name: 0..1}. deflection: the size of
+@@ -253,6 +265,7 @@ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=
+     "auto" or None (see the module). steps: [{"name", "note", "bad", "items": [[Name]], "keys":
+     [[qx, qy, qz, qw, x, y, z]]}], the names that go in together (each item lies on the table by
+     itself) and the placements they go through, from the first to where they are. lang: "ja" or "en" (None: the browser's).
++    bom: the parts to buy and to make (Bom.page_rows), listed beside the steps.
+     progress: called with (done, of) before each part. Returns the path."""
+     import PartViews
+ 
+@@ -339,6 +352,8 @@ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=
+     data = {"title": title, "notes": list(notes), "parts": parts, "q": {"lo": lo, "step": step}}
+     if steps:
+         data["steps"] = _steps(steps, names, len(parts))
++        if bom:
++            data["bom"] = _bom(bom, names)
+     # a name with "</script>" ends the script there: "<" is written as its code
+     text = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
+     html = html.replace("__TITLE__", _escape(title or "3D")).replace('/*__LANG__*/""', json.dumps(lang or ""))
+diff --git a/src/Mod/Part/PartWebViewer.html b/src/Mod/Part/PartWebViewer.html
+index 45db8132a..7cf0cd624 100644
+--- a/src/Mod/Part/PartWebViewer.html
++++ b/src/Mod/Part/PartWebViewer.html
+@@ -67,6 +67,9 @@
+   .tag rect { fill: var(--on); } .tag text { fill: #fff; font: 600 13px system-ui, sans-serif; }
+   body.dark .tag rect { fill: #2a6fcc; }
+   .icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
++  .sect { padding: 10px 8px 2px; color: var(--sub); font-size: 12px; } .top { display: flex; align-items: center; gap: 10px; padding: 2px 8px 6px 4px; } .top span { margin-left: auto; text-align: right; } .top small { display: block; color: var(--sub); font-size: 11px; line-height: 1.2; }
++  .far { text-align: right; } .row.done b { opacity: 0.45; } .links { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
++  .links a, .links button { height: 26px; padding: 0 10px; border-radius: 13px; background: var(--fill); color: var(--on); font-size: 12px; font-weight: 400; text-decoration: none; display: inline-flex; align-items: center; }
+   @media (max-width: 760px) {
+     #help { display: none; } #title { max-width: 34vw; }
+     #side { left: 0; right: 0; bottom: 0; top: auto; width: auto; height: 38%; max-height: 38%; border-radius: 18px 18px 0 0; padding-bottom: env(safe-area-inset-bottom); }
+@@ -409,11 +412,31 @@ const sizeOf = s => s.map(v => +(v >= 100 ? v.toFixed(0) : v.toFixed(1))).join("
+ function renderList() { const box = $("list"), B = mode === "build"; box.textContent = ""; $("side").querySelector(".tabs").hidden = !B; $("sSteps").classList.toggle("on", sideTab === "steps"); $("sParts").classList.toggle("on", sideTab === "parts");
+   const row = (html, on, click) => { const d = document.createElement("div"); d.className = "row" + (on ? " on" : ""); d.innerHTML = html; d.tabIndex = 0; d.onclick = click; d.onkeydown = e => { if (e.key === "Enter") d.click(); }; box.append(d); return d; };
+   if (B && sideTab === "steps") { build.rows = build.steps.map((s, i) => row(`<span class="num">${i + 1}</span><b>${esc(s.name)}</b>${s.bad ? '<span class="badmark" title="' + esc(s.bad) + '">⚠</span>' : ""}`, i === stepAt(), () => { build.t = i * build.each; build.playing = true; touched = false; refresh(); showStep(); })); return; }
+-  if (B) { const b = document.createElement("button"); b.textContent = "⤓ " + L("一覧を保存（CSV）", "Save the list (CSV)"); b.style.margin = "2px 4px 6px"; b.className = "on"; b.onclick = saveList; box.append(b); }
+   if (!B) { for (const g of [...new Set(parts.map(p => p.group))]) { const ps = parts.filter(p => p.group === g), r = row(`<input type="checkbox" ${ps.some(p => p.show) ? "checked" : ""}><span class="sw" style="background:${hex(ps[0].color)}"></span><b>${esc(g)}</b><small>${ps.length > 1 ? "× " + ps.length : ""}</small>`, false, e => { const c = r.querySelector("input"); if (e.target !== c) c.checked = !c.checked; ps.forEach(p => p.show = c.checked); refresh(); }); } return; }
+-  counted().forEach(o => row(`<span class="sw" style="background:${hex(o.color)}"></span><b>${esc(o.name)}<br><small>${sizeOf(o.size)} mm</small></b><small>× ${o.n}</small>`, false, () => { hot = o.ix.includes(hot) ? -1 : o.ix[0]; kick(); })); }
+-function saveList() { const q = v => { v = String(v); if (/^[=+\-@\t]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; }, rows = [[L("品名", "Name"), L("数", "Count"), L("外形 mm", "Size mm")], ...counted().map(o => [o.name, o.n, sizeOf(o.size)])], a = document.createElement("a");
+-  a.href = URL.createObjectURL(new Blob(["\ufeff" + rows.map(r => r.map(q).join(",")).join("\r\n") + "\r\n"], { type: "text/csv" })); a.download = (DATA.title || "parts") + ".csv"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
++  const all = listed(), sum = sums(all), head = t => { const d = document.createElement("div"); d.className = "sect"; d.textContent = t; box.append(d); }, top = document.createElement("div"); top.className = "top"; box.append(top);
++  const save = document.createElement("button"); save.className = "on"; save.textContent = "⤓ " + L("一覧を保存（CSV）", "Save the list (CSV)"); save.onclick = saveList; top.append(save);
++  if (sum) { const d = document.createElement("span"); d.innerHTML = `<b>${esc(sum)}</b>${all.some(o => o.buy && o.price == null) ? "<small>" + L("値段が分かる物だけ", "priced ones only") + "</small>" : ""}`; top.append(d); }
++  for (const buy of [true, false]) { const some = all.filter(o => o.buy === buy); if (!some.length) continue; if (all.some(o => o.buy)) head(buy ? L("買う物", "To buy") : L("作る物", "To make"));
++    for (const o of some) { const facts = [o.pn, o.mpn, o.size, o.standard, o.from].filter(Boolean).map(esc), dims = buy && facts.length ? "" : sizeOf(o.dims) + " mm";
++      const r = row(`<input type="checkbox" aria-label="${L("そろった", "Have it")}" ${ready.has(o.name) ? "checked" : ""}><span class="sw" style="background:${hex(o.color)}"></span><b>${esc(o.name)}<br><small>${[dims, ...facts].filter(Boolean).join(" · ")}</small></b><small class="far">× ${o.n}${o.price != null ? "<br>" + esc(money(o.price * o.n, o.cur)) : ""}</small>`, false, e => { if (e.target.closest("input,a,button")) return; hot = o.ix.includes(hot) ? -1 : o.ix[0]; kick(); });
++      r.classList.toggle("done", ready.has(o.name)); r.querySelector("input").onchange = e => { ready[e.target.checked ? "add" : "delete"](o.name); r.classList.toggle("done", e.target.checked); keep(); };
++      if (o.url || o.files.length) { const l = document.createElement("div"); l.className = "links"; r.querySelector("b").append(l);
++        if (o.url) { const u = document.createElement("a"); u.href = o.url; u.target = "_blank"; u.rel = "noopener noreferrer"; u.textContent = L("店のページ", "Shop") + " ↗"; l.append(u); }
++        o.files.forEach(f => { const u = document.createElement("button"); u.textContent = "⤓ " + f.name.split(".").pop().toUpperCase(); u.title = f.name; u.onclick = () => saveFile(f); l.append(u); }); } } } }
++// 部品表（Bom.py）が付いていればそれを、無ければ名前で数えたものを
++function listed() { if (!DATA.bom) return counted().map(o => ({ ...o, dims: o.size, size: "", standard: "", pn: "", mpn: "", from: "", url: "", price: null, cur: "", buy: false, files: [] }));
++  return DATA.bom.map(o => ({ ...o, color: parts[o.ix[0]].color, url: /^https?:\/\//i.test(o.url) ? o.url : "" })); }
++const money = (v, cur) => { try { return new Intl.NumberFormat(EN ? "en" : "ja", { style: "currency", currency: cur }).format(v); } catch (e) { return +v.toFixed(2) + " " + cur; } };
++function sums(all) { const t = new Map(); all.forEach(o => { if (o.price != null) t.set(o.cur, (t.get(o.cur) || 0) + o.price * o.n); }); return [...t].map(([c, v]) => money(v, c)).join(" + "); }
++// 「そろった」の印は、このブラウザの中だけに覚える
++const KEEP = "parts:" + (DATA.title || "") + ":" + parts.length; let ready = new Set(); try { ready = new Set(JSON.parse(localStorage.getItem(KEEP) || "[]")); } catch (e) { /* 覚えられないブラウザ */ }
++function keep() { try { localStorage.setItem(KEEP, JSON.stringify([...ready])); } catch (e) { /* 同じ */ } }
++function download(blob, name) { const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
++async function saveFile(f) { const raw = Uint8Array.from(atob(f.z), c => c.charCodeAt(0)); download(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate"))).blob(), f.name); }
++function saveList() { const q = v => { v = String(v ?? ""); if (/^[=+\-@\t]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; }, all = listed(), full = !!DATA.bom;
++  const rows = [[L("品名", "Name"), L("数", "Count"), L("外形 mm", "Size mm"), ...(full ? L("買う・作る,品番,型番,呼び,規格,購入先,URL,単価,通貨,小計", "Buy or make,Part number,MPN,Size,Standard,Supplier,URL,Unit price,Currency,Subtotal").split(",") : [])],
++    ...all.map(o => [o.name, o.n, sizeOf(o.dims), ...(full ? [o.buy ? L("買う", "Buy") : L("作る", "Make"), o.pn, o.mpn, o.size, o.standard, o.from, o.url, o.price, o.price != null ? o.cur : "", o.price != null ? +(o.price * o.n).toFixed(4) : ""] : [])])];
++  download(new Blob(["\ufeff" + rows.map(r => r.map(q).join(",")).join("\r\n") + "\r\n"], { type: "text/csv" }), (DATA.title || "parts") + ".csv"); }
+ let shownStep = -2; function showStep() { if (!build) return; const end = build.t >= build.total, k = end ? build.n : stepAt(); $("pp").textContent = build.playing ? "⏸" : end ? "↺" : "▶"; $("pp").setAttribute("aria-label", build.playing ? L("止める", "Pause") : L("再生", "Play"));
+   if (k !== shownStep) { shownStep = k; const s = end ? null : build.steps[k]; $("say").innerHTML = end ? `<b>${L("完成", "Done")}</b>` : `<b>${k + 1}. ${esc(s.name)}</b>${s.note ? `<span>${esc(s.note)}</span>` : ""}${s.bad ? `<br><em>⚠ ${esc(s.bad)}</em>` : ""}`;
+     (build.rows || []).forEach((r, i) => { r.classList.toggle("on", i === k); if (i === k) { const b = $("list"); if (r.offsetTop < b.scrollTop + b.offsetTop || r.offsetTop + r.offsetHeight > b.scrollTop + b.offsetTop + b.clientHeight) b.scrollTop = r.offsetTop - b.offsetTop - b.clientHeight / 2; } }); } }
+diff --git a/src/Mod/Unified/AssemblySequence.py b/src/Mod/Unified/AssemblySequence.py
+index 0a19e3da3..49b46ecf6 100644
+--- a/src/Mod/Unified/AssemblySequence.py
++++ b/src/Mod/Unified/AssemblySequence.py
+@@ -1330,6 +1330,16 @@ def web_steps(result):
+     return out
+ 
+ 
++def steps_of_tree(doc):
++    """The steps for the page in the order of the tree, nothing checked (that takes minutes for a
++    big assembly); None when there are not two parts to put together"""
++    try:
++        steps, shapes, _rest = build_steps(doc, tree_sequence(doc))
++    except (RuntimeError, ValueError):
++        return None  # no solid parts (a mesh, a point cloud)
++    return web_steps(Result(doc, steps, shapes, {})) if len(shapes) > 1 else None
++
++
+ last_result = None  # of cli_main, for the page of --export-web of the same run
+ 
+ 
+diff --git a/src/Mod/Unified/Bom.py b/src/Mod/Unified/Bom.py
+index 0a2fcb9de..ec6507f19 100644
+--- a/src/Mod/Unified/Bom.py
++++ b/src/Mod/Unified/Bom.py
+@@ -29,11 +29,14 @@ of the total for each currency at the end and the missing fields of each row (
+ Shop pages are never fetched: the prices are those written on the parts.
+ """
+ 
++import base64
+ import csv
+ import fnmatch
+ import json
+ import os
+ import re
++import tempfile
++import zlib
+ 
+ import FreeCAD as App
+ 
+@@ -162,7 +165,8 @@ def _parts(doc):
+ 
+ def rows(doc):
+     """The rows of the parts list: [{"name", "objects" (labels), "quantity", PartNumber, MPN,
+-    Supplier, URL, UnitPrice, Currency, "size", "standard", "subtotal", "missing" [labels]}]"""
++    Supplier, URL, UnitPrice, Currency, "size", "standard", "subtotal", "missing" [labels],
++    "names" (of the objects)}]"""
+     groups = {}
+     order = []
+     for obj in _parts(doc):
+@@ -180,12 +184,13 @@ def rows(doc):
+                         size = "{}×{:g}".format(size, float(length))
+                 except (TypeError, ValueError):
+                     pass
+-            groups[key] = dict(p, name=_name_of(orig), original=orig.Name, objects=[], quantity=0, size=size,
++            groups[key] = dict(p, name=_name_of(orig), original=orig.Name, objects=[], names=[], quantity=0, size=size,
+                                standard=str(getattr(orig, "Standard", "") or getattr(orig, "FastenerStandard", "")
+                                             or ""))  # fmt: skip
+             order.append(key)
+         g = groups[key]
+         g["objects"].append(obj.Label)
++        g["names"].append(obj.Name)
+         try:
+             g["quantity"] += max(1, int(getattr(obj, "FastenerQuantity", 1) or 1))
+         except (TypeError, ValueError):
+@@ -328,6 +333,72 @@ def merge_fields(doc, source):
+     return result
+ 
+ 
++# --------------------------------------------------------------------------- the 3D page
++FILES_MAX = 20 << 20  # of the files in one page: over 30 MB some antivirus programs stop it
++
++
++def _own_shape(obj):
++    """The shape of a part where it was made (its original's, not where the assembly has it)"""
++    shape = _original(obj).Shape.copy()
++    shape.Placement = App.Placement()
++    return shape
++
++
++def _files_of(name, shape, folder):
++    """[{"name", "z"}]: the STEP of the part and the DXF of a flat plate, deflated and in base64"""
++    import PlateCut
++
++    base = PlateCut._file_name(name)
++    paths = [os.path.join(folder, base + ".step")]
++    shape.exportStep(paths[0])
++    if len(shape.Solids) == 1:
++        found = PlateCut.plate_of(shape.Solids[0])
++        if found:
++            paths.append(os.path.join(folder, base + ".dxf"))
++            PlateCut.write_dxf(PlateCut._lay_flat(found[0]), paths[1])
++    out = []
++    for path in paths:
++        with open(path, "rb") as f:
++            out.append({"name": os.path.basename(path), "z": base64.b64encode(zlib.compress(f.read(), 9)).decode()})
++        os.remove(path)
++    return out
++
++
++def page_rows(doc, files=False):
++    """The parts for the page of --export-web (PartWebView.export(bom=)): what is bought (it has a
++    part number, a supplier, a shop or a standard) and what is made, with its size and, with files,
++    the STEP of each part that is made and the DXF of the plates."""
++    out, same = [], {}
++    total = 0
++    with tempfile.TemporaryDirectory() as folder:
++        for g in rows(doc):
++            shape = _own_shape(doc.getObject(g["names"][0]))
++            box = shape.BoundBox
++            buy = any(g[k] for k in ("PartNumber", "MPN", "Supplier", "URL", "standard"))
++            name = re.sub(r"[ _-]?\d{3,}$", "", g["name"]) or g["name"]
++            # copies that are not links (Leg, Leg001, ...): the same name, form and fields are one row
++            key = (name, round(shape.Volume, 1), round(shape.Area, 1), g["size"], g["standard"],
++                   *(g[f] for f, *_ in FIELDS))  # fmt: skip
++            if key in same:
++                same[key]["names"] += g["names"]
++                same[key]["n"] += g["quantity"]
++                continue
++            row = same[key] = {"name": name, "names": list(g["names"]), "n": g["quantity"], "buy": buy, "size": g["size"],
++                   "standard": g["standard"], "pn": g["PartNumber"], "mpn": g["MPN"], "from": g["Supplier"],
++                   "url": g["URL"] if re.match(r"https?://", g["URL"], re.I) else "",
++                   "price": g["UnitPrice"], "cur": g["Currency"],
++                   "dims": sorted((round(v, 2) for v in (box.XLength, box.YLength, box.ZLength)), reverse=True),
++                   "files": []}  # fmt: skip
++            if files and not buy and total < FILES_MAX:
++                row["files"] = _files_of(name, shape, folder)
++                total += sum(len(f["z"]) for f in row["files"])
++                if total >= FILES_MAX:
++                    App.Console.PrintWarning("the files of the parts are over %d MB: those after %s are not in the "
++                                             "page\n" % (FILES_MAX >> 20, g["name"]))  # fmt: skip
++            out.append(row)
++    return out
++
++
+ # --------------------------------------------------------------------------- command line
+ def summary(lines, written=None):
+     """The lines said after --bom (as kicad-plus bom export says them)"""
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index bb6b78e96..5df3a67a8 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -11501,6 +11501,18 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+ </context>
+ <context>
+     <name>UnifiedFiles</name>
++    <message>
++        <source>Makes one file that anyone can open in a browser, also on a phone. The steps are in the order of the tree. The shop, part number and price written on the parts are in it too.</source>
++        <translation>だれでもブラウザやスマホで開ける、1 つのファイルを作ります。組み立ての順番はツリーの順です。部品に書いてある購入先・品番・単価も入ります。</translation>
++    </message>
++    <message>
++        <source>Put in the STEP and DXF files of the parts to make</source>
++        <translation>作る部品の STEP・DXF も入れる</translation>
++    </message>
++    <message>
++        <source>Whoever has the page can save the exact shapes from it</source>
++        <translation>ページを受け取った人が、正確な形をそこから保存できます</translation>
++    </message>
+     <message>
+         <source>3D page for a browser</source>
+         <translation>ブラウザで見る 3D のページ</translation>
+diff --git a/src/Mod/Unified/TestUnifiedFiles.py b/src/Mod/Unified/TestUnifiedFiles.py
+index f63482b9b..55f1cd82b 100644
+--- a/src/Mod/Unified/TestUnifiedFiles.py
++++ b/src/Mod/Unified/TestUnifiedFiles.py
+@@ -81,6 +81,7 @@ class TestUnifiedFiles(unittest.TestCase):
+         F.write_web_page(self.doc, path, lang="ja", progress=lambda done, of: seen.append((done, of)))
+         self.assertEqual(seen, [(0, 2), (1, 2)])
+         self.assertEqual([s["name"] for s in data()["steps"]], ["Box", "Lid"])
++        self.assertEqual([(r["name"], r["files"]) for r in data()["bom"]], [("Box", []), ("Lid", [])])
+ 
+         class Stopped(Exception):
+             pass
+@@ -93,6 +94,31 @@ class TestUnifiedFiles(unittest.TestCase):
+             F.write_web_page(self.doc, path, progress=stop)
+         self.assertFalse(os.path.exists(path))
+ 
++    def test_parts_of_the_page(self):
++        """What is bought and what is made, copies as one row, the files of those that are made"""
++        import base64
++        import zlib
++
++        import Bom
++
++        plate = Part.makeBox(100, 60, 5).cut(Part.makeCylinder(3, 5, App.Vector(20, 20, 0)))
++        for i, name in enumerate(("Plate", "Plate001", "Screw", "Bad")):
++            o = self.doc.addObject("Part::Feature", name)
++            o.Shape = Part.makeCylinder(3, 20) if i > 1 else plate
++            o.Placement = App.Placement(App.Vector(0, 0, 30 * i), App.Rotation(App.Vector(0, 1, 0), 30 * i))
++        self.doc.recompute()
++        Bom.set_purchase(self.doc.Screw, part_number="S-1", url="https://example.com/s1", unit_price="12円")
++        Bom.set_purchase(self.doc.Bad, url="javascript:alert(1)")
++        rows = {r["name"]: r for r in Bom.page_rows(self.doc, files=True)}
++        self.assertEqual(sorted(rows), ["Bad", "Plate", "Screw"])
++        self.assertEqual((rows["Plate"]["n"], rows["Plate"]["buy"]), (2, False))
++        self.assertEqual(rows["Plate"]["dims"], [100, 60, 5])  # as it was made, not as it lies
++        self.assertEqual([f["name"] for f in rows["Plate"]["files"]], ["Plate.step", "Plate.dxf"])
++        self.assertIn(b"ISO-10303-21", zlib.decompress(base64.b64decode(rows["Plate"]["files"][0]["z"])))
++        self.assertIn(b"CIRCLE", zlib.decompress(base64.b64decode(rows["Plate"]["files"][1]["z"])))
++        self.assertEqual((rows["Screw"]["buy"], rows["Screw"]["price"], rows["Screw"]["files"]), (True, 12.0, []))
++        self.assertEqual(rows["Bad"]["url"], "")  # only a page of the web can be a link
++
+     def test_not_a_drawing_or_mesh(self):
+         # a point-cloud export (a path line, meshes, points) or any saved FreeCAD document gets no
+         # "What you can do with this drawing" band
+diff --git a/src/Mod/Unified/UnifiedFiles.py b/src/Mod/Unified/UnifiedFiles.py
+index 5d5893c1b..46c8e0081 100644
+--- a/src/Mod/Unified/UnifiedFiles.py
++++ b/src/Mod/Unified/UnifiedFiles.py
+@@ -147,21 +147,19 @@ def kind_of_document(doc):
+     return None
+ 
+ 
+-def write_web_page(doc, path, lang=None, progress=None):
++def write_web_page(doc, path, lang=None, files=False, progress=None):
+     """The document as one HTML file to look at in a browser: distances, sections, the parts pulled
+     apart, and how they go together, in the order of the tree (nothing is checked: that takes
+-    minutes for a big assembly; --assembly-sequence does it). Returns the path."""
++    minutes for a big assembly; --assembly-sequence does it). files: with the STEP and DXF files of
++    the parts that are made. Returns the path."""
+     import AssemblySequence
++    import Bom
+     import PartWebView
+ 
+-    steps = None
+-    try:
+-        made, shapes, _rest = AssemblySequence.build_steps(doc, AssemblySequence.tree_sequence(doc))
+-        if len(shapes) > 1:
+-            steps = AssemblySequence.web_steps(AssemblySequence.Result(doc, made, shapes, {}))
+-    except (RuntimeError, ValueError):
+-        pass  # no solid parts (a mesh, a point cloud): the page without the steps
+-    return PartWebView.export(doc, path, title=doc.Label, small="auto", steps=steps, lang=lang, progress=progress)
++    steps = AssemblySequence.steps_of_tree(doc)
++    bom = Bom.page_rows(doc, files) if steps else None
++    return PartWebView.export(doc, path, title=doc.Label, small="auto", steps=steps, bom=bom, lang=lang,
++                              progress=progress)  # fmt: skip
+ 
+ 
+ # --------------------------------------------------------------------------- with the GUI
+@@ -380,16 +378,55 @@ class ExportWebCommand:
+         Gui, QtCore, QtGui, QtWidgets = _gui()
+         doc = App.ActiveDocument
+         title = translate("UnifiedFiles", "3D page for a browser")
++        files = self.ask(title)
++        if files is None:
++            return
+         start = os.path.join(os.path.dirname(doc.FileName) if doc.FileName else os.path.expanduser("~"), doc.Label + ".html")
+         path, _ = QtWidgets.QFileDialog.getSaveFileName(Gui.getMainWindow(), title, start, "HTML (*.html)")
+         if not path:
+             return
+         if not path.lower().endswith((".html", ".htm")):
+             path += ".html"
+-        if self.write(doc, path):
++        if self.write(doc, path, files):
+             QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
+ 
+-    def write(self, doc, path):
++    def dialog(self, title):
++        """The window before the name of the file: what the page has, and whether with the files"""
++        Gui, QtCore, QtGui, QtWidgets = _gui()
++        d = QtWidgets.QDialog(Gui.getMainWindow())
++        d.setObjectName("UnifiedWebExport")
++        d.setWindowTitle(title)
++        lay = QtWidgets.QVBoxLayout(d)
++        text = QtWidgets.QLabel(translate(
++            "UnifiedFiles", "Makes one file that anyone can open in a browser, also on a phone. The steps are in the "
++            "order of the tree. The shop, part number and price written on the parts are in it too."))
++        text.setWordWrap(True)
++        text.setMinimumWidth(380)
++        lay.addWidget(text)
++        d.files = QtWidgets.QCheckBox(translate("UnifiedFiles", "Put in the STEP and DXF files of the parts to make"))
++        d.files.setToolTip(translate("UnifiedFiles", "Whoever has the page can save the exact shapes from it"))
++        lay.addWidget(d.files)
++        buttons = QtWidgets.QHBoxLayout()
++        buttons.addStretch(1)
++        go = QtWidgets.QPushButton(translate("UnifiedFiles", "Export…"))
++        go.setDefault(True)
++        go.clicked.connect(d.accept)
++        cancel = QtWidgets.QPushButton(translate("UnifiedFiles", "Cancel"))
++        cancel.clicked.connect(d.reject)
++        buttons.addWidget(go)
++        buttons.addWidget(cancel)
++        lay.addLayout(buttons)
++        return d
++
++    def ask(self, title):
++        """True or False: with the files of the parts or not; None: not at all"""
++        d = self.dialog(title)
++        try:
++            return d.files.isChecked() if d.exec() else None
++        finally:
++            d.deleteLater()
++
++    def write(self, doc, path, files=False):
+         """Write the page, how far it is shown with a way to stop; True when it is there"""
+         Gui, QtCore, QtGui, QtWidgets = _gui()
+         mw = Gui.getMainWindow()
+@@ -410,7 +447,8 @@ class ExportWebCommand:
+                 raise Stopped
+ 
+         try:
+-            write_web_page(doc, path, lang="ja" if Gui.getLocale() == "Japanese" else "en", progress=progress)
++            write_web_page(doc, path, lang="ja" if Gui.getLocale() == "Japanese" else "en",
++                           files=files, progress=progress)  # fmt: skip
+         except Stopped:
+             return False
+         except (RuntimeError, OSError) as e:
+diff --git a/src/Mod/Unified/conversion.md b/src/Mod/Unified/conversion.md
+index e7cd2c796..ec99c9e49 100644
+--- a/src/Mod/Unified/conversion.md
++++ b/src/Mod/Unified/conversion.md
+@@ -50,7 +50,7 @@
+ 
+ | オプション | 作るもの |
+ |---|---|
+-| `--export-web x.html` | ブラウザで回せる 3D のページ 1 つ（ネット不要、スマホでも）。分解・断面・計測ができ、`--assembly-sequence` と一緒なら組み立ての手順も見せる。`--web-exclude`・`--web-simplify`・`--web-small` で軽く |
++| `--export-web x.html` | ブラウザで回せる 3D のページ 1 つ（ネット不要、スマホでも）。分解・断面・計測ができ、`--assembly-sequence` と一緒なら組み立ての手順も見せる。`--web-exclude`・`--web-simplify`・`--web-small` で軽く。`--web-build list` で、ツリーの順の手順（検査なし）と買う物・作る物の一覧を付け、`--web-build files` で作る部品の STEP と板の DXF もページに入れる |
+ | `--export-svg`・`--export-pptx`・`--export-polygons` | 隠れ線を消した 2D の図（SVG、PowerPoint のスライド 1 枚、面と線の JSON）。向きは `--view` |
+ | `--render x.png` | 絵（画面なしで描けます）。`--view iso,front` で向きごとに 1 枚 |
+ | `--export-drawings x.pdf` | 図面（TechDraw）のページを PDF に。2 ページ目からは `x_<ページ>.pdf`。`--check-layout` で枠からのはみ出しを警告 |
+@@ -65,7 +65,7 @@
+ - 「**3D プリント用（3MF・STL）…**」: 選んだ部品（選んでいなければ全部）を、網を調べてから書き出します。「直してから書き出す…」もあります。
+ - 「**ほかの CAD へ（STEP）…**」: 選んだ部品（選んでいなければ全部）を STEP に。
+ - 「**2D（図面の DXF・PDF）…**」: 図面のページを DXF か PDF に（図面が無ければ先に作ります）。
+-- 「**ブラウザやスマホで見る 3D のページ…**」: 1 つの HTML ファイルに。FreeCAD が無くても、分解・断面・計測と組み立ての順番（ツリーの順）を見られます。
++- 「**ブラウザやスマホで見る 3D のページ…**」: 1 つの HTML ファイルに。FreeCAD が無くても、分解・断面・計測と組み立ての順番（ツリーの順）、買う物・作る物の一覧を見られます。作る部品の STEP・DXF を入れるかは、書き出す前の窓で選べます。
+ - 「**書き出す…**」: どの形式でも。保存の窓でファイルの種類を選びます。
+ 
+ 検索（Ctrl+K）では「書き出す」「エクスポート」「保存の形式」「読み込む」などの言葉で出てきます。
+-- 
+2.43.0
+

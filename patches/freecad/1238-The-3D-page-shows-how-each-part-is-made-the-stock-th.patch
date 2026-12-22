@@ -1,0 +1,653 @@
+From 4887f1fe4a66a19f941ed32db7bed5586c4557ff Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 08:18:36 +0900
+Subject: [PATCH 1238/1271] The 3D page shows how each part is made: the stock,
+ the marks of the holes, drilling, corners (MakingSteps)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/PartWebView.py        |   3 +
+ src/Mod/Part/PartWebViewer.html    | 101 +++++++++--
+ src/Mod/Unified/Bom.py             |  10 +-
+ src/Mod/Unified/CMakeLists.txt     |   2 +
+ src/Mod/Unified/MakingSteps.py     | 269 +++++++++++++++++++++++++++++
+ src/Mod/Unified/TestMakingSteps.py |  71 ++++++++
+ src/Mod/Unified/conversion.md      |   2 +-
+ 7 files changed, 442 insertions(+), 16 deletions(-)
+ create mode 100644 src/Mod/Unified/MakingSteps.py
+ create mode 100644 src/Mod/Unified/TestMakingSteps.py
+
+diff --git a/src/Mod/Part/PartWebView.py b/src/Mod/Part/PartWebView.py
+index 94d5d3549..e10c2ce51 100644
+--- a/src/Mod/Part/PartWebView.py
++++ b/src/Mod/Part/PartWebView.py
+@@ -251,6 +251,9 @@ def _bom(bom, names):
+         wanted = set(row["names"])
+         r = {k: v for k, v in row.items() if k != "names"}
+         r["ix"] = [i for i, n in enumerate(names) if n & wanted]
++        if r.get("make"):  # the part of the page its steps are said for
++            at = [i for i, n in enumerate(names) if r["make"]["name"] in n]
++            r["make"] = dict(r["make"], ix=at[0]) if len(at) == 1 else None
+         if r["ix"]:
+             out.append(r)
+     return out
+diff --git a/src/Mod/Part/PartWebViewer.html b/src/Mod/Part/PartWebViewer.html
+index 7cf0cd624..f2f80abb6 100644
+--- a/src/Mod/Part/PartWebViewer.html
++++ b/src/Mod/Part/PartWebViewer.html
+@@ -70,6 +70,7 @@
+   .sect { padding: 10px 8px 2px; color: var(--sub); font-size: 12px; } .top { display: flex; align-items: center; gap: 10px; padding: 2px 8px 6px 4px; } .top span { margin-left: auto; text-align: right; } .top small { display: block; color: var(--sub); font-size: 11px; line-height: 1.2; }
+   .far { text-align: right; } .row.done b { opacity: 0.45; } .links { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+   .links a, .links button { height: 26px; padding: 0 10px; border-radius: 13px; background: var(--fill); color: var(--on); font-size: 12px; font-weight: 400; text-decoration: none; display: inline-flex; align-items: center; }
++  @media (max-width: 1150px) { #help { display: none; } }
+   @media (max-width: 760px) {
+     #help { display: none; } #title { max-width: 34vw; }
+     #side { left: 0; right: 0; bottom: 0; top: auto; width: auto; height: 38%; max-height: 38%; border-radius: 18px 18px 0 0; padding-bottom: env(safe-area-inset-bottom); }
+@@ -261,9 +262,76 @@ function makeBuild(steps) {
+   return { steps, items, lifts, views, n, each, total: n * each + 0.6, t: 0, playing: false, table: [(xs[0] + xs[1]) / 2, (ys[0] + ys[1]) / 2, (xs[1] - xs[0]) / 2, (ys[1] - ys[0]) / 2],
+            mid: [(xs[0] + xs[1]) / 2, (ys[0] + ys[1]) / 2, FLOOR + size[2] * 0.2], r: Math.hypot(xs[1] - xs[0], ys[1] - ys[0], size[2]) / 2 }; }
+ function qmul(a, b) { return [a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1], a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0], a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3], a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]]; }
++// 動かしていないときの見え方（いまの手順・組み上がり・1 つの部品）
++function home() { const v = mode === "build" && (build.making || build.t < build.total) ? build.views[stepAt()] : { target: center.slice(), r: radius * (1 + explodeTo * 1.1) }; return { target: v.target, dist: fit(v.r), ...(v.yaw !== undefined ? { yaw: v.yaw, pitch: v.pitch } : {}) }; }
++const scale = () => mode === "build" && build.making ? build.size : radius;
+ const stepAt = () => Math.min(build.n - 1, Math.floor(build.t / build.each));
++
++// ---------- 部品 1 つの作り方: 切る・印を付ける・穴を開ける（MakingSteps.py が形から読んだもの） ----------
++let props = [], whole = null;   // 道具と、組み立てのほうの build
++const rows3 = (x, y, z) => { const t = x[0] + y[1] + z[2]; let q; // x, y, z を世界の X, Y, Z へ向ける四元数
++  if (t > 0) { const s = Math.sqrt(t + 1) * 2; q = [(z[1] - y[2]) / s, (x[2] - z[0]) / s, (y[0] - x[1]) / s, s / 4]; }
++  else if (x[0] > y[1] && x[0] > z[2]) { const s = Math.sqrt(1 + x[0] - y[1] - z[2]) * 2; q = [s / 4, (x[1] + y[0]) / s, (x[2] + z[0]) / s, (z[1] - y[2]) / s]; }
++  else if (y[1] > z[2]) { const s = Math.sqrt(1 + y[1] - x[0] - z[2]) * 2; q = [(x[1] + y[0]) / s, s / 4, (y[2] + z[1]) / s, (x[2] - z[0]) / s]; }
++  else { const s = Math.sqrt(1 + z[2] - x[0] - y[1]) * 2; q = [(x[2] + z[0]) / s, (y[2] + z[1]) / s, s / 4, (y[0] - x[1]) / s]; } return q; };
++function solid(tri, color, seg = []) { const t = new Float32Array(tri.flat()), n = new Float32Array(t.length), [lo, hi] = emptyBox();
++  for (let i = 0; i < tri.length; i += 3) { const m = norm(cross(sub(tri[i + 1], tri[i]), sub(tri[i + 2], tri[i]))); for (let k = 0; k < 3; k++) { n.set(m, (i + k) * 3); grow(lo, hi, tri[i + k]); } }
++  const s = new Float32Array(seg.flat()); return { index: -2, name: "", group: "", color, lin: lin(color), alpha: 1, wall: null, lo, hi, c: scl(add(lo, hi), 0.5), vt: vao([t, n]), vs: s.length ? vao([s]) : null, nt: t.length / 3, ns: s.length / 3, np: 0, show: false, glow: 0, M: poseMat(Q1, [0, 0, 0], [0, 0, 0]) }; }
++// 半径と高さの並び [[r, z]…] を z 軸のまわりに回した形
++function lathe(pr, n = 28, to = v => v) { const tri = [], at = (r, z, k) => to([r * Math.cos(k * 2 * Math.PI / n), r * Math.sin(k * 2 * Math.PI / n), z]);
++  for (let i = 0; i + 1 < pr.length; i++) for (let k = 0; k < n; k++) { const a = at(...pr[i], k), b = at(...pr[i], k + 1), c = at(...pr[i + 1], k + 1), d = at(...pr[i + 1], k); if (pr[i][0]) tri.push(a, b, c); if (pr[i + 1][0]) tri.push(a, c, d); } return tri; }
++function boxTri([a, b, c], [d, e, f]) { const v = k => [k & 1 ? d : a, k & 2 ? e : b, k & 4 ? f : c]; return [[0,2,3,1], [4,5,7,6], [0,1,5,4], [2,6,7,3], [0,4,6,2], [1,3,7,5]].flatMap(([p, q, r, s]) => [v(p), v(q), v(r), v(p), v(r), v(s)]); }
++const num = v => String(+(+v).toFixed(v >= 100 ? 1 : 2)), dia = v => "⌀" + num(v);
++function makeMaking(row) { const mk = row.make, P = parts[mk.ix], [LN, WD, TH] = mk.size, steps = [], gap = L(" / ", ". ");
++  const base = { n: mk.base.n, x: mk.base.x }, q0 = rows3(base.x, cross(base.n, base.x), base.n), dir = [q0], mm = " mm";
++  const what = { board: L(`厚さ ${num(TH)} mm の板から ${num(LN)} × ${num(WD)} mm を切り出す`, `From a board ${num(TH)} mm thick: ${num(LN)} × ${num(WD)} mm`), bar: L(`${num(WD)} × ${num(TH)} mm の角材を ${num(LN)} mm に切る`, `A bar of ${num(WD)} × ${num(TH)} mm, cut to ${num(LN)} mm`),
++    profile: L(`断面 ${num(WD)} × ${num(TH)} mm の材料（パイプ・アングルなど）を ${num(LN)} mm に切る`, `A section of ${num(WD)} × ${num(TH)} mm (tube, angle, …), cut to ${num(LN)} mm`), round: L(`${dia(WD)} mm の丸棒を ${num(LN)} mm に切る`, `A round bar of ${dia(WD)} mm, cut to ${num(LN)} mm`),
++    pipe: L(`外径 ${dia(WD)} mm のパイプを ${num(LN)} mm に切る`, `A pipe of ${dia(WD)} mm outside, cut to ${num(LN)} mm`), block: L(`${num(LN)} × ${num(WD)} × ${num(TH)} mm の塊から`, `From a block of ${num(LN)} × ${num(WD)} × ${num(TH)} mm`) }[mk.stock];
++  steps.push({ kind: "cut", q: q0, name: L("材料を切る", "Cut the stock"), note: what + (mk.miter ? gap + L(`端は ${num(mk.miter)}° に`, `ends at ${num(mk.miter)}°`) : "") + (row.n > 1 ? gap + L(`同じ物を ${row.n} 個`, `${row.n} of them`) : "") });
++  mk.faces.forEach((f, j) => { const end = Math.abs(dot(f.n, base.x)) > 0.99 && LN > 3 * WD, q = end ? rows3(f.n, cross(base.n, f.n), base.n) : rows3(f.x, cross(f.n, f.x), f.n), turned = Math.abs(dot4(q, steps[steps.length - 1].q)) < 0.999;
++    steps.push({ kind: "mark", end, f, q, holes: f.holes, name: (end ? L("端の面に", "On the end: ") : turned ? L("向きを変えて、", "Turn it: ") : "") + L("穴の印を付ける", "mark the holes"), note: end ? L(`${f.holes.length} か所。左の縁と下の縁から測る`, `${f.holes.length}, from the left and the lower edge`) : L(`${f.holes.length} か所。左の端と手前の縁から測る`, `${f.holes.length}, from the left end and the near edge`) });
++    const groups = new Map(); f.holes.forEach(h => { const k = [h.d, h.through ? "t" : h.depth, h.wide || ""].join(); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(h); });
++    for (const hs of groups.values()) { const h = hs[0]; steps.push({ kind: "drill", end, f, q, holes: hs, name: L(`${dia(h.d)} の穴を開ける`, `Drill ${dia(h.d)}`) + (hs.length > 1 ? ` × ${hs.length}` : ""), note: (h.through ? L("向こうまで通す", "All the way through") : L(`深さ ${num(h.depth)} mm`, `${num(h.depth)} mm deep`)) + (h.wide ? gap + L(`入口を ${dia(h.wide[0])}・深さ ${num(h.wide[1])} mm に広げる`, `the mouth ${dia(h.wide[0])}, ${num(h.wide[1])} mm deep`) : "") }); } });
++  if (mk.rounds.length) steps.push({ kind: "round", q: q0, name: L("角を丸める", "Round the corners"), note: mk.rounds.map(([r, n]) => `R${num(r)}` + (n > 1 ? ` × ${n}` : "")).join(L("、", ", ")) });
++  if (mk.rest) steps.push({ kind: "rest", q: q0, name: L("残りの形に仕上げる", "Finish the rest"), note: L("切り欠き・溝・面取りなど。形に合わせる", "Notches, slots, chamfers: to the shape") });
++  // 机の上に置いたときの高さと、道具
++  const mid = [center[0], center[1]], c = P.c, local = [], tall = q => { const v = P.tri; let a = Infinity, b = -Infinity; for (let i = 0; i < v.length; i += 3) { const z = qrot(q, [v[i] - c[0], v[i + 1] - c[1], v[i + 2] - c[2]])[2]; if (z < a) a = z; if (z > b) b = z; } return -a; };
++  steps.forEach(s => { s.up = tall(s.q); }); const size = Math.hypot(LN, WD, TH) / 2, rot = q => p => add(qrot(q, sub(p, c)), [0, 0, 0]);
++  const steel = [0.62, 0.65, 0.69], bits = new Map(); props = [];
++  const plug = h => { const n = norm(steps.find(s => s.holes && s.holes.includes(h)).f.n), a = norm(cross(n, Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0])), b = cross(n, a), to = v => add(h.p, add(add(scl(a, v[0]), scl(b, v[1])), scl(n, v[2])));
++    const w = h.wide, pr = w ? [[0, -h.depth], [h.d / 2, -h.depth], [h.d / 2, -w[1]], [w[0] / 2, w[1] > 0 ? -w[1] : 0], [w[0] / 2, 0], [0, 0]] : [[0, -h.depth], [h.d / 2, -h.depth], [h.d / 2, 0], [0, 0]]; const p = solid(lathe(pr, 28, to), P.color); props.push(p); h.plug = p; };
++  steps.filter(s => s.kind === "mark").forEach(s => s.holes.forEach(plug));
++  steps.filter(s => s.kind === "drill").forEach(s => { const h = s.holes[0], r = h.d / 2, w = h.wide, deep = h.depth + (h.through ? r * 0.6 : 0), out = Math.max(h.depth * 0.5, h.d * 5, size * 0.12), pr = [[0, 0], [r, r * 0.6]]; if (w) pr.push([r, deep - w[1]], [w[0] / 2, deep - w[1]]); const R = w ? w[0] / 2 : r; pr.push([R, deep + out], [R * 1.5, deep + out], [R * 1.5, deep + out * 1.25], [0, deep + out * 1.25]);
++    const seg = []; for (const o of [0, Math.PI]) for (let z = r * 0.6, dz = (w ? deep - w[1] : deep + out) / 40; z < (w ? deep - w[1] : deep + out) - dz; z += dz) for (const y of [z, z + dz]) seg.push([r * 1.01 * Math.cos(o + y / r * 0.9), r * 1.01 * Math.sin(o + y / r * 0.9), y]); s.bit = solid(lathe(pr), steel, seg); s.deep = deep; props.push(s.bit); });
++  const pen = size * 0.018, pencil = solid(lathe([[0, 0], [pen * 0.35, pen * 1.6], [pen, pen * 4], [pen, pen * 26], [0, pen * 26]], 6), [0.93, 0.69, 0.13]); props.push(pencil);
++  const ext = Math.max(LN * 0.22, WD * 0.4), plain = !mk.miter && (mk.stock === "bar" || mk.stock === "board" && !mk.rest), off = plain ? solid(boxTri([LN / 2, -WD / 2, -TH / 2], [LN / 2 + ext, WD / 2, TH / 2]), P.color) : null; if (off) props.push(off);
++  const Rb = Math.max(TH * 1.6, size * 0.16), blade = mk.miter ? null : solid(lathe([[0, -Rb * 0.012], [Rb, -Rb * 0.012], [Rb, Rb * 0.012], [0, Rb * 0.012]], 40).map(v => [v[2], v[0], v[1]]), steel); if (blade) props.push(blade);
++  const n = steps.length, each = clamp(Math.max(...steps.map(s => (s.holes || []).length)) * 0.8 + 0.8, 3, 9), half = [size * 1.35, size * 1.05], view = { target: [mid[0], mid[1], FLOOR + TH / 2], r: size * 1.12 };
++  const B = { making: true, row, P, steps, n, each, total: n * each + 0.6, t: 0, playing: true, size, views: steps.map(s => s.end ? { target: [mid[0] + LN / 2, mid[1], FLOOR + s.up], r: Math.max(WD * 1.6, size * 0.4), yaw: 1.05, pitch: 0.5 } : { ...view, yaw: 0.5, pitch: 0.72 }), table: [mid[0], mid[1], ...half], mid: view.target, r: size * 1.9 };
++  const phase = () => { const k = stepAt(), u = build.t >= n * each ? 1 : build.t / each - k, s = steps[k], N = s.holes ? s.holes.length : 1, w = clamp((u - 0.16) / 0.78, 0, 1) * N, i = Math.min(N - 1, Math.floor(w)); return { k, u, s, N, i, f: u >= 0.94 ? 1 : w - i }; };
++  B.pose = () => { const { k, u, s, i, f } = phase(), a = steps[Math.max(0, k - 1)], v = ease(u / 0.14), h = a.up + (s.up - a.up) * v + (Math.abs(dot4(a.q, s.q)) < 0.999 ? Math.sin(v * Math.PI) * size * 0.4 : 0);
++    P.M = poseMat(slerp(a.q, s.q, v), c, [mid[0], mid[1], FLOOR + h]); P.glow = s.kind === "round" || s.kind === "rest" ? 0.16 * Math.sin(clamp(u, 0, 1) * Math.PI) : 0; props.forEach(p => p.show = false);
++    const drilled = new Set(); steps.forEach((x, j) => { if (x.kind === "drill") x.holes.forEach((o, m) => { if (j < k || (j === k && (m < i || (m === i && (f > 0.12 || u >= 0.94))))) drilled.add(o); }); }); steps.forEach(x => { if (x.kind === "mark") x.holes.forEach(o => { o.plug.show = !drilled.has(o); o.plug.M = P.M; o.plug.glow = P.glow; }); });
++    if (u < 0.14 || u >= 0.985) { if (off && k === 0 && u < 0.14) { off.show = true; off.M = poseMat(Q1, [0, 0, 0], [mid[0], mid[1], FLOOR + s.up]); } return; }
++    const way = s.f ? norm(qrot(s.q, s.f.n)) : [0, 0, 1], tq = rows3(...(() => { const z = way, x = norm(cross(Math.abs(z[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0], z)), y = cross(z, x); return [0, 1, 2].map(j => [x[j], y[j], z[j]]); })());
++    if (s.kind === "drill") { const o = s.holes[i], at = apply(P.M, o.p), down = f < 0.55 ? ease(f / 0.55) : 1 - ease((f - 0.55) / 0.35), up = s.deep * (1 - down) + size * 0.05 * (1 - down) - s.deep * 0 , spin = [0, 0, Math.sin(-build.t * 9), Math.cos(-build.t * 9)]; s.bit.show = true; s.bit.M = poseMat(qmul(tq, spin), [0, 0, 0], add(at, scl(way, -s.deep * down + size * 0.05 * (1 - down)))); }
++    if (s.kind === "mark") { const o = s.holes[i], prev = s.holes[Math.max(0, i - 1)], g = ease(f / 0.4), at = apply(P.M, mix(prev.p, o.p, g)), hop = Math.sin(clamp(f / 0.4, 0, 1) * Math.PI) * size * 0.08 * (i ? 1 : 0), wob = f > 0.4 && f < 0.8 ? Math.sin(f * 60) * pen * 0.6 : 0; pencil.show = true; const lean = s.end ? -0.28 : 0.28, tilt = [0, Math.sin(lean), 0, Math.cos(lean)]; pencil.M = poseMat(qmul(tq, tilt), [0, 0, 0], add(at, add(scl(way, hop), [wob, 0, 0]))); }
++    if (s.kind === "cut") { const w = clamp((u - 0.2) / 0.5, 0, 1), y = -WD / 2 - Rb + (WD + 2 * Rb) * w, z = FLOOR + s.up; if (blade && w > 0 && w < 1) { blade.show = true; blade.M = poseMat([Math.sin(-build.t * 6), 0, 0, Math.cos(-build.t * 6)], [0, 0, 0], [mid[0] + LN / 2, mid[1] + y, z]); } if (off && u < 0.9) { off.show = true; off.M = poseMat(Q1, [0, 0, 0], [mid[0] + ext * 1.4 * ease((u - 0.72) / 0.18), mid[1], z]); } } };
++  B.over = () => { const { u, s, i, f } = phase(); if (u < 0.14) return; const far = u >= 0.94, W = p => apply(P.M, p);
++    if (s.kind === "cut" && (u > 0.7 || mk.miter)) { const z0 = FLOOR, z1 = FLOOR + 2 * s.up, [x, y] = [mid[0] - LN / 2, mid[1] - WD / 2], g = size * 0.07, d = (a, b, v) => { sLine(a, b, 2.2); sDot(a, 3.5); sDot(b, 3.5); sTag(scl(add(a, b), 0.5), fmt(v)); };
++      if (mk.stock === "round" || mk.stock === "pipe") { d([x, y - g, z0], [x + LN, y - g, z0], LN); d([x + LN + g, y, z0], [x + LN + g, y + WD, z0], WD); } else { d([x, y - g, z0], [x + LN, y - g, z0], LN); d([x + LN + g, y, z0], [x + LN + g, y + WD, z0], WD); d([x - g * 0.7, y - g * 0.7, z0], [x - g * 0.7, y - g * 0.7, z1], TH); } }
++    const cross2 = (h, F) => { const y = cross(F.n, F.x), e = Math.max(h.d * 0.8, size * 0.025); for (const a of [F.x, y]) sLine(W(sub(h.p, scl(a, e))), W(add(h.p, scl(a, e))), 1.4); };
++    if (s.kind === "mark") { const F = s.f, y = cross(F.n, F.x); s.holes.forEach((h, m) => { if (m < i || (m === i && f > 0.45)) cross2(h, F); }); const show = far && s.holes.length <= 2 ? s.holes : f > 0.35 ? [s.holes[i]] : [];
++      show.forEach(h => { const a = W(sub(h.p, scl(F.x, h.u))), b = W(sub(h.p, scl(y, h.v))), o = W(h.p); sLine(a, o, 2.2); sLine(b, o, 2.2); sDot(a, 3.5); sDot(b, 3.5); sTag(scl(add(a, o), 0.5), fmt(h.u)); sTag(scl(add(b, o), 0.5), fmt(h.v)); }); }
++    if (s.kind === "drill") { s.holes.forEach((h, m) => { if (m > i || (m === i && f < 0.12 && !far)) cross2(h, s.f); }); const h = s.holes[i]; sTag(W(h.p), dia(h.d) + (h.through ? "" : L(" 深さ ", " deep ") + num(h.depth)), 46); } };
++  return B; }
++const dot4 = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3];
++function startMaking(row) { whole = whole || build; build = makeMaking(row); parts.forEach(p => p.show = p === build.P); swapBuild("steps"); goTo({ yaw: 0.5, pitch: 0.72, ...home() }, 600); }
++function endMaking() { if (!whole) return; props = []; parts.forEach(p => { p.show = true; p.glow = 0; }); build = whole; whole = null; build.playing = false; }
++function swapBuild(tab) { hot = -1; touched = false; sideTab = tab; shownStep = -2; setTrack(); renderList(); followStep(); refresh(); }
+ function pose() {
+   poseDirty = false; shadowDirty = true;
++  if (mode === "build" && build.making) { build.pose(); return; }
+   if (mode === "build") { const k = stepAt(), u = build.t / build.each - k, done = build.t >= build.n * build.each, L0 = k ? build.lifts[k - 1] : 0, L1 = done ? 0 : build.lifts[k];
+     const lift = done ? build.lifts[k] * (1 - ease((build.t - build.n * build.each) / 0.6)) : L0 + (L1 - L0) * ease(u / 0.3);
+     build.items.forEach(it => { let q = Q1, at = it.c, glow = 0;
+@@ -286,29 +354,29 @@ function kick() { if (!pend) { pend = true; requestAnimationFrame(frame); } }
+ function frame(now) { pend = false; let moving = false; const dt = Math.min(0.1, (now - lastFrame) / 1000);
+   if (goal) { const f = ease((now - goal.t0) / goal.ms), a = goal.from, b = goal.to; yaw = a.yaw + (b.yaw - a.yaw) * f; pitch = a.pitch + (b.pitch - a.pitch) * f; dist = a.dist * Math.pow(b.dist / a.dist, f); target = mix(a.target, b.target, f); if (f >= 1) goal = null; else moving = true; }
+   if (Math.abs(explodeTo - explode) > 1e-3) { explode += (explodeTo - explode) * Math.min(1, dt * 12 + 0.02); poseDirty = true; moving = true; } else if (explode !== explodeTo) { explode = explodeTo; poseDirty = true; }
+-  if (mode === "build" && build.playing) { build.t = Math.min(build.total, build.t + dt); poseDirty = true; moving = true; if (build.t >= build.total) { build.playing = false; moving = false; showStep(); if (!touched) goTo({ target: center.slice(), dist: fit(radius) }, 900); } followStep(); }
++  if (mode === "build" && build.playing) { build.t = Math.min(build.total, build.t + dt); poseDirty = true; moving = true; if (build.t >= build.total) { build.playing = false; moving = false; showStep(); if (!touched) goTo(home(), 900); } followStep(); }
+   if (mode === "build" && !touched && !goal && build.t < build.total) { const v = build.views[stepAt()], g = fit(v.r), f = 1 - Math.exp(-dt * 1.6); if (len(sub(v.target, target)) > radius * 2e-3 || Math.abs(g - dist) > dist * 2e-3) { target = mix(target, v.target, f); dist += (g - dist) * f; moving = true; } }
+   // 重い機械では、動いているあいだだけ軽く描く（止まったら元の細かさ）
+   if (moving || ptrs.size) { if (now - lastFrame < 400) { const ms = now - lastFrame; slow = slow * 0.85 + ms * 0.15; if (slow > 48 && quality < 2) { quality++; slow = 25; } } }
+   lastFrame = now; draw(moving || ptrs.size > 0);
+   if (moving || goal) kick(); else { clearTimeout(idle); if (quality) idle = setTimeout(() => { if (!pend && !ptrs.size) draw(false); }, 160); } }
+ function drawShadow(cut) { const [lo, hi] = emptyBox();
+-  parts.forEach(p => { if (!p.show) return; for (let i = 0; i < 8; i++) grow(lo, hi, apply(p.M, [i & 1 ? p.hi[0] : p.lo[0], i & 2 ? p.hi[1] : p.lo[1], i & 4 ? p.hi[2] : p.lo[2]])); });
++  const all = parts.concat(props); all.forEach(p => { if (!p.show) return; for (let i = 0; i < 8; i++) grow(lo, hi, apply(p.M, [i & 1 ? p.hi[0] : p.lo[0], i & 2 ? p.hi[1] : p.lo[1], i & 4 ? p.hi[2] : p.lo[2]])); });
+   if (lo[0] > hi[0]) return; const c = scl(add(lo, hi), 0.5); sunR = len(sub(hi, lo)) / 2 * 1.04;
+   sunMat = mul(ortho(sunR, sunR * 0.5, sunR * 4), lookAt(add(c, scl(SUN, sunR * 2.2)), c, [0, 0, 1]));
+   gl.bindFramebuffer(gl.FRAMEBUFFER, smFb); gl.viewport(0, 0, SM, SM); gl.clear(gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 3);
+   gl.useProgram(P_DEPTH.p); gl.uniformMatrix4fv(P_DEPTH.u.m, false, sunMat); gl.uniform4fv(P_DEPTH.u.cut, cut);
+-  parts.forEach(p => { if (!p.show || p.alpha < 1 || !p.nt || p.wall) return; gl.uniformMatrix4fv(P_DEPTH.u.M, false, p.M); gl.bindVertexArray(p.vt); gl.drawArrays(gl.TRIANGLES, 0, p.nt); });
++  all.forEach(p => { if (!p.show || p.alpha < 1 || !p.nt || p.wall) return; gl.uniformMatrix4fv(P_DEPTH.u.M, false, p.M); gl.bindVertexArray(p.vt); gl.drawArrays(gl.TRIANGLES, 0, p.nt); });
+   gl.bindFramebuffer(gl.FRAMEBUFFER, null); shadowDirty = false; }
+ function useShadow(P, taps) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, smTex); gl.uniform1i(P.u.sm, 0); gl.uniformMatrix4fv(P.u.S, false, sunMat); gl.uniform1f(P.u.texel, 6.5 / SM); gl.uniform1f(P.u.taps, taps); gl.uniform1f(P.u.bias, 0.0022); }
+-function draw(moving) {
++function draw(moving) { const radius = scale();
+   if (poseDirty) pose();
+   const cut = cutVec(), light = moving && quality > 0, dpr = Math.min(window.devicePixelRatio || 1, 2.5) * (light ? (quality > 1 ? 0.55 : 0.75) : 1), w = Math.max(1, Math.round(cv.clientWidth * dpr)), h = Math.max(1, Math.round(cv.clientHeight * dpr));
+   if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+   const taps = !shadowsOn || (moving && quality > 1) ? 0 : light ? 6 : 16; if ((shadowDirty && taps) || !sunMat) drawShadow(cut);
+   gl.viewport(0, 0, w, h); const bg = dark ? [0.063, 0.071, 0.082] : [0.953, 0.957, 0.961]; gl.clearColor(...bg, 1); gl.depthMask(true); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+   const e = camE = eyeOf(), up = Math.abs(Math.cos(pitch)) < 1e-3 ? [-Math.sin(yaw), Math.cos(yaw), 0] : [0, 0, 1], far = dist + radius * (mode === "build" ? 14 : 9), near = Math.max(dist / 60, far / 6000, Math.min(len(sub(e, mode === "build" ? build.mid : center)) - (mode === "build" ? build.r : radius * (1 + explode * 1.3)) * 1.1, e[2] > FLOOR ? (e[2] - FLOOR) * 0.6 : Infinity)), pj = persp(fov, w / h, near, far), sh = shift(); pj[8] = -sh[0]; pj[9] = -sh[1]; const m = camM = mul(pj, lookAt(e, target, up));
+-  const vis = parts.filter(visible), opaque = vis.filter(p => p.alpha >= 1), clear = vis.filter(p => p.alpha < 1), P = section.on && mode === "view" ? P_CUT : P_FACE, ink = lin(dark ? [0.42, 0.66, 1.0] : [0.16, 0.46, 0.9]);
++  const vis = parts.concat(props).filter(visible), opaque = vis.filter(p => p.alpha >= 1), clear = vis.filter(p => p.alpha < 1), P = section.on && mode === "view" ? P_CUT : P_FACE, ink = lin(dark ? [0.42, 0.66, 1.0] : [0.16, 0.46, 0.9]);
+   const setFace = () => { gl.useProgram(P.p); gl.uniformMatrix4fv(P.u.m, false, m); gl.uniform3fv(P.u.eye, e); gl.uniform3fv(P.u.sun, SUN); gl.uniform3fv(P.u.ink, ink); gl.uniform1f(P.u.dark, dark ? 1 : 0); gl.uniform1f(P.u.noff, sunR * 0.0022); if (P === P_CUT) gl.uniform4fv(P.u.cut, cut); useShadow(P, taps); };
+   const face = p => { if (!p.nt) return; gl.uniformMatrix4fv(P.u.M, false, p.M); gl.uniform3fv(P.u.col, p.lin); gl.uniform1f(P.u.a, p.alpha); gl.uniform1f(P.u.glow, Math.max(p.glow * (mode === "build" ? 1 : 0), p.index === hot ? 0.35 : 0)); gl.bindVertexArray(p.vt); gl.drawArrays(gl.TRIANGLES, 0, p.nt); };
+   setFace(); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1); opaque.forEach(face);
+@@ -400,6 +468,7 @@ function drawOver() { svgOut = ""; tags.length = 0;
+     if (picks.length === 2) { const r = between(...picks); if (r) { if (r.side) sLine(r.b, r.side, 1.4, "3 5"); sLine(r.a, r.b, 2.4); sDot(r.a, 5); sDot(r.b, 5); sTag(scl(add(r.a, r.b), 0.5), fmt(r.d), 24); } } }
+   if (section.on && mode === "view") { const [a, b] = [0, 1, 2].filter(k => k !== section.axis), [lo, hi] = shownBox(), c = (x, y) => { const v = [0, 0, 0]; v[section.axis] = section.at; v[a] = x; v[b] = y; return v; }, g = radius * 0.08, q = [c(lo[a]-g, lo[b]-g), c(hi[a]+g, lo[b]-g), c(hi[a]+g, hi[b]+g), c(lo[a]-g, hi[b]+g)]; q.forEach((v, i) => sLine(v, q[(i + 1) % 4], 1.6));
+     if (tool === "cut") { const h = handleAt(); sLine(h[0], h[1], 3); const s = toScreen(h[1]); if (s) svgOut += `<g transform="translate(${s[0]} ${s[1]})"><circle r="15" fill="var(--on)" stroke="#fff" stroke-width="2"/><path d="M-3-6L-8 0L-3 6M3-6L8 0L3 6" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>`; } }
++  if (mode === "build" && build.making) build.over();
+   over.innerHTML = svgOut; }
+ function shownBox() { const [lo, hi] = emptyBox(); parts.forEach(p => { if (p.show) { const t = [p.M[12], p.M[13], p.M[14]]; grow(lo, hi, add(p.lo, t)); grow(lo, hi, add(p.hi, t)); } }); return lo[0] > hi[0] ? [LO, HI] : [lo, hi]; }
+ function handleAt() { const [lo, hi] = shownBox(), c = scl(add(lo, hi), 0.5), d = [0, 0, 0]; c[section.axis] = section.at; c[section.axis === 2 ? 0 : 2] = section.axis === 2 ? hi[0] : hi[2]; d[section.axis] = section.flip ? -1 : 1; return [c, add(c, scl(d, dist * 0.09))]; }
+@@ -409,8 +478,9 @@ let sideTab = "steps"; const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&"
+ const base = n => n.replace(/[ _-]?\d{3,}$/, "") || n, hex = c => "#" + c.map(v => Math.round(clamp(v, 0, 1) * 255).toString(16).padStart(2, "0")).join("");
+ function counted() { const m = new Map(); parts.forEach(p => { const k = base(p.name); if (!m.has(k)) m.set(k, { name: k, n: 0, color: p.color, size: sub(p.hi, p.lo).sort((a, b) => b - a), ix: [] }); const o = m.get(k); o.n++; o.ix.push(p.index); }); return [...m.values()]; }
+ const sizeOf = s => s.map(v => +(v >= 100 ? v.toFixed(0) : v.toFixed(1))).join(" × ");
+-function renderList() { const box = $("list"), B = mode === "build"; box.textContent = ""; $("side").querySelector(".tabs").hidden = !B; $("sSteps").classList.toggle("on", sideTab === "steps"); $("sParts").classList.toggle("on", sideTab === "parts");
++function renderList() { const box = $("list"), B = mode === "build"; box.textContent = ""; $("side").querySelector(".tabs").hidden = !B || build.making; $("sSteps").classList.toggle("on", sideTab === "steps"); $("sParts").classList.toggle("on", sideTab === "parts");
+   const row = (html, on, click) => { const d = document.createElement("div"); d.className = "row" + (on ? " on" : ""); d.innerHTML = html; d.tabIndex = 0; d.onclick = click; d.onkeydown = e => { if (e.key === "Enter") d.click(); }; box.append(d); return d; };
++  if (B && build.making) { const h = document.createElement("div"); h.className = "top"; h.innerHTML = `<button>‹</button><b>${esc(build.row.name)}</b>`; h.querySelector("button").setAttribute("aria-label", L("部品の一覧へ", "Back to the parts")); h.querySelector("button").onclick = () => { endMaking(); swapBuild("parts"); goTo(home()); }; box.append(h); }
+   if (B && sideTab === "steps") { build.rows = build.steps.map((s, i) => row(`<span class="num">${i + 1}</span><b>${esc(s.name)}</b>${s.bad ? '<span class="badmark" title="' + esc(s.bad) + '">⚠</span>' : ""}`, i === stepAt(), () => { build.t = i * build.each; build.playing = true; touched = false; refresh(); showStep(); })); return; }
+   if (!B) { for (const g of [...new Set(parts.map(p => p.group))]) { const ps = parts.filter(p => p.group === g), r = row(`<input type="checkbox" ${ps.some(p => p.show) ? "checked" : ""}><span class="sw" style="background:${hex(ps[0].color)}"></span><b>${esc(g)}</b><small>${ps.length > 1 ? "× " + ps.length : ""}</small>`, false, e => { const c = r.querySelector("input"); if (e.target !== c) c.checked = !c.checked; ps.forEach(p => p.show = c.checked); refresh(); }); } return; }
+   const all = listed(), sum = sums(all), head = t => { const d = document.createElement("div"); d.className = "sect"; d.textContent = t; box.append(d); }, top = document.createElement("div"); top.className = "top"; box.append(top);
+@@ -420,8 +490,10 @@ function renderList() { const box = $("list"), B = mode === "build"; box.textCon
+     for (const o of some) { const facts = [o.pn, o.mpn, o.size, o.standard, o.from].filter(Boolean).map(esc), dims = buy && facts.length ? "" : sizeOf(o.dims) + " mm";
+       const r = row(`<input type="checkbox" aria-label="${L("そろった", "Have it")}" ${ready.has(o.name) ? "checked" : ""}><span class="sw" style="background:${hex(o.color)}"></span><b>${esc(o.name)}<br><small>${[dims, ...facts].filter(Boolean).join(" · ")}</small></b><small class="far">× ${o.n}${o.price != null ? "<br>" + esc(money(o.price * o.n, o.cur)) : ""}</small>`, false, e => { if (e.target.closest("input,a,button")) return; hot = o.ix.includes(hot) ? -1 : o.ix[0]; kick(); });
+       r.classList.toggle("done", ready.has(o.name)); r.querySelector("input").onchange = e => { ready[e.target.checked ? "add" : "delete"](o.name); r.classList.toggle("done", e.target.checked); keep(); };
+-      if (o.url || o.files.length) { const l = document.createElement("div"); l.className = "links"; r.querySelector("b").append(l);
++      if (o.url || o.files.length || o.make) { const l = document.createElement("div"); l.className = "links"; r.querySelector("b").append(l);
+         if (o.url) { const u = document.createElement("a"); u.href = o.url; u.target = "_blank"; u.rel = "noopener noreferrer"; u.textContent = L("店のページ", "Shop") + " ↗"; l.append(u); }
++        if (o.make && o.make.free) { const u = document.createElement("small"); u.textContent = L("曲面が多い形（3D プリンタや機械加工向き）", "Many curved faces: 3D print or machine it"); l.append(u); }
++        else if (o.make) { const u = document.createElement("button"); u.textContent = L("作り方", "How to make") + " ▸"; u.onclick = () => startMaking(o); l.append(u); }
+         o.files.forEach(f => { const u = document.createElement("button"); u.textContent = "⤓ " + f.name.split(".").pop().toUpperCase(); u.title = f.name; u.onclick = () => saveFile(f); l.append(u); }); } } } }
+ // 部品表（Bom.py）が付いていればそれを、無ければ名前で数えたものを
+ function listed() { if (!DATA.bom) return counted().map(o => ({ ...o, dims: o.size, size: "", standard: "", pn: "", mpn: "", from: "", url: "", price: null, cur: "", buy: false, files: [] }));
+@@ -438,7 +510,7 @@ function saveList() { const q = v => { v = String(v ?? ""); if (/^[=+\-@\t]/.tes
+     ...all.map(o => [o.name, o.n, sizeOf(o.dims), ...(full ? [o.buy ? L("買う", "Buy") : L("作る", "Make"), o.pn, o.mpn, o.size, o.standard, o.from, o.url, o.price, o.price != null ? o.cur : "", o.price != null ? +(o.price * o.n).toFixed(4) : ""] : [])])];
+   download(new Blob(["\ufeff" + rows.map(r => r.map(q).join(",")).join("\r\n") + "\r\n"], { type: "text/csv" }), (DATA.title || "parts") + ".csv"); }
+ let shownStep = -2; function showStep() { if (!build) return; const end = build.t >= build.total, k = end ? build.n : stepAt(); $("pp").textContent = build.playing ? "⏸" : end ? "↺" : "▶"; $("pp").setAttribute("aria-label", build.playing ? L("止める", "Pause") : L("再生", "Play"));
+-  if (k !== shownStep) { shownStep = k; const s = end ? null : build.steps[k]; $("say").innerHTML = end ? `<b>${L("完成", "Done")}</b>` : `<b>${k + 1}. ${esc(s.name)}</b>${s.note ? `<span>${esc(s.note)}</span>` : ""}${s.bad ? `<br><em>⚠ ${esc(s.bad)}</em>` : ""}`;
++  if (k !== shownStep) { if (build.making && !touched && shownStep !== -2) goTo(home(), 700); shownStep = k; const s = end ? null : build.steps[k]; $("say").innerHTML = end ? `<b>${build.making ? L("できあがり", "Ready") : L("完成", "Done")}</b>` : `<b>${k + 1}. ${esc(s.name)}</b>${s.note ? `<span>${esc(s.note)}</span>` : ""}${s.bad ? `<br><em>⚠ ${esc(s.bad)}</em>` : ""}`;
+     (build.rows || []).forEach((r, i) => { r.classList.toggle("on", i === k); if (i === k) { const b = $("list"); if (r.offsetTop < b.scrollTop + b.offsetTop || r.offsetTop + r.offsetHeight > b.scrollTop + b.offsetTop + b.clientHeight) b.scrollTop = r.offsetTop - b.offsetTop - b.clientHeight / 2; } }); } }
+ function followStep() { showStep(); const f = clamp(build.t / (build.n * build.each), 0, 1), us = $("track").querySelectorAll("u"); us.forEach((u, i) => { u.firstChild.style.width = clamp(f * us.length - i, 0, 1) * 100 + "%"; }); $("knob").style.left = f * 100 + "%"; }
+ 
+@@ -467,23 +539,24 @@ document.querySelectorAll("#axes button").forEach(b => b.onclick = () => { secti
+ $("bFlip").onclick = () => { section.flip = !section.flip; refresh(); }; $("bLook").onclick = () => setTool("look"); $("bMeasure").onclick = () => setTool("measure"); $("bSection").onclick = () => setTool("cut"); $("mEdge").onclick = () => { mKind = "edge"; picks = []; refresh(); }; $("mPoint").onclick = () => { mKind = "point"; picks = []; refresh(); };
+ $("dLook").querySelector(".back").onclick = () => setTool("main"); $("dMeasure").querySelector(".back").onclick = () => setTool("main"); $("dCut").querySelector(".back").onclick = () => { section.on = false; setTool("look"); };
+ $("bParts").onclick = () => { $("side").hidden = !$("side").hidden; $("menu").hidden = true; renderList(); refresh(); };
+-$("reset").onclick = () => { touched = false; const B = mode === "build" && build.t < build.total; goTo({ yaw: VIEWS.iso[0], pitch: VIEWS.iso[1], target: B ? build.views[stepAt()].target : center.slice(), dist: B ? fit(build.views[stepAt()].r) : fit(radius * (1 + explodeTo * 1.1)) }); };
++$("reset").onclick = () => { touched = false; goTo({ yaw: VIEWS.iso[0], pitch: VIEWS.iso[1], ...home() }); };
+ function openMenu() { const m = $("menu"); m.textContent = ""; const item = (t, on, f, keep) => { const b = document.createElement("button"); b.textContent = (on === null ? "" : on ? "✓ " : "　 ") + t; b.onclick = () => { f(); if (keep) openMenu(); else m.hidden = true; refresh(); }; m.append(b); };
+   for (const [k, t] of [["iso", L("斜めから", "From the corner")], ["front", L("正面", "Front")], ["side", L("横", "Side")], ["back", L("後ろ", "Back")], ["top", L("上から", "Top")]]) item(t, null, () => goTo({ yaw: VIEWS[k][0], pitch: VIEWS[k][1] }));
+   item(L("輪郭の線", "Edge lines"), edgesOn, () => edgesOn = !edgesOn, true); item(L("影", "Shadows"), shadowsOn, () => shadowsOn = !shadowsOn, true); item(L("床の格子", "Floor grid"), floorOn, () => floorOn = !floorOn, true); item(L("暗い画面", "Dark"), dark, () => { dark = !dark; store.set("fcp-dark", dark ? "1" : "0"); }, true);
+   if (parts.some(p => p.wall)) item([L("壁: 手前を消す", "Walls: hide the near ones"), L("壁: 全部", "Walls: all"), L("壁: なし", "Walls: none")][wallMode], null, () => wallMode = (wallMode + 1) % 3, true); }
+ $("more").onclick = () => { const m = $("menu"); if (m.hidden) { openMenu(); m.hidden = false; } else m.hidden = true; };
+-function setMode(m) { if (m === mode) return; mode = m; if (m === "build") setTool("main"); hot = -1; touched = false; parts.forEach(p => p.show = true); sideTab = "steps"; $("menu").hidden = true; $("side").hidden = m !== "build"; document.body.classList.toggle("build", m === "build"); shownStep = -2;
++function setMode(m) { if (m === mode) return; if (whole) { endMaking(); setTrack(); } mode = m; if (m === "build") setTool("main"); hot = -1; touched = false; parts.forEach(p => p.show = true); sideTab = "steps"; $("menu").hidden = true; $("side").hidden = m !== "build"; document.body.classList.toggle("build", m === "build"); shownStep = -2;
+   if (m === "build") { build.t = 0; build.playing = true; explode = explodeTo = 0; section.on = false; renderList(); followStep(); goTo({ yaw: 0.5, pitch: 0.72, target: build.views[stepAt()].target, dist: fit(build.views[stepAt()].r) }, 600); } else goTo({ yaw: VIEWS.iso[0], pitch: VIEWS.iso[1], target: center.slice(), dist: fit(radius) }); refresh(); }
+ $("tabView").onclick = () => setMode("view"); $("tabBuild").onclick = () => setMode("build"); $("sSteps").onclick = () => { sideTab = "steps"; renderList(); }; $("sParts").onclick = () => { sideTab = "parts"; renderList(); };
+-if (build) { const t = $("track"), n = Math.min(build.n, 60); t.innerHTML = "<u><i></i></u>".repeat(n) + '<div id="knob"></div>'; let was = false, held = false; const set = e => { const r = t.getBoundingClientRect(); build.t = clamp((e.clientX - r.left) / r.width, 0, 1) * build.n * build.each; if (build.t >= build.n * build.each - 1e-6) build.t = build.total; poseDirty = true; followStep(); kick(); };
++function setTrack() { $("track").innerHTML = "<u><i></i></u>".repeat(Math.min(build.n, 60)) + '<div id="knob"></div>'; }
++if (build) { const t = $("track"); setTrack(); let was = false, held = false; const set = e => { const r = t.getBoundingClientRect(); build.t = clamp((e.clientX - r.left) / r.width, 0, 1) * build.n * build.each; if (build.t >= build.n * build.each - 1e-6) build.t = build.total; poseDirty = true; followStep(); kick(); };
+   t.addEventListener("pointerdown", e => { t.setPointerCapture(e.pointerId); held = true; was = build.playing; build.playing = false; set(e); }); t.addEventListener("pointermove", e => { if (held) set(e); }); t.addEventListener("pointerup", () => { held = false; build.playing = was && build.t < build.total; showStep(); kick(); });
+-  $("pp").onclick = () => { if (build.t >= build.total) { build.t = 0; touched = false; goTo({ target: build.views[stepAt()].target, dist: fit(build.views[stepAt()].r) }); } build.playing = !build.playing; lastFrame = performance.now(); showStep(); followStep(); kick(); }; $("next").setAttribute("aria-label", L("次の手順", "Next step")); $("next").onclick = () => { build.t = Math.min(build.total, (stepAt() + 1) * build.each); if (stepAt() === build.n - 1 && build.t >= build.n * build.each) build.t = build.total; poseDirty = true; followStep(); kick(); }; }
++  $("pp").onclick = () => { if (build.t >= build.total) { build.t = 0; touched = false; goTo(home()); } build.playing = !build.playing; lastFrame = performance.now(); showStep(); followStep(); kick(); }; $("next").setAttribute("aria-label", L("次の手順", "Next step")); $("next").onclick = () => { build.t = Math.min(build.total, (stepAt() + 1) * build.each); if (stepAt() === build.n - 1 && build.t >= build.n * build.each) build.t = build.total; poseDirty = true; followStep(); kick(); }; }
+ 
+ // ---------- 操作（マウス・指） ----------
+ const ptrs = new Map(); let last = null, pinch = null, grab = null;
+ function pan(dx, dy) { const e = eyeOf(), f = norm(sub(target, e)), r = norm(cross(f, Math.abs(f[2]) > 0.9999 ? [-Math.sin(yaw), Math.cos(yaw), 0] : [0, 0, 1])), u = cross(r, f), k = 2 * dist * Math.tan(fov / 2) / cv.clientHeight; target = add(target, add(scl(r, -dx * k), scl(u, dy * k))); }
+-const zoom = f => { dist = clamp(dist * f, radius * 0.02, radius * 30); touched = true; goal = null; };
++const zoom = f => { dist = clamp(dist * f, scale() * 0.02, radius * 30); touched = true; goal = null; };
+ cv.addEventListener("contextmenu", e => e.preventDefault());
+ cv.addEventListener("pointerdown", e => { cv.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.offsetX, e.offsetY]); $("menu").hidden = true; goal = null; pinch = null; const touch = e.pointerType !== "mouse"; last = { x: e.offsetX, y: e.offsetY, x0: e.offsetX, y0: e.offsetY, b: e.button, moved: ptrs.size > 1, touch }; grab = null;
+   if (ptrs.size === 1 && e.button === 0 && mode === "view") { const near = (p, r) => { const q = p && toScreen(p); return q && Math.hypot(q[0] - e.offsetX, q[1] - e.offsetY) < r; };
+@@ -503,7 +576,7 @@ function tap(x, y, touch) { if (mode !== "view") return;
+   const h = hit(x, y); if (tool === "cut") { if (h) { section.at = h.w[section.axis]; refresh(); } return; }
+   hot = h && h.p.index !== hot ? h.p.index : -1; $("help").textContent = hot >= 0 ? parts[hot].name + "  " + sizeOf(sub(parts[hot].hi, parts[hot].lo).sort((a, b) => b - a)) + " mm" : L("ドラッグで回す ・ 右ドラッグで移動 ・ ホイールで拡大", "Drag: turn · right drag: move · wheel: zoom"); kick(); }
+ document.addEventListener("keydown", e => { if (e.target.tagName === "INPUT") return; if (e.key === "Escape") { if (picks.length) { picks = []; refresh(); } else if (tool !== "main") document.querySelector("#dock .set:not([hidden]) .back").click(); } if (e.key === " " && mode === "build") { e.preventDefault(); $("pp").click(); } });
+-window.addEventListener("resize", () => { if (!touched) dist = mode === "build" && build.t < build.total ? fit(build.views[stepAt()].r) : fit(radius * (1 + explodeTo * 1.1)); kick(); });
++window.addEventListener("resize", () => { if (!touched) dist = home().dist; kick(); });
+ cv.addEventListener("webglcontextlost", e => { e.preventDefault(); showMsg(L("3D の表示が止まりました。ページを読み直してください", "The 3D view stopped. Load the page again")); });
+ document.body.classList.toggle("dark", dark); setTool("main"); draw(false); showMsg("");
+ </script>
+diff --git a/src/Mod/Unified/Bom.py b/src/Mod/Unified/Bom.py
+index ec6507f19..2d8dc2532 100644
+--- a/src/Mod/Unified/Bom.py
++++ b/src/Mod/Unified/Bom.py
+@@ -367,8 +367,12 @@ def _files_of(name, shape, folder):
+ def page_rows(doc, files=False):
+     """The parts for the page of --export-web (PartWebView.export(bom=)): what is bought (it has a
+     part number, a supplier, a shop or a standard) and what is made, with its size and, with files,
+-    the STEP of each part that is made and the DXF of the plates."""
++    the STEP of each part that is made and the DXF of the plates. "make": how it is made (MakingSteps)."""
++    import DesignCheck
++    import MakingSteps
++
+     out, same = [], {}
++    shapes = DesignCheck.parts(doc)
+     total = 0
+     with tempfile.TemporaryDirectory() as folder:
+         for g in rows(doc):
+@@ -389,6 +393,10 @@ def page_rows(doc, files=False):
+                    "price": g["UnitPrice"], "cur": g["Currency"],
+                    "dims": sorted((round(v, 2) for v in (box.XLength, box.YLength, box.ZLength)), reverse=True),
+                    "files": []}  # fmt: skip
++            if not buy:  # how it is made by hand, in the coordinates of the model
++                row["make"] = MakingSteps.read(shapes[g["names"][0]])
++                if row["make"]:
++                    row["make"]["name"] = g["names"][0]
+             if files and not buy and total < FILES_MAX:
+                 row["files"] = _files_of(name, shape, folder)
+                 total += sum(len(f["z"]) for f in row["files"])
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index fb49b6017..ddf10b6c7 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -38,6 +38,7 @@ set(Unified_Scripts
+     TestMotionVideo.py
+     TestDrawingPdf.py
+     UnifiedFiles.py
++    MakingSteps.py
+     Later.py
+     KeepGuiData.py
+     TestKeepGuiData.py
+@@ -49,6 +50,7 @@ set(Unified_Scripts
+     DwgPlanSample.py
+     TestDwgPlan.py
+     TestUnifiedFiles.py
++    TestMakingSteps.py
+     TestDrawingAuto.py
+     FirstSteps.py
+     CliProgress.py
+diff --git a/src/Mod/Unified/MakingSteps.py b/src/Mod/Unified/MakingSteps.py
+new file mode 100644
+index 000000000..bb1506674
+--- /dev/null
++++ b/src/Mod/Unified/MakingSteps.py
+@@ -0,0 +1,269 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""How one part is made by hand, read from its shape: the stock it is cut from, where its holes are
++marked, what is drilled and the corners that are rounded (for the 3D page: Bom.page_rows,
++PartWebViewer.html).
++
++    MakingSteps.read(shape) -> {"size": [length, width, thickness], "stock": "board" | "bar" |
++        "profile" | "round" | "pipe" | "block", "base": {"n", "x"}, "miter": degrees,
++        "faces": [{"n", "x", "holes": [{"p", "u", "v", "d", "depth", "through", "wide"}]}],
++        "rounds": [[radius, number]], "rest": True when there is more to it}
++    or {"free": True}: too curved to be made with a saw and a drill; None: no single solid
++
++All in the coordinates of the shape. "n" is the way a face looks (up on the bench), "x" its
++direction to the right; "u" and "v" are the distances of a hole from the left end and from the near
++edge of the outline. "wide": [diameter, depth] of a counterbore or countersink. Nothing is guessed
++that the shape does not say: no material, no thread.
++"""
++
++import math
++
++import FreeCAD as App
++
++V = App.Vector
++TOL = 1e-3
++MANY_FACES = 1500  # a casting or a scan: not looked at
++FREE_SHARE = 0.08  # of the area in faces that are neither flat nor round
++
++
++def _kind(face):
++    return type(face.Surface).__name__
++
++
++def _normal(face):
++    u0, u1, v0, v1 = face.ParameterRange
++    return face.normalAt((u0 + u1) / 2, (v0 + v1) / 2)
++
++
++def _straight(edge):
++    return type(edge.Curve).__name__ in ("Line", "LineSegment")
++
++
++def _span(solid, d):
++    """(min, max) of the solid along the unit vector d"""
++    m = App.Matrix()
++    a = d.cross(V(1, 0, 0) if abs(d.x) < 0.9 else V(0, 1, 0)).normalize()
++    b = d.cross(a)
++    m = App.Matrix(d.x, d.y, d.z, 0, a.x, a.y, a.z, 0, b.x, b.y, b.z, 0, 0, 0, 0, 1)
++    box = solid.copy()
++    box.transformShape(m)
++    try:
++        bb = box.optimalBoundingBox(False)
++    except Exception:
++        bb = box.BoundBox
++    return bb.XMin, bb.XMax
++
++
++def _frame(solid):
++    """(x along the length, y, z out of the largest flat face, the sizes along them, the least values)"""
++    flats = [f for f in solid.Faces if _kind(f) == "Plane"]
++    if not flats:
++        return None
++    top = max(flats, key=lambda f: f.Area)
++    z = _normal(top)
++    lines = [e for e in top.Edges if _straight(e)]
++    if lines:
++        e = max(lines, key=lambda e: e.Length)
++        x = (e.Vertexes[-1].Point - e.Vertexes[0].Point).normalize()
++        x = (x - z * x.dot(z)).normalize()
++    else:  # a disc: the end of a round bar, or a round plate
++        x = z.cross(V(1, 0, 0) if abs(z.x) < 0.9 else V(0, 1, 0)).normalize()
++    axes = [x, z.cross(x), z]
++    spans = [_span(solid, a) for a in axes]
++    size = [b - a for a, b in spans]
++    # the length is the longest, the thickness the least
++    order = sorted(range(3), key=lambda i: -round(size[i], 3))
++    if not lines and size[2] >= size[0] - TOL:
++        order = [2, 0, 1]
++    x, z = axes[order[0]], axes[order[2]]
++    for a in (x, z):  # along the axes of the model rather than against them
++        if max((a.x, a.y, a.z), key=abs) < 0:
++            a.multiply(-1)
++    return x, z.cross(x), z, [size[i] for i in order]
++
++
++def _coaxial(a, b):
++    (p, d), (q, e) = a, b
++    return abs(d.dot(e)) > 0.99999 and (q - p).cross(d).Length < 0.01
++
++
++def _holes(solid):
++    """[{"a" the axis' point, "d" its direction, "parts": [[t0, r0, t1, r1]], ...}]: the round holes; and
++    the convex corners [(radius)] that are a part of a cylinder"""
++    found = []
++    rounds = []
++    for f in solid.Faces:
++        kind = _kind(f)
++        if kind not in ("Cylinder", "Cone"):
++            continue
++        s = f.Surface
++        u0, u1, v0, v1 = f.ParameterRange
++        p = f.valueAt((u0 + u1) / 2, (v0 + v1) / 2)
++        d = V(s.Axis).normalize()
++        c = V(s.Center)
++        foot = c + d * (p - c).dot(d)
++        hollow = f.normalAt((u0 + u1) / 2, (v0 + v1) / 2).dot(p - foot) < 0
++        turn = u1 - u0
++        if not hollow:
++            if kind == "Cylinder" and turn < math.pi * 1.01:
++                rounds.append((round(s.Radius, 2), turn, abs(v1 - v0)))
++            continue
++        for h in found:
++            if _coaxial((h["a"], h["d"]), (c, d)):
++                break
++        else:
++            h = {"a": c, "d": d, "parts": {}}
++            found.append(h)
++        ends = []
++        for v in (v0, v1):
++            q = f.valueAt(u0, v)
++            t = (q - h["a"]).dot(h["d"])
++            ends.append((t, (q - h["a"] - h["d"] * t).Length))
++        (t0, r0), (t1, r1) = sorted(ends)
++        key = tuple(round(x, 2) for x in (t0, r0, t1, r1))
++        part = h["parts"].setdefault(key, [t0, r0, t1, r1, 0.0])
++        part[4] += turn
++    holes = []
++    for h in found:
++        full = sorted(p for p in h["parts"].values() if p[4] > 2 * math.pi - 0.02)
++        groups = []
++        for p in full:  # two walls of a tube on one axis are two holes
++            if groups and p[0] - groups[-1][-1][2] < 0.01:
++                groups[-1].append(p)
++            else:
++                groups.append([p])
++        holes += [{"a": h["a"], "d": h["d"], "parts": g} for g in groups]
++    return holes, rounds
++
++
++def _drilling(solid, hole, base):
++    """The hole as it is drilled: the mouth, the way out of the part, its sizes"""
++    a, d, parts = hole["a"], hole["d"], hole["parts"]
++    t0, t1 = parts[0][0], parts[-1][2]
++
++    def open_at(t, r, way):
++        return r > 0.05 and not solid.isInside(a + d * (t + way * 0.02), 1e-4, True)
++
++    first, last = open_at(t0, parts[0][1], -1), open_at(t1, parts[-1][3], 1)
++    if not first and not last:
++        return None  # a void inside
++    through = first and last
++    r0, r1 = parts[0][1], parts[-1][3]
++    if through and abs(r0 - r1) > 0.01:
++        out = 1 if r1 > r0 else -1  # from the side of the counterbore
++    elif through:
++        up = d.dot(base)
++        main = max((d.x, d.y, d.z), key=abs)
++        out = 1 if (up > 0.5 or (abs(up) <= 0.5 and main > 0)) else -1
++    else:
++        out = 1 if last else -1
++    if out < 0:
++        parts = [[-p[2], p[3], -p[0], p[1]] for p in reversed(parts)]
++        d = d * -1
++        t1 = -t0
++    walls = [p for p in parts if abs(p[1] - p[3]) < 0.01] or parts
++    r = min(p[1] for p in walls)
++    bore = [p for p in walls if p[1] < r + 0.01]
++    depth = t1 - min(p[0] for p in bore)
++    mouth = parts[-1][3]
++    wide = None
++    if mouth > r + 0.01:
++        wide = [round(2 * mouth, 3), round(t1 - max(p[2] for p in bore), 3)]
++    return {"p": a + d * t1, "n": d, "d": round(2 * r, 3), "depth": round(depth, 3), "through": bool(through),
++            "wide": wide,
++            "volume": sum(math.pi / 3 * (p[2] - p[0]) * (p[1] ** 2 + p[1] * p[3] + p[3] ** 2) for p in parts)}  # fmt: skip
++
++
++def _stock(solid, x, size, holes_volume):
++    """(what it is cut from, its volume)"""
++    length, width, thick = size
++    ends = []
++    low, high = _span(solid, x)
++    for f in solid.Faces:
++        if _kind(f) == "Plane" and abs(_normal(f).dot(x)) > 0.9999:
++            t = f.Vertexes[0].Point.dot(x) if f.Vertexes else f.CenterOfMass.dot(x)
++            if min(abs(t - low), abs(t - high)) < TOL * 10:
++                ends.append(f)
++    end = max(ends, key=lambda f: f.Area) if ends else None
++    volume = solid.Volume + holes_volume
++    if end is not None and length > width * 1.5:
++        outer = end.OuterWire.Edges
++        around = len(outer) == 1 and type(outer[0].Curve).__name__ == "Circle"
++        if around and abs(outer[0].Curve.Radius * 2 - width) < 0.02 * width:
++            hollow = len(end.Wires) > 1 and abs(end.Area * length - solid.Volume) < 0.03 * solid.Volume
++            return ("pipe", solid.Volume) if hollow else ("round", math.pi * width * width / 4 * length)
++        if end.Area < 0.9 * width * thick and abs(end.Area * length - volume) < 0.03 * volume:
++            return "profile", end.Area * length
++    box = length * width * thick
++    if thick <= 0.25 * width:
++        return "board", box
++    return ("bar" if length > width * 1.5 else "block"), box
++
++
++def read(shape):
++    """See the module"""
++    solids = shape.Solids
++    if len(solids) != 1:
++        return None
++    solid = solids[0]
++    if len(solid.Faces) > MANY_FACES:
++        return {"free": True}
++    curved = sum(f.Area for f in solid.Faces if _kind(f) not in ("Plane", "Cylinder", "Cone"))
++    if curved > FREE_SHARE * solid.Area:
++        return {"free": True}
++    frame = _frame(solid)
++    if frame is None:
++        return {"free": True}
++    x, _, z, size = frame
++    found, rounds = _holes(solid)
++    holes = [h for h in (_drilling(solid, h, z) for h in found) if h]
++    stock, volume = _stock(solid, x, size, sum(h["volume"] for h in holes))
++    if stock == "pipe":  # its bore is there already
++        holes = [h for h in holes if abs(h["n"].dot(x)) < 0.999 or h["depth"] < size[0] - 0.01]
++    faces = []
++    for h in holes:
++        n = h["n"]
++        for f in faces:
++            if f["n"].dot(n) > 0.99999:
++                break
++        else:
++            right = x if abs(n.dot(x)) < 0.99 else z.cross(n)  # an end: seen with the top up
++            right = (right - n * right.dot(n)).normalize()
++            f = {"n": n, "x": right, "holes": [], "low": (_span(solid, right)[0], _span(solid, n.cross(right))[0])}
++            faces.append(f)
++        away = n.cross(f["x"])
++        f["holes"].append(dict(
++            {k: h[k] for k in ("d", "depth", "through", "wide")}, p=[round(c, 4) for c in h["p"]],
++            u=round(h["p"].dot(f["x"]) - f["low"][0], 2), v=round(h["p"].dot(away) - f["low"][1], 2)))  # fmt: skip
++    faces.sort(key=lambda f: -round(f["n"].dot(z), 3))  # the side that lies up first
++    for f in faces:
++        del f["low"]
++        seen = {}
++        for h in f["holes"]:  # through both walls of a tube: one hole, drilled from the upper one
++            same = seen.setdefault((h["u"], h["v"], h["d"]), h)
++            if same is not h and h["through"] and same["through"]:
++                n = V(*f["n"]) if isinstance(f["n"], (list, tuple)) else f["n"]
++                a, b = V(*same["p"]).dot(n), V(*h["p"]).dot(n)
++                same["depth"] = round(max(a, b) - min(a - same["depth"], b - h["depth"]), 3)
++                same["p"] = h["p"] if b > a else same["p"]
++                h["twice"] = True
++        f["holes"] = [h for h in f["holes"] if not h.pop("twice", False)]
++        f["holes"].sort(key=lambda h: (h["d"], h["u"], h["v"]))
++        f["n"], f["x"] = ([round(c, 6) for c in f[k]] for k in ("n", "x"))
++    count = {}
++    for r, _turn, _length in rounds:
++        count[r] = count.get(r, 0) + 1
++    if stock in ("profile", "pipe", "round"):  # the corners of the stock itself run along it
++        count = {}
++    lost = sum((turn / 2 and (math.tan(turn / 2) - turn / 2) * r * r * length) for r, turn, length in rounds
++               if turn < math.pi * 0.9)  # fmt: skip
++    miter = 0.0
++    for f in solid.Faces:
++        if _kind(f) == "Plane":
++            c = abs(_normal(f).dot(x))
++            if 0.2 < c < 0.999 and f.Area > 0.5 * size[1] * size[2] and stock != "board":
++                miter = max(miter, round(90 - math.degrees(math.asin(c)), 1))
++    left = volume - solid.Volume - sum(h["volume"] for h in holes) - (lost if count else 0)
++    return {"size": [round(s, 2) for s in size], "stock": stock, "miter": miter,
++            "base": {"n": [round(c, 6) for c in z], "x": [round(c, 6) for c in x]},
++            "faces": faces, "rounds": sorted([r, n] for r, n in count.items()),
++            "rest": bool(not miter and stock not in ("pipe",) and left > 0.004 * volume)}  # fmt: skip
+diff --git a/src/Mod/Unified/TestMakingSteps.py b/src/Mod/Unified/TestMakingSteps.py
+new file mode 100644
+index 000000000..6672da938
+--- /dev/null
++++ b/src/Mod/Unified/TestMakingSteps.py
+@@ -0,0 +1,71 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Tests of how a part is made by hand (MakingSteps.py): the stock, the holes and where they are
++measured from, whatever way the part lies in the model.
++
++    FreeCADCmd -t TestMakingSteps
++"""
++
++import unittest
++
++import FreeCAD as App
++import Part
++
++import MakingSteps
++
++V = App.Vector
++
++
++def hole(d, p, depth, way=V(0, 0, -1)):
++    return Part.makeCylinder(d / 2, depth, p, way)
++
++
++class TestMakingSteps(unittest.TestCase):
++    def test_board(self):
++        """Holes with a counterbore, rounded corners; the same when the board lies slanted"""
++        board = Part.makeBox(300, 200, 18)
++        board = board.makeFillet(12, [e for e in board.Edges if abs(e.tangentAt(0).z) > 0.9])
++        for x in (20, 280):
++            board = board.cut(hole(6, V(x, 30, 18), 18)).cut(hole(12, V(x, 30, 18), 5))
++        for place in (App.Placement(), App.Placement(V(7, 8, 9), App.Rotation(V(1, 1, 0), 33))):
++            board.Placement = place
++            r = MakingSteps.read(board)
++            self.assertEqual((r["stock"], r["size"]), ("board", [300, 200, 18]))
++            self.assertEqual((r["rounds"], r["rest"]), ([[12.0, 4]], False))
++            self.assertEqual(len(r["faces"]), 1)
++            got = [(h["u"], h["v"], h["d"], h["through"], h["wide"]) for h in r["faces"][0]["holes"]]
++            self.assertEqual(got, [(20, 30, 6, True, [12, 5]), (280, 30, 6, True, [12, 5])])
++
++    def test_bar(self):
++        """A hole through it and a blind one in its end"""
++        bar = Part.makeBox(30, 30, 160).cut(hole(8, V(10, 12, 0), 30, V(0, 0, 1))).cut(hole(6, V(0, 15, 100), 30, V(1, 0, 0)))
++        r = MakingSteps.read(bar)
++        self.assertEqual((r["stock"], r["size"], r["rest"]), ("bar", [160, 30, 30], False))
++        across, end = r["faces"]
++        self.assertEqual([(h["u"], h["v"], h["through"]) for h in across["holes"]], [(100, 15, True)])
++        self.assertEqual(end["n"], [0, 0, -1])
++        self.assertEqual([(h["depth"], h["through"]) for h in end["holes"]], [(30, False)])
++
++    def test_tubes(self):
++        """Through both walls is one hole; the bore of a pipe is not drilled"""
++        tube = Part.makeBox(500, 40, 40).cut(Part.makeBox(500, 34, 34, V(0, 3, 3))).cut(hole(6, V(50, 20, 40), 40))
++        r = MakingSteps.read(tube)
++        self.assertEqual((r["stock"], r["rest"]), ("profile", False))
++        self.assertEqual([(h["u"], h["depth"], h["through"]) for h in r["faces"][0]["holes"]], [(50, 40, True)])
++        r = MakingSteps.read(Part.makeCylinder(20, 400).cut(Part.makeCylinder(17, 400)))
++        self.assertEqual((r["stock"], r["size"], r["faces"], r["rest"]), ("pipe", [400, 40, 40], [], False))
++        self.assertEqual(MakingSteps.read(Part.makeCylinder(5, 200))["stock"], "round")
++
++    def test_countersink_and_drill_tip(self):
++        r = MakingSteps.read(Part.makeBox(100, 40, 10).cut(hole(4, V(20, 20, 10), 10)).cut(
++            Part.makeCone(2, 5, 3, V(20, 20, 7))))  # fmt: skip
++        self.assertEqual([(h["d"], h["wide"]) for h in r["faces"][0]["holes"]], [(4, [10, 3])])
++        tip = hole(4, V(20, 20, 30), 20).fuse(Part.makeCone(0, 2, 1.2, V(20, 20, 8.8)))
++        r = MakingSteps.read(Part.makeBox(100, 40, 30).cut(tip))
++        self.assertEqual([(h["depth"], h["through"]) for h in r["faces"][0]["holes"]], [(20, False)])
++
++    def test_what_is_not_said(self):
++        self.assertTrue(MakingSteps.read(Part.makeBox(100, 40, 10).cut(Part.makeBox(20, 20, 10)))["rest"])
++        self.assertEqual(MakingSteps.read(Part.makeSphere(9)), {"free": True})
++        self.assertIsNone(MakingSteps.read(Part.makeCompound([Part.makeBox(1, 1, 1), Part.makeBox(1, 1, 1, V(5))])))
++        slanted = Part.Face(Part.makePolygon([V(0, 0), V(400, 0), V(360, 0, 40), V(40, 0, 40), V(0, 0)]))
++        self.assertEqual(MakingSteps.read(slanted.extrude(V(0, 40, 0)))["miter"], 45)
+diff --git a/src/Mod/Unified/conversion.md b/src/Mod/Unified/conversion.md
+index ec99c9e49..a6da80b75 100644
+--- a/src/Mod/Unified/conversion.md
++++ b/src/Mod/Unified/conversion.md
+@@ -50,7 +50,7 @@
+ 
+ | オプション | 作るもの |
+ |---|---|
+-| `--export-web x.html` | ブラウザで回せる 3D のページ 1 つ（ネット不要、スマホでも）。分解・断面・計測ができ、`--assembly-sequence` と一緒なら組み立ての手順も見せる。`--web-exclude`・`--web-simplify`・`--web-small` で軽く。`--web-build list` で、ツリーの順の手順（検査なし）と買う物・作る物の一覧を付け、`--web-build files` で作る部品の STEP と板の DXF もページに入れる |
++| `--export-web x.html` | ブラウザで回せる 3D のページ 1 つ（ネット不要、スマホでも）。分解・断面・計測ができ、`--assembly-sequence` と一緒なら組み立ての手順も見せる。`--web-exclude`・`--web-simplify`・`--web-small` で軽く。`--web-build list` で、ツリーの順の手順（検査なし）と、買う物・作る物の一覧（作る部品は「材料を切る→穴の印→穴を開ける→角を丸める」の作り方つき。寸法は形から読む）を付け、`--web-build files` で作る部品の STEP と板の DXF もページに入れる |
+ | `--export-svg`・`--export-pptx`・`--export-polygons` | 隠れ線を消した 2D の図（SVG、PowerPoint のスライド 1 枚、面と線の JSON）。向きは `--view` |
+ | `--render x.png` | 絵（画面なしで描けます）。`--view iso,front` で向きごとに 1 枚 |
+ | `--export-drawings x.pdf` | 図面（TechDraw）のページを PDF に。2 ページ目からは `x_<ページ>.pdf`。`--check-layout` で枠からのはみ出しを警告 |
+-- 
+2.43.0
+

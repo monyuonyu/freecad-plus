@@ -1,0 +1,305 @@
+From 43b56ad2abef5eee86941f9dd39e6a42f9af243c Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 08:08:17 +0900
+Subject: [PATCH 1236/1271] Unified: the 3D page for a browser from the menu,
+ with the order of assembly and a way to stop
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/PartWebView.py                   |  9 +-
+ src/Mod/Unified/CommandAliases.py             |  2 +
+ .../translations/UnifiedWording_ja.ts         | 27 ++++++
+ src/Mod/Unified/Gui/Workbench.cpp             |  1 +
+ src/Mod/Unified/TestUnifiedFiles.py           | 38 +++++++++
+ src/Mod/Unified/UnifiedFiles.py               | 82 ++++++++++++++++++-
+ src/Mod/Unified/conversion.md                 |  3 +-
+ 7 files changed, 157 insertions(+), 5 deletions(-)
+
+diff --git a/src/Mod/Part/PartWebView.py b/src/Mod/Part/PartWebView.py
+index 935a9f7be..b03fe4ee7 100644
+--- a/src/Mod/Part/PartWebView.py
++++ b/src/Mod/Part/PartWebView.py
+@@ -245,14 +245,15 @@ def _steps(steps, names, count):
+ 
+ 
+ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=None, deflection=0.0,
+-           edges=True, exclude=(), simplify=(), colors=None, small=None, steps=None, lang=None):  # fmt: skip
++           edges=True, exclude=(), simplify=(), colors=None, small=None, steps=None, lang=None, progress=None):  # fmt: skip
+     """Write the 3D view of `source` (a document, objects or shapes; see PartViews.scene_entries)
+     to the HTML file `path`. walls: {label or name: (x, y, z)} the outward side of a wall,
+     hidden when looked at from that side; alpha: {label or name: 0..1}. deflection: the size of
+     the triangles' error in mm (0: from the size of the model). small: (size mm, times coarser),
+     "auto" or None (see the module). steps: [{"name", "note", "bad", "items": [[Name]], "keys":
+     [[qx, qy, qz, qw, x, y, z]]}], the names that go in together (each item lies on the table by
+-    itself) and the placements they go through, from the first to where they are. lang: "ja" or "en" (None: the browser's). Returns the path."""
++    itself) and the placements they go through, from the first to where they are. lang: "ja" or "en" (None: the browser's).
++    progress: called with (done, of) before each part. Returns the path."""
+     import PartViews
+ 
+     entries = PartViews.scene_entries(source, colors=colors)
+@@ -280,7 +281,9 @@ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=
+ 
+     one_group = len({group_of(e) for e in entries}) == 1 and len(entries) > 1
+     parts, raw, names = [], [], []
+-    for e in entries:
++    for done, e in enumerate(entries):
++        if progress:
++            progress(done, len(entries))
+         if hasattr(e.item, "tessellate"):
+             if not e.item.Faces:
+                 continue
+diff --git a/src/Mod/Unified/CommandAliases.py b/src/Mod/Unified/CommandAliases.py
+index 53f163910..77279b1ed 100644
+--- a/src/Mod/Unified/CommandAliases.py
++++ b/src/Mod/Unified/CommandAliases.py
+@@ -7,6 +7,8 @@ The tool search (Ctrl+K) finds a command by any of these. Keep in step with the
+ """
+ 
+ ALIASES = {
++    # Files
++    "Unified_ExportWeb": ["ブラウザ", "スマホ", "スマートフォン", "HTML", "ウェブ", "共有", "人に見せる", "分解", "組み立て手順", "Web page", "Share", "Exploded view"],
+     # Modelling
+     "PartDesign_Pad": ["押出", "押し出し", "Extrude", "Boss", "ボス", "厚みを付ける", "Pad"],
+     "PartDesign_Pocket": ["切り抜き", "切り抜く", "Cut", "Cut-Extrude", "ポケット", "Pocket", "穴をあける"],
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 915731ce0..bb6b78e96 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -11501,6 +11501,22 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+ </context>
+ <context>
+     <name>UnifiedFiles</name>
++    <message>
++        <source>3D page for a browser</source>
++        <translation>ブラウザで見る 3D のページ</translation>
++    </message>
++    <message>
++        <source>Writing the 3D page…</source>
++        <translation>3D のページを書き出しています…</translation>
++    </message>
++    <message>
++        <source>The file could not be written: {}</source>
++        <translation>ファイルに書けませんでした: {}</translation>
++    </message>
++    <message>
++        <source>There is nothing visible to show yet</source>
++        <translation>見せる形がまだありません</translation>
++    </message>
+     <message>
+         <source>Export for 3D printing</source>
+         <translation>3D プリント用に書き出す</translation>
+@@ -11659,6 +11675,17 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>このファイルの図面を DXF か PDF で（図面が無ければ先に作ります）</translation>
+     </message>
+ </context>
++<context>
++    <name>Unified_ExportWeb</name>
++    <message>
++        <source>3D Page for a Browser or Phone…</source>
++        <translation>ブラウザやスマホで見る 3D のページ…</translation>
++    </message>
++    <message>
++        <source>One file that opens in any browser, also on a phone and without FreeCAD: turn, measure, cut, pull apart, and see how it goes together</source>
++        <translation>ブラウザならどれでも開ける 1 つのファイル。スマホでも、FreeCAD が無くても見られます。回す・測る・切って中を見る・分解する・組み立ての順番を見る、ができます</translation>
++    </message>
++</context>
+ <context>
+     <name>Unified_Properties</name>
+     <message>
+diff --git a/src/Mod/Unified/Gui/Workbench.cpp b/src/Mod/Unified/Gui/Workbench.cpp
+index 01052e456..559bdf0b2 100644
+--- a/src/Mod/Unified/Gui/Workbench.cpp
++++ b/src/Mod/Unified/Gui/Workbench.cpp
+@@ -465,6 +465,7 @@ Gui::MenuItem* Workbench::setupMenuBar() const
+     // Out by purpose; any format at the end
+     *exportMenu << "Std_Import" << "Unified_ImportBoard" << "Separator"
+                 << "Unified_Export3DPrint" << "Unified_ExportCAD" << "Unified_Export2D"
++                << "Unified_ExportWeb"
+                 << "Std_ViewScreenShot" << "Std_Export" << "Separator"
+                 << "Std_Print" << "Std_PrintPreview" << "Std_PrintPdf";
+     *main << "Unified_NewPart"
+diff --git a/src/Mod/Unified/TestUnifiedFiles.py b/src/Mod/Unified/TestUnifiedFiles.py
+index 05f819834..f63482b9b 100644
+--- a/src/Mod/Unified/TestUnifiedFiles.py
++++ b/src/Mod/Unified/TestUnifiedFiles.py
+@@ -6,6 +6,10 @@ recognised.
+     FreeCADCmd -t TestUnifiedFiles
+ """
+ 
++import json
++import os
++import shutil
++import tempfile
+ import unittest
+ 
+ import FreeCAD as App
+@@ -55,6 +59,40 @@ class TestUnifiedFiles(unittest.TestCase):
+         self.doc.recompute()
+         self.assertIsNone(F.kind_of_document(self.doc))
+ 
++    def test_web_page(self):
++        """The 3D page: with the steps when there are parts to put together, how far it is, stopped"""
++        folder = tempfile.mkdtemp()
++        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
++        path = os.path.join(folder, "棚.html")
++
++        def data():
++            with open(path, encoding="utf-8") as f:
++                line = next(x for x in f if x.startswith("const DATA = "))
++            return json.loads(line[len("const DATA = "):].strip().rstrip(";"))
++
++        self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++        F.write_web_page(self.doc, path)
++        self.assertFalse(data().get("steps"))  # one part: nothing to put together
++        lid = self.doc.addObject("Part::Box", "Lid")
++        lid.Placement.Base.z = 10
++        self.doc.recompute()
++        seen = []
++        F.write_web_page(self.doc, path, lang="ja", progress=lambda done, of: seen.append((done, of)))
++        self.assertEqual(seen, [(0, 2), (1, 2)])
++        self.assertEqual([s["name"] for s in data()["steps"]], ["Box", "Lid"])
++
++        class Stopped(Exception):
++            pass
++
++        def stop(done, of):
++            raise Stopped
++
++        os.remove(path)
++        with self.assertRaises(Stopped):
++            F.write_web_page(self.doc, path, progress=stop)
++        self.assertFalse(os.path.exists(path))
++
+     def test_not_a_drawing_or_mesh(self):
+         # a point-cloud export (a path line, meshes, points) or any saved FreeCAD document gets no
+         # "What you can do with this drawing" band
+diff --git a/src/Mod/Unified/UnifiedFiles.py b/src/Mod/Unified/UnifiedFiles.py
+index c6db36d86..5d5893c1b 100644
+--- a/src/Mod/Unified/UnifiedFiles.py
++++ b/src/Mod/Unified/UnifiedFiles.py
+@@ -147,6 +147,23 @@ def kind_of_document(doc):
+     return None
+ 
+ 
++def write_web_page(doc, path, lang=None, progress=None):
++    """The document as one HTML file to look at in a browser: distances, sections, the parts pulled
++    apart, and how they go together, in the order of the tree (nothing is checked: that takes
++    minutes for a big assembly; --assembly-sequence does it). Returns the path."""
++    import AssemblySequence
++    import PartWebView
++
++    steps = None
++    try:
++        made, shapes, _rest = AssemblySequence.build_steps(doc, AssemblySequence.tree_sequence(doc))
++        if len(shapes) > 1:
++            steps = AssemblySequence.web_steps(AssemblySequence.Result(doc, made, shapes, {}))
++    except (RuntimeError, ValueError):
++        pass  # no solid parts (a mesh, a point cloud): the page without the steps
++    return PartWebView.export(doc, path, title=doc.Label, small="auto", steps=steps, lang=lang, progress=progress)
++
++
+ # --------------------------------------------------------------------------- with the GUI
+ def _gui():
+     import FreeCADGui as Gui
+@@ -346,6 +363,69 @@ class Export2DCommand:
+             TechDrawGui.exportPageAsPdf(page, path)
+ 
+ 
++class ExportWebCommand:
++    def GetResources(self):
++        return {
++            "Pixmap": "internet-web-browser",
++            "MenuText": QT_TRANSLATE_NOOP("Unified_ExportWeb", "3D Page for a Browser or Phone…"),
++            "ToolTip": QT_TRANSLATE_NOOP("Unified_ExportWeb",
++                                         "One file that opens in any browser, also on a phone and without FreeCAD: "
++                                         "turn, measure, cut, pull apart, and see how it goes together"),
++        }
++
++    def IsActive(self):
++        return App.ActiveDocument is not None
++
++    def Activated(self):
++        Gui, QtCore, QtGui, QtWidgets = _gui()
++        doc = App.ActiveDocument
++        title = translate("UnifiedFiles", "3D page for a browser")
++        start = os.path.join(os.path.dirname(doc.FileName) if doc.FileName else os.path.expanduser("~"), doc.Label + ".html")
++        path, _ = QtWidgets.QFileDialog.getSaveFileName(Gui.getMainWindow(), title, start, "HTML (*.html)")
++        if not path:
++            return
++        if not path.lower().endswith((".html", ".htm")):
++            path += ".html"
++        if self.write(doc, path):
++            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
++
++    def write(self, doc, path):
++        """Write the page, how far it is shown with a way to stop; True when it is there"""
++        Gui, QtCore, QtGui, QtWidgets = _gui()
++        mw = Gui.getMainWindow()
++        title = translate("UnifiedFiles", "3D page for a browser")
++        box = QtWidgets.QProgressDialog(translate("UnifiedFiles", "Writing the 3D page…"),
++                                        translate("UnifiedFiles", "Cancel"), 0, 0, mw)
++        box.setWindowTitle(title)
++        box.setWindowModality(QtCore.Qt.WindowModal)
++        box.setMinimumDuration(500)
++
++        class Stopped(Exception):
++            pass
++
++        def progress(done, of):
++            box.setMaximum(of)
++            box.setValue(done)  # lets the window draw and the button be pressed
++            if box.wasCanceled():
++                raise Stopped
++
++        try:
++            write_web_page(doc, path, lang="ja" if Gui.getLocale() == "Japanese" else "en", progress=progress)
++        except Stopped:
++            return False
++        except (RuntimeError, OSError) as e:
++            App.Console.PrintLog("Unified_ExportWeb: {}\n".format(e))
++            text = (translate("UnifiedFiles", "The file could not be written: {}").format(path) if isinstance(e, OSError)
++                    else translate("UnifiedFiles", "There is nothing visible to show yet"))
++            QtWidgets.QMessageBox.warning(mw, title, text)
++            return False
++        finally:
++            box.close()
++            box.deleteLater()
++        mw.statusBar().showMessage(translate("UnifiedFiles", "Exported to {}").format(path), 8000)
++        return True
++
++
+ # --------------------------------------------------------------------------- after opening
+ def empty_toolbar(bar):
+     """Everything out of a tool bar, and ended. QToolBar.clear() only takes the actions out:
+@@ -509,7 +589,7 @@ def install():
+     import FreeCADGui as Gui
+ 
+     for name, cmd in (("Unified_Export3DPrint", Export3DPrintCommand()), ("Unified_ExportCAD", ExportCADCommand()),
+-                      ("Unified_Export2D", Export2DCommand())):
++                      ("Unified_Export2D", Export2DCommand()), ("Unified_ExportWeb", ExportWebCommand())):
+         Gui.addCommand(name, cmd)
+     if _band is None:
+         _band = OpenedBand()
+diff --git a/src/Mod/Unified/conversion.md b/src/Mod/Unified/conversion.md
+index e07a7c336..e7cd2c796 100644
+--- a/src/Mod/Unified/conversion.md
++++ b/src/Mod/Unified/conversion.md
+@@ -65,12 +65,13 @@
+ - 「**3D プリント用（3MF・STL）…**」: 選んだ部品（選んでいなければ全部）を、網を調べてから書き出します。「直してから書き出す…」もあります。
+ - 「**ほかの CAD へ（STEP）…**」: 選んだ部品（選んでいなければ全部）を STEP に。
+ - 「**2D（図面の DXF・PDF）…**」: 図面のページを DXF か PDF に（図面が無ければ先に作ります）。
++- 「**ブラウザやスマホで見る 3D のページ…**」: 1 つの HTML ファイルに。FreeCAD が無くても、分解・断面・計測と組み立ての順番（ツリーの順）を見られます。
+ - 「**書き出す…**」: どの形式でも。保存の窓でファイルの種類を選びます。
+ 
+ 検索（Ctrl+K）では「書き出す」「エクスポート」「保存の形式」「読み込む」などの言葉で出てきます。
+ 2D の図面やメッシュを開くと、上に帯が出て「押し出して立体にする」「ほかの形式で保存」「立体にする」などが選べます。
+ 
+-`--export-web`・`--export-plates`・`--export-mjcf`・`--export-svg` などは、画面のメニューにはありません（コマンドだけです）。
++`--export-plates`・`--export-mjcf`・`--export-svg` などは、画面のメニューにはありません（コマンドだけです）。
+ 
+ ## コマンドラインでの使い方
+ 
+-- 
+2.43.0
+

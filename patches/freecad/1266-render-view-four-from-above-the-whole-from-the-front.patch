@@ -1,0 +1,238 @@
+From e616ce37edf9314e2cd8f3ad4253de41de1fb2ee Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 09:48:55 +0900
+Subject: [PATCH 1266/1271] --render --view four: from above, the whole, from
+ the front and from the right in one picture
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Application.cpp                       |  2 +-
+ src/App/ProgramHelp.cpp                       |  3 +-
+ src/Mod/Part/PartViews.py                     | 72 +++++++++++++++----
+ src/Mod/Part/parttests/TestPartViews.py       | 16 +++++
+ .../translations/UnifiedWording_ja.ts         |  4 ++
+ src/Mod/Unified/conversion.md                 |  2 +-
+ src/Mod/Unified/help-index.md                 |  1 +
+ 7 files changed, 82 insertions(+), 18 deletions(-)
+
+diff --git a/src/App/Application.cpp b/src/App/Application.cpp
+index 0ee6f3043..4e901c9e6 100644
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -2667,7 +2667,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
+     ("with-2d", "With -o to STEP, IGES or BREP of a DWG, DXF or Jw_cad drawing that has 3D solids: also write its 2D objects (lines, curves, flat regions); without it only the 3D bodies are written")
+     ("render", boost::program_options::value<std::string>(), "Write a PNG picture of the visible objects after processing the input files; needs no display or OpenGL (e.g. --render out.png)")
+     ("render-list", boost::program_options::value<std::string>(), "Write several PNG pictures from one opened file: a JSON list of {\"name\": \"out.png\", \"view\", \"section\", \"region\", \"focus\", \"size\", \"style\", \"up\", \"section_color\"} (what an entry leaves out comes from the other options; the file is opened once)")
+-    ("view", boost::program_options::value<std::vector<std::string>>()->composing(), "View for --render/--export-svg/--export-polygons: iso (default), front, back, right, left, top, bottom (right: seen from the +X side, looking towards -X; left: from -X; front: from -Y; back: from +Y; top: from +Z), iso-{front,back}-{left,right} (also rear, and -bottom- from below, in any order), iso-low, dimetric, trimetric, dx,dy,dz (direction from the eye into the model); several names separated by commas, or --view given more than once, write one picture each")
++    ("view", boost::program_options::value<std::vector<std::string>>()->composing(), "View for --render/--export-svg/--export-polygons: iso (default), front, back, right, left, top, bottom (right: seen from the +X side, looking towards -X; left: from -X; front: from -Y; back: from +Y; top: from +Z), iso-{front,back}-{left,right} (also rear, and -bottom- from below, in any order), iso-low, dimetric, trimetric, dx,dy,dz (direction from the eye into the model); four (--render: top, iso, front and right in one picture); several names separated by commas, or --view given more than once, write one picture each")
+     ("size", boost::program_options::value<std::string>(), "Picture size for --render, WxH or W (default 1200x900)")
+     ("render-style", boost::program_options::value<std::string>(), "Style for --render: shaded (default), shaded-only, hidden-lines, lines")
+     ("up", boost::program_options::value<std::string>(), "Direction that is up in the picture for --render/--export-*, x,y,z (default 0,0,1)")
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index b858b51b4..108e23057 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -308,7 +308,8 @@ const OptionText optionTexts[] = {
+      "--render・--export-svg・--export-polygons の向き: iso（既定）、front、back、right、left、"
+      "top、bottom（right は +X 側から -X へ向かって見る。left は -X から、front は -Y から、back は "
+      "+Y から、top は +Z から）、iso-{front,back}-{left,right}（rear も可。-bottom- で下から。"
+-     "順は自由）、iso-low、dimetric、trimetric、dx,dy,dz（目からモデルへの向き）。カンマで区切るか "
++     "順は自由）、iso-low、dimetric、trimetric、dx,dy,dz（目からモデルへの向き）。four は上・斜め・"
++     "正面・右を 1 枚にまとめる（--render だけ）。カンマで区切るか "
+      "--view を何回も付けると、1 つずつ絵を書く"},
+     {"size", "drawings", "--render の絵の大きさ WxH か W（既定 1200x900）"},
+     {"render-style", "drawings",
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index aa6846920..ce0ff45a0 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -67,9 +67,13 @@ VIEW_NAMES = (
+     "iso", "isometric", "front", "back", "rear", "right", "left", "top", "bottom",
+     "iso-back", "iso-front-left", "iso-back-right", "iso-back-left", "iso-bottom",
+     "bottom-iso", "iso-bottom-front-left", "iso-bottom-back-right", "iso-bottom-back-left",
+-    "iso-low", "dimetric", "trimetric",
++    "iso-low", "dimetric", "trimetric", "four",
+ )  # fmt: skip
+ 
++# --view four: one picture, laid out as a drawing in third angle: from above over the front, the right
++# side at its right, and the whole in the corner that is left. (column, row): view
++FOUR = {(0, 0): "top", (1, 0): "iso", (0, 1): "front", (1, 1): "right"}
++
+ # keywords of Part.renderImage / Part.projectVisible passed through by render, project,
+ # export_svg, export_pptx (see the doc string of Part.renderImage)
+ VIEW_KEYWORDS = ("up", "region", "focus", "section", "sectionColor", "hatch", "progress",
+@@ -645,19 +649,33 @@ def _item_box(item):
+     return None
+ 
+ 
++def _pixels(path):
++    """The picture as an array [row, column, BGRA] of floats"""
++    import numpy as np
++    from PySide import QtGui
++
++    img = QtGui.QImage(path).convertToFormat(QtGui.QImage.Format_RGB32)
++    w, h, bpl = img.width(), img.height(), img.bytesPerLine()
++    data = np.frombuffer(bytes(img.constBits()), np.uint8).reshape(h, bpl)[:, :w * 4].reshape(h, w, 4)
++    return data.astype(np.float32)
++
++
++def _save_pixels(data, path):
++    import numpy as np
++    from PySide import QtGui
++
++    raw = np.ascontiguousarray(data.clip(0, 255).astype(np.uint8)).tobytes()
++    h, w = data.shape[:2]
++    if not QtGui.QImage(raw, w, h, 4 * w, QtGui.QImage.Format_RGB32).save(path, "PNG"):
++        raise OSError(13, "could not write the picture", path)
++
++
+ def _composite(base, over, background, keep=0.2):
+     """Paint the drawn pixels of the picture `over` (all that is not the background) onto the
+     picture `base`, nearly opaque: the overlaps inside the parts are seen through them"""
+     import numpy as np
+-    from PySide import QtGui
+-
+-    def pixels(path):
+-        img = QtGui.QImage(path).convertToFormat(QtGui.QImage.Format_RGB32)
+-        w, h, bpl = img.width(), img.height(), img.bytesPerLine()
+-        data = np.frombuffer(bytes(img.constBits()), np.uint8).reshape(h, bpl)[:, :w * 4].reshape(h, w, 4)
+-        return data.astype(np.float32)
+ 
+-    a, b = pixels(base), pixels(over)
++    a, b = _pixels(base), _pixels(over)
+     if a.shape != b.shape:
+         raise RuntimeError(translate("CommandLine", "--highlight-interference: the two pictures differ in size"))
+     bg = np.array([background[2], background[1], background[0]], np.float32) * 255.0  # BGRA in memory
+@@ -665,18 +683,35 @@ def _composite(base, over, background, keep=0.2):
+     out = a.copy()
+     out[drawn, :3] = keep * a[drawn, :3] + (1 - keep) * b[drawn, :3]
+     out[:, :, 3] = 255
+-    raw = np.ascontiguousarray(out.clip(0, 255).astype(np.uint8)).tobytes()
+-    h, w = out.shape[:2]
+-    img = QtGui.QImage(raw, w, h, 4 * w, QtGui.QImage.Format_RGB32)
+-    if not img.save(base, "PNG"):
+-        raise OSError(13, "could not write the picture", base)
++    _save_pixels(out, base)
+     return int(drawn.sum())
+ 
+ 
++def _four(path, size, **kw):
++    """The four views of FOUR in one picture of this size, a grey line between them"""
++    import tempfile
++
++    import numpy as np
++
++    w, h = _parse_size(size)
++    cell = ((w - 2) // 2, (h - 2) // 2)
++    sheet = np.full((h, w, 4), 255, np.float32)
++    with tempfile.TemporaryDirectory() as folder:
++        for (column, row), view in FOUR.items():
++            tmp = os.path.join(folder, view + ".png")
++            render(path=tmp, view=view, size="%dx%d" % cell, **kw)
++            x, y = column * (cell[0] + 2), row * (cell[1] + 2)
++            sheet[y:y + cell[1], x:x + cell[0]] = _pixels(tmp)
++    sheet[cell[1]:cell[1] + 2, :, :3] = 170
++    sheet[:, cell[0]:cell[0] + 2, :3] = 170
++    _save_pixels(sheet, path)
++
++
+ def render(source=None, path="view.png", view="iso", size=None, style="shaded",
+            colors=None, line_width=1.0, deflection=0.0, background=(1, 1, 1), replaced=None,
+            highlight=None, **view_kw):  # fmt: skip
+-    """Write PNG picture(s).  Several views ('iso,front' or a list) write path_<view>.png.
++    """Write PNG picture(s).  Several views ('iso,front' or a list) write path_<view>.png; 'four'
++    is one picture of top, iso, front and right.
+     view_kw: up, region, focus, section, ... (see Part.renderImage).
+     replaced: a list that gets the files that were there before and are written over.
+     highlight: shapes (the overlaps of the design check: --highlight-interference) painted red
+@@ -712,6 +747,11 @@ def render(source=None, path="view.png", view="iso", size=None, style="shaded",
+         _make_parent(out)
+         if replaced is not None and os.path.exists(out):
+             replaced.append(out)
++        if v == "four":
++            _four(out, size, source=source, style=style, colors=colors, line_width=line_width, deflection=deflection,
++                  background=background, highlight=highlight, **view_kw)  # fmt: skip
++            written.append(out)
++            continue
+         Part.renderImage(items, out, view=v, width=w, height=h, style=style,
+                          lineWidth=line_width, deflection=deflection, background=background,
+                          **view_kw)  # fmt: skip
+@@ -770,6 +810,8 @@ def project(source=None, view="iso", deflection=0.0, colors=None, edges=True, gr
+     view_kw: up, region, focus, section, progress, maxSeconds ... (see Part.renderImage);
+     "complete" is False when maxSeconds ran out, faces of a section have "section": True."""
+     view_kw = _view_kw(view_kw)
++    if view == "four":
++        raise ValueError(translate("CommandLine", "the view “four” is for pictures (--render): give one view here"))
+     entries = scene_entries(source, group=group, colors=colors)
+     items = [e.scene_item() for e in entries]
+     with_edges = _edge_mode(edges) == "all"
+diff --git a/src/Mod/Part/parttests/TestPartViews.py b/src/Mod/Part/parttests/TestPartViews.py
+index 9b62fa5b1..8721c5b16 100644
+--- a/src/Mod/Part/parttests/TestPartViews.py
++++ b/src/Mod/Part/parttests/TestPartViews.py
+@@ -942,6 +942,22 @@ class TestRenderList(unittest.TestCase):
+         with self.assertRaises(ValueError):
+             PartViews.render_many(self.doc, [{"name": "c.png", "sectoin": "y=5"}])
+ 
++    def test_four_views_in_one_picture(self):
++        import PartViews
++
++        out = os.path.join(self.tmp, "四方.png")
++        self.assertEqual(PartViews.render(self.doc, out, view="four", size="402x302"), [out])
++        sheet = PartViews._pixels(out)
++        self.assertEqual(sheet.shape[:2], (302, 402))
++        self.assertEqual(sheet[150, 10, 0], 170)  # the line between them
++        for (column, row), view in PartViews.FOUR.items():
++            one = os.path.join(self.tmp, "one.png")
++            PartViews.render(self.doc, one, view=view, size="200x150")
++            cell = sheet[row * 152:row * 152 + 150, column * 202:column * 202 + 200]
++            self.assertEqual(abs(cell[:, :, :3] - PartViews._pixels(one)[:, :, :3]).max(), 0, view)
++        with self.assertRaises(ValueError):
++            PartViews.project(self.doc, view="four")
++
+     def test_a_section_is_in_the_parts_colours_by_default(self):
+         import PartViews
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 522c8f0a3..74c9699e0 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -599,6 +599,10 @@ so that self intersection is avoided.</source>
+ </context>
+ <context>
+     <name>CommandLine</name>
++    <message>
++      <source>the view “four” is for pictures (--render): give one view here</source>
++      <translation>向き「four」は絵（--render）だけに使えます。ここでは向きを 1 つ書いてください</translation>
++    </message>
+     <message>
+         <source>the joints cannot be moved in the page: {0}</source>
+         <translation>ページの中で関節を動かせるようにできませんでした: {0}</translation>
+diff --git a/src/Mod/Unified/conversion.md b/src/Mod/Unified/conversion.md
+index 2a8536d32..d8b98db0b 100644
+--- a/src/Mod/Unified/conversion.md
++++ b/src/Mod/Unified/conversion.md
+@@ -52,7 +52,7 @@
+ |---|---|
+ | `--export-web x.html` | ブラウザで回せる 3D のページ 1 つ（ネット不要、スマホでも）。分解・断面・計測ができ、組立のジョイントは部品をつかんで動かせ（クランクのような輪・歯車・ベルト・ラックとピニオン・送りねじも、動く範囲も）、`--assembly-sequence` と一緒なら組み立ての手順も見せる。`--web-exclude`・`--web-simplify`・`--web-small` で軽く。`--web-build list` で、ツリーの順の手順（検査なし）と、材料・要る道具・買う物・作る物の一覧（作る部品は「材料を切る→穴の印→穴を開ける→角を丸める」の作り方つき。寸法は形から読む）を付け、`--web-build files` で作る部品の STEP と板の DXF もページに入れる |
+ | `--export-svg`・`--export-pptx`・`--export-polygons` | 隠れ線を消した 2D の図（SVG、PowerPoint のスライド 1 枚、面と線の JSON）。向きは `--view` |
+-| `--render x.png` | 絵（画面なしで描けます）。`--view iso,front` で向きごとに 1 枚 |
++| `--render x.png` | 絵（画面なしで描けます）。`--view iso,front` で向きごとに 1 枚、`--view four` で上・斜め・正面・右を 1 枚にまとめる |
+ | `--export-drawings x.pdf` | 図面（TechDraw）のページを PDF に。2 ページ目からは `x_<ページ>.pdf`。`--check-layout` で枠からのはみ出しを警告 |
+ | `--export-plates フォルダ` | 平らな板の原寸の切り出し図: 板ごとに DXF（mm）と SVG（1:1、100 % で印刷）、`plates.json`（厚さ・大きさ・穴） |
+ | `--export-mjcf x.xml` | MuJoCo のおおまかなモデル（部品ごとの重さ・重心・慣性、接触用の箱、ジョイント）。密度は `--mjcf-density`、見た目のメッシュは `--mjcf-mesh` |
+diff --git a/src/Mod/Unified/help-index.md b/src/Mod/Unified/help-index.md
+index 1a0b5f661..407a11d05 100644
+--- a/src/Mod/Unified/help-index.md
++++ b/src/Mod/Unified/help-index.md
+@@ -59,6 +59,7 @@ FreeCADCmd part.step -o part.pdf
+ # 部品表（品番・購入先・URL・単価と足りない欄）
+ FreeCADCmd model.FCStd --bom-fields buy.json --bom 部品表.csv
+ FreeCADCmd model.FCStd --render iso.png --view iso
++FreeCADCmd model.FCStd --render four.png --view four      # 上・斜め・正面・右を 1 枚に
+ ```
+ 
+ `FreeCADCmd` は、AppImage のランチャーでは `freecadcmd-plus` です（[更新とランチャー](update.md)）。
+-- 
+2.43.0
+

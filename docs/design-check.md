@@ -227,6 +227,7 @@ FreeCADCmd model.FCStd --design-check --design-check-out check.json
 | `other` | 離れる・触れる相手 |
 | `vector` / `distance` / `direction` | 動き（mm）、その長さ、向き（`+Z` か単位ベクトル） |
 | `movable` | 動かせるか（式・取り付けで決まっていれば false） |
+| `not_with` | この提案と一緒には当てられない提案が動かす部品（同じ部品や、寄る相手を動かす物）。1 つ当てたら検査し直す |
 | `text` / `suggestion` | 一文の説明と、提案であること（常に true） |
 
 これまでの「直す」の説明は `fix_action` に移りました。重い形が多いと提案に時間がかかるので、

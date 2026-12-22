@@ -1,0 +1,863 @@
+From db25c1d12eeb276866c65d9fd9f09580ddd5bff8 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 08:48:16 +0900
+Subject: [PATCH 1247/1271] 3D page: move the joints of an assembly by hand
+ (loops and gears are solved in the page); tests of the Japanese command line
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/PartViews.py                     |  18 ++-
+ src/Mod/Part/PartWebView.py                   |   7 +-
+ src/Mod/Part/PartWebViewer.html               |  75 +++++++++--
+ src/Mod/Unified/CMakeLists.txt                |   3 +-
+ .../translations/UnifiedWording_ja.ts         |   8 ++
+ src/Mod/Unified/JointTree.py                  | 126 ++++++++++++++++++
+ src/Mod/Unified/MjcfExport.py                 |  56 ++++----
+ src/Mod/Unified/TestBoardMech.py              |  12 ++
+ src/Mod/Unified/TestBom.py                    |  12 ++
+ src/Mod/Unified/TestCliExport.py              |  12 ++
+ src/Mod/Unified/TestCliWords.py               |  63 +++++++++
+ src/Mod/Unified/TestDrawingAuto.py            |  12 ++
+ src/Mod/Unified/TestFieldReport.py            |  12 ++
+ src/Mod/Unified/TestJointTree.py              |  84 ++++++++++++
+ src/Mod/Unified/TestSelectionWords.py         |  12 ++
+ src/Mod/Unified/TestUpdate.py                 |  12 ++
+ src/Mod/Unified/UnifiedFiles.py               |   5 +-
+ 17 files changed, 491 insertions(+), 38 deletions(-)
+ create mode 100644 src/Mod/Unified/JointTree.py
+ create mode 100644 src/Mod/Unified/TestCliWords.py
+ create mode 100644 src/Mod/Unified/TestJointTree.py
+
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index e81ec6a98..aa6846920 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -1364,6 +1364,21 @@ def find_objects(doc, names, option="--focus"):
+ _find_objects = find_objects
+ 
+ 
++def _joints(doc):
++    """What of the assembly moves, for the 3D page (JointTree); None: nothing, or it cannot be read"""
++    try:
++        import JointTree
++
++        found = JointTree.read(doc)
++    except Exception as e:  # noqa: BLE001 - the page is written without it, and that is said
++        App.Console.PrintWarning(translate("CommandLine", "the joints cannot be moved in the page: {0}").format(e) + "\n")
++        return None
++    if found and found["left"]:
++        App.Console.PrintWarning(translate("CommandLine", "joints that do not move in the page: {0}").format(
++            ", ".join(found["left"][:10])) + "\n")  # fmt: skip
++    return found
++
++
+ def cli_view_options(doc):
+     """View keywords from the command line options --up, --region, --focus, --section,
+     --max-seconds, --progress."""
+@@ -1740,7 +1755,8 @@ def cli_main():
+         with _OptionErrors("--export-web", web), _step("3D のページ %s" % web):
+             PartWebView.export(doc, web, deflection=deflection, exclude=split(_config("WebExclude")),
+                                simplify=split(_config("WebSimplify")), colors=colors,
+-                               small=PartWebView.parse_small(_config("WebSmall")), steps=steps, bom=bom)  # fmt: skip
++                               small=PartWebView.parse_small(_config("WebSmall")), steps=steps, bom=bom,
++                               joints=_joints(doc))  # fmt: skip
+         print(_wrote(web, replaced, PartWebView.last_summary()))
+         cache.record(web, web_key)
+     drawings = _config("ExportDrawings")
+diff --git a/src/Mod/Part/PartWebView.py b/src/Mod/Part/PartWebView.py
+index 71bef2fbd..cf756e2a8 100644
+--- a/src/Mod/Part/PartWebView.py
++++ b/src/Mod/Part/PartWebView.py
+@@ -264,7 +264,7 @@ def _bom(bom, names):
+ 
+ 
+ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=None, deflection=0.0,
+-           edges=True, exclude=(), simplify=(), colors=None, small=None, steps=None, bom=None, lang=None, progress=None):  # fmt: skip
++           edges=True, exclude=(), simplify=(), colors=None, small=None, steps=None, bom=None, joints=None, lang=None, progress=None):  # fmt: skip
+     """Write the 3D view of `source` (a document, objects or shapes; see PartViews.scene_entries)
+     to the HTML file `path`. walls: {label or name: (x, y, z)} the outward side of a wall,
+     hidden when looked at from that side; alpha: {label or name: 0..1}. deflection: the size of
+@@ -273,6 +273,7 @@ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=
+     [[qx, qy, qz, qw, x, y, z]]}], the names that go in together (each item lies on the table by
+     itself) and the placements they go through, from the first to where they are. lang: "ja" or "en" (None: the browser's).
+     bom: the parts to buy and to make (Bom.page_rows), listed beside the steps.
++    joints: what moves (JointTree.read), to be pulled by hand.
+     progress: called with (done, of) before each part. Returns the path."""
+     import PartViews
+ 
+@@ -361,6 +362,10 @@ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=
+         data["steps"] = _steps(steps, names, len(parts))
+         if bom:
+             data["bom"] = _bom(bom, names)
++    if joints:
++        for part, known in zip(parts, names):
++            part["j"] = next((joints["of"][n] for n in known if n in joints["of"]), -1)
++        data["joints"] = {k: joints[k] for k in ("joints", "loops", "ratios")}
+     # a name with "</script>" ends the script there: "<" is written as its code
+     text = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
+     html = html.replace("__TITLE__", _escape(title or "3D")).replace('/*__LANG__*/""', json.dumps(lang or ""))
+diff --git a/src/Mod/Part/PartWebViewer.html b/src/Mod/Part/PartWebViewer.html
+index 4d69f724b..9d289afe2 100644
+--- a/src/Mod/Part/PartWebViewer.html
++++ b/src/Mod/Part/PartWebViewer.html
+@@ -91,10 +91,11 @@
+ <div class="card" id="menu" hidden></div>
+ <div class="card" id="side" hidden><div class="tabs"><button id="sSteps"></button><button id="sParts"></button></div><div id="list"></div></div>
+ <div class="card" id="dock">
+-  <div class="set" id="dMain"><button id="bLook"></button><button id="bMeasure"></button><button id="bParts"></button></div>
++  <div class="set" id="dMain"><button id="bLook"></button><button id="bMeasure"></button><button id="bMove" hidden></button><button id="bParts"></button></div>
+   <div class="set" id="dLook" hidden><button class="back">‹</button><button class="slide" id="bExplode"><i></i><span></span></button><button id="bSection"></button></div>
+   <div class="set" id="dCut" hidden><button class="back">‹</button><div class="seg" id="axes"><button data-a="0">X</button><button data-a="1">Y</button><button data-a="2">Z</button></div>
+     <button class="slide" id="bCut"><i></i><span></span></button><input id="cut" inputmode="decimal" aria-label="mm"><span class="hint" style="padding:0 4px 0 0">mm</span><button id="bFlip"></button></div>
++  <div class="set" id="dMove" hidden><button class="back">‹</button><button id="jName"></button><button class="slide" id="bJoint"><i></i><span></span></button><button id="jPlay"></button><button id="jBack">↺</button></div>
+   <div class="set" id="dMeasure" hidden><button class="back">‹</button><span class="hint" id="mHint"></span><div class="seg"><button id="mEdge"></button><button id="mPoint"></button></div></div>
+ </div>
+ <div class="card" id="play" hidden><div id="say"></div><div id="bar"><button id="pp"></button><div id="track"></div><button id="next">⏭</button></div></div>
+@@ -160,7 +161,7 @@ const parts = DATA.parts.map((pt, index) => {
+     for (let i = 0; i < q.length; i += 3) grow(lo, hi, [q[i], q[i+1], q[i+2]]);
+     vp = vao([q, cols]); np = q.length / 3; }
+   const s = pos(pt.seg);
+-  return { index, name: pt.name, group: pt.group, color: pt.color, lin: lin(pt.color), alpha: pt.alpha, wall: pt.wall, tri: t, seg: s, lo, hi, c: scl(add(lo, hi), 0.5),
++  return { index, name: pt.name, group: pt.group, color: pt.color, lin: lin(pt.color), alpha: pt.alpha, wall: pt.wall, j: pt.j ?? -1, tri: t, seg: s, lo, hi, c: scl(add(lo, hi), 0.5),
+            vt: vao([t, nrm]), vs: s.length ? vao([s]) : null, vp, np, nt: t.length / 3, ns: s.length / 3, show: true, glow: 0, fade: 1, M: poseMat(Q1, [0,0,0], [0,0,0]) };
+ });
+ DATA.parts = null;
+@@ -343,8 +344,49 @@ function pose() {
+       else at = add(at, [0, 0, lift]);
+       const M = poseMat(q, it.c, at); for (const j of it.ix) { parts[j].M = M; parts[j].glow = glow; } });
+     return; }
+-  let low = 0; const off = parts.map(p => { const o = scl(sub(p.c, center), 1.15 * explode); low = Math.min(low, p.lo[2] + o[2] - FLOOR); return o; });
+-  parts.forEach((p, i) => { p.M = poseMat(Q1, [0, 0, 0], add(off[i], [0, 0, -low])); }); }
++  let low = 0; const X = J && J.v.some(v => v) ? J.poses(J.v) : null, off = parts.map(p => { const o = scl(sub(p.c, center), 1.15 * explode); low = Math.min(low, p.lo[2] + o[2] - FLOOR); return o; });
++  parts.forEach((p, i) => { const o = add(off[i], [0, 0, -low]), x = X && p.j >= 0 ? X[p.j] : null; p.M = x ? poseMat(x.q, [0, 0, 0], add(x.t, o)) : poseMat(Q1, [0, 0, 0], o); p.moved = !!x; }); }
++
++// ---------- 動かす: 組立の関節（JointTree.py）を、ページの中で解いて動かす ----------
++const J = DATA.joints ? jointsOf(DATA.joints) : null;
++function jointsOf(D) {
++  const Js = D.joints, n = Js.length, unit = Js.map(j => j.k === "r" ? 1 : radius), at = (x, p) => add(qrot(x.q, p), x.t), I0 = { q: Q1, t: [0, 0, 0] }, xOf = d => norm(cross(d, Math.abs(d[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0]));
++  const B = { v: Js.map(() => 0), now: 0, playing: 0, list: Js, unit };
++  B.poses = v => { const X = []; Js.forEach((j, i) => { const u = j.up >= 0 ? X[j.up] : I0; let q = Q1, t = [0, 0, 0]; if (j.k === "r") { const s = Math.sin(v[i] / 2); q = [j.d[0] * s, j.d[1] * s, j.d[2] * s, Math.cos(v[i] / 2)]; t = sub(j.o, qrot(q, j.o)); } else t = scl(j.d, v[i]); X.push({ q: qmul(u.q, q), t: add(qrot(u.q, t), u.t) }); }); return X; };
++  // 閉じた輪と歯車が合っていない分
++  const rest = v => { const X = B.poses(v), r = []; for (const l of D.loops) { const a = l.a >= 0 ? X[l.a] : I0, b = l.b >= 0 ? X[l.b] : I0, d = qrot(a.q, l.d); let e = scl(sub(at(a, l.p), at(b, l.p)), 1 / radius); if (l.k === "Slider" || l.k === "Cylindrical") e = sub(e, scl(d, dot(e, d))); r.push(...e); if (l.k !== "Ball") r.push(...sub(d, qrot(b.q, l.d))); if (l.k === "Slider" || l.k === "Fixed") { const x = xOf(l.d); r.push(...sub(qrot(a.q, x), qrot(b.q, x))); } }
++    for (const c of D.ratios) r.push(v[c.a] - c.k * v[c.b]); return r; };
++  const size = r => Math.sqrt(r.reduce((s, x) => s + x * x, 0)), inside = (v, i) => clamp(v, Js[i].lo ?? -Infinity, Js[i].hi ?? Infinity);
++  const linear = (A, y) => { const m = y.length; for (let i = 0; i < m; i++) { let p = i; for (let k = i + 1; k < m; k++) if (Math.abs(A[k][i]) > Math.abs(A[p][i])) p = k; [A[i], A[p]] = [A[p], A[i]]; [y[i], y[p]] = [y[p], y[i]]; if (Math.abs(A[i][i]) < 1e-15) return null; for (let k = i + 1; k < m; k++) { const f = A[k][i] / A[i][i]; if (!f) continue; for (let c = i; c < m; c++) A[k][c] -= f * A[i][c]; y[k] -= f * y[i]; } }
++    for (let i = m - 1; i >= 0; i--) { for (let k = i + 1; k < m; k++) y[i] -= A[i][k] * y[k]; y[i] /= A[i][i]; } return y; };
++  // 関節 i をその値に置いて、残りを輪と歯車に合わせる（いちばん小さい動きで）。合わなければ null
++  B.solve = (v0, i, to) => { const v = v0.slice(); v[i] = to; if (!D.loops.length && !D.ratios.length) return v; const free = Js.map((_, k) => k).filter(k => k !== i); let r = rest(v), was = size(r);
++    for (let round = 0; round < 30 && was > 1e-8; round++) { const C = free.map(k => { const w = v.slice(), h = 1e-6; w[k] += h * unit[k]; return rest(w).map((x, m) => (x - r[m]) / h); }), A = C.map((a, x) => C.map((b, y) => a.reduce((s, q, m) => s + q * b[m], 0) + (x === y ? 1e-10 : 0))), step = linear(A, C.map(c => -c.reduce((s, q, m) => s + q * r[m], 0)));
++      if (!step) return null; let f = 1; for (;;) { const w = v.slice(); free.forEach((k, m) => w[k] = inside(v[k] + clamp(step[m], -0.5, 0.5) * unit[k] * f, k)); const q = rest(w), s = size(q); if (s < was) { free.forEach(k => v[k] = w[k]); r = q; was = s; break; } f /= 2; if (f < 1e-4) return was < 1e-5 ? v : null; } }
++    return was < 1e-5 ? v : null; };
++  // 行き止まり（死点）では、どちらへ曲がるか決まらない: 残りを少し曲げてから解く
++  const near = w => w && w.every((x, k) => Math.abs(x - B.v[k]) < 0.5 * unit[k]) ? w : null;
++  const nudged = (i, to) => { for (const s of [0.03, -0.03, 0.12, -0.12]) { const w = near(B.solve(B.v.map((x, k) => k === i ? x : inside(x + s * unit[k], k)), i, to)); if (w) return w; } return null; };
++  // 少しずつ動かす（一気に動かすと、輪が裏返った形に飛ぶ）。動けた所まで
++  B.go = (i, to) => { to = inside(to, i); const each = 0.12 * unit[i]; let step = each, k = 0; poseDirty = true;
++    while (Math.abs(to - B.v[i]) > 1e-9 * unit[i]) { if (++k > 400) return false; const d = to - B.v[i], next = Math.abs(d) <= step ? to : B.v[i] + Math.sign(d) * step, w = near(B.solve(B.v, i, next)) || nudged(i, next); if (w) { B.v = w; step = Math.min(each, step * 1.6); } else if ((step /= 2) < each / 100) return false; } return true; };
++  // 値を画面に出す範囲
++  B.ends = i => { const j = Js[i], w = j.k === "r" ? Math.PI : radius * 0.6; return [j.lo ?? (j.hi !== undefined ? j.hi - 2 * w : -w), j.hi ?? (j.lo !== undefined ? j.lo + 2 * w : w)]; };
++  B.say = i => Js[i].k === "r" ? +((v => Js[i].lo === undefined && Js[i].hi === undefined ? v - 360 * Math.round(v / 360) : v)((Js[i].v + B.v[i]) * 180 / Math.PI)).toFixed(1) + "°" : fmt(Js[i].v + B.v[i]);
++  // 輪でつながった関節の組（どれを引いても、ほかがついて来る）
++  const up = i => { const o = []; for (; i >= 0; i = Js[i].up) o.push(i); return o; }, group = Js.map((_, i) => i), same = (a, b) => { const x = group[a], y = group[b]; if (x !== y) group.forEach((g, k) => { if (g === y) group[k] = x; }); };
++  for (const l of D.loops) { const a = up(l.a), b = up(l.b), ring = [...a.filter(i => !b.includes(i)), ...b.filter(i => !a.includes(i))]; ring.forEach(i => same(ring[0], i)); }
++  B.ring = i => i < 0 ? [] : group.map((g, k) => g === group[i] ? k : -1).filter(k => k >= 0);
++  // 関節 i を少し動かして残りを合わせたとき、部品 p の点 at が画面でどう動くか（1 あたりの画素）
++  B.drags = (i, p, at) => { const h = 0.01 * unit[i], place = v => { const x = B.poses(v)[p.j]; return toScreen(add(qrot(x.q, at), x.t)); }, a = place(B.v); for (const s of [h, -h]) { const w = B.solve(B.v, i, B.v[i] + s); if (!w || !near(w)) continue; const b = place(w); if (a && b) return [(b[0] - a[0]) / s, (b[1] - a[1]) / s, a[0], a[1]]; } return [0, 0, 0, 0]; };
++  B.chain = p => { const out = []; for (let i = p.j ?? -1; i >= 0 && (!out.length || Js[i].n === Js[out[0]].n); i = Js[i].up) out.push(i); return out; };
++  // 画面で、関節 i を 1 動かすと点 w がどう動くか（画素）
++  B.pull = (i, w) => { const u = Js[i].up >= 0 ? B.poses(B.v)[Js[i].up] : I0, d = qrot(u.q, Js[i].d), t = Js[i].k === "r" ? cross(d, sub(w, at(u, Js[i].o))) : d, h = 1e-3 * dist / Math.max(1e-9, len(t)), a = toScreen(w), b = toScreen(add(w, scl(t, h))); return a && b ? [(b[0] - a[0]) / h, (b[1] - a[1]) / h, a[0], a[1]] : [0, 0, 0, 0]; };
++  return B; }
++function showJoint() { const i = J.now, [lo, hi] = J.ends(i), v = J.list[i].k === "r" && J.list[i].lo === undefined && J.list[i].hi === undefined ? J.v[i] - 2 * Math.PI * Math.round(J.v[i] / 2 / Math.PI) : J.v[i]; $("jName").textContent = J.list[i].n; $("bJoint").firstElementChild.style.width = clamp((v - lo) / (hi - lo || 1), 0, 1) * 100 + "%"; $("bJoint").lastElementChild.textContent = J.say(i); $("jPlay").textContent = J.playing ? "⏸" : "▶"; }
++let jointLit = 0; function useJoint(i) { J.now = i; const under = k => { for (; k >= 0; k = J.list[k].up) if (k === i) return true; return false; }; parts.forEach(p => p.glow2 = under(p.j ?? -1)); clearTimeout(jointLit); jointLit = setTimeout(() => { parts.forEach(p => p.glow2 = false); kick(); }, 700); showJoint(); kick(); }
++// 自分で動く: 端があれば往復、無ければ回り続ける
++function playJoint(dt) { const i = J.now, j = J.list[i], [lo, hi] = J.ends(i), around = j.k === "r" && j.lo === undefined && j.hi === undefined, to = J.v[i] + J.playing * dt * (j.k === "r" ? Math.max(0.6, Math.min(1.4, (hi - lo) / 2)) : (hi - lo) / 2.5); if (!J.go(i, to) || !around && (to <= lo || to >= hi)) { J.playing = J.stuck ? 0 : -J.playing; J.stuck = true; } else J.stuck = false; showJoint(); }
+ 
+ // ---------- 描く ----------
+ let camM = null, camE = null, pend = false, idle = 0;
+@@ -354,6 +396,7 @@ function kick() { if (!pend) { pend = true; requestAnimationFrame(frame); } }
+ function frame(now) { pend = false; let moving = false; const dt = Math.min(0.1, (now - lastFrame) / 1000);
+   if (goal) { const f = ease((now - goal.t0) / goal.ms), a = goal.from, b = goal.to; yaw = a.yaw + (b.yaw - a.yaw) * f; pitch = a.pitch + (b.pitch - a.pitch) * f; dist = a.dist * Math.pow(b.dist / a.dist, f); target = mix(a.target, b.target, f); if (f >= 1) goal = null; else moving = true; }
+   if (Math.abs(explodeTo - explode) > 1e-3) { explode += (explodeTo - explode) * Math.min(1, dt * 12 + 0.02); poseDirty = true; moving = true; } else if (explode !== explodeTo) { explode = explodeTo; poseDirty = true; }
++  if (J && J.playing) { if (mode === "view" && tool === "move") { playJoint(Math.min(dt, 0.05)); moving = true; } else J.playing = 0; }
+   if (mode === "build" && build.playing) { build.t = Math.min(build.total, build.t + dt); poseDirty = true; moving = true; if (build.t >= build.total) { build.playing = false; moving = false; showStep(); if (!touched) goTo(home(), 900); } followStep(); }
+   if (mode === "build" && !touched && !goal && build.t < build.total) { const v = build.views[stepAt()], g = fit(v.r), f = 1 - Math.exp(-dt * 1.6); if (len(sub(v.target, target)) > radius * 2e-3 || Math.abs(g - dist) > dist * 2e-3) { target = mix(target, v.target, f); dist += (g - dist) * f; moving = true; } }
+   // 重い機械では、動いているあいだだけ軽く描く（止まったら元の細かさ）
+@@ -418,7 +461,9 @@ function hit(x, y) { const [E, D] = rayAt(x, y), cut = cutVec(); let best = null
+ let mKind = "edge", picks = [], hot = -1, dragPick = -1;
+ const fmt = v => { const a = Math.abs(v), s = a >= 100 ? v.toFixed(1) : v.toFixed(2); return s.replace(/\.?0+$/, "") + " mm"; };
+ function segDist2D(p, a, b) { const dx = b[0]-a[0], dy = b[1]-a[1], l = dx*dx + dy*dy, t = l ? clamp(((p[0]-a[0])*dx + (p[1]-a[1])*dy) / l, 0, 1) : 0; return Math.hypot(a[0] + dx*t - p[0], a[1] + dy*t - p[1]); }
+-const segsOf = p => { if (!p.sg) { p.sg = []; for (let i = 0; i < p.seg.length; i += 6) p.sg.push([[p.seg[i], p.seg[i+1], p.seg[i+2]], [p.seg[i+3], p.seg[i+4], p.seg[i+5]]]); } return p.sg; };
++// 関節で動いた部品は、動いた先の座標で測る
++const placed = (p, a) => { if (!p.moved) return a; const out = new Float32Array(a.length); for (let i = 0; i < a.length; i += 3) { const w = apply(p.M, [a[i], a[i+1], a[i+2]]); out[i] = w[0]; out[i+1] = w[1]; out[i+2] = w[2]; } return out; };
++const segsOf = p => { if (p.moved) { const s = placed(p, p.seg), g = []; for (let i = 0; i < s.length; i += 6) g.push([[s[i], s[i+1], s[i+2]], [s[i+3], s[i+4], s[i+5]]]); return g; } if (!p.sg) { p.sg = []; for (let i = 0; i < p.seg.length; i += 6) p.sg.push([[p.seg[i], p.seg[i+1], p.seg[i+2]], [p.seg[i+3], p.seg[i+4], p.seg[i+5]]]); } return p.sg; };
+ const EPS = () => Math.max(...DATA.q.step) * 3 + 1e-6;
+ function edgeFrom(p, k) { const S = segsOf(p), eps = EPS(), used = new Set([k]), chain = [S[k][0], S[k][1]]; // つながって、なめらかに続く線を 1 本の縁に
+   for (const end of [0, 1]) for (;;) { const tip = end ? chain[chain.length - 1] : chain[0], prev = end ? chain[chain.length - 2] : chain[1], d = norm(sub(tip, prev)); let found = -1, nxt = null, bestc = 0.86;
+@@ -428,7 +473,7 @@ function edgeFrom(p, k) { const S = segsOf(p), eps = EPS(), used = new Set([k]),
+   let circle = null; if (!straight && chain.length > 4) { const a = chain[0], b = chain[Math.floor(chain.length / 3)], c = chain[Math.floor(chain.length * 2 / 3)], ab = sub(b, a), ac = sub(c, a), n = cross(ab, ac), nn = dot(n, n);
+     if (nn > 0) { const o = add(a, scl(add(scl(cross(n, ab), dot(ac, ac)), scl(cross(ac, n), dot(ab, ab))), 1 / (2 * nn))), r = len(sub(a, o)); if (chain.every(v => Math.abs(len(sub(v, o)) - r) < Math.max(eps, r * 0.02))) circle = { o, r, n: norm(n), closed }; } }
+   return { kind: "edge", p, pts: chain, length: L0, straight, circle, dir: straight ? norm(sub(chain[chain.length - 1], chain[0])) : null }; }
+-function faceFrom(p, i0) { const T = p.tri, v = i => [T[i], T[i+1], T[i+2]], n0 = norm(cross(sub(v(i0+3), v(i0)), sub(v(i0+6), v(i0)))), d0 = dot(n0, v(i0)), eps = EPS(), key = a => a.map(c => Math.round(c / eps)).join(), flat = [], at = new Map();
++function faceFrom(p, i0) { const T = placed(p, p.tri), v = i => [T[i], T[i+1], T[i+2]], n0 = norm(cross(sub(v(i0+3), v(i0)), sub(v(i0+6), v(i0)))), d0 = dot(n0, v(i0)), eps = EPS(), key = a => a.map(c => Math.round(c / eps)).join(), flat = [], at = new Map();
+   for (let i = 0; i < T.length; i += 9) { const a = v(i), b = v(i+3), c = v(i+6), n = norm(cross(sub(b, a), sub(c, a))); if (dot(n, n0) < 0.9995 || Math.abs(dot(n0, a) - d0) > eps * 2) continue; const ks = [key(a), key(b), key(c)]; flat.push([i, ks]); ks.forEach(k => { if (!at.has(k)) at.set(k, []); at.get(k).push(flat.length - 1); }); }
+   const start = flat.findIndex(f => f[0] === i0), seen = new Set([start]), todo = [start]; if (start < 0) return null; while (todo.length) for (const k of flat[todo.pop()][1]) for (const j of at.get(k)) if (!seen.has(j)) { seen.add(j); todo.push(j); }
+   const tris = [...seen].map(j => flat[j][0]), P = tris.flatMap(i => [v(i), v(i+3), v(i+6)]), count = new Map(); let area = 0; tris.forEach(i => { area += len(cross(sub(v(i+3), v(i)), sub(v(i+6), v(i)))) / 2; });
+@@ -470,7 +515,7 @@ function drawOver() { svgOut = ""; tags.length = 0;
+     if (tool === "cut") { const h = handleAt(); sLine(h[0], h[1], 3); const s = toScreen(h[1]); if (s) svgOut += `<g transform="translate(${s[0]} ${s[1]})"><circle r="15" fill="var(--on)" stroke="#fff" stroke-width="2"/><path d="M-3-6L-8 0L-3 6M3-6L8 0L3 6" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>`; } }
+   if (mode === "build" && build.making) build.over();
+   over.innerHTML = svgOut; }
+-function shownBox() { const [lo, hi] = emptyBox(); parts.forEach(p => { if (p.show) { const t = [p.M[12], p.M[13], p.M[14]]; grow(lo, hi, add(p.lo, t)); grow(lo, hi, add(p.hi, t)); } }); return lo[0] > hi[0] ? [LO, HI] : [lo, hi]; }
++function shownBox() { const [lo, hi] = emptyBox(); parts.forEach(p => { if (p.show && p.moved) { for (let i = 0; i < 8; i++) grow(lo, hi, apply(p.M, [i & 1 ? p.hi[0] : p.lo[0], i & 2 ? p.hi[1] : p.lo[1], i & 4 ? p.hi[2] : p.lo[2]])); } else if (p.show) { const t = [p.M[12], p.M[13], p.M[14]]; grow(lo, hi, add(p.lo, t)); grow(lo, hi, add(p.hi, t)); } }); return lo[0] > hi[0] ? [LO, HI] : [lo, hi]; }
+ function handleAt() { const [lo, hi] = shownBox(), c = scl(add(lo, hi), 0.5), d = [0, 0, 0]; c[section.axis] = section.at; c[section.axis === 2 ? 0 : 2] = section.axis === 2 ? hi[0] : hi[2]; d[section.axis] = section.flip ? -1 : 1; return [c, add(c, scl(d, dist * 0.09))]; }
+ 
+ // ---------- 部品・手順の一覧 ----------
+@@ -535,15 +580,16 @@ let shownStep = -2; function showStep() { if (!build) return; const end = build.
+ function followStep() { showStep(); const f = clamp(build.t / (build.n * build.each), 0, 1), us = $("track").querySelectorAll("u"); us.forEach((u, i) => { u.firstChild.style.width = clamp(f * us.length - i, 0, 1) * 100 + "%"; }); $("knob").style.left = f * 100 + "%"; }
+ 
+ // ---------- 道具の帯 ----------
+-const ICON = { look: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/>', measure: '<path d="M4 16L16 4l4 4L8 20zM8 12l2 2M11 9l2 2M14 6l2 2"/>', parts: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>', explode: '<path d="M12 2l6 3-6 3-6-3zM6 11l6 3 6-3M6 17l6 3 6-3"/>', section: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 4l16 16"/>' };
++const ICON = { look: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/>', measure: '<path d="M4 16L16 4l4 4L8 20zM8 12l2 2M11 9l2 2M14 6l2 2"/>', parts: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>', move: '<path d="M6 19a2 2 0 100-4 2 2 0 000 4zM7.4 15.6L14 9M16 9a2.500 2.500 0 100-5 2.500 2.500 0 000 5zM18 7l3 5M20 19a7 7 0 01-7 2"/>', explode: '<path d="M12 2l6 3-6 3-6-3zM6 11l6 3 6-3M6 17l6 3 6-3"/>', section: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 4l16 16"/>' };
+ const ico = k => `<svg class="icon" viewBox="0 0 24 24">${ICON[k]}</svg>`;
+-$("bLook").innerHTML = ico("look") + L("見る", "Look"); $("bMeasure").innerHTML = ico("measure") + L("計測", "Measure"); $("bParts").innerHTML = ico("parts") + L("部品", "Parts"); $("bExplode").lastElementChild.textContent = L("分解", "Explode"); $("bSection").innerHTML = ico("section") + L("断面", "Section");
++$("bLook").innerHTML = ico("look") + L("見る", "Look"); $("bMeasure").innerHTML = ico("measure") + L("計測", "Measure"); $("bParts").innerHTML = ico("parts") + L("部品", "Parts"); $("bMove").innerHTML = ico("move") + L("動かす", "Move"); $("bMove").hidden = !J; $("jBack").setAttribute("aria-label", L("元の位置へ", "Back to where it was")); $("jPlay").setAttribute("aria-label", L("動かし続ける", "Keep moving")); $("bExplode").lastElementChild.textContent = L("分解", "Explode"); $("bSection").innerHTML = ico("section") + L("断面", "Section");
+ $("bCut").lastElementChild.textContent = L("位置", "Position"); $("bFlip").textContent = L("反転", "Flip"); $("mEdge").textContent = L("縁・面", "Edges"); $("mPoint").textContent = L("点", "Points"); $("tabView").textContent = L("見る", "View"); $("tabBuild").textContent = L("作る", "Build"); $("reset").textContent = L("全体", "Fit"); $("sSteps").textContent = L("手順", "Steps"); $("sParts").textContent = L("部品", "Parts");
+ $("title").textContent = DATA.title || ""; $("title").hidden = !DATA.title; $("notes").textContent = (DATA.notes || []).join("\n"); $("help").textContent = L("ドラッグで回す ・ 右ドラッグで移動 ・ ホイールで拡大", "Drag: turn · right drag: move · wheel: zoom"); $("tabBuild").hidden = !build;
+ document.querySelectorAll(".back").forEach(b => b.setAttribute("aria-label", L("戻る", "Back")));
+ // 切り口が見えるように、手前の側を消す
+ function facing() { section.flip = eyeOf()[section.axis] < target[section.axis]; }
+-function setTool(t) { if (tool === "cut" && t !== "cut" && t !== "look") section.on = false; tool = t; for (const [id, k] of [["dMain", "main"], ["dLook", "look"], ["dCut", "cut"], ["dMeasure", "measure"]]) $(id).hidden = k !== t; picks = []; hot = -1;
++function setTool(t) { if (tool === "cut" && t !== "cut" && t !== "look") section.on = false; tool = t; for (const [id, k] of [["dMain", "main"], ["dLook", "look"], ["dCut", "cut"], ["dMeasure", "measure"], ["dMove", "move"]]) $(id).hidden = k !== t; picks = []; hot = -1;
++  if (t === "move") { explodeTo = 0; showJoint(); $("help").textContent = L("部品をつかんで動かす ・ 何も無い所をドラッグで回す", "Pull a part · drag the background to turn"); }
+   if (t === "measure") { explodeTo = 0; section.on = false; shadowDirty = true; } if (t === "cut" && !section.on) { section.on = true; const [lo, hi] = shownBox(); section.at = (lo[section.axis] + hi[section.axis]) / 2; facing(); } refresh(); }
+ function refresh() { document.body.classList.toggle("dark", dark); document.body.classList.toggle("build", mode === "build"); poseDirty = true; const [lo, hi] = shownBox(), a = section.axis;
+   $("bExplode").firstElementChild.style.width = explodeTo * 100 + "%"; $("bCut").firstElementChild.style.width = clamp((section.at - lo[a]) / (hi[a] - lo[a] || 1), 0, 1) * 100 + "%"; if (document.activeElement !== $("cut")) $("cut").value = +section.at.toFixed(2);
+@@ -557,6 +603,8 @@ slider("bCut", v => { const [lo, hi] = shownBox(), a = section.axis; section.at
+ $("cut").addEventListener("input", e => { const v = parseFloat(e.target.value.normalize("NFKC")); if (isFinite(v)) { section.at = v; refresh(); } }); $("cut").addEventListener("keydown", e => { if (e.key === "Enter") e.target.blur(); }); $("cut").addEventListener("blur", refresh);
+ document.querySelectorAll("#axes button").forEach(b => b.onclick = () => { section.axis = +b.dataset.a; const [lo, hi] = shownBox(); section.at = (lo[section.axis] + hi[section.axis]) / 2; facing(); refresh(); });
+ $("bFlip").onclick = () => { section.flip = !section.flip; refresh(); }; $("bLook").onclick = () => setTool("look"); $("bMeasure").onclick = () => setTool("measure"); $("bSection").onclick = () => setTool("cut"); $("mEdge").onclick = () => { mKind = "edge"; picks = []; refresh(); }; $("mPoint").onclick = () => { mKind = "point"; picks = []; refresh(); };
++if (J) { slider("bJoint", v => { const [lo, hi] = J.ends(J.now); J.playing = 0; J.go(J.now, v === null ? 0 : lo + (hi - lo) * v); showJoint(); kick(); }); $("bMove").onclick = () => { setTool("move"); useJoint(J.now); }; $("jName").onclick = () => { J.playing = 0; const names = J.list.map((j, i) => i).filter(i => i === 0 || J.list[i].n !== J.list[i - 1].n || J.list[i].k !== J.list[i - 1].k || J.list[i].up === i - 1 && J.list[i].d.join() !== J.list[i - 1].d.join()); useJoint(names[(names.indexOf(J.now) + 1) % names.length] ?? 0); };
++  $("jPlay").onclick = () => { J.playing = J.playing ? 0 : 1; lastFrame = performance.now(); showJoint(); kick(); }; $("jBack").onclick = () => { J.playing = 0; J.v = J.v.map(() => 0); showJoint(); refresh(); }; $("dMove").querySelector(".back").onclick = () => setTool("main"); }
+ $("dLook").querySelector(".back").onclick = () => setTool("main"); $("dMeasure").querySelector(".back").onclick = () => setTool("main"); $("dCut").querySelector(".back").onclick = () => { section.on = false; setTool("look"); };
+ $("bParts").onclick = () => { $("side").hidden = !$("side").hidden; $("menu").hidden = true; renderList(); refresh(); };
+ $("reset").onclick = () => { touched = false; goTo({ yaw: VIEWS.iso[0], pitch: VIEWS.iso[1], ...home() }); };
+@@ -581,6 +629,7 @@ cv.addEventListener("contextmenu", e => e.preventDefault());
+ cv.addEventListener("pointerdown", e => { cv.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.offsetX, e.offsetY]); $("menu").hidden = true; goal = null; pinch = null; const touch = e.pointerType !== "mouse"; last = { x: e.offsetX, y: e.offsetY, x0: e.offsetX, y0: e.offsetY, b: e.button, moved: ptrs.size > 1, touch }; grab = null;
+   if (ptrs.size === 1 && e.button === 0 && mode === "view") { const near = (p, r) => { const q = p && toScreen(p); return q && Math.hypot(q[0] - e.offsetX, q[1] - e.offsetY) < r; };
+     if (tool === "cut" && near(handleAt()[1], touch ? 30 : 20)) { const h = handleAt(), a = toScreen(h[0]), b = toScreen(h[1]); grab = { kind: "cut", at: section.at, d: [b[0] - a[0], b[1] - a[1]], len: len(sub(h[1], h[0])) * (section.flip ? -1 : 1) }; }
++    if (tool === "move") { const h = hit(e.offsetX, e.offsetY), c = h ? J.chain(h.p) : []; if (c.length) { J.playing = 0; const ring = J.ring(h.p.j); grab = { kind: "joint", p: h.p, at: inv(h.p.M, h.w), of: c, i: -1, ring: ring.length > 1 && ring.length <= 24 ? ring : null }; } }
+     if (tool === "measure" && mKind === "point") { const i = picks.findIndex(p => near(p.pts[0], 24)); if (i >= 0) grab = { kind: "point", i }; } } });
+ const up = e => { const l = last; ptrs.delete(e.pointerId); pinch = null; if (e.type === "pointerup" && l && !l.moved && !ptrs.size && l.b === 0 && !grab) tap(e.offsetX, e.offsetY, l.touch); grab = null; last = null; kick(); };
+ cv.addEventListener("pointerup", up); cv.addEventListener("pointercancel", up);
+@@ -588,6 +637,12 @@ cv.addEventListener("pointermove", e => { if (!ptrs.has(e.pointerId)) return; co
+   if (ptrs.size === 2) { const [a, b] = [...ptrs.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]) || 1, c = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; if (pinch) { zoom(pinch.d / d); pan(c[0] - pinch.c[0], c[1] - pinch.c[1]); } pinch = { d, c }; if (last) last.moved = true; kick(); return; }
+   if (!last) return; if (!last.moved && Math.hypot(at[0] - last.x0, at[1] - last.y0) < (last.touch ? 9 : 4)) return; last.moved = true; const dx = at[0] - last.x, dy = at[1] - last.y; last.x = at[0]; last.y = at[1];
+   if (grab && grab.kind === "cut") { const n = Math.max(1, grab.d[0] ** 2 + grab.d[1] ** 2); section.at = grab.at + ((at[0] - last.x0) * grab.d[0] + (at[1] - last.y0) * grab.d[1]) / Math.max(n, 100) * grab.len; refresh(); return; }
++  if (grab && grab.kind === "joint") { if (poseDirty) pose(); const w = apply(grab.p.M, grab.at); // つかんだ点が指について来るように
++    if (grab.ring) { for (let k = 0; k < 4; k++) { const all = grab.ring.map(i => [i, J.drags(i, grab.p, grab.at)]), pull = ([i, g]) => Math.hypot(g[0], g[1]) * J.unit[i], [i, g] = all.reduce((a, b) => pull(b) > pull(a) ? b : a), n = g[0] ** 2 + g[1] ** 2, c = J.unit[i]; if (pull([i, g]) < 8) break; const by = clamp(((at[0] - g[2]) * g[0] + (at[1] - g[3]) * g[1]) / n, -0.25 * c, 0.25 * c); if (Math.abs(by) < 1e-4 * c || !J.go(i, J.v[i] + by)) break; }
++      if (!grab.ring.includes(J.now)) J.now = grab.ring[0]; showJoint(); kick(); return; }
++    if (grab.i < 0) { const m = [at[0] - last.x0, at[1] - last.y0], fits = i => { const g = J.pull(i, w), l = Math.hypot(g[0], g[1]); return l * J.unit[i] < 8 ? 0 : Math.abs(g[0] * m[0] + g[1] * m[1]) / l; }; grab.i = grab.of.reduce((a, b) => fits(b) > fits(a) + 1e-6 ? b : a); J.now = grab.i; }
++    for (let k = 0; k < 3; k++) { const p = k ? (pose(), apply(grab.p.M, grab.at)) : w, g = J.pull(grab.i, p), n = g[0] ** 2 + g[1] ** 2, c = J.unit[grab.i]; if (Math.sqrt(n) * c < 8) break; const by = clamp(((at[0] - g[2]) * g[0] + (at[1] - g[3]) * g[1]) / n, -0.5 * c, 0.5 * c); if (Math.abs(by) < 1e-4 * c || !J.go(grab.i, J.v[grab.i] + by)) break; }
++    showJoint(); kick(); return; }
+   if (grab && grab.kind === "point") { const p = pickPoint(at[0], at[1], last.touch); if (p) picks[grab.i] = p; kick(); return; }
+   touched = true; if (last.b === 2 || last.b === 1 || e.shiftKey) pan(dx, dy); else { yaw -= dx * 0.008; pitch = clamp(pitch + dy * 0.008, -1.5607, 1.5607); } kick(); });
+ cv.addEventListener("wheel", e => { e.preventDefault(); const f = Math.exp(clamp(e.deltaY * (e.deltaMode ? 30 : 1), -200, 200) * 0.0012), o = shift(), h = (e.offsetX / cv.clientWidth - 0.5 - o[0] / 2), v = (e.offsetY / cv.clientHeight - 0.5 + o[1] / 2); pan(h * cv.clientWidth * (f - 1), v * cv.clientHeight * (f - 1)); zoom(f); kick(); }, { passive: false });
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 79bf299c3..fa24dc41a 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -10,6 +10,7 @@ set(Unified_Scripts
+     CliWords.py
+     DesignCheck.py
+     MjcfExport.py
++    JointTree.py
+     PlateCut.py
+     Update.py
+     release.txt
+@@ -151,7 +152,7 @@ endif(BUILD_GUI)
+ # The "in effect up to here" line of a part's history (the body's Tip, never named so), what a
+ # pick is called in words, and the short task panels: the logic tested headless
+ # ("FreeCADCmd -t TestHistoryLine", "FreeCADCmd -t TestSelectionWords", "FreeCADCmd -t TestWording")
+-list(APPEND Unified_Scripts HistoryLine.py TestHistoryLine.py SelectionWords.py TestSelectionWords.py ShapeNames.py TestShapeNames.py Requirements.py TestRequirements.py TestLooseOutline.py AssemblyCopies.py TestAssemblyCopies.py TestRecompute.py TestAssemblySolve.py TestPartDesignFixes.py
++list(APPEND Unified_Scripts HistoryLine.py TestHistoryLine.py SelectionWords.py TestSelectionWords.py ShapeNames.py TestShapeNames.py TestCliWords.py TestJointTree.py Requirements.py TestRequirements.py TestLooseOutline.py AssemblyCopies.py TestAssemblyCopies.py TestRecompute.py TestAssemblySolve.py TestPartDesignFixes.py
+     TaskPanels.py TestTaskPanels.py Wording.py TestWording.py)
+ if(BUILD_GUI)
+     list(APPEND Unified_Scripts HistoryLineGui.py SelectionWordsGui.py TaskPanelsGui.py HoleMultiGui.py AssemblyCopiesGui.py FollowGui.py MotionVideoGui.py
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index d0e4aa1c0..1b9ecd780 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -599,6 +599,14 @@ so that self intersection is avoided.</source>
+ </context>
+ <context>
+     <name>CommandLine</name>
++    <message>
++        <source>the joints cannot be moved in the page: {0}</source>
++        <translation>ページの中で関節を動かせるようにできませんでした: {0}</translation>
++    </message>
++    <message>
++        <source>joints that do not move in the page: {0}</source>
++        <translation>ページの中では動かないジョイント: {0}</translation>
++    </message>
+     <message>
+         <source>--highlight-interference: the two pictures differ in size</source>
+         <translation>--highlight-interference: 2 枚の絵の大きさが違います</translation>
+diff --git a/src/Mod/Unified/JointTree.py b/src/Mod/Unified/JointTree.py
+new file mode 100644
+index 000000000..40c60aa96
+--- /dev/null
++++ b/src/Mod/Unified/JointTree.py
+@@ -0,0 +1,126 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The joints of an assembly as a page can move them (PartWebView: "Move"), without the solver.
++
++    JointTree.read(doc) -> None (no assembly, or nothing in it moves) or
++        {"joints": [{"n": label, "k": "r" | "p", "o": point, "d": axis, "up": the joint it hangs on or -1,
++                     "lo", "hi": as far as it goes from here (radians, mm; not there: no end), "v": where it is now}],
++         "of": {part name: its joint},
++         "loops": [{"k": kind, "a": joint, "b": joint, "p": point, "d": axis}],
++         "ratios": [{"a": joint, "b": joint, "k": a turns k times b}],
++         "left": [labels of the joints that are not followed]}
++
++All in the coordinates of the model as it stands. From the grounded parts the joints are followed
++to every part: a tree. "r" turns about the axis, "p" slides along it; Cylindrical is both, Ball
++three turns. A joint that closes a loop (the slide of a piston on its crank) is kept as what must
++stay together; the page solves it. The same tree is written for MuJoCo by MjcfExport.
++"""
++
++import math
++
++import FreeCAD as App
++
++import MjcfExport
++from MjcfExport import WORLD
++
++MOST = 150  # joints: more is slow to solve in the page
++CLOSES = ("Revolute", "Ball", "Cylindrical", "Slider", "Fixed")
++
++
++def _global(placement, ref, shape):
++    """The placement of a joint's side in the model"""
++    try:
++        import UtilsAssembly
++
++        return UtilsAssembly.getJcsGlobalPlc(placement, ref)
++    except Exception:  # noqa: BLE001 - (a reference of another kind: from the part itself)
++        return shape.Placement.multiply(placement) if shape is not None else placement
++
++
++def _angle(a, b):
++    """The turn from a to b about the axis of a, -pi to pi"""
++    x = a.Rotation.inverted().multVec(b.Rotation.multVec(App.Vector(1, 0, 0)))
++    return math.atan2(x.y, x.x)
++
++
++def read(doc):
++    parts = MjcfExport._parts(doc)
++    asm = next((o for o in doc.Objects if o.isDerivedFrom("Assembly::AssemblyObject")), None)
++    if asm is None or not parts:
++        return None
++    grounded, edges = MjcfExport.joints_of(asm, parts)
++    if not edges:
++        return None
++    if not grounded and not any(WORLD in (a, b) for _j, a, b in edges):
++        # nothing holds it: what the first joint starts from stays
++        grounded = {edges[0][1]}
++    joints, loops, left = [], [], []
++    of = {n: -1 for n in grounded}
++    of[WORLD] = -1
++    hinge = {}
++    done, frontier = set(), [WORLD] + sorted(grounded)
++    while frontier:
++        following = []
++        for here in frontier:
++            for j, a, b in edges:
++                kind = getattr(j, "JointType", "")
++                if j.Name in done or here not in (a, b) or kind in ("Belt", "Gears"):
++                    continue
++                done.add(j.Name)
++                other = b if here == a else a
++                sides = [_global(p, r, parts[n][1] if n in parts else None) for p, r, n in (
++                    (j.Placement1, j.Reference1, a), (j.Placement2, j.Reference2, b))]  # fmt: skip
++                at = sides[1] if other == b else sides[0]
++                point, axis = at.Base, at.Rotation.multVec(App.Vector(0, 0, 1))
++                if other in of:
++                    if kind in CLOSES:
++                        loops.append({"k": kind, "a": of[here], "b": of[other], "p": list(point), "d": list(axis)})
++                    else:
++                        left.append(j.Label)
++                    continue
++                if kind not in MjcfExport.TREE_JOINTS and kind != "Fixed":
++                    left.append(j.Label)
++                    continue
++                up = of[here]
++                # the angle and the distance of the joint are those of its second side from its
++                # first: the other way round when the first side is the one that moves
++                way = 1 if other == b else -1
++                for t in MjcfExport.TREE_JOINTS.get(kind, ()):
++                    base = {"n": j.Label, "o": list(point), "up": up}
++                    if t == "ball":
++                        for d in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
++                            joints.append({**base, "k": "r", "d": list(d), "up": up, "v": 0.0})
++                            up = len(joints) - 1
++                        continue
++                    turns = t == "hinge"
++                    first = sides[0]
++                    now = _angle(sides[0], sides[1]) if turns else (sides[1].Base - first.Base).dot(
++                        first.Rotation.multVec(App.Vector(0, 0, 1)))  # fmt: skip
++                    zero = first.Rotation.multVec(App.Vector(0, 0, 1))
++                    row = {**base, "k": "r" if turns else "p", "d": list(zero * way), "v": now}
++                    low, high = ("AngleMin", "AngleMax") if turns else ("LengthMin", "LengthMax")
++                    for key, prop in (("lo", low), ("hi", high)):
++                        if getattr(j, "Enable" + prop, False):
++                            value = getattr(j, prop).Value
++                            row[key] = (math.radians(value) if turns else value) - now
++                    joints.append(row)
++                    up = len(joints) - 1
++                    if kind == "Revolute":
++                        hinge[other] = up
++                of[other] = up
++                following.append(other)
++        frontier = following
++    ratios = []
++    for j, a, b in edges:
++        kind = getattr(j, "JointType", "")
++        if kind not in ("Belt", "Gears"):
++            continue
++        k = MjcfExport.ratio(j, kind)
++        if a in hinge and b in hinge and k:
++            axis = [App.Vector(*joints[hinge[n]]["d"]) for n in (a, b)]
++            ratios.append({"a": hinge[a], "b": hinge[b], "k": k * (1 if axis[0].dot(axis[1]) >= 0 else -1)})
++        else:
++            left.append(j.Label)
++    if not joints or len(joints) > MOST:
++        return None
++    del of[WORLD]
++    return {"joints": joints, "of": of, "loops": loops, "ratios": ratios, "left": left}
+diff --git a/src/Mod/Unified/MjcfExport.py b/src/Mod/Unified/MjcfExport.py
+index ef996d704..6e32c4e5b 100644
+--- a/src/Mod/Unified/MjcfExport.py
++++ b/src/Mod/Unified/MjcfExport.py
+@@ -156,6 +156,35 @@ def _owner(obj, parts):
+     return None
+ 
+ 
++def joints_of(asm, parts):
++    """(the names of the grounded parts, [(joint, part 1, part 2)]) of an assembly, in a fixed order"""
++    grounded, edges = set(), []
++    for j in asm.OutListRecursive:
++        if hasattr(j, "ObjectToGround"):
++            owner = _owner(j.ObjectToGround, parts)
++            if owner:
++                grounded.add(owner)
++        elif getattr(j, "JointType", None) and hasattr(j, "Reference1"):
++            if getattr(j, "Activated", True) is False:
++                continue
++            a = _owner(j.Reference1[0] if j.Reference1 else None, parts)
++            b = _owner(j.Reference2[0] if j.Reference2 else None, parts)
++            if a and b and a != b:
++                edges.append((j, a, b))
++    # the same file, the same tree (the joints came in the order of a set: the rod hung on the
++    # crank or on the piston from one run to the next)
++    edges.sort(key=lambda e: e[0].Name)
++    return grounded, edges
++
++
++def ratio(joint, kind):
++    """The turn of the first hinge of a belt or gears for one of the second (teeth, else radii), both
++    axes the same way; 0 when it is not known"""
++    s1 = getattr(joint, "Teeth1", 0) or getattr(getattr(joint, "Distance", None), "Value", 0)
++    s2 = getattr(joint, "Teeth2", 0) or getattr(getattr(joint, "Distance2", None), "Value", 0)
++    return s2 / s1 * (1 if kind == "Belt" else -1) if s1 and s2 else 0
++
++
+ def export(doc=None, path="model.xml", density=7850.0, mesh=False, given=None):
+     """Write the MJCF file. given: {"density": {pattern: kg/m³}, "mass": {pattern: kg}} (labels
+     or names, * and ?; see load_density_map). Returns a report {"bodies", "joints", "loops",
+@@ -171,25 +200,7 @@ def export(doc=None, path="model.xml", density=7850.0, mesh=False, given=None):
+               "no_inertia": []}  # fmt: skip
+ 
+     # the joints as edges between parts; the grounded parts
+-    grounded, edges = set(), []
+-    if asm is not None:
+-        for j in asm.OutListRecursive:
+-            if hasattr(j, "ObjectToGround"):
+-                owner = _owner(j.ObjectToGround, parts)
+-                if owner:
+-                    grounded.add(owner)
+-            elif getattr(j, "JointType", None) and hasattr(j, "Reference1"):
+-                if getattr(j, "Activated", True) is False:
+-                    continue
+-                a = _owner(j.Reference1[0] if j.Reference1 else None, parts)
+-                b = _owner(j.Reference2[0] if j.Reference2 else None, parts)
+-                if a and b and a != b:
+-                    edges.append((j, a, b))
+-    else:
+-        grounded = set(parts)
+-    # the same file, the same tree (the joints came in the order of a set: the rod hung on the
+-    # crank or on the piston from one run to the next)
+-    edges.sort(key=lambda e: e[0].Name)
++    grounded, edges = joints_of(asm, parts) if asm is not None else (set(parts), [])
+ 
+     root = ET.Element("mujoco", model=doc.Label)
+     ET.SubElement(root, "compiler", angle="radian", autolimits="true")
+@@ -320,14 +331,13 @@ def export(doc=None, path="model.xml", density=7850.0, mesh=False, given=None):
+         kind = getattr(j, "JointType", "")
+         if kind not in ("Belt", "Gears"):
+             continue
+-        s1 = getattr(j, "Teeth1", 0) or getattr(getattr(j, "Distance", None), "Value", 0)
+-        s2 = getattr(j, "Teeth2", 0) or getattr(getattr(j, "Distance2", None), "Value", 0)
+-        if a in hinge_of and b in hinge_of and s1 and s2:
++        k = ratio(j, kind)
++        if a in hinge_of and b in hinge_of and k:
+             # w1 r1 = w2 r2, turning the same way (a belt) or the other way (gears), about the
+             # hinges' own axes (one may point the other way)
+             (n1, ax1), (n2, ax2) = hinge_of[a], hinge_of[b]
+             same = ax1.dot(ax2) >= 0
+-            k = s2 / s1 * (1 if kind == "Belt" else -1) * (1 if same else -1)
++            k *= 1 if same else -1
+             ET.SubElement(equality, "joint", joint1=n1, joint2=n2, polycoef="0 %s 0 0 0" % _f(k))
+             report["coupled"].append("%s (%s, %g)" % (j.Label, kind, k))
+         else:
+diff --git a/src/Mod/Unified/TestBoardMech.py b/src/Mod/Unified/TestBoardMech.py
+index 516c73306..47ed6e1a9 100644
+--- a/src/Mod/Unified/TestBoardMech.py
++++ b/src/Mod/Unified/TestBoardMech.py
+@@ -22,6 +22,18 @@ V = App.Vector
+ HOLES = [(4, 4), (76, 4), (76, 46), (4, 46)]
+ 
+ 
++def setUpModule():
++    import TestWords
++
++    TestWords.english()  # the words of the output are compared with the English ones
++
++
++def tearDownModule():
++    import TestWords
++
++    TestWords.restore()
++
++
+ def board_data():
+     """80 x 50 x 1.6 with a 10 x 10 cutout, 4 mounting holes φ3.2, a slot, a pin; C1 tall on top,
+     U1 under, J1 a connector at the edge, U3 of unknown height"""
+diff --git a/src/Mod/Unified/TestBom.py b/src/Mod/Unified/TestBom.py
+index a61066842..8cf2cf420 100644
+--- a/src/Mod/Unified/TestBom.py
++++ b/src/Mod/Unified/TestBom.py
+@@ -18,6 +18,18 @@ import Part
+ import Bom
+ 
+ 
++def setUpModule():
++    import TestWords
++
++    TestWords.english()  # the words of the output are compared with the English ones
++
++
++def tearDownModule():
++    import TestWords
++
++    TestWords.restore()
++
++
+ def _model(doc):
+     """A plate, a rail put three times (links to a hidden original) and a cover without fields"""
+     V = App.Vector
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index d02847610..76eb8af6c 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -20,6 +20,18 @@ import DrawingPdf
+ V = App.Vector
+ 
+ 
++def setUpModule():
++    import TestWords
++
++    TestWords.english()  # the words of the output are compared with the English ones
++
++
++def tearDownModule():
++    import TestWords
++
++    TestWords.restore()
++
++
+ def convert(src, out, *options):
+     """Run FreeCADCmd src -o out; (exit code, stdout + stderr)"""
+     proc = subprocess.run([DrawingPdf._freecadcmd(), src, "-o", out] + list(options), capture_output=True,
+diff --git a/src/Mod/Unified/TestCliWords.py b/src/Mod/Unified/TestCliWords.py
+new file mode 100644
+index 000000000..9c11af0ef
+--- /dev/null
++++ b/src/Mod/Unified/TestCliWords.py
+@@ -0,0 +1,63 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# What the command line says in a Japanese environment is Japanese:
++#   FreeCADCmd -t TestCliWords
++
++import os
++import re
++import subprocess
++import tempfile
++import unittest
++
++import FreeCAD as App
++
++import DrawingPdf
++
++SENTENCE = re.compile(r"(?<![\w./=-])[A-Za-z][a-z']+(?: [a-z']+){2,}")  # three words in a row
++
++
++class CliWordsTest(unittest.TestCase):
++    def setUp(self):
++        self.dir = tempfile.mkdtemp(prefix="日本語 ")
++        self.box = os.path.join(self.dir, "箱.FCStd")
++        doc = App.newDocument("Box", hidden=True)
++        doc.addObject("Part::Box", "Box").Label = "箱"
++        doc.addObject("Part::Box", "Box").Label = "ふた"
++        doc.recompute()
++        doc.saveAs(self.box)
++        App.closeDocument(doc.Name)
++
++    def say(self, *args):
++        env = {**os.environ, "LANG": "ja_JP.UTF-8", "LC_ALL": "ja_JP.UTF-8"}
++        done = subprocess.run([DrawingPdf._freecadcmd(), *args], capture_output=True, timeout=300, env=env,
++                              cwd=self.dir, stdin=subprocess.DEVNULL)  # fmt: skip
++        return done.returncode, (done.stdout + done.stderr).decode("utf-8", "replace")
++
++    def test_mistakes_are_said_in_japanese(self):
++        empty = os.path.join(self.dir, "空.FCStd")
++        open(empty, "w").close()
++        text = os.path.join(self.dir, "文.FCStd")
++        with open(text, "w") as f:
++            f.write("hello world, not a zip")
++        for args in (["無い.step"], [empty], [text], [self.dir], [self.box, "-o", self.dir], [self.box, "-o", "箱.abc"],
++                     ["-o", "箱.step"], ["--design-check"], ["--bom"], [self.box, "--bom", "表.xlsx"], ["--mass"],
++                     [self.box, "--design-check", "--board-shapes", "step"], [self.box, "--require", "abc"],
++                     [self.box, "--require", "wall(棚) >= 1"], [self.box, "--faces", "棚"], ["--step-info", "無い.step"],
++                     [self.box, "--design-check", "sweep"], [self.box, "--sweep-linear", "箱:+Q:0:1"],
++                     [self.box, "--place", "無い.json"], [self.box, "--snap", "箱"], [self.box, "--render", "絵.png", "--size", "大"],
++                     [self.box, "--render", "絵.png", "--section", "ななめ"]):  # fmt: skip
++            code, said = self.say(*args)
++            with self.subTest(args=args[-2:]):
++                self.assertNotEqual(code, 0, said)
++                self.assertRegex(said, "[ぁ-ん]")
++                self.assertIsNone(SENTENCE.search(said), said)
++
++    def test_what_was_done_is_said_in_japanese(self):
++        for args in (["-o", "写し.FCStd"], ["-o", "箱.step"], ["-o", "箱.pdf"], ["-o", "箱.svg"], ["--bom", "表.csv"],
++                     ["--design-check"], ["--mass"], ["--require", "size_x(箱) >= 5; gap(箱, ふた) >= 1"], ["--faces"]):  # fmt: skip
++            _code, said = self.say(self.box, *args)
++            with self.subTest(args=args):
++                self.assertIsNone(SENTENCE.search(said), said)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/TestDrawingAuto.py b/src/Mod/Unified/TestDrawingAuto.py
+index 643525adb..9d3449974 100644
+--- a/src/Mod/Unified/TestDrawingAuto.py
++++ b/src/Mod/Unified/TestDrawingAuto.py
+@@ -18,6 +18,18 @@ import DrawingAuto
+ import FirstSteps
+ 
+ 
++def setUpModule():
++    import TestWords
++
++    TestWords.english()  # the words of the output are compared with the English ones
++
++
++def tearDownModule():
++    import TestWords
++
++    TestWords.restore()
++
++
+ class TestDrawingAuto(unittest.TestCase):
+     def test_plate(self):
+         doc = FirstSteps.sample_plate("DrawingAutoTest")
+diff --git a/src/Mod/Unified/TestFieldReport.py b/src/Mod/Unified/TestFieldReport.py
+index 6ab9a02d4..58d4c2a91 100644
+--- a/src/Mod/Unified/TestFieldReport.py
++++ b/src/Mod/Unified/TestFieldReport.py
+@@ -25,6 +25,18 @@ import StepTools
+ V = App.Vector
+ 
+ 
++def setUpModule():
++    import TestWords
++
++    TestWords.english()  # the words of the output are compared with the English ones
++
++
++def tearDownModule():
++    import TestWords
++
++    TestWords.restore()
++
++
+ def run(*args, env=None):
+     """FreeCADCmd args: (exit code, stdout, stderr)"""
+     e = dict(os.environ)
+diff --git a/src/Mod/Unified/TestJointTree.py b/src/Mod/Unified/TestJointTree.py
+new file mode 100644
+index 000000000..20df65bef
+--- /dev/null
++++ b/src/Mod/Unified/TestJointTree.py
+@@ -0,0 +1,84 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The joints for the 3D page (JointTree.py):
++#   FreeCADCmd -t TestJointTree
++
++import json
++import math
++import os
++import re
++import tempfile
++import unittest
++
++import FreeCAD as App
++
++import JointTree
++import TestAssemblySolve
++
++
++class JointTreeTest(unittest.TestCase):
++    def tearDown(self):
++        for name in list(App.listDocuments()):
++            App.closeDocument(name)
++
++    def test_a_crank_is_a_tree_and_a_loop(self):
++        doc, _sheet, _asm, piston, r, length = TestAssemblySolve.build(revolute_drive=True)
++        found = JointTree.read(doc)
++        joints = {j["n"]: j for j in found["joints"]}
++        self.assertEqual(sorted(joints), ["CrankRod", "Drive", "PistonSlide"])
++        self.assertEqual((joints["Drive"]["k"], joints["PistonSlide"]["k"]), ("r", "p"))
++        self.assertAlmostEqual(abs(joints["Drive"]["d"][1]), 1, 6)
++        self.assertEqual(found["joints"][joints["CrankRod"]["up"]]["n"], "Drive")
++        self.assertEqual(found["of"]["Base"], -1)
++        (loop,) = found["loops"]
++        self.assertEqual(loop["k"], "Revolute")
++        self.assertAlmostEqual(loop["p"][2], math.sqrt(length**2 - r**2), 4)
++        self.assertEqual(found["left"], [])
++
++    def test_how_far_a_joint_goes(self):
++        """The ends are counted from where the joint stands, the same way round as the joint turns"""
++        import JointObject
++
++        P, R, V = App.Placement, App.Rotation, App.Vector
++        for swapped in (False, True):
++            doc = App.newDocument("Arm", hidden=True)
++            asm = doc.addObject("Assembly::AssemblyObject", "Assembly")
++            group = asm.newObject("Assembly::JointGroup", "Joints")
++            base, arm = (asm.newObject("Part::Box", n) for n in ("Base", "Arm"))
++            JointObject.GroundedJoint(group.newObject("App::FeaturePython", "Ground"), base)
++            arm.Placement = P(V(), R(V(0, 0, 1), 30))
++            j = group.newObject("App::FeaturePython", "Elbow")
++            JointObject.Joint(j, JointObject.JointTypes.index("Revolute"))
++            j.Detach1 = j.Detach2 = True
++            a, b = (arm, base) if swapped else (base, arm)
++            j.Reference1, j.Reference2 = (a, ["", ""]), (b, ["", ""])
++            j.Placement1 = j.Placement2 = P()
++            j.EnableAngleMin, j.EnableAngleMax, j.AngleMin, j.AngleMax = True, True, -60, 90
++            (row,) = JointTree.read(doc)["joints"]
++            now = -30 if swapped else 30
++            self.assertAlmostEqual(math.degrees(row["v"]), now, 4)
++            self.assertAlmostEqual(math.degrees(row["lo"]), -60 - now, 4)
++            self.assertAlmostEqual(math.degrees(row["hi"]), 90 - now, 4)
++            self.assertAlmostEqual(row["d"][2], -1 if swapped else 1, 6)
++            App.closeDocument(doc.Name)
++
++    def test_the_page_has_them(self):
++        import UnifiedFiles
++
++        doc = TestAssemblySolve.build(revolute_drive=True)[0]
++        path = os.path.join(tempfile.mkdtemp(), "クランク.html")
++        UnifiedFiles.write_web_page(doc, path)
++        with open(path, encoding="utf-8") as f:
++            data = json.loads(re.search(r"^const DATA = (.*);$", f.read(), re.M).group(1))
++        at = {p["name"]: p["j"] for p in data["parts"]}
++        self.assertEqual(at["Base"], -1)
++        self.assertEqual(len({at["Crank"], at["Rod"], at["Piston"]} - {-1}), 3)
++
++    def test_nothing_moves(self):
++        doc = App.newDocument("Still", hidden=True)
++        doc.addObject("Part::Box", "Box")
++        doc.recompute()
++        self.assertIsNone(JointTree.read(doc))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/TestSelectionWords.py b/src/Mod/Unified/TestSelectionWords.py
+index 76422317f..582ff670b 100644
+--- a/src/Mod/Unified/TestSelectionWords.py
++++ b/src/Mod/Unified/TestSelectionWords.py
+@@ -11,6 +11,18 @@ import Sketcher
+ import SelectionWords as W
+ 
+ 
++def setUpModule():
++    import TestWords
++
++    TestWords.english()  # the words of the output are compared with the English ones
++
++
++def tearDownModule():
++    import TestWords
++
++    TestWords.restore()
++
++
+ def rectangle(sk, x0, y0, x1, y1):
+     pts = [App.Vector(x0, y0, 0), App.Vector(x1, y0, 0), App.Vector(x1, y1, 0), App.Vector(x0, y1, 0)]
+     first = len(sk.Geometry)
+diff --git a/src/Mod/Unified/TestUpdate.py b/src/Mod/Unified/TestUpdate.py
+index f7d3c5506..3fa8531cc 100644
+--- a/src/Mod/Unified/TestUpdate.py
++++ b/src/Mod/Unified/TestUpdate.py
+@@ -15,6 +15,18 @@ import FreeCAD as App
+ import Update
+ 
+ 
++def setUpModule():
++    import TestWords
++
++    TestWords.english()  # the words of the output are compared with the English ones
++
++
++def tearDownModule():
++    import TestWords
++
++    TestWords.restore()
++
++
+ class UpdateTest(unittest.TestCase):
+     def setUp(self):
+         self.tmp = tempfile.mkdtemp()
+diff --git a/src/Mod/Unified/UnifiedFiles.py b/src/Mod/Unified/UnifiedFiles.py
+index f32fed8d6..5fb98a4cc 100644
+--- a/src/Mod/Unified/UnifiedFiles.py
++++ b/src/Mod/Unified/UnifiedFiles.py
+@@ -154,12 +154,13 @@ def write_web_page(doc, path, lang=None, files=False, progress=None):
+     the parts that are made. Returns the path."""
+     import AssemblySequence
+     import Bom
++    import PartViews
+     import PartWebView
+ 
+     steps = AssemblySequence.steps_of_tree(doc)
+     bom = Bom.page_rows(doc, files) if steps else None
+-    return PartWebView.export(doc, path, title=doc.Label, small="auto", steps=steps, bom=bom, lang=lang,
+-                              progress=progress)  # fmt: skip
++    return PartWebView.export(doc, path, title=doc.Label, small="auto", steps=steps, bom=bom,
++                              joints=PartViews._joints(doc), lang=lang, progress=progress)  # fmt: skip
+ 
+ 
+ # --------------------------------------------------------------------------- with the GUI
+-- 
+2.43.0
+

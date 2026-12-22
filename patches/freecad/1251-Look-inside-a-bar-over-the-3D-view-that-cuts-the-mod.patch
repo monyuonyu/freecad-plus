@@ -1,0 +1,732 @@
+From 0a73e5a8123c33b95b98d4c5973c239abfe9ba00 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 08:55:38 +0900
+Subject: [PATCH 1251/1271] Look inside: a bar over the 3D view that cuts the
+ model and pulls its parts apart, only on the screen
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt                |   2 +-
+ src/Mod/Unified/CommandAliases.py             |   1 +
+ .../translations/UnifiedWording_ja.ts         |  35 ++
+ src/Mod/Unified/Gui/Workbench.cpp             |   3 +-
+ src/Mod/Unified/InitGui.py                    |   2 +
+ src/Mod/Unified/LookInsideGui.py              | 479 ++++++++++++++++++
+ src/Mod/Unified/RequirementsGui.py            |   2 +-
+ src/Mod/Unified/TestLookInsideGui.py          | 100 ++++
+ 8 files changed, 621 insertions(+), 3 deletions(-)
+ create mode 100644 src/Mod/Unified/LookInsideGui.py
+ create mode 100644 src/Mod/Unified/TestLookInsideGui.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 0dad03244..72a5f75b8 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -130,7 +130,7 @@ list(APPEND Unified_Scripts AssemblySequence.py TestAssemblySequence.py assembly
+ # cable as a tube for the design check, the room to plug and unplug ("FreeCADCmd -t TestCableRoute")
+ list(APPEND Unified_Scripts CableRoute.py TestCableRoute.py cable-route.md)
+ if(BUILD_GUI)
+-    list(APPEND Unified_Scripts CableRouteGui.py RequirementsGui.py TestRequirementsGui.py)
++    list(APPEND Unified_Scripts CableRouteGui.py RequirementsGui.py TestRequirementsGui.py LookInsideGui.py TestLookInsideGui.py)
+ endif(BUILD_GUI)
+ # The frames of a motion made into a video (the design check's sweeps, the assembly sequence)
+ list(APPEND Unified_Scripts RenderFrames.py)
+diff --git a/src/Mod/Unified/CommandAliases.py b/src/Mod/Unified/CommandAliases.py
+index 6fc6baf9d..537ff7e98 100644
+--- a/src/Mod/Unified/CommandAliases.py
++++ b/src/Mod/Unified/CommandAliases.py
+@@ -56,6 +56,7 @@ ALIASES = {
+     "Part_Offset": ["オフセット", "太らせる", "Offset"],
+     "Part_Section": ["断面", "断面線", "Section"],
+     # the view cut open (engine field test 0.7.7: "断面" did not find it)
++    "Unified_LookInside": ["断面", "分解", "中を見る", "切って見る", "断面で見る", "分解して見る", "ばらす", "Section", "Cut", "Exploded view"],
+     "Std_ToggleClipPlane": ["断面", "断面で見る", "切って見る", "中を見る", "クリッピング", "Clipping", "Section view"],
+     "Part_CrossSections": ["輪切り", "等間隔の断面", "スライス", "Slice", "Cross sections"],
+     "Part_RefineShape": ["形を整える", "継ぎ目を消す", "Refine"],
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 6857fb980..01f4018bc 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13006,6 +13006,41 @@ Note: Currently this selects only unconnected parts, not constrained parts that
+         <translation>組む人への一言。3D のページで、この部品の手順と一緒に出ます</translation>
+     </message>
+ </context>
++<context>
++    <name>Unified_LookInside</name>
++    <message>
++        <source>Cut</source>
++        <translation>断面</translation>
++    </message>
++    <message>
++        <source>Cut across {}; again: no cut</source>
++        <translation>{} の方向に切ります。もう一度押すと切るのをやめます</translation>
++    </message>
++    <message>
++        <source>Other side</source>
++        <translation>反転</translation>
++    </message>
++    <message>
++        <source>Middle</source>
++        <translation>中央</translation>
++    </message>
++    <message>
++        <source>Pull apart</source>
++        <translation>分解</translation>
++    </message>
++    <message>
++        <source>Close: the model as it was (Esc)</source>
++        <translation>閉じて元の表示に戻します（Esc）</translation>
++    </message>
++    <message>
++        <source>Look Inside (Cut, Pull Apart)</source>
++        <translation>断面・分解で見る</translation>
++    </message>
++    <message>
++        <source>Cuts the model with a plane and pulls its parts apart, only on the screen: the model does not change. Again to close</source>
++        <translation>モデルを平面で切ったり、部品をばらして見せたりします。画面の表示だけで、モデルは変わりません。もう一度押すと閉じます</translation>
++    </message>
++</context>
+ <context>
+     <name>Requirements</name>
+     <message>
+diff --git a/src/Mod/Unified/Gui/Workbench.cpp b/src/Mod/Unified/Gui/Workbench.cpp
+index d00004c9a..3110cac35 100644
+--- a/src/Mod/Unified/Gui/Workbench.cpp
++++ b/src/Mod/Unified/Gui/Workbench.cpp
+@@ -255,7 +255,7 @@ Gui::MenuItem* Workbench::classicMenuBar() const
+             "Std_TreeViewActions",
+         });
+         tidySeparators(view);
+-        *view << "Separator" << more;
++        *view << "Separator" << "Unified_LookInside" << more;
+     }
+ 
+     // Tools menu: the tools for developers and macros go into submenus at the end. Macros are
+@@ -368,6 +368,7 @@ Gui::ToolBarItem* Workbench::classicToolBars() const
+     check->hiddenWhileEditing = true;
+     check->setCommand("Unified Check");
+     *check << "Std_Measure"
++           << "Unified_LookInside"
+            << "Unified_DesignCheck"
+            << "Unified_CableRoute"
+            << "Unified_AIChat"
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index 05004adfa..3d17864c0 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -68,6 +68,8 @@ class UnifiedWorkbench(Workbench):
+         load_optional("CableRouteGui")
+         # 満たすべき条件: 肉厚・すき間・重さなどを書いて確かめる（Requirements.py）
+         load_optional("RequirementsGui")
++        # 断面・分解で見る: 3D 画面の下の帯。画面だけで、文書は変わらない
++        load_optional("LookInsideGui")
+         # 変更を見張る: ファイルやモデルを作るスクリプトが変わったら開き直す（--watch・--watch-script）
+         if load_optional("LiveReloadGui"):
+             import LiveReloadGui
+diff --git a/src/Mod/Unified/LookInsideGui.py b/src/Mod/Unified/LookInsideGui.py
+new file mode 100644
+index 000000000..a79bb446d
+--- /dev/null
++++ b/src/Mod/Unified/LookInsideGui.py
+@@ -0,0 +1,479 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Look inside (断面・分解): a bar over the 3D view that cuts the model with a plane and pulls its
++parts apart, only on the screen. Nothing of the document changes, so there is nothing to undo.
++
++The cut follows the slider at once (a clip plane of the view); when it rests, the cut faces of the
++solids are filled, hatched, one part at a time so that the window answers in between. The parts are
++pulled away from the middle of the model by a translation put before each view provider. The two
++work together, and both are gone when the bar is closed. The page of --export-web has the same two.
++"""
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtGui, QtWidgets
++
++import DesignCheck
++
++translate = App.Qt.translate
++CONTEXT = "Unified_LookInside"
++AXES = (App.Vector(1, 0, 0), App.Vector(0, 1, 0), App.Vector(0, 0, 1))
++STEPS = 1000  # of the sliders
++APART = 1.15  # how far the parts go: this times their distance from the middle, as in the page
++REST = 180  # ms the slider rests before the cut faces are filled
++
++_bar = None
++
++
++def QT_TRANSLATE_NOOP(context, text):
++    return text
++
++
++def tr(text):
++    return translate(CONTEXT, text)
++
++
++def cut_faces(shape, normal, distance, fine):
++    """The triangles where the plane goes through the solids: (points, [(a, b, c)])"""
++    import Part
++
++    points, triangles = [], []
++    for solid in shape.Solids:
++        box = solid.BoundBox
++        corners = [box.getPoint(i).dot(normal) for i in range(8)]
++        if not min(corners) < distance < max(corners):
++            continue
++        for nudge in (0.0, 1e-4, -1e-4):  # (a plane right in a face of the solid cuts no clean outline)
++            try:
++                wires = [w for w in solid.slice(normal, distance + nudge * box.DiagonalLength) if w.isClosed()]
++                if not wires:
++                    continue
++                found, tris = Part.makeFace(wires, "Part::FaceMakerBullseye").tessellate(fine)
++            except Exception:  # noqa: BLE001 - (an outline that makes no face: tried beside it)
++                continue
++            triangles += [tuple(i + len(points) for i in t) for t in tris]
++            points += found
++            break
++    return points, triangles
++
++
++def _parent_rotation(obj):
++    """How the container of the object is turned in the model"""
++    own = obj.Placement.Rotation if hasattr(obj, "Placement") else App.Rotation()
++    return DesignCheck._global_placement(obj).Rotation.multiply(own.inverted())
++
++
++class Look:
++    """The cut and the parts pulled apart in one view"""
++
++    def __init__(self, doc, view):
++        from pivy import coin
++
++        self.coin = coin
++        self.doc = doc
++        self.scene = view.getSceneGraph()
++        self.view = view
++        self.axis = None  # 0, 1, 2; None: no cut
++        self.keep_high = False  # the side that stays: the higher or the lower along the axis
++        self.at = 0.0
++        self.apart = 0.0
++        self.moves = []  # [(root of the view provider, translation, how far at 1)]
++        self.clip = coin.SoClipPlane()
++        self.clip.on = False
++        self.scene.insertChild(self.clip, 0)
++        self.root = coin.SoSeparator()
++        for kind, field, value in (("SoPickStyle", "style", coin.SoPickStyle.UNPICKABLE),
++                                   ("SoLightModel", "model", coin.SoLightModel.BASE_COLOR)):  # fmt: skip
++            node = getattr(coin, kind)()
++            getattr(node, field).setValue(value)
++            self.root.addChild(node)
++        self.caps = coin.SoSeparator()
++        self.hatch = coin.SoTextureCoordinatePlane()
++        self.caps.addChild(self._stripes())
++        self.caps.addChild(self.hatch)
++        self.hold = self.caps.getNumChildren()
++        self.root.addChild(self.caps)
++        self.scene.addChild(self.root)
++        self.read()
++
++    def _stripes(self):
++        """The hatching: light stripes with a darker line, laid over the colour of the part"""
++        n = 16
++        data = bytearray()
++        for y in range(n):
++            for x in range(n):
++                data.append(150 if (x + y) % n < 2 else 245)
++        texture = self.coin.SoTexture2()
++        texture.image.setValue(self.coin.SbVec2s(n, n), 1, bytes(data))
++        texture.model = self.coin.SoTexture2.MODULATE
++        return texture
++
++    def read(self):
++        """The parts and where they are"""
++        self.shapes = DesignCheck.parts(self.doc)
++        self.boxes = {n: s.BoundBox for n, s in self.shapes.items()}
++        self.box = App.BoundBox()
++        for b in self.boxes.values():
++            self.box.add(b)
++        self.pull(self.apart)
++
++    def far(self, name):
++        """Where the part is pulled to when all are apart"""
++        return (self.boxes[name].Center - self.box.Center) * APART
++
++    def extent(self):
++        """The lowest and highest place of the cut along its axis, with the parts where they are shown"""
++        n = AXES[self.axis or 0]
++        low, high = [], []
++        for name, b in self.boxes.items():
++            shift = self.far(name).dot(n) * self.apart
++            low.append((b.XMin, b.YMin, b.ZMin)[self.axis or 0] + shift)
++            high.append((b.XMax, b.YMax, b.ZMax)[self.axis or 0] + shift)
++        return (min(low), max(high)) if low else (0.0, 1.0)
++
++    # -- pulled apart
++    def pull(self, amount):
++        """0: together, 1: apart"""
++        self._put_back()
++        self.apart = amount
++        if amount <= 0:
++            return
++        for name in self.shapes:
++            obj = self.doc.getObject(name)
++            root = obj.ViewObject.RootNode if obj is not None and obj.ViewObject else None
++            if root is None:
++                continue
++            node = self.coin.SoTranslation()
++            v = _parent_rotation(obj).inverted().multVec(self.far(name)) * amount
++            node.translation = (v.x, v.y, v.z)
++            root.insertChild(node, 0)
++            self.moves.append((root, node))
++
++    def _put_back(self):
++        for root, node in self.moves:
++            k = root.findChild(node)
++            if k >= 0:
++                root.removeChild(k)
++        self.moves = []
++
++    # -- the cut
++    def cut(self, axis, at, keep_high):
++        self.axis, self.at, self.keep_high = axis, at, keep_high
++        self.clear_caps()
++        self.clip.on = axis is not None
++        if axis is None:
++            return
++        way = 1.0 if keep_high else -1.0
++        n = AXES[axis] * way
++        self.clip.plane.setValue(self.coin.SbPlane(self.coin.SbVec3f(n.x, n.y, n.z), at * way))
++
++    def towards_eye(self, axis):
++        """Whether the eye is on the lower side: then the higher one stays"""
++        look = self.view.getViewDirection()
++        return look.dot(AXES[axis]) > 0
++
++    def clear_caps(self):
++        while self.caps.getNumChildren() > self.hold:
++            self.caps.removeChild(self.caps.getNumChildren() - 1)
++
++    def cut_parts(self):
++        """The parts the plane goes through"""
++        n, out = AXES[self.axis], []
++        for name, b in self.boxes.items():
++            at = self.at - self.far(name).dot(n) * self.apart
++            if (b.XMin, b.YMin, b.ZMin)[self.axis] < at < (b.XMax, b.YMax, b.ZMax)[self.axis]:
++                out.append(name)
++        return out
++
++    def fill(self, name):
++        """The cut face of one part"""
++        n = AXES[self.axis]
++        shift = self.far(name) * self.apart
++        size = max(self.box.DiagonalLength, 1e-6)
++        points, triangles = cut_faces(self.shapes[name], n, self.at - shift.dot(n), size / 1500)
++        if not triangles:
++            return False
++        # a hair on the side that stays, or the plane would clip it too
++        shift = shift + n * ((1 if self.keep_high else -1) * size * 1e-5)
++        a, b = AXES[(self.axis + 1) % 3], AXES[(self.axis + 2) % 3]
++        self.hatch.directionS = tuple(a * (60 / size))
++        self.hatch.directionT = tuple(b * (60 / size))
++        coin = self.coin
++        part = coin.SoSeparator()
++        color = coin.SoBaseColor()
++        obj = self.doc.getObject(name)
++        color.rgb = _color(obj)
++        coords, faces, hints = coin.SoCoordinate3(), coin.SoIndexedFaceSet(), coin.SoShapeHints()
++        hints.vertexOrdering = coin.SoShapeHints.UNKNOWN_ORDERING
++        coords.point.setValues(0, len(points), [tuple(p + shift) for p in points])
++        index = [i for t in triangles for i in (*t, -1)]
++        faces.coordIndex.setValues(0, len(index), index)
++        for node in (hints, color, coords, faces):
++            part.addChild(node)
++        self.caps.addChild(part)
++        return True
++
++    def close(self):
++        self._put_back()
++        for node in (self.clip, self.root):
++            k = self.scene.findChild(node)
++            if k >= 0:
++                self.scene.removeChild(k)
++
++
++def _color(obj):
++    """The colour of the part in the view (of a link: of what it shows), not too dark for the lines"""
++    for o in (obj, obj.getLinkedObject(True) if obj else None):
++        color = getattr(getattr(o, "ViewObject", None), "ShapeColor", None)
++        if color:
++            return tuple(0.25 + 0.75 * c for c in color[:3])
++    return (0.8, 0.8, 0.8)
++
++
++class LookBar(QtWidgets.QFrame):
++    """The bar at the foot of the 3D view"""
++
++    def __init__(self, doc, view):
++        super().__init__(Gui.getMainWindow())
++        self.setObjectName("UnifiedLookInside")
++        self.setStyleSheet("QFrame#UnifiedLookInside { background: palette(window); border: 1px solid palette(mid);"
++                           " border-radius: 10px; }")  # fmt: skip
++        self.setAutoFillBackground(False)
++        self.doc = doc
++        self.closed = False
++        self.look = Look(doc, view)
++        self.viewport = view.graphicsView().viewport()
++        self.viewport.installEventFilter(self)
++        lay = QtWidgets.QHBoxLayout(self)
++        lay.setContentsMargins(12, 6, 8, 6)
++        lay.setSpacing(6)
++        lay.addWidget(QtWidgets.QLabel(tr("Cut")))
++        self.axes = QtWidgets.QButtonGroup(self)
++        self.axes.setExclusive(False)
++        for k, text in enumerate("XYZ"):
++            b = QtWidgets.QToolButton()
++            b.setText(text)
++            b.setCheckable(True)
++            b.setToolTip(tr("Cut across {}; again: no cut").format(text))
++            b.clicked.connect(lambda on, i=k: self.choose(i if on else None))
++            self.axes.addButton(b, k)
++            lay.addWidget(b)
++        self.place = QtWidgets.QSlider(QtCore.Qt.Horizontal)
++        self.place.setRange(0, STEPS)
++        self.place.setMinimumWidth(160)
++        self.place.valueChanged.connect(self.slid)
++        lay.addWidget(self.place, 2)
++        self.number = QtWidgets.QDoubleSpinBox()
++        self.number.setDecimals(1)
++        self.number.setRange(-1e7, 1e7)
++        self.number.setSuffix(" mm")
++        self.number.setKeyboardTracking(False)
++        self.number.valueChanged.connect(self.typed)
++        lay.addWidget(self.number)
++        self.other = QtWidgets.QToolButton()
++        self.other.setText(tr("Other side"))
++        self.other.clicked.connect(self.turn)
++        lay.addWidget(self.other)
++        self.middle = QtWidgets.QToolButton()
++        self.middle.setText(tr("Middle"))
++        self.middle.clicked.connect(self.to_middle)
++        lay.addWidget(self.middle)
++        line = QtWidgets.QFrame()
++        line.setFrameShape(QtWidgets.QFrame.VLine)
++        line.setStyleSheet("color: palette(mid);")
++        lay.addWidget(line)
++        lay.addWidget(QtWidgets.QLabel(tr("Pull apart")))
++        self.pull = QtWidgets.QSlider(QtCore.Qt.Horizontal)
++        self.pull.setRange(0, STEPS)
++        self.pull.setMinimumWidth(110)
++        self.pull.valueChanged.connect(self.pulled)
++        lay.addWidget(self.pull, 1)
++        end = QtWidgets.QToolButton()
++        end.setText("✕")
++        end.setAutoRaise(True)
++        end.setToolTip(tr("Close: the model as it was (Esc)"))
++        end.clicked.connect(self.end)
++        lay.addWidget(end)
++        self.several = len(self.look.shapes) > 1
++        self.pull.setEnabled(self.several)
++        self.rest = QtCore.QTimer(self)
++        self.rest.setSingleShot(True)
++        self.rest.setInterval(REST)
++        self.rest.timeout.connect(self.fill)
++        self.waiting = []
++        self.next = QtCore.QTimer(self)
++        self.next.setInterval(0)
++        self.next.timeout.connect(self.fill_next)
++        self.again = QtCore.QTimer(self)
++        self.again.setSingleShot(True)
++        self.again.setInterval(300)
++        self.again.timeout.connect(self.read_again)
++        esc = QtGui.QShortcut(QtGui.QKeySequence(QtCore.Qt.Key_Escape), self)
++        esc.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
++        esc.activated.connect(self.end)
++        App.addDocumentObserver(self)
++        self.usable()
++        self.settle()
++        self.show()
++        self.raise_()
++
++    # -- where it is
++    def settle(self):
++        """At the foot of the view, in its middle"""
++        room = self.viewport.width() - 24
++        self.adjustSize()
++        self.resize(max(self.minimumSizeHint().width(), min(room, 760)), self.sizeHint().height())
++        at = self.viewport.mapTo(self.parentWidget(), QtCore.QPoint(
++            max(12, (self.viewport.width() - self.width()) // 2), self.viewport.height() - self.height() - 14))  # fmt: skip
++        self.move(at)
++
++    def eventFilter(self, _obj, event):
++        kind = event.type()
++        if not self.closed:
++            if kind == QtCore.QEvent.Resize:
++                QtCore.QTimer.singleShot(0, self.settle)
++            elif kind == QtCore.QEvent.Hide:
++                self.hide()
++            elif kind == QtCore.QEvent.Show:
++                self.show()
++                QtCore.QTimer.singleShot(0, self.settle)
++        return False
++
++    # -- the cut
++    def usable(self):
++        on = self.look.axis is not None
++        for w in (self.place, self.number, self.other, self.middle):
++            w.setEnabled(on)
++
++    def choose(self, axis):
++        for b in self.axes.buttons():
++            b.setChecked(self.axes.id(b) == axis)
++        look = self.look
++        if axis is None:
++            look.cut(None, 0.0, False)
++        else:
++            look.axis = axis
++            low, high = look.extent()
++            self.cut_at((low + high) / 2, look.towards_eye(axis))
++        self.usable()
++
++    def cut_at(self, at, keep_high=None):
++        look = self.look
++        if look.axis is None:
++            return
++        look.cut(look.axis, at, look.keep_high if keep_high is None else keep_high)
++        low, high = look.extent()
++        for w, value in ((self.place, round((at - low) / ((high - low) or 1.0) * STEPS)), (self.number, at)):
++            w.blockSignals(True)
++            w.setValue(value)
++            w.blockSignals(False)
++        self.next.stop()
++        self.rest.start()
++
++    def slid(self, value):
++        low, high = self.look.extent()
++        self.cut_at(low + (high - low) * value / STEPS)
++
++    def typed(self, value):
++        self.cut_at(value)
++
++    def turn(self):
++        self.cut_at(self.look.at, not self.look.keep_high)
++
++    def to_middle(self):
++        low, high = self.look.extent()
++        self.cut_at((low + high) / 2)
++
++    def fill(self):
++        """The cut faces, once the slider rests"""
++        if self.closed or self.look.axis is None:
++            return
++        self.look.clear_caps()
++        self.waiting = self.look.cut_parts()
++        self.next.start()
++
++    def fill_next(self):
++        timer = QtCore.QElapsedTimer()
++        timer.start()
++        while self.waiting and timer.elapsed() < 20:
++            self.look.fill(self.waiting.pop())
++        if not self.waiting:
++            self.next.stop()
++
++    # -- pulled apart
++    def pulled(self, value):
++        self.look.pull(value / STEPS)
++        if self.look.axis is not None:
++            self.look.clear_caps()
++            low, high = self.look.extent()
++            self.cut_at(min(max(self.look.at, low), high))
++
++    # -- the document
++    def read_again(self):
++        if not self.closed:
++            self.look.read()
++            if self.look.axis is not None:
++                self.cut_at(self.look.at)
++
++    def slotRecomputedDocument(self, doc):
++        if doc == self.doc and not self.closed:
++            self.again.start()
++
++    def slotDeletedDocument(self, doc):
++        if doc == self.doc:
++            self.end()
++
++    def end(self):
++        global _bar
++        if self.closed:
++            return
++        self.closed = True
++        for t in (self.rest, self.next, self.again):
++            t.stop()
++        App.removeDocumentObserver(self)
++        try:
++            self.viewport.removeEventFilter(self)
++            self.look.close()
++        except (RuntimeError, ReferenceError):
++            pass  # the view is gone already
++        self.hide()
++        self.deleteLater()
++        if _bar is self:
++            _bar = None
++
++
++def _view():
++    gdoc = Gui.ActiveDocument
++    view = gdoc.ActiveView if gdoc else None
++    return view if view is not None and hasattr(view, "getSceneGraph") and hasattr(view, "graphicsView") else None
++
++
++class LookInsideCommand:
++    def GetResources(self):
++        return {
++            "Pixmap": "Std_ToggleClipPlane",
++            "MenuText": QT_TRANSLATE_NOOP("Unified_LookInside", "Look Inside (Cut, Pull Apart)"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Unified_LookInside",
++                "Cuts the model with a plane and pulls its parts apart, only on the screen: the model does not "
++                "change. Again to close",
++            ),
++        }
++
++    def IsActive(self):
++        return _bar is not None or _view() is not None
++
++    def Activated(self):
++        global _bar
++        if _bar is not None:
++            same = _bar.viewport is _view().graphicsView().viewport() if _view() else True
++            _bar.end()
++            if same:
++                return
++        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
++        try:
++            _bar = LookBar(App.ActiveDocument, _view())
++        finally:
++            QtWidgets.QApplication.restoreOverrideCursor()
++
++
++Gui.addCommand("Unified_LookInside", LookInsideCommand())
+diff --git a/src/Mod/Unified/RequirementsGui.py b/src/Mod/Unified/RequirementsGui.py
+index 3a5e6b8f2..e24dc4372 100644
+--- a/src/Mod/Unified/RequirementsGui.py
++++ b/src/Mod/Unified/RequirementsGui.py
+@@ -206,7 +206,7 @@ class RequirementsPanel:
+         self.measure_changed()
+         self.where.setText(", ".join(picks[:2]))
+         self.fill()
+-        if self.lines and len(DesignCheck._part_candidates(doc)) <= BY_ITSELF:
++        if self.lines and sum(1 for _ in DesignCheck._part_candidates(doc)) <= BY_ITSELF:
+             self.measure_all()
+         Gui.Selection.addObserver(self)
+         App.addDocumentObserver(self)
+diff --git a/src/Mod/Unified/TestLookInsideGui.py b/src/Mod/Unified/TestLookInsideGui.py
+new file mode 100644
+index 000000000..151a23d68
+--- /dev/null
++++ b/src/Mod/Unified/TestLookInsideGui.py
+@@ -0,0 +1,100 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The cut and the parts pulled apart in the 3D view (LookInsideGui.py):
++#   FreeCAD -t TestLookInsideGui
++
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++import Part
++from PySide import QtCore, QtWidgets
++
++import LookInsideGui
++
++
++def wait(ms=300):
++    timer = QtCore.QElapsedTimer()
++    timer.start()
++    while timer.elapsed() < ms:
++        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
++
++
++def area(points, triangles):
++    return sum((points[b] - points[a]).cross(points[c] - points[a]).Length / 2 for a, b, c in triangles)
++
++
++class LookInsideTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("Inside")
++        pipe = Part.makeCylinder(10, 40).cut(Part.makeCylinder(6, 40))
++        self.pipe = self.doc.addObject("Part::Feature", "Pipe")
++        self.pipe.Shape = pipe
++        group = self.doc.addObject("App::Part", "Turned")
++        group.Placement = App.Placement(App.Vector(60, 0, 0), App.Rotation(App.Vector(0, 0, 1), 90))
++        self.block = group.newObject("Part::Box", "Block")
++        self.doc.recompute()
++        self.view = Gui.getDocument(self.doc.Name).ActiveView
++        self.view.viewIsometric()
++        self.children = self.view.getSceneGraph().getNumChildren()
++        Gui.runCommand("Unified_LookInside")
++        self.bar = LookInsideGui._bar
++
++    def tearDown(self):
++        if LookInsideGui._bar is not None:
++            LookInsideGui._bar.end()
++        if self.doc is not None:
++            App.closeDocument(self.doc.Name)
++        wait(50)
++
++    def test_the_cut_face_is_a_ring(self):
++        points, triangles = LookInsideGui.cut_faces(self.pipe.Shape, App.Vector(0, 0, 1), 20, 0.001)
++        self.assertAlmostEqual(area(points, triangles) / (3.14159265 * (100 - 36)), 1, 2)
++        # right at its end the plane is beside, not nowhere
++        points, triangles = LookInsideGui.cut_faces(self.pipe.Shape, App.Vector(1, 0, 0), 0, 0.01)
++        self.assertAlmostEqual(area(points, triangles), 2 * 4 * 40, 3)
++
++    def test_cut_slide_turn(self):
++        look = self.bar.look
++        self.bar.axes.button(0).click()
++        self.assertTrue(look.clip.on.getValue())
++        self.assertAlmostEqual(look.at, (look.box.XMin + look.box.XMax) / 2)
++        high = look.keep_high
++        self.bar.turn()
++        self.assertNotEqual(look.keep_high, high)
++        self.bar.number.setValue(0)
++        wait(500)
++        self.assertEqual(look.caps.getNumChildren() - look.hold, 1)  # the pipe, not the block
++        self.bar.axes.button(0).click()
++        self.assertFalse(look.clip.on.getValue())
++        self.assertEqual(look.caps.getNumChildren(), look.hold)
++
++    def test_apart_and_back(self):
++        look = self.bar.look
++        self.bar.pull.setValue(LookInsideGui.STEPS)
++        self.assertEqual(len(look.moves), 2)
++        # inside a turned container the block still goes straight away from the middle
++        far = look.far("Block")
++        node = self.block.ViewObject.RootNode.getChild(0)
++        moved = App.Rotation(App.Vector(0, 0, 1), 90).multVec(App.Vector(*node.translation.getValue().getValue()))
++        self.assertLess((moved - far).Length, 1e-4)
++        self.assertEqual(self.block.Placement, App.Placement())
++        self.bar.axes.button(0).click()
++        low, high = look.extent()
++        self.assertLess(low, look.box.XMin - 1)
++        self.assertGreater(high, look.box.XMax + 1)
++        Gui.runCommand("Unified_LookInside")  # again: closed, everything as it was
++        self.assertIsNone(LookInsideGui._bar)
++        self.assertNotEqual(self.block.ViewObject.RootNode.getChild(0).getTypeId().getName().getString(), "Translation")
++        self.assertEqual(self.view.getSceneGraph().getNumChildren(), self.children)
++        self.assertFalse(self.doc.UndoCount)
++
++    def test_the_document_closed_under_it(self):
++        self.bar.axes.button(2).click()
++        App.closeDocument(self.doc.Name)
++        self.doc = None
++        wait()
++        self.assertIsNone(LookInsideGui._bar)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

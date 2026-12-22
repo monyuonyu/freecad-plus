@@ -1,0 +1,638 @@
+From 124712485f08a3833132ca138ecd3b56b0e89f9e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 07:18:18 +0900
+Subject: [PATCH 1232/1271] Unified: conditions written in the design
+ (Requirements), measured with the design check
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+wall(板) >= 3, gap(A, B) >= 0.2, size_x, mass, distance of two named faces ...
+One not met is an error with the value and where; one that cannot be measured is
+not a pass.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/CMakeLists.txt      |   2 +-
+ src/Mod/Unified/DesignCheck.py      |  21 +-
+ src/Mod/Unified/Requirements.py     | 416 ++++++++++++++++++++++++++++
+ src/Mod/Unified/TestRequirements.py | 118 ++++++++
+ 4 files changed, 555 insertions(+), 2 deletions(-)
+ create mode 100644 src/Mod/Unified/Requirements.py
+ create mode 100644 src/Mod/Unified/TestRequirements.py
+
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index decefa8fd..ba43a6357 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -148,7 +148,7 @@ endif(BUILD_GUI)
+ # The "in effect up to here" line of a part's history (the body's Tip, never named so), what a
+ # pick is called in words, and the short task panels: the logic tested headless
+ # ("FreeCADCmd -t TestHistoryLine", "FreeCADCmd -t TestSelectionWords", "FreeCADCmd -t TestWording")
+-list(APPEND Unified_Scripts HistoryLine.py TestHistoryLine.py SelectionWords.py TestSelectionWords.py ShapeNames.py TestShapeNames.py TestLooseOutline.py AssemblyCopies.py TestAssemblyCopies.py TestRecompute.py TestAssemblySolve.py TestPartDesignFixes.py
++list(APPEND Unified_Scripts HistoryLine.py TestHistoryLine.py SelectionWords.py TestSelectionWords.py ShapeNames.py TestShapeNames.py Requirements.py TestRequirements.py TestLooseOutline.py AssemblyCopies.py TestAssemblyCopies.py TestRecompute.py TestAssemblySolve.py TestPartDesignFixes.py
+     TaskPanels.py TestTaskPanels.py Wording.py TestWording.py)
+ if(BUILD_GUI)
+     list(APPEND Unified_Scripts HistoryLineGui.py SelectionWordsGui.py TaskPanelsGui.py HoleMultiGui.py AssemblyCopiesGui.py FollowGui.py MotionVideoGui.py
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 41d96f867..52e91a791 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -97,6 +97,7 @@ RULES = {
+     "contact_island": QT_TRANSLATE_NOOP("DesignCheck", "Parts not joined to the ground"),
+     "thread_missing": QT_TRANSLATE_NOOP("DesignCheck", "Screw in no thread"),
+     "duplicate": QT_TRANSLATE_NOOP("DesignCheck", "Same part twice in the same place"),
++    "requirement": QT_TRANSLATE_NOOP("DesignCheck", "Requirement not met"),
+ }
+ 
+ 
+@@ -110,6 +111,7 @@ CHECK_RULES = {
+     "sketches": ["sketch_conflict", "sketch_redundant", "sketch_malformed", "sketch_free"],
+     "drawings": ["drawing_dim", "drawing_view"],
+     "assemblies": ["joint_broken"],
++    "requirements": ["requirement"],
+     "interference": ["interference", "duplicate", "interference_unchecked", "thread_fit", "thread_short", "thread_nut",
+                      "thread_engagement",
+                      "overlap_allowed", "floating"],
+@@ -824,6 +826,22 @@ def check_loaded(doc, issues, opt):
+                             names))  # fmt: skip
+ 
+ 
++def check_requirements(doc, issues, opt, shapes=None):
++    """The conditions written in the document (Requirements.py): one not met is an error, one that
++    cannot be measured a warning, never passed over"""
++    import Requirements
++
++    if not Requirements.read(doc):
++        return
++    for row in Requirements.check(doc, shapes=shapes):
++        if row["result"] == "pass":
++            continue
++        at = App.Vector(*row["at"]) if "at" in row else None
++        issue = Issue(ERROR if row["result"] == "fail" else WARNING, "requirement", Requirements.text(row), (), at)
++        issue.extra["requirement"] = row
++        issues.append(issue)
++
++
+ def check_features(doc, issues, opt):
+     for o in doc.Objects:
+         try:
+@@ -5600,7 +5618,8 @@ def iter_run(doc=None, **options):
+     for name, check in (("loaded", check_loaded), ("features", check_features), ("bodies", check_bodies),
+                         ("hidden", check_hidden), ("shapes", None),
+                         ("sketches", check_sketches), ("drawings", check_drawings),
+-                        ("assemblies", check_assemblies)):  # fmt: skip
++                        ("assemblies", check_assemblies),
++                        ("requirements", lambda d, i, o: check_requirements(d, i, o, shapes))):  # fmt: skip
+         start = time.perf_counter()
+         if check is None:
+             for waits in iter_check_shapes(doc, issues, opt, shapes):
+diff --git a/src/Mod/Unified/Requirements.py b/src/Mod/Unified/Requirements.py
+new file mode 100644
+index 000000000..cb718ee1a
+--- /dev/null
++++ b/src/Mod/Unified/Requirements.py
+@@ -0,0 +1,416 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++
++"""What the design has to meet, written in the design: one condition a line, measured on the shapes.
++
++    wall(板) >= 3                   the thinnest wall, mm              # the screw pulls here
++    gap(板, 蓋) >= 0.2              the smallest distance of two parts
++    size_x(板) <= 60                the box (size_y, size_z); size_x() of everything
++    mass(板) < 200 g                kg, g; mass() of everything. Not known without a material
++    volume(板) = 5834.5 +- 0.1      mm³
++    distance(板/side@-x, 板/side@+x) = 40 +- 0.05     two faces by name (ShapeNames.py)
++    diameter(Holes/inner(1)) = 4.5
++    parts() = 12                    how many parts
++
++After "#": why (kept with the condition and said when it is not met). They are kept in a text
++object of the document (label "Requirements"), seen in the tree and saved in the .FCStd.
++
++    Requirements.write(doc, ["wall(板) >= 3  # why"])   put them in (all of them)
++    Requirements.read(doc)                              -> [text]
++    Requirements.check(doc)                             -> [{"condition", "result", "measured", ...}]
++    Requirements.check(doc, ["gap(A, B) >= 2"])         others than those kept
++
++"result" is "pass", "fail" or "unknown". What cannot be measured (no such part, no material, a name
++that means two faces) is unknown, with the reason, and never a pass. "at": where it was measured.
++"""
++
++import math
++import re
++
++import FreeCAD as App
++import Part
++
++translate = App.Qt.translate
++
++NAME = "Requirements"
++_LINE = re.compile(
++    r"^(?P<measure>[^\W\d]\w*)\s*\((?P<args>.*)\)\s*(?P<op><=|>=|==|=|<|>|≤|≥)\s*(?P<value>-?\d+(?:\.\d+)?)"
++    r"\s*(?P<unit>[^\d\s+±-]\S*)?\s*(?:(?:\+-|±)\s*(?P<tol>\d+(?:\.\d+)?)\s*(?:[^\d\s]\S*)?)?$"
++)
++# to mm, mm³, kg, degrees
++UNITS = {"length": {"mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4, "um": 0.001, "µm": 0.001},
++         "volume": {"mm3": 1.0, "mm³": 1.0, "cm3": 1000.0, "cm³": 1000.0},
++         "area": {"mm2": 1.0, "mm²": 1.0, "cm2": 100.0, "cm²": 100.0},
++         "mass": {"kg": 1.0, "g": 0.001}, "count": {}}  # fmt: skip
++
++
++class Unknown(Exception):
++    """It cannot be measured; the reason"""
++
++
++class ConditionError(ValueError):
++    """The line is no condition"""
++
++
++def _split(text):
++    """The arguments, at the commas outside of brackets"""
++    out, depth, now = [], 0, ""
++    for c in text:
++        depth += (c == "(") - (c == ")")
++        if c == "," and depth == 0:
++            out.append(now.strip())
++            now = ""
++        else:
++            now += c
++    return [a for a in out + [now.strip()] if a]
++
++
++def parse(line):
++    """{"condition", "why", "measure", "args", "op", "value", "tol"}; None for an empty line or a comment.
++    (a "#" in the name of a face, inner#2, has no space before it)"""
++    text, _, why = (" " + line).partition(" #")
++    text = text.strip()
++    if not text:
++        return None
++    m = _LINE.match(text)
++    if m is None:
++        raise ConditionError(translate("Requirements", "“{}” is no condition: it is written like wall(Part) >= 3").format(text))
++    if m.group("measure") not in MEASURES:
++        raise ConditionError(translate("Requirements", "“{}” is not measured here. There are: {}").format(
++            m.group("measure"), ", ".join(sorted(MEASURES))))  # fmt: skip
++    _function, kind, (least, most) = MEASURES[m.group("measure")]
++    args = _split(m.group("args"))
++    if not least <= len(args) <= most:
++        raise ConditionError(translate("Requirements", "“{}”: {} names are given, {} are needed").format(
++            text, len(args), least if least == most else "%d-%d" % (least, most)))  # fmt: skip
++    unit, factor = m.group("unit"), 1.0
++    if kind == "mass" and not unit:
++        raise ConditionError(translate("Requirements", "“{}”: say g or kg").format(text))
++    if unit:
++        if unit not in UNITS[kind]:
++            raise ConditionError(translate("Requirements", "“{}”: the unit “{}” does not fit ({})").format(
++                text, unit, ", ".join(UNITS[kind]) or "-"))  # fmt: skip
++        factor = UNITS[kind][unit]
++    op = {"==": "=", "≤": "<=", "≥": ">="}.get(m.group("op"), m.group("op"))
++    tol = float(m.group("tol") or 0.0)
++    if tol and op != "=":
++        raise ConditionError(translate("Requirements", "“{}”: +- goes with =").format(text))
++    return {"condition": text, "why": why.strip(), "measure": m.group("measure"), "args": args, "op": op,
++            "value": float(m.group("value")) * factor, "tol": tol * factor, "unit": unit, "factor": factor}  # fmt: skip
++
++
++# ------------------------------------------------------------------ what is measured
++
++
++class _Model:
++    """The parts of the document, in the axes of the document"""
++
++    def __init__(self, doc, shapes=None):
++        import DesignCheck
++
++        self.doc = doc
++        self.shapes = {n: s for n, s in (shapes if shapes is not None else DesignCheck.parts(doc)).items()
++                       if not DesignCheck.is_reserved_space(doc.getObject(n))}  # fmt: skip
++
++    def part(self, name):
++        found = [n for n in self.shapes if name in (n, self.doc.getObject(n).Label)]
++        if not found:
++            hidden = [o for o in self.doc.Objects if name in (o.Name, o.Label)]
++            if hidden:
++                raise Unknown(translate("Requirements", "“{}” is not among the visible parts").format(name))
++            import difflib
++
++            labels = [self.doc.getObject(n).Label for n in self.shapes]
++            near = difflib.get_close_matches(name, labels, 5, 0.4) or labels[:8]
++            raise Unknown(translate("Requirements", "there is no part “{}”. There are: {}").format(name, ", ".join(near)))
++        exact = [n for n in found if n == name]
++        if len(found) > 1 and not exact:
++            raise Unknown(translate("Requirements", "several parts are called “{}”: {}").format(name, ", ".join(found)))
++        return (exact or found)[0]
++
++    def solid(self, name):
++        n = self.part(name)
++        if not self.shapes[n].countElement("Solid"):
++            raise Unknown(translate("Requirements", "“{}” is no solid").format(name))
++        return n, self.shapes[n]
++
++    def box(self, args):
++        shapes = [self.shapes[self.part(a)] for a in args] or list(self.shapes.values())
++        if not shapes:
++            raise Unknown(translate("Requirements", "there are no parts"))
++        box = App.BoundBox()
++        for s in shapes:
++            box.add(s.optimalBoundingBox(False))
++        return box
++
++    def face(self, name):
++        """A face by its name: of the one part that has it"""
++        import ShapeNames
++
++        found, why = [], None
++        for n, shape in self.shapes.items():
++            obj = self.doc.getObject(n)
++            try:
++                found.append((n, shape.getElement(ShapeNames.one(obj, name))))
++            except ShapeNames.ShapeNameError as e:
++                step = name.split("/")[0].strip()
++                if why is None or step in {x for r in ShapeNames._rows(obj) for x in (r["step"].Name, r["step"].Label)}:
++                    why = e
++        if len(found) != 1:
++            raise Unknown(str(why) if why is not None and not found
++                          else translate("Requirements", "several parts have a face “{}”").format(name))  # fmt: skip
++        return found[0]
++
++
++def _size(axis):
++    def measure(model, args):
++        return getattr(model.box(args), axis + "Length"), {}
++
++    return measure
++
++
++def _mass(model, args):
++    import MassReport
++
++    names = [model.solid(a)[0] for a in args] or [n for n, s in model.shapes.items() if s.countElement("Solid")]
++    total = 0.0
++    for n in names:
++        obj = model.doc.getObject(n)
++        d = MassReport.density_of(obj)
++        if "mass" in d:
++            total += d["mass"]
++            continue
++        if d["from"].startswith("仮定"):
++            raise Unknown(translate("Requirements", "“{}” has no material: its mass is not known").format(obj.Label))
++        total += d["density"] * model.shapes[n].Volume * 1e-9
++    return total, {}
++
++
++def _volume(model, args):
++    names = [model.solid(a)[0] for a in args] or list(model.shapes)
++    return sum(model.shapes[n].Volume for n in names), {}
++
++
++def _parts(model, _args):
++    return len(model.shapes), {}
++
++
++def _gap(model, args):
++    (a, sa), (b, sb) = model.solid(args[0]), model.solid(args[1])
++    if a == b:
++        raise Unknown(translate("Requirements", "both are the same part"))
++    distance, points, _ = sa.distToShape(sb)
++    more = {"at": points[0][0] if points else None}
++    if distance < 1e-7 and sa.common(sb).Volume > 1e-6:
++        more["note"] = translate("Requirements", "they overlap")
++    return distance, more
++
++
++def _distance(model, args):
++    faces = [model.face(a)[1] for a in args]
++    distance, points, _ = faces[0].distToShape(faces[1])
++    return distance, {"at": points[0][0] if points else None}
++
++
++def _diameter(model, args):
++    face = model.face(args[0])[1]
++    if type(face.Surface).__name__ != "Cylinder":
++        raise Unknown(translate("Requirements", "“{}” is not a round face").format(args[0]))
++    return 2 * face.Surface.Radius, {"at": App.Vector(face.Surface.Center)}
++
++
++def _area(model, args):
++    face = model.face(args[0])[1]
++    return face.Area, {"at": face.CenterOfMass}
++
++
++def thinnest(shape, step=None):
++    """(thickness, point) of the thinnest wall: from points all over the skin straight in, to the
++    first face that looks the other way (within 60 degrees: the two sides of a sharp corner are no
++    wall). None when there is none. The points are not everywhere: a thin place smaller than step
++    (1/40 of the diagonal, 0.3 to 5 mm) with no face of its own can be missed."""
++    solids = shape.Solids
++    if not solids:
++        return None
++    step = step or min(5.0, max(0.3, shape.BoundBox.DiagonalLength / 40.0))
++    import numpy as np
++
++    best = None
++    for solid in solids:
++        points, tris = solid.tessellate(min(0.1, step / 3.0))
++        pts, tri = np.array([tuple(p) for p in points]), np.array(tris)
++        a, ab, ac = pts[tri[:, 0]], pts[tri[:, 1]] - pts[tri[:, 0]], pts[tri[:, 2]] - pts[tri[:, 0]]
++        normal = np.cross(ab, ac)
++        length = np.linalg.norm(normal, axis=1)
++        good = length > 1e-12
++        a, ab, ac, normal = a[good], ab[good], ac[good], normal[good] / length[good][:, None]
++        longest = np.sqrt(np.maximum(np.maximum((ab**2).sum(1), (ac**2).sum(1)), ((ac - ab) ** 2).sum(1)))
++        # points all over the skin: the big triangles divided, of many small ones one in each cell
++        rough = {}
++        for i, k in enumerate(np.clip(np.ceil(longest / step), 1, 40).astype(int)):
++            for u in range(k):
++                for v in range(k - u):
++                    p = a[i] + ab[i] * ((u + 1 / 3.0) / k) + ac[i] * ((v + 1 / 3.0) / k)
++                    cell = (*np.floor(p / step).astype(int), *np.round(normal[i] * 4).astype(int))
++                    rough.setdefault(cell, (p, i))
++        start = np.array([p for p, _ in rough.values()])
++        n = normal[[i for _, i in rough.values()]]
++        rows = max(1, 2000000 // len(a))
++        for first in range(0, len(start), rows):
++            # (Moeller and Trumbore: where each line straight in meets each triangle)
++            p, way = start[first:first + rows], -n[first:first + rows]
++            h = np.cross(way[:, None, :], ac[None, :, :])
++            det = (h * ab[None, :, :]).sum(2)
++            with np.errstate(divide="ignore", invalid="ignore"):
++                f = 1.0 / det
++                to = p[:, None, :] - a[None, :, :]
++                u = f * (to * h).sum(2)
++                q = np.cross(to, ab[None, :, :])
++                v = f * (way[:, None, :] * q).sum(2)
++                d = f * (ac[None, :, :] * q).sum(2)
++                hit = (np.abs(det) > 1e-12) & (u > -1e-9) & (v > -1e-9) & (u + v < 1 + 1e-9) & (d > 1e-3)
++            d = np.where(hit, d, np.inf)
++            to_face = d.argmin(1)  # where the line comes out of the solid again
++            out = d[np.arange(len(p)), to_face]
++            facing = (normal[to_face] * way).sum(1) >= 0.5
++            out = np.where(facing, out, np.inf)
++            i = int(out.argmin())
++            if np.isfinite(out[i]) and (best is None or out[i] < best[0]):
++                best = (float(out[i]), App.Vector(*p[i]), App.Vector(*-way[i]), solid)
++    if best is None:
++        return None
++    return _exact(best)
++
++
++def _exact(best):
++    """The thickness on the true faces there, not on the triangles"""
++    d, p, _n, solid = best
++    v = Part.Vertex(p)
++    face = min(solid.Faces, key=lambda f: f.distToShape(v)[0])
++    try:
++        u, w = face.Surface.parameter(p)
++        q, n = face.Surface.value(u, w), face.normalAt(u, w)
++        if n.dot(_n) < 0:
++            n = -n
++        inside = Part.makeLine(q + n * (0.01 * d), q - n * (d * 1.5 + 0.1)).common(solid)
++        near = [e for e in inside.Edges if e.distToShape(Part.Vertex(q))[0] < 1e-4]
++        if len(near) == 1 and abs(near[0].Length - d) < 0.2 * d + 0.05:
++            return near[0].Length, q
++    except Exception:  # noqa: BLE001 - the triangles' value stands
++        pass
++    return d, p
++
++
++def _wall(model, args):
++    n, shape = model.solid(args[0])
++    found = thinnest(shape)
++    if found is None:
++        raise Unknown(translate("Requirements", "no wall found in “{}”").format(args[0]))
++    return found[0], {"at": found[1], "note": translate("Requirements", "measured at points of the skin")}
++
++
++# name: (function, kind, (least, most) names)
++MEASURES = {
++    "wall": (_wall, "length", (1, 1)),
++    "gap": (_gap, "length", (2, 2)),
++    "size_x": (_size("X"), "length", (0, 99)),
++    "size_y": (_size("Y"), "length", (0, 99)),
++    "size_z": (_size("Z"), "length", (0, 99)),
++    "mass": (_mass, "mass", (0, 99)),
++    "volume": (_volume, "volume", (0, 99)),
++    "parts": (_parts, "count", (0, 0)),
++    "distance": (_distance, "length", (2, 2)),
++    "diameter": (_diameter, "length", (1, 1)),
++    "area": (_area, "area", (1, 1)),
++}
++
++
++def _met(value, c):
++    # (what is left of a calculation is no difference: 3.0000000001 is 3)
++    eps = 1e-6 * max(1.0, abs(c["value"]))
++    if c["op"] == "=":
++        return abs(value - c["value"]) <= c["tol"] + eps
++    if c["op"] == "<=":
++        return value <= c["value"] + eps
++    if c["op"] == ">=":
++        return value >= c["value"] - eps
++    if c["op"] == "<":
++        return value < c["value"] - eps
++    return value > c["value"] + eps
++
++
++# ------------------------------------------------------------------ in the document
++
++
++def _holder(doc):
++    for o in doc.Objects:
++        if o.TypeId == "App::TextDocument" and (o.Name == NAME or o.Label in (NAME, "条件")):
++            return o
++    return None
++
++
++def read(doc):
++    """The lines kept in the document"""
++    holder = _holder(doc)
++    return [] if holder is None else [x for x in holder.Text.splitlines() if x.strip()]
++
++
++def write(doc, lines):
++    """Keep these conditions in the document, in place of those there; each is looked at first"""
++    for line in lines:
++        parse(line)
++    holder = _holder(doc)
++    if holder is None:
++        holder = doc.addObject("App::TextDocument", NAME)
++        holder.Label = translate("Requirements", "Requirements")
++    holder.Text = "\n".join(lines) + "\n"
++    return holder
++
++
++def check(doc, lines=None, shapes=None):
++    """Measure the conditions (those of the document, or lines)"""
++    lines = read(doc) if lines is None else lines
++    model, out = None, []
++    for line in lines:
++        row = {"condition": line.strip(), "result": "unknown"}
++        try:
++            c = parse(line)
++            if c is None:
++                continue
++            row["condition"] = c["condition"]
++            if c["why"]:
++                row["why"] = c["why"]
++            model = model or _Model(doc, shapes)
++            value, more = MEASURES[c["measure"]][0](model, c["args"])
++            if not math.isfinite(value):
++                raise Unknown(translate("Requirements", "the size is not a number (a broken shape)"))
++            row["result"] = "pass" if _met(value, c) else "fail"
++            row["measured"] = round(value / c["factor"], 4)
++            row["unit"] = c["unit"] or {"length": "mm", "volume": "mm³", "area": "mm²", "count": ""}[MEASURES[c["measure"]][1]]
++            if more.get("at") is not None:
++                row["at"] = [round(v, 3) + 0.0 for v in more["at"]]
++            if more.get("note"):
++                row["note"] = more["note"]
++        except (Unknown, ConditionError) as e:
++            row["reason"] = str(e)
++        except Exception as e:  # noqa: BLE001 - what went wrong is said; it is not a pass
++            row["reason"] = "%s: %s" % (type(e).__name__, e)
++        out.append(row)
++    return out
++
++
++def text(row):
++    """A result in a line"""
++    said = {"pass": translate("Requirements", "met"), "fail": translate("Requirements", "NOT met"),
++            "unknown": translate("Requirements", "not known")}[row["result"]]  # fmt: skip
++    line = "%s: %s" % (row["condition"], said)
++    if "measured" in row:
++        line += translate("Requirements", ", it is {}").format(("%g %s" % (row["measured"], row["unit"])).strip())
++    if "at" in row:
++        line += translate("Requirements", " at ({})").format(", ".join("%g" % v for v in row["at"]))
++    if row.get("reason"):
++        line += " (%s)" % row["reason"]
++    elif row.get("note") and row["result"] != "pass":
++        line += " (%s)" % row["note"]
++    if row.get("why") and row["result"] != "pass":
++        line += translate("Requirements", ". Why: {}").format(row["why"])
++    return line
+diff --git a/src/Mod/Unified/TestRequirements.py b/src/Mod/Unified/TestRequirements.py
+new file mode 100644
+index 000000000..af5f368a5
+--- /dev/null
++++ b/src/Mod/Unified/TestRequirements.py
+@@ -0,0 +1,118 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The conditions written in a design (Requirements.py):
++#   FreeCADCmd -t TestRequirements
++
++import os
++import tempfile
++import unittest
++
++import FreeCAD as App
++import Part
++
++import DesignCheck
++import Requirements as R
++from TestShapeNames import plate
++
++V = App.Vector
++
++
++class RequirementsTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("Conditions", hidden=True)
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def one(self, line):
++        return R.check(self.doc, [line])[0]
++
++    def add(self, label, shape):
++        o = self.doc.addObject("Part::Feature", "Part")
++        o.Label, o.Shape = label, shape
++        return o
++
++    def test_the_sizes_of_a_plate(self):
++        plate(self.doc).Label = "台"
++        for line, value in (("size_x(台) <= 40", 40), ("size_z(台) = 5", 5), ("size_y() = 30 mm", 30),
++                            ("volume(台) = 5841 +- 0.5", 5840.957), ("parts() = 1", 1), ("size_x(台) = 4 cm", 4),
++                            ("distance(板/side@-x, 板/side@+x) = 40 ± 0.05", 40),
++                            ("diameter(Holes/inner(2)) = 4.5", 4.5)):  # fmt: skip
++            row = self.one(line)
++            self.assertEqual(row["result"], "pass", row)
++            self.assertAlmostEqual(row["measured"], value, 2, line)
++        row = self.one("size_x(台) < 40   # the case is 40 wide")
++        self.assertEqual((row["result"], row["why"]), ("fail", "the case is 40 wide"))
++
++    def test_the_thinnest_wall(self):
++        # 2 mm between the hole and the edge, 5 mm everywhere else
++        block = Part.makeBox(40, 30, 5).cut(Part.makeCylinder(3, 5, V(5, 15, 0)))
++        self.add("板", block)
++        row = self.one("wall(板) >= 3")
++        self.assertEqual(row["result"], "fail")
++        self.assertAlmostEqual(row["measured"], 2.0, 1)
++        self.assertLess(row["at"][0], 2.5)
++        self.assertAlmostEqual(row["at"][1], 15, 0)
++        # the floor of a pocket
++        self.add("皿", Part.makeBox(40, 30, 10).cut(Part.makeBox(30, 20, 9, V(5, 5, 1.2))))
++        row = self.one("wall(皿) >= 1.2")
++        self.assertEqual((row["result"], row["measured"]), ("pass", 1.2))
++        # a tube, a ball (its walls are its diameter), a wedge whose corner is no wall
++        self.add("管", Part.makeCylinder(10, 20).cut(Part.makeCylinder(8.5, 20)))
++        self.assertAlmostEqual(self.one("wall(管) >= 1")["measured"], 1.5, 2)
++        self.add("玉", Part.makeSphere(10))
++        self.assertAlmostEqual(self.one("wall(玉) >= 1")["measured"], 20, 1)
++
++    def test_the_gap_of_two_parts(self):
++        self.add("A", Part.makeBox(10, 10, 10))
++        b = self.add("B", Part.makeBox(10, 10, 10, V(10.5, 0, 0)))
++        self.assertEqual(self.one("gap(A, B) >= 0.5")["result"], "pass")
++        row = self.one("gap(A, B) >= 0.6")
++        self.assertEqual((row["result"], row["measured"]), ("fail", 0.5))
++        b.Placement.Base = V(-1, 0, 0)
++        self.doc.recompute()
++        row = self.one("gap(A, B) >= 0.1")
++        self.assertEqual((row["result"], row["measured"]), ("fail", 0))
++        self.assertIn("note", row)
++
++    def test_what_is_not_known_is_no_pass(self):
++        self.add("A", Part.makeBox(10, 10, 10))
++        self.add("線", Part.makeLine(V(0, 0, 0), V(9, 9, 9)))
++        for line in ("mass(A) < 200 g", "gap(A, C) >= 1", "wall(線) >= 1", "diameter(A/top) = 4", "area(A/side) > 1",
++                     "wall(A)", "speed(A) > 1", "wall(A, B) >= 1", "wall(A) >= 1 kg", "mass(A) < 200",
++                     "size_x(A) < 3 +- 1", "__import__('os') = 1"):  # fmt: skip
++            row = self.one(line)
++            self.assertEqual(row["result"], "unknown", row)
++            self.assertTrue(row["reason"], line)
++            self.assertNotIn("Error:", row["reason"])
++
++    def test_the_mass_with_a_material(self):
++        import MassReport
++
++        MassReport.set_material(self.add("A", Part.makeBox(10, 10, 10)), "A5052")
++        row = self.one("mass(A) < 200 g")
++        self.assertEqual(row["result"], "pass")
++        self.assertAlmostEqual(row["measured"], 2.68, 1)
++
++    def test_kept_in_the_file_and_checked_with_the_design(self):
++        self.add("A", Part.makeBox(10, 10, 10))
++        with self.assertRaises(R.ConditionError):
++            R.write(self.doc, ["wall(A) >= three"])
++        self.assertEqual(R.read(self.doc), [])
++        R.write(self.doc, ["# what the case asks for", "size_x(A) <= 10", "size_z(A) <= 9  # the lid", "gap(A, B) >= 1"])
++        with tempfile.TemporaryDirectory(prefix="fc_条件_") as folder:
++            path = os.path.join(folder, "条件.FCStd")
++            self.doc.saveCopy(path)
++            again = App.openDocument(path, hidden=True)
++            try:
++                found = [i for i in DesignCheck.run(again) if i.rule == "requirement"]
++                self.assertEqual([i.severity for i in found], [DesignCheck.ERROR, DesignCheck.WARNING])
++                self.assertIn("the lid", found[0].message)
++                self.assertEqual(found[0].as_dict(again)["requirement"]["measured"], 10)
++                R.write(again, ["size_x(A) <= 10"])
++                self.assertEqual([i for i in DesignCheck.run(again) if i.rule == "requirement"], [])
++            finally:
++                App.closeDocument(again.Name)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

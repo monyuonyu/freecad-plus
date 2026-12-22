@@ -1,0 +1,131 @@
+From 49c4863c083053af4b6c6bd43cfac0f2befbc663 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 09:47:12 +0900
+Subject: [PATCH 1265/1271] The size of a part is that of its surfaces:
+ --step-info, the parts list of the page, the AI chat
+
+A box 60 long with a rounded edge was said to be 60.82 long: the box of the poles.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AITools.py         |  4 +++-
+ src/Mod/Unified/Bom.py             |  3 ++-
+ src/Mod/Unified/DesignFile.py      |  3 ++-
+ src/Mod/Unified/StepTools.py       | 12 +++++++++++-
+ src/Mod/Unified/TestFieldReport.py |  7 +++++++
+ 5 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/src/Mod/Unified/AITools.py b/src/Mod/Unified/AITools.py
+index d85607001..6edbb193f 100644
+--- a/src/Mod/Unified/AITools.py
++++ b/src/Mod/Unified/AITools.py
+@@ -14,6 +14,8 @@ import traceback
+ 
+ import FreeCAD as App
+ 
++import StepTools
++
+ MAX_TEXT = 12000
+ 
+ # run_python の名前空間は会話のあいだ続く（前の回で作った変数を次の回で使える）
+@@ -101,7 +103,7 @@ def _describe(o):
+         try:
+             s = o.Shape
+             if not s.isNull():
+-                bb = s.BoundBox
++                bb = StepTools.true_box(s) if s.countElement("Face") <= 100 else s.BoundBox
+                 d["bbox"] = [round(v, 2) for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)]
+                 if s.countElement("Solid"):
+                     d["volume"] = round(s.Volume, 2)
+diff --git a/src/Mod/Unified/Bom.py b/src/Mod/Unified/Bom.py
+index 866a9446c..9521078f0 100644
+--- a/src/Mod/Unified/Bom.py
++++ b/src/Mod/Unified/Bom.py
+@@ -379,6 +379,7 @@ def page_rows(doc, files=False):
+     the STEP of each part that is made and the DXF of the plates. "make": how it is made (MakingSteps)."""
+     import DesignCheck
+     import MakingSteps
++    import StepTools
+ 
+     out, same = [], {}
+     shapes = DesignCheck.parts(doc)
+@@ -386,7 +387,7 @@ def page_rows(doc, files=False):
+     with tempfile.TemporaryDirectory() as folder:
+         for g in rows(doc):
+             shape = _own_shape(doc.getObject(g["names"][0]))
+-            box = shape.BoundBox
++            box = StepTools.true_box(shape)
+             buy = any(g[k] for k in ("PartNumber", "MPN", "Supplier", "URL", "standard"))
+             name = re.sub(r"[ _-]?\d{3,}$", "", g["name"]) or g["name"]
+             # copies that are not links (Leg, Leg001, ...): the same name, form and fields are one row
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index 85008759b..b411a01c1 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -417,13 +417,14 @@ class Report:
+     def results(self, doc):
+         """What came out, to compare with what was meant: each part's size and volume, each condition"""
+         import Requirements
++        import StepTools
+ 
+         out = []
+         for name, obj in self.parts.items():
+             shape = Part.getShape(obj)
+             if shape.isNull() or not shape.Solids:
+                 continue
+-            b = shape.optimalBoundingBox(False)  # (BoundBox can be larger than the shape)
++            b = StepTools.true_box(shape)
+             out.append(T("{}: {} × {} × {} mm, x {}…{}, y {}…{}, z {}…{}, {} mm³", name, *(
+                 "%.6g" % (round(v, 3) + 0.0) for v in (b.XLength, b.YLength, b.ZLength, b.XMin, b.XMax, b.YMin, b.YMax,
+                                                        b.ZMin, b.ZMax)), "%.1f" % shape.Volume))  # fmt: skip
+diff --git a/src/Mod/Unified/StepTools.py b/src/Mod/Unified/StepTools.py
+index f676b5c83..76b9fa5d0 100644
+--- a/src/Mod/Unified/StepTools.py
++++ b/src/Mod/Unified/StepTools.py
+@@ -147,6 +147,16 @@ def principal_axes(shape):
+     return axes, com
+ 
+ 
++def true_box(shape):
++    """The box of the surfaces themselves. shape.BoundBox is one of their poles: a box 60 long with
++    a rounded edge had 60.82"""
++    try:
++        box = shape.optimalBoundingBox(False)
++    except Exception:  # noqa: BLE001 (an older OCC or a shape it cannot do: the usual box)
++        return shape.BoundBox
++    return box if box.isValid() else shape.BoundBox
++
++
+ def axis_lengths(shape, axes):
+     """The length of shape along each of the axes (unit vectors at right angles): the box of the
+     shape turned into the frame of the axes. Not the spread of the vertices: a round part has few
+@@ -266,7 +276,7 @@ def info(source, mounting=4):
+         name = source
+     else:
+         shape, name = source, ""
+-    bb = shape.BoundBox
++    bb = true_box(shape)
+     data = {"file": name, "solids": shape.countElement("Solid"), "faces": shape.countElement("Face"),
+             "box": {"min": _vec(V(bb.XMin, bb.YMin, bb.ZMin), 3), "max": _vec(V(bb.XMax, bb.YMax, bb.ZMax), 3)},
+             "size": [_r(bb.XLength), _r(bb.YLength), _r(bb.ZLength)]}  # fmt: skip
+diff --git a/src/Mod/Unified/TestFieldReport.py b/src/Mod/Unified/TestFieldReport.py
+index 199b6b2af..c63480e83 100644
+--- a/src/Mod/Unified/TestFieldReport.py
++++ b/src/Mod/Unified/TestFieldReport.py
+@@ -128,6 +128,13 @@ class StepInfoTest(Base):
+         self.assertEqual(sorted(m["normal_name"] for m in with_hole), ["+Y", "-Y"])
+         self.assertIn("取付面の候補", StepTools.text(d))
+ 
++    def test_step_info_the_size_of_rounded_edges(self):
++        b = Part.makeBox(60, 40, 20)
++        b = b.makeFillet(5, [e for e in b.Edges if e.BoundBox.ZLength > 19])
++        b = b.makeFillet(0.8, [e for e in b.Edges if e.BoundBox.ZMax < 1e-6])
++        self.assertGreater(b.BoundBox.XLength, 60.5)  # (the box of the poles)
++        self.assertEqual(StepTools.info(b)["size"], [60, 40, 20])
++
+     def test_axis_lengths_of_round_parts(self):
+         """A round part has few vertices (a cylinder 2, on its seam): its lengths along the principal
+         axes come from its shape, not from its vertices (a disc used to be 0 wide across, 2026-12)"""
+-- 
+2.43.0
+

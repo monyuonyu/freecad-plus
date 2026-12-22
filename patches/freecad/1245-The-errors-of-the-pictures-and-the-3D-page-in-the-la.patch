@@ -1,0 +1,370 @@
+From de6f1f53f8e682ebb6554eeae35b42d24510f087 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 08:36:40 +0900
+Subject: [PATCH 1245/1271] The errors of the pictures and the 3D page in the
+ language of the user
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/PartViews.py                     | 65 ++++++++-----
+ src/Mod/Part/PartWebView.py                   | 14 ++-
+ .../translations/UnifiedWording_ja.ts         | 92 +++++++++++++++++++
+ 3 files changed, 142 insertions(+), 29 deletions(-)
+
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index 9829622f5..e81ec6a98 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -48,6 +48,8 @@ import os
+ import FreeCAD as App
+ import Part
+ 
++from CliWords import translate
++
+ __all__ = [
+     "scene_objects",
+     "render",
+@@ -469,7 +471,7 @@ def scene_entries(source=None, group=True, colors=None):
+     if source is None:
+         source = App.ActiveDocument
+         if source is None:
+-            raise RuntimeError("No document is open")
++            raise RuntimeError(translate("CommandLine", "No document is open"))
+     out = []
+     if isinstance(source, App.Document):
+         for root in _roots(source):
+@@ -493,7 +495,7 @@ def _add_entries(obj, out):
+     if isinstance(obj, dict):
+         what = obj.get("shape", obj.get("mesh", obj.get("object")))
+         if what is None:
+-            raise ValueError("An item dict needs 'shape', 'mesh' or 'object'")
++            raise ValueError(translate("CommandLine", "An item dict needs 'shape', 'mesh' or 'object'"))
+         start = len(out)
+         _add_entries(what, out)
+         path = _split_path(obj.get("group"))
+@@ -586,8 +588,9 @@ def _parse_size(size):
+     except (ValueError, TypeError, IndexError):
+         w = h = 0
+     if w < 1 or h < 1:
+-        raise ValueError("--size: give the picture size in pixels as WxH or W (e.g. 1600x1200, or 800 for "
+-                         "800x600), not %r" % (size,))  # fmt: skip
++        raise ValueError(translate(
++            "CommandLine", "--size: give the picture size in pixels as WxH or W (e.g. 1600x1200, or 800 for "
++                         "800x600), not {0!r}").format(size))  # fmt: skip
+     return w, h
+ 
+ 
+@@ -656,7 +659,7 @@ def _composite(base, over, background, keep=0.2):
+ 
+     a, b = pixels(base), pixels(over)
+     if a.shape != b.shape:
+-        raise RuntimeError("--highlight-interference: the two pictures differ in size")
++        raise RuntimeError(translate("CommandLine", "--highlight-interference: the two pictures differ in size"))
+     bg = np.array([background[2], background[1], background[0]], np.float32) * 255.0  # BGRA in memory
+     drawn = (np.abs(b[:, :, :3] - bg) > 12).any(axis=2)
+     out = a.copy()
+@@ -682,7 +685,7 @@ def render(source=None, path="view.png", view="iso", size=None, style="shaded",
+     view_kw = _view_kw(view_kw)
+     entries = scene_entries(source, group=False, colors=colors)
+     if not entries:
+-        raise RuntimeError("Nothing to draw")
++        raise RuntimeError(translate("CommandLine", "Nothing to draw"))
+     red = []
+     if highlight is not None:
+         for e in entries:
+@@ -746,7 +749,8 @@ def _edge_mode(edges, default="all"):
+         return "none"
+     mode = str(edges).strip().lower()
+     if mode not in EDGE_MODES:
+-        raise ValueError("edges must be one of %s, not %r" % (", ".join(EDGE_MODES), edges))
++        raise ValueError(translate("CommandLine", "edges must be one of {0}, not {1!r}").format(
++            ", ".join(EDGE_MODES), edges))
+     return mode
+ 
+ 
+@@ -1272,7 +1276,7 @@ def interference(source=None, tolerance=0.0, min_volume=1e-6, threads=0, stats=F
+         kw["moving"] = [i for i, n in enumerate(names) if n in wanted]
+         unknown = wanted - set(names)
+         if unknown:
+-            raise ValueError("interference: no solid named " + ", ".join(sorted(unknown)))
++            raise ValueError(translate("CommandLine", "interference: no solid named ") + ", ".join(sorted(unknown)))
+     found, st = Part.findInterferences(shapes, tolerance=tolerance, minVolume=min_volume,
+                                        threads=threads, stats=True, **kw)  # fmt: skip
+     result = [(names[a], names[b], vol) for a, b, vol in found]
+@@ -1292,7 +1296,8 @@ def _numbers(text, count, option):
+     except ValueError:
+         values = []
+     if len(values) != count:
+-        raise ValueError("--%s needs %d numbers separated by commas, not %r" % (option, count, text))
++        raise ValueError(translate("CommandLine", "--{0} needs {1} numbers separated by commas, not {2!r}").format(
++            option, count, text))
+     return values
+ 
+ 
+@@ -1305,7 +1310,9 @@ def parse_section(text):
+         sign = -1.0 if axis.startswith("-") else 1.0
+         axis = axis.lstrip("+-")
+         if axis not in ("x", "y", "z"):
+-            raise ValueError("--section: use x=, y=, z= (or -x= ...) or px,py,pz,nx,ny,nz, not %r" % text)
++            raise ValueError(translate(
++                "CommandLine", "--section: use x=, y=, z= (or -x= ...) or px,py,pz,nx,ny,nz, not {0!r}").format(
++                text))
+         k = "xyz".index(axis)
+         point = [0.0, 0.0, 0.0]
+         normal = [0.0, 0.0, 0.0]
+@@ -1344,10 +1351,12 @@ def find_objects(doc, names, option="--focus"):
+             if len(part) == 1:
+                 hit = part
+             elif len(part) > 1:
+-                raise ValueError("%s: %r is in several names: %s" % (option, name, ", ".join(o.Label for o in part[:8])))
++                raise ValueError(translate("CommandLine", "{0}: {1!r} is in several names: {2}").format(
++                    option, name, ", ".join(o.Label for o in part[:8])))
+         if not hit:
+             near = difflib.get_close_matches(name, [o.Label for o in objs] + [o.Name for o in objs], n=5, cutoff=0.4)
+-            raise ValueError("%s: no object named %r%s" % (option, name, " (near: %s)" % ", ".join(near) if near else ""))
++            raise ValueError(translate("CommandLine", "{0}: no object named {1!r}{2}").format(
++                option, name, " (near: %s)" % ", ".join(near) if near else ""))
+         found.extend(hit)
+     return found
+ 
+@@ -1410,7 +1419,9 @@ def cli_colors(doc, spec):
+         for item in spec.split(";"):
+             if item.strip():
+                 if "=" not in item:
+-                    raise ValueError("--colors: write pattern=colour (e.g. Frame*=#808080): %r" % item)
++                    raise ValueError(translate(
++                        "CommandLine", "--colors: write pattern=colour (e.g. Frame*=#808080): {0!r}").format(
++                        item))
+                 pattern, color = item.rsplit("=", 1)
+                 pairs.append((pattern.strip(), color))
+     out = {}
+@@ -1418,7 +1429,7 @@ def cli_colors(doc, spec):
+         rgb = parse_color(color)
+         hit = [o for o in doc.Objects if fnmatch.fnmatchcase(o.Label, pattern) or fnmatch.fnmatchcase(o.Name, pattern)]
+         if not hit:
+-            App.Console.PrintWarning("--colors: nothing matches %s\n" % pattern)
++            App.Console.PrintWarning(translate("CommandLine", "--colors: nothing matches {0}").format(pattern) + "\n")
+         for o in hit:
+             out[o.Name] = rgb
+     return out
+@@ -1440,9 +1451,10 @@ def render_many(doc, spec, cache=None, cache_options=None, **base):
+             with open(spec, encoding="utf-8-sig") as f:
+                 entries = json.load(f)
+         except OSError as e:  # said "cannot write" (trial report 2026-12, P7)
+-            raise RuntimeError("--render-list: cannot read %s: %s" % (spec, e.strerror or e)) from None
++            raise RuntimeError(translate("CommandLine", "--render-list: cannot read {0}: {1}").format(
++                spec, e.strerror or e)) from None
+         except ValueError as e:
+-            raise ValueError("%s is not valid JSON: %s" % (spec, e)) from None
++            raise ValueError(translate("CommandLine", "{0} is not valid JSON: {1}").format(spec, e)) from None
+         here = os.path.dirname(os.path.abspath(spec))
+     else:
+         entries, here = spec, os.getcwd()
+@@ -1452,10 +1464,12 @@ def render_many(doc, spec, cache=None, cache_options=None, **base):
+     for n, e in enumerate(entries, 1):
+         unknown = set(e) - RENDER_LIST_KEYS
+         if unknown:
+-            raise ValueError("--render-list entry %d: unknown keys %s (known: %s)"
+-                             % (n, sorted(unknown), sorted(RENDER_LIST_KEYS)))  # fmt: skip
++            raise ValueError(translate("CommandLine", "--render-list entry {0}: unknown keys {1} (known: {2})").format(
++                n, sorted(unknown), sorted(RENDER_LIST_KEYS)))  # fmt: skip
+         if not e.get("name"):
+-            raise ValueError("--render-list entry %d: no \"name\" (the PNG file to write)" % n)
++            raise ValueError(translate(
++                "CommandLine", "--render-list entry {0}: no \"name\" (the PNG file to write)").format(
++                n))
+         kw = dict(base)
+         view = _view_arg(e["view"]) if e.get("view") else kw.pop("view", "iso")
+         kw.pop("view", None)
+@@ -1613,7 +1627,7 @@ def cli_main():
+     """Run the command line options of this module (see the module docstring)."""
+     doc = App.ActiveDocument
+     if doc is None:
+-        raise RuntimeError("No document is open (give a .FCStd, .step, .stl ... file)")
++        raise RuntimeError(translate("CommandLine", "No document is open (give a .FCStd, .step, .stl ... file)"))
+     _check_extensions()
+     doc.recompute()
+     if any(_config(k) for k in ("RenderFile", "RenderList", "ExportSvg", "ExportPolygons", "ExportPptx", "ExportWeb")):
+@@ -1670,7 +1684,9 @@ def cli_main():
+             data = project(doc, view=_view_arg(_split_views(view)[0]), edges=need_edges, deflection=deflection,
+                            colors=colors, **view_kw)  # fmt: skip
+         if not data["items"]:
+-            raise RuntimeError("%s: nothing to draw: no visible object with a shape or a mesh" % " ".join(flat_keys))
++            raise RuntimeError(translate(
++                "CommandLine", "{0}: nothing to draw: no visible object with a shape or a mesh").format(
++                " ".join(flat_keys)))
+         if not data.get("complete", True):
+             App.Console.PrintWarning("Warning: %s\n" % data.get("warning", "incomplete"))
+ 
+@@ -1706,7 +1722,7 @@ def cli_main():
+         steps = bom = None
+         build = _config("WebBuild")
+         if build and build not in ("list", "files"):
+-            raise ValueError("--web-build: list or files, not %r" % build)
++            raise ValueError(translate("CommandLine", "--web-build: list or files, not {0!r}").format(build))
+         if _config("AssemblySequence"):  # the page then shows how it goes together too
+             import AssemblySequence
+ 
+@@ -1747,8 +1763,9 @@ def cli_main():
+                 print("CHECK FAILED  %s <-> %s" % (a, b))
+             else:
+                 print("INTERFERENCE  %s <-> %s  volume %.6g" % (a, b, vol))
+-        print("%d interference(s) among %d solids (%d candidate pairs, boxes %.3f s, booleans %.3f s)"
+-              % (len(found), st["shapes"], st["candidates"], st["secondsBoxes"], st["secondsBooleans"]))  # fmt: skip
++        print(translate(
++            "CommandLine", "{0} interference(s) among {1} solids ({2} candidate pairs, boxes {3:.3f} s, booleans {4:.3f} s)").format(
++            len(found), st["shapes"], st["candidates"], st["secondsBoxes"], st["secondsBooleans"]))  # fmt: skip
+         if report not in ("-", "1"):
+             _make_parent(report)
+             with open(report, "w", encoding="utf-8") as f:
+diff --git a/src/Mod/Part/PartWebView.py b/src/Mod/Part/PartWebView.py
+index e10c2ce51..71bef2fbd 100644
+--- a/src/Mod/Part/PartWebView.py
++++ b/src/Mod/Part/PartWebView.py
+@@ -37,6 +37,8 @@ import struct
+ 
+ import FreeCAD as App
+ 
++from CliWords import translate
++
+ 
+ def _shape_data(shape, deflection, edges):
+     points, facets, normals = shape.tessellate(deflection, normals=True)
+@@ -177,7 +179,9 @@ def parse_small(text):
+     except ValueError:
+         values = []
+     if not values or len(values) > 2 or values[0] < 0 or (len(values) == 2 and values[1] < 1):
+-        raise ValueError("--web-small: give the size in mm and how many times coarser, e.g. 40 or 40,8 (0: off), not %r" % text)
++        raise ValueError(translate(
++            "CommandLine", "--web-small: give the size in mm and how many times coarser, e.g. 40 or 40,8 (0: off), not {0!r}").format(
++            text))
+     if values[0] == 0:
+         return None
+     return (values[0], values[1] if len(values) == 2 else SMALL_AUTO[1])
+@@ -277,7 +281,7 @@ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=
+         entries = [e for e in entries if not _matches(e, exclude)]
+     clouds = _clouds(source, exclude)
+     if not entries and not clouds:
+-        raise RuntimeError("Nothing visible to write")
++        raise RuntimeError(translate("CommandLine", "Nothing visible to write"))
+     box = App.BoundBox()
+     for e in entries:
+         if hasattr(e.item, "BoundBox"):
+@@ -374,8 +378,8 @@ def export(source=None, path="view.html", title="", notes=(), walls=None, alpha=
+             by_group[g] = by_group.get(g, 0) + n
+         top = sorted(by_group.items(), key=lambda kv: -kv[1])[:5]
+         App.Console.PrintWarning(
+-            "%s is %.0f MB: some antivirus programs stop HTML files over about 30 MB (the page does not open). "
++            translate(
++                "CommandLine", "{0} is {1:.0f} MB: some antivirus programs stop HTML files over about 30 MB (the page does not open). "
+             "Lighter: --web-simplify fasteners (bolts and nuts as cylinders), --web-exclude \"pattern\", a larger "
+-            "--deflection. Heaviest groups: %s\n"
+-            % (path, size / 1048576.0, ", ".join("%s %.1f MB" % (g, n / 1048576.0) for g, n in top)))
++            "--deflection. Heaviest groups: {2}").format(path, size / 1048576.0, ", ".join("%s %.1f MB" % (g, n / 1048576.0) for g, n in top)) + "\n")
+     return path
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 838d6f16d..d0e4aa1c0 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -599,6 +599,98 @@ so that self intersection is avoided.</source>
+ </context>
+ <context>
+     <name>CommandLine</name>
++    <message>
++        <source>--highlight-interference: the two pictures differ in size</source>
++        <translation>--highlight-interference: 2 枚の絵の大きさが違います</translation>
++    </message>
++    <message>
++        <source>Nothing to draw</source>
++        <translation>描く物がありません</translation>
++    </message>
++    <message>
++        <source>No document is open (give a .FCStd, .step, .stl ... file)</source>
++        <translation>開いている文書がありません（.FCStd・.step・.stl などを渡してください）</translation>
++    </message>
++    <message>
++        <source>No document is open</source>
++        <translation>開いている文書がありません</translation>
++    </message>
++    <message>
++        <source>An item dict needs 'shape', 'mesh' or 'object'</source>
++        <translation>物の辞書には 'shape'・'mesh'・'object' のどれかが要ります</translation>
++    </message>
++    <message>
++        <source>--size: give the picture size in pixels as WxH or W (e.g. 1600x1200, or 800 for 800x600), not {0!r}</source>
++        <translation>--size: 絵の大きさを画素で WxH か W と書きます（例 1600x1200、800 なら 800x600）。{0!r} は読めません</translation>
++    </message>
++    <message>
++        <source>edges must be one of {0}, not {1!r}</source>
++        <translation>edges は {0} のどれかです（{1!r} は使えません）</translation>
++    </message>
++    <message>
++        <source>--{0} needs {1} numbers separated by commas, not {2!r}</source>
++        <translation>--{0} には数が {1} 個要ります（コンマで区切る）。{2!r} は読めません</translation>
++    </message>
++    <message>
++        <source>{0} interference(s) among {1} solids ({2} candidate pairs, boxes {3:.3f} s, booleans {4:.3f} s)</source>
++        <translation>立体 {1} 個のうち重なり {0} 組（調べた組 {2}、箱 {3:.3f} 秒、重なりの計算 {4:.3f} 秒）</translation>
++    </message>
++    <message>
++        <source>interference: no solid named </source>
++        <translation>interference: この名前の立体はありません: </translation>
++    </message>
++    <message>
++        <source>--section: use x=, y=, z= (or -x= ...) or px,py,pz,nx,ny,nz, not {0!r}</source>
++        <translation>--section: x=・y=・z=（-x= なども）か px,py,pz,nx,ny,nz です。{0!r} は読めません</translation>
++    </message>
++    <message>
++        <source>{0}: no object named {1!r}{2}</source>
++        <translation>{0}: {1!r} という名前の物はありません{2}</translation>
++    </message>
++    <message>
++        <source>--colors: nothing matches {0}</source>
++        <translation>--colors: {0} に当てはまる物がありません</translation>
++    </message>
++    <message>
++        <source>--render-list entry {0}: unknown keys {1} (known: {2})</source>
++        <translation>--render-list の {0} 番目: 知らない項目 {1}（使える項目: {2}）</translation>
++    </message>
++    <message>
++        <source>--render-list entry {0}: no "name" (the PNG file to write)</source>
++        <translation>--render-list の {0} 番目: "name"（書く PNG のファイル）がありません</translation>
++    </message>
++    <message>
++        <source>{0}: nothing to draw: no visible object with a shape or a mesh</source>
++        <translation>{0}: 描く物がありません: 形やメッシュを持つ、見えている物がありません</translation>
++    </message>
++    <message>
++        <source>--web-build: list or files, not {0!r}</source>
++        <translation>--web-build: list か files です（{0!r} は使えません）</translation>
++    </message>
++    <message>
++        <source>--render-list: cannot read {0}: {1}</source>
++        <translation>--render-list: {0} を読めません: {1}</translation>
++    </message>
++    <message>
++        <source>{0}: {1!r} is in several names: {2}</source>
++        <translation>{0}: {1!r} は複数の名前に入っています: {2}</translation>
++    </message>
++    <message>
++        <source>--colors: write pattern=colour (e.g. Frame*=#808080): {0!r}</source>
++        <translation>--colors: 名前=色 の形で書きます（例 Frame*=#808080）: {0!r}</translation>
++    </message>
++    <message>
++        <source>Nothing visible to write</source>
++        <translation>書き出す、見えている物がありません</translation>
++    </message>
++    <message>
++        <source>--web-small: give the size in mm and how many times coarser, e.g. 40 or 40,8 (0: off), not {0!r}</source>
++        <translation>--web-small: 大きさ（mm）と粗さの倍率を書きます。例 40 か 40,8（0 で切る）。{0!r} は読めません</translation>
++    </message>
++    <message>
++        <source>{0} is {1:.0f} MB: some antivirus programs stop HTML files over about 30 MB (the page does not open). Lighter: --web-simplify fasteners (bolts and nuts as cylinders), --web-exclude "pattern", a larger --deflection. Heaviest groups: {2}</source>
++        <translation>{0} は {1:.0f} MB あります。30 MB くらいを超える HTML は、ウイルス対策ソフトに止められて開けないことがあります。軽くするには: --web-simplify fasteners（ボルトとナットを円柱に）、--web-exclude "名前"、--deflection を大きく。重いまとまり: {2}</translation>
++    </message>
+     <message>
+         <source>the glTF mesh</source>
+         <translation>glTF のメッシュ</translation>
+-- 
+2.43.0
+

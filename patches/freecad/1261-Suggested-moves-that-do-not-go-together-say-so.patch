@@ -1,0 +1,116 @@
+From ff83584371ba72b8a760282f9de5ac547f29d08b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Tue, 22 Dec 2026 09:38:25 +0900
+Subject: [PATCH 1261/1271] Suggested moves that do not go together say so
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py                | 27 ++++++++++++++++++-
+ .../Gui/Resources/translations/Unified_ja.ts  |  4 +++
+ src/Mod/Unified/TestDesignCheck.py            | 14 ++++++++++
+ src/Mod/Unified/design-check.md               |  1 +
+ 4 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 0fca21171..47a049ac1 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -3391,9 +3391,32 @@ def suggest_fixes(doc, issues, seconds=FIX_SECONDS, **options):
+             left += 1
+             continue
+         issue_fix(doc, i, shapes, near, **options)
++    _mark_clashing([i.move for i in issues if i.move is not None])
+     return left
+ 
+ 
++def _mark_clashing(moves):
++    """Each move is measured with everything else where it is. One that moves the same part as
++    another, or the part another goes by, holds no more after it: "not_with" has the parts those
++    move (two parts that float each beside the other: both moved, they overlapped; trial report
++    2026-12)"""
++    by_part = {}
++    for k, m in enumerate(moves):
++        for n in m["names"]:
++            by_part.setdefault(n, []).append(k)
++    clashing = {k: set() for k in range(len(moves))}
++    for k, m in enumerate(moves):
++        for n in m["names"] + [m["other_name"]]:
++            for other in by_part.get(n, ()):
++                if other != k:
++                    clashing[k].add(other)
++                    clashing[other].add(k)
++    for k, m in enumerate(moves):
++        m.pop("not_with", None)
++        if clashing[k]:
++            m["not_with"] = sorted({p for o in clashing[k] for p in moves[o]["parts"]})
++
++
+ def _neighbours(names, shapes, tol):
+     out = set()
+     boxes = [_grown(shapes[n].BoundBox, tol) for n in names if n in shapes]
+@@ -6320,7 +6343,9 @@ def fix_lines(entries, left=0, most=5):
+     lines = []
+     fixes = [e["fix"] for e in entries if isinstance(e, dict) and e.get("fix")]
+     for f in fixes[:most]:
+-        lines.append(translate("DesignCheck", "suggestion (not applied; check it): {0}").format(f["text"]))
++        lines.append(translate("DesignCheck", "suggestion (not applied; check it): {0}").format(f["text"]) + (
++            translate("DesignCheck", " (not together with the one that moves {0}: check again after one of them)").format(
++                ", ".join(f["not_with"][:3])) if f.get("not_with") else ""))
+     if len(fixes) > most:
+         lines.append(translate("DesignCheck", "... and {0} more suggestions (\"fix\" in the JSON)").format(
+             len(fixes) - most))
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 4b4de2979..0732112b5 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1055,6 +1055,10 @@
+         <source>... and {0} more pairs ("groups" in the JSON)</source>
+         <translation>…ほか {0} 組（JSON の "groups"）</translation>
+     </message>
++    <message>
++        <source> (not together with the one that moves {0}: check again after one of them)</source>
++        <translation>（{0} を動かす提案とは一緒に当てない。片方を当てたら検査し直す）</translation>
++    </message>
+     <message>
+         <source> (was {0})</source>
+         <translation>（前の名前: {0}）</translation>
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 2a4ca4c07..249ed2d6c 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -2090,6 +2090,20 @@ class DesignCheckFixMoveTest(unittest.TestCase):
+         found = [i for i in issues if i.rule == rule]
+         return found[0] if found else None
+ 
++    def test_moves_that_do_not_go_together_say_so(self):
++        box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
++        box(self.doc, "Left", 20, 20, 30)
++        box(self.doc, "Right", 33, 20, 30)  # 3 mm beside it, both in the air
++        box(self.doc, "Lamp", 80, 80, 12)
++        self.doc.recompute()
++        moves = {i.move["parts"][0]: i.move for i in DesignCheck.run(self.doc, suggest_fixes=True) if i.move}
++        self.assertEqual(moves["Left"]["other"], "Right")
++        self.assertEqual((moves["Left"]["not_with"], moves["Right"]["not_with"]), (["Right"], ["Left"]))
++        self.assertNotIn("not_with", moves["Lamp"])
++        lines = DesignCheck.fix_lines([{"fix": moves["Left"]}, {"fix": moves["Lamp"]}])
++        self.assertIn("(not together with the one that moves Right", lines[0])
++        self.assertNotIn("together", lines[1])
++
+     def test_an_overlap_and_a_float_fixed_by_their_moves(self):
+         box(self.doc, "Base", 0, 0, 0, l=100, w=100, h=10)
+         box(self.doc, "Boss", 20, 20, 9.7, l=5, w=5, h=10)   # 0.3 mm into the base
+diff --git a/src/Mod/Unified/design-check.md b/src/Mod/Unified/design-check.md
+index 34d4c8b9e..904556069 100644
+--- a/src/Mod/Unified/design-check.md
++++ b/src/Mod/Unified/design-check.md
+@@ -227,6 +227,7 @@ FreeCADCmd model.FCStd --design-check --design-check-out check.json
+ | `other` | 離れる・触れる相手 |
+ | `vector` / `distance` / `direction` | 動き（mm）、その長さ、向き（`+Z` か単位ベクトル） |
+ | `movable` | 動かせるか（式・取り付けで決まっていれば false） |
++| `not_with` | この提案と一緒には当てられない提案が動かす部品（同じ部品や、寄る相手を動かす物）。1 つ当てたら検査し直す |
+ | `text` / `suggestion` | 一文の説明と、提案であること（常に true） |
+ 
+ これまでの「直す」の説明は `fix_action` に移りました。重い形が多いと提案に時間がかかるので、
+-- 
+2.43.0
+
