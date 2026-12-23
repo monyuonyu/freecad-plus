@@ -1,0 +1,911 @@
+From 004b14eaee691c770ed05e8018f711796375d07e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 23 Dec 2026 16:19:22 +0900
+Subject: [PATCH 1345/1345] Unified: try the sizes of a model with sliders over
+ the 3D view
+
+Any document with a variable set or named cells has them, so also what the AI made. A quick model follows
+the slider at once, a drag is one undo step, and a size the model cannot be made with goes back.
+The view follows the AI into a second document, and a mistyped material no longer costs the whole part.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AIAgentBridge.py              |   3 +-
+ src/Mod/Unified/AIViews.py                    |  15 +
+ src/Mod/Unified/AIWatchGui.py                 |   1 +
+ src/Mod/Unified/CMakeLists.txt                |   2 +-
+ src/Mod/Unified/CommandAliases.py             |   1 +
+ src/Mod/Unified/DesignFile.py                 |  21 +-
+ .../translations/UnifiedWording_ja.ts         |  43 +++
+ .../Gui/Resources/translations/Unified_ja.ts  |   4 +
+ src/Mod/Unified/Gui/Workbench.cpp             |   2 +
+ src/Mod/Unified/InitGui.py                    |   2 +
+ src/Mod/Unified/SizesGui.py                   | 356 ++++++++++++++++++
+ src/Mod/Unified/TestAIGui.py                  |  22 ++
+ src/Mod/Unified/TestDesignFile.py             |   4 +-
+ src/Mod/Unified/TestSizesGui.py               | 156 ++++++++
+ src/Mod/Unified/TrySizes.svg                  |  12 +
+ src/Mod/Unified/design-file.md                |   2 +-
+ 16 files changed, 636 insertions(+), 10 deletions(-)
+ create mode 100644 src/Mod/Unified/SizesGui.py
+ create mode 100644 src/Mod/Unified/TestSizesGui.py
+ create mode 100644 src/Mod/Unified/TrySizes.svg
+
+diff --git a/src/Mod/Unified/AIAgentBridge.py b/src/Mod/Unified/AIAgentBridge.py
+index 2af490b1e..2a1244806 100644
+--- a/src/Mod/Unified/AIAgentBridge.py
++++ b/src/Mod/Unified/AIAgentBridge.py
+@@ -185,7 +185,8 @@ SYSTEM = """あなたは FreeCAD（日本語の統合環境）に組み込まれ
+ - **新しく形を作るときは make_design を使う**（最初の 1 回は design を空にして書き方を読む）。Python より短く、
+   何も切れていない穴や外れた場所も失敗として返る。直すときは、直した全文をもう一度渡す（前の形は作り直される）。
+   前の日に作った文書も design に残った文から直せる（同じ文書の中で作り直される。1 回が元に戻すの 1 段）。sizes の値が文と違えば利用者が変えたので、今の値の方に合わせる。
+-  返ってきた大きさ・体積・条件の値を、意図と比べる。寸法には名前を付け、満たすべき条件は need で書く
++  返ってきた大きさ・体積・条件の値を、意図と比べる。寸法には名前を付け、満たすべき条件は need で書く。
++  寸法の変え方を伝えるときは、答えの下に出る「寸法を動かして試す」のボタン（つまみ）を案内する。端は文に 幅 = 60 (30..90) と書く
+ - run_python は、今あるモデルを直すとき、文で書けない形（ロフト・スイープ・曲面など）、調べものに使う
+ - Python で作る部品は PartDesign の Body の中で、スケッチ→押し出し…の手順で作るのが基本（後から直せるように）。
+   新しい物のラベルは日本語で付ける
+diff --git a/src/Mod/Unified/AIViews.py b/src/Mod/Unified/AIViews.py
+index fb2376bb7..0421fe1bf 100644
+--- a/src/Mod/Unified/AIViews.py
++++ b/src/Mod/Unified/AIViews.py
+@@ -354,13 +354,28 @@ class UndoEntry(Entry):
+         row = QtWidgets.QHBoxLayout()
+         self.button = text_button(tr("Take these changes back"), lambda: self.session.undo(self.entry))
+         row.addWidget(self.button)
++        self.sizes = text_button(tr("Try the sizes"), self.try_sizes)
++        self.sizes.setObjectName("UnifiedAITrySizes")
++        row.addWidget(self.sizes)
+         self.said = quiet_label("")
+         row.addWidget(self.said, 1)
+         self.lay.addLayout(row)
+ 
++    def try_sizes(self):
++        import SizesGui
++
++        if SizesGui.view3d() is not None:
++            import AIChatGui
++
++            AIChatGui.chat.bar.close_card()  # (the model is what is looked at now)
++            SizesGui.open_bar()
++
+     def refresh(self):
++        import SizesGui
++
+         state = self.entry["state"]
+         self.button.setVisible(state == "ready")
++        self.sizes.setVisible(state == "ready" and SizesGui.has_sizes(App.ActiveDocument))
+         self.said.setText({"taken": tr("Taken back (Redo brings the changes again)"),
+                            "gone": ""}.get(state, ""))  # fmt: skip
+         self.setVisible(state != "gone")
+diff --git a/src/Mod/Unified/AIWatchGui.py b/src/Mod/Unified/AIWatchGui.py
+index c9151cc10..321df1866 100644
+--- a/src/Mod/Unified/AIWatchGui.py
++++ b/src/Mod/Unified/AIWatchGui.py
+@@ -352,6 +352,7 @@ class Watch(QtCore.QObject):
+             return view
+         self.put_away()
+         self.view_name = doc_name
++        self.follows, self.placed = True, None  # (how the view of the other document was left says nothing of this one)
+         self.frame = Frame(view.graphicsView().viewport())
+         self.marks = FootBarGui.Marks(view)
+         return view
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index bfc30be03..5dd814f61 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -139,7 +139,7 @@ list(APPEND Unified_Scripts AssemblySequence.py TestAssemblySequence.py assembly
+ # cable as a tube for the design check, the room to plug and unplug ("FreeCADCmd -t TestCableRoute")
+ list(APPEND Unified_Scripts CableRoute.py TestCableRoute.py cable-route.md)
+ if(BUILD_GUI)
+-    list(APPEND Unified_Scripts CableRouteGui.py RequirementsGui.py TestRequirementsGui.py FootBarGui.py LookInsideGui.py TestLookInsideGui.py RulerGui.py TestRulerGui.py
++    list(APPEND Unified_Scripts CableRouteGui.py RequirementsGui.py TestRequirementsGui.py FootBarGui.py LookInsideGui.py TestLookInsideGui.py SizesGui.py TestSizesGui.py TrySizes.svg RulerGui.py TestRulerGui.py
+          DesignTextGui.py TestDesignTextGui.py)
+ endif(BUILD_GUI)
+ # The frames of a motion made into a video (the design check's sweeps, the assembly sequence)
+diff --git a/src/Mod/Unified/CommandAliases.py b/src/Mod/Unified/CommandAliases.py
+index 3c2131a08..79828ce47 100644
+--- a/src/Mod/Unified/CommandAliases.py
++++ b/src/Mod/Unified/CommandAliases.py
+@@ -57,6 +57,7 @@ ALIASES = {
+     "Part_Section": ["断面", "断面線", "Section"],
+     # the view cut open (engine field test 0.7.7: "断面" did not find it)
+     "Unified_LookInside": ["断面", "分解", "中を見る", "切って見る", "断面で見る", "分解して見る", "ばらす", "Section", "Cut", "Exploded view"],
++    "Unified_TrySizes": ["寸法を動かす", "寸法を変える", "寸法を試す", "つまみ", "スライダー", "変数", "パラメーター", "Slider", "Parameters", "Try it"],
+     "Std_ToggleClipPlane": ["断面", "断面で見る", "切って見る", "中を見る", "クリッピング", "Clipping", "Section view"],
+     "Part_CrossSections": ["輪切り", "等間隔の断面", "スライス", "Slice", "Cross sections"],
+     "Part_RefineShape": ["形を整える", "継ぎ目を消す", "Refine"],
+diff --git a/src/Mod/Unified/DesignFile.py b/src/Mod/Unified/DesignFile.py
+index 76962555c..1bcf5a774 100644
+--- a/src/Mod/Unified/DesignFile.py
++++ b/src/Mod/Unified/DesignFile.py
+@@ -59,6 +59,14 @@ class DesignError(ValueError):
+     """The step cannot be made; the reason, for whoever wrote the line"""
+ 
+ 
++class Kept(DesignError):
++    """What is said is wrong, but what was made stands: the lines that go on with it can be made"""
++
++    def __init__(self, text, name):
++        super().__init__(text)
++        self.name = name
++
++
+ class Skipped(DesignError):
+     """It builds on a step that was not made"""
+ 
+@@ -696,7 +704,7 @@ class Report:
+     def lines(self):
+         """What was not made, a line each"""
+         said = {"failed": T("not made"), "skipped": T("left out")}
+-        return [T("line {}: {} {}: {}", r["line"], r["step"], said[r["result"]], r["why"]) for r in self.rows if r["result"] != "ok"]
++        return [T("line {}: {} {}: {}", r["line"], r["step"], T("wrong") if r.get("kept") else said[r["result"]], r["why"]) for r in self.rows if r["result"] != "ok"]
+ 
+     def measured(self):
+         """Each part that was made: its name, size, the box it lies in, volume"""
+@@ -769,16 +777,19 @@ class Builder:
+         self.report.rows.append(row)
+         self.row = row
+         before = {o.Name for o in self.doc.Objects}
+-        name = None
++        name, kept = None, False
+         try:
+             with Quiet(("Err",)):  # (why a step cannot be made is in the report)
+                 name = self.statement(statement, why)
+         except DesignError as e:
+             row.update(result="skipped" if isinstance(e, Skipped) else "failed", why=str(e))
++            if isinstance(e, Kept):
++                name, kept = e.name, True
++                row["kept"] = True
+         except Exception as e:  # noqa: BLE001 - what went wrong is said, the rest goes on
+             # (said in Japanese by another module, it is for the user)
+             row.update(result="failed", why=str(e) if not str(e).isascii() else "%s: %s" % (type(e).__name__, e))
+-        if row["result"] != "ok":
++        if row["result"] != "ok" and not kept:
+             self._lose(statement, line)
+             self._take_away(before)
+         elif name:
+@@ -1230,14 +1241,14 @@ class Builder:
+         for other in self.doc.getObjectsByLabel(name):
+             other.Label = T("{} (step)", name)  # (the conditions call the part by its label)
+         obj.Label = name
++        self.parts[name] = obj
+         if material:
+             import MassReport
+ 
+             try:
+                 MassReport.set_material(obj, bare(material))
+             except (ValueError, KeyError) as e:
+-                raise DesignError(str(e)) from None
+-        self.parts[name] = obj
++                raise Kept(T("{}. The part is made without a material", e), name) from None
+         return name
+ 
+     def _part(self, args):
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index cb6aa725c..2e3aa0c55 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13943,6 +13943,41 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <translation>この 2 つの間は測れません</translation>
+     </message>
+ </context>
++<context>
++    <name>Unified_TrySizes</name>
++    <message>
++        <source>As before</source>
++        <translation>元の寸法に戻す</translation>
++    </message>
++    <message>
++        <source>All sizes as they were when this bar was opened</source>
++        <translation>この帯を開いたときの寸法に、全部戻します</translation>
++    </message>
++    <message>
++        <source>Close: the sizes stay as they are now (Esc)</source>
++        <translation>閉じます。寸法は今のまま残ります（Esc）</translation>
++    </message>
++    <message>
++        <source>This model has no named sizes. The AI makes them with a model; by hand they are the variables of a variable set, or the named cells of a spreadsheet</source>
++        <translation>このモデルには、名前の付いた寸法がまだありません。AI に形を頼むと一緒に作られます。自分で作るときは、変数セットの変数か、スプレッドシートの名前を付けたマスにします</translation>
++    </message>
++    <message>
++        <source>Change sizes</source>
++        <translation>寸法を変える</translation>
++    </message>
++    <message>
++        <source>The model cannot be made with {}: back to {}</source>
++        <translation>{} では形を作れないので、{} に戻しました</translation>
++    </message>
++    <message>
++        <source>Try the Sizes</source>
++        <translation>寸法を試す</translation>
++    </message>
++    <message>
++        <source>A slider for each size of the model: move it, and the model follows. For models made by the AI, variable sets and spreadsheets with named cells. Again to close</source>
++        <translation>モデルの寸法を 1 つずつつまみで動かすと、形がついてきます。AI が作ったモデル、変数セット、マスに名前を付けたスプレッドシートで使えます。もう一度押すと閉じます</translation>
++    </message>
++</context>
+ <context>
+     <name>Unified_LookInside</name>
+     <message>
+@@ -13980,6 +14015,14 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+ </context>
+ <context>
+     <name>DesignFile</name>
++    <message>
++        <source>wrong</source>
++        <translation>誤りがあります</translation>
++    </message>
++    <message>
++        <source>{}. The part is made without a material</source>
++        <translation>{}。部品は材質なしで作りました</translation>
++    </message>
+     <message>
+       <source>not settled yet: {}</source>
+       <translation>まだ仮の寸法: {}</translation>
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index bf3848e46..a73875125 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1599,6 +1599,10 @@
+         <source>Stopping…</source>
+         <translation>止めています…</translation>
+     </message>
++    <message>
++        <source>Try the sizes</source>
++        <translation>寸法を動かして試す</translation>
++    </message>
+     <message>
+         <source>Take these changes back</source>
+         <translation>この変更を元に戻す</translation>
+diff --git a/src/Mod/Unified/Gui/Workbench.cpp b/src/Mod/Unified/Gui/Workbench.cpp
+index 1e2fe0d8a..e9b3f5841 100644
+--- a/src/Mod/Unified/Gui/Workbench.cpp
++++ b/src/Mod/Unified/Gui/Workbench.cpp
+@@ -368,6 +368,7 @@ Gui::ToolBarItem* Workbench::classicToolBars() const
+     check->setCommand("Unified Check");
+     *check << "Unified_Ruler"
+            << "Unified_LookInside"
++           << "Unified_TrySizes"
+            << "Unified_DesignCheck"
+            << "Unified_CableRoute"
+            << "Unified_AIChat"
+@@ -439,6 +440,7 @@ void addToolStrip(Gui::ToolBarItem& strip)
+           << "Unified_SnapContact"
+           << "Unified_Ruler"
+           << "Unified_LookInside"
++          << "Unified_TrySizes"
+           << "Separator"
+           << "Unified_NewDrawing"
+           << "Unified_PlacePart"
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index c03dcb5eb..947b94a91 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -68,6 +68,8 @@ class UnifiedWorkbench(Workbench):
+         load_optional("RequirementsGui")
+         # 断面・分解で見る: 3D 画面の下の帯。画面だけで、文書は変わらない
+         load_optional("LookInsideGui")
++        # The sizes of the model as sliders
++        load_optional("SizesGui")
+         # 測る: 縁・面・点を押すだけ。画面の下の帯
+         load_optional("RulerGui")
+         # 変更を見張る: ファイルやモデルを作るスクリプトが変わったら開き直す（--watch・--watch-script）
+diff --git a/src/Mod/Unified/SizesGui.py b/src/Mod/Unified/SizesGui.py
+new file mode 100644
+index 000000000..4b6434b60
+--- /dev/null
++++ b/src/Mod/Unified/SizesGui.py
+@@ -0,0 +1,356 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""Try the sizes (寸法を動かして試す): a bar over the 3D view with a slider and a number for each size of the
++model - the variables of a set, the named cells of a table, so also those of a model the AI has made.
++
++A model that is made again quickly follows while the slider is moved, another one once the slider rests. The way of
++a slider is one step to undo. A size the model cannot be made with goes back to the last one that worked.
++"""
++
++import os
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtWidgets
++
++import DesignKept
++import DesignSizes
++from DesignTextGui import Sizes
++from FootBarGui import FootBar, view3d
++from ThemeColors import dress
++
++translate = App.Qt.translate
++CONTEXT = "Unified_TrySizes"
++QUICK = 150  # ms: a model made again within this time follows the slider at once
++REST = 250  # ms the slider rests before a slower one is made
++TABLES = ("App::VarSet", "Spreadsheet::Sheet")
++MOST_ROWS = 4  # seen at once, the others by scrolling
++
++_bar = None
++
++
++def QT_TRANSLATE_NOOP(context, text):
++    return text
++
++
++def tr(text):
++    return translate(CONTEXT, text)
++
++
++def written_sizes(doc):
++    """{name: (30, 90) or None} of 幅 = 60 (30..90) in the text the model was made from, in its order"""
++    sizes = {}
++    for line in (DesignKept.written(doc) or "").splitlines():
++        m = Sizes.LINE.match(line)
++        if m:
++            try:
++                sizes[m.group(1)] = (float(m.group(4)), float(m.group(5))) if m.group(4) else None
++            except ValueError:  # (1.2.3)
++                sizes[m.group(1)] = None
++    return sizes
++
++
++def broken(doc):
++    """The objects that could not be made"""
++    return {o.Name for o in doc.Objects if not o.isValid()}
++
++
++class Number(QtWidgets.QDoubleSpinBox):
++    """6, not 6.0"""
++
++    def textFromValue(self, value):
++        text = super().textFromValue(value)
++        return text.rstrip("0").rstrip(".") if "." in text else text
++
++
++class Row:
++    """One size: its name, slider and number"""
++
++    def __init__(self, bar, size, ends):
++        self.name, self.table, self.prop, self.value, note = size
++        self.first = self.value  # as it was when the bar was opened
++        held = getattr(self.table, self.prop) if self.table.TypeId == TABLES[0] else self.table.get(self.prop)
++        whole = isinstance(held, int)
++        digits = len(("%.3f" % self.value).rstrip("0").partition(".")[2])
++        self.places = 0 if whole else max(digits, 1 if abs(self.value) < 10 else 0)
++        self.label = QtWidgets.QLabel(self.name)
++        self.label.setToolTip(note or self.name)
++        self.slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
++        self.slider.setObjectName("UnifiedTrySize")
++        self.slider.setMinimumWidth(110)
++        self.box = Number()
++        self.box.setKeyboardTracking(False)
++        self.box.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
++        self.box.setAlignment(QtCore.Qt.AlignRight)
++        self.box.setDecimals(self.places)
++        self.box.setRange(*(ends or (-1e6, 1e6)))
++        self.box.setMinimumWidth(78)
++        unit = getattr(held, "Unit", None)
++        if unit == App.Units.Length:
++            self.box.setSuffix(" mm")
++        elif unit == App.Units.Angle:
++            self.box.setSuffix("°")
++        for w in (self.slider, self.box):  # (the wheel scrolls the rows, and changes no size)
++            w.setFocusPolicy(QtCore.Qt.StrongFocus)
++            w.wheelEvent = lambda event: event.ignore()
++        self.low, self.high = ends or self._around(self.value)
++        self.show(self.value)
++        self.slider.valueChanged.connect(lambda v: bar.moved(self, v / 10**self.places))
++        self.slider.sliderReleased.connect(bar.released)
++        self.box.valueChanged.connect(lambda v: bar.moved(self, v))
++
++    @staticmethod
++    def _around(value):
++        """From half to twice the size"""
++        if not value:
++            return 0.0, 10.0
++        return tuple(sorted((value / 2, value * 2)))
++
++    def show(self, value):
++        self.low, self.high = min(self.low, value), max(self.high, value)
++        unit = 10**self.places
++        for w in (self.slider, self.box):
++            w.blockSignals(True)
++        self.slider.setRange(round(self.low * unit), round(self.high * unit))
++        self.slider.setValue(round(value * unit))
++        self.box.setValue(value)
++        for w in (self.slider, self.box):
++            w.blockSignals(False)
++
++
++class SizesBar(FootBar):
++    def __init__(self, doc, view):
++        super().__init__("UnifiedTrySizes", doc, view)
++        self.rows = []
++        self.wanted = {}  # {Row: value} asked for, and not made yet
++        self.good = {}  # {Row: value} the model was last made with
++        self.took = 0  # ms, the last time
++        self.making = False
++        self.open = False  # a step to undo is being written
++        column = QtWidgets.QVBoxLayout()
++        column.setSpacing(2)
++        self.area = QtWidgets.QScrollArea()
++        self.area.setWidgetResizable(True)
++        self.area.setFrameShape(QtWidgets.QFrame.NoFrame)
++        self.area.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
++        dress(self.area, "QScrollArea, QWidget#UnifiedTrySizesRows { background: transparent; }")
++        self.said = QtWidgets.QLabel()
++        self.said.setObjectName("UnifiedTrySizesSaid")
++        self.said.setWordWrap(True)
++        column.addWidget(self.area)
++        column.addWidget(self.said)
++        self.row.addLayout(column, 1)
++        self.back = QtWidgets.QToolButton()
++        self.back.setText(tr("As before"))
++        self.back.setToolTip(tr("All sizes as they were when this bar was opened"))
++        self.back.clicked.connect(self.go_back)
++        self.row.addWidget(self.back)
++        self.make_timer = self._timer(self.make)
++        self.close_timer = self._timer(self.close_step)
++        self.close_timer.setInterval(600)
++        self.read_timer = self._timer(self.read)
++        self.fill()
++        self.begin(tr("Close: the sizes stay as they are now (Esc)"))
++
++    def _timer(self, slot):
++        t = QtCore.QTimer(self)
++        t.setSingleShot(True)
++        t.timeout.connect(slot)
++        return t
++
++    # -- the rows
++    def fill(self):
++        ends = written_sizes(self.doc)
++        sizes = self._sizes()
++        first = {(r.table.Name, r.prop): r.first for r in self.rows}
++        self.wanted = {}
++        inside = QtWidgets.QWidget()
++        inside.setObjectName("UnifiedTrySizesRows")
++        grid = QtWidgets.QGridLayout(inside)
++        grid.setContentsMargins(0, 0, 4, 0)
++        grid.setVerticalSpacing(4)
++        self.rows = [Row(self, s, ends.get(s[0])) for s in sizes]
++        beside = 2 if len(self.rows) > 3 else 1
++        high = -(-len(self.rows) // beside)
++        for i, r in enumerate(self.rows):
++            r.first = first.get((r.table.Name, r.prop), r.first)
++            for k, w in enumerate((r.label, r.slider, r.box)):
++                grid.addWidget(w, i % high, i // high * 4 + k)
++        for k in range(beside):
++            grid.setColumnStretch(k * 4 + 1, 1)
++        if beside == 2:
++            grid.setColumnMinimumWidth(3, 14)
++        self.good = {r: r.value for r in self.rows}
++        self.area.setWidget(inside)
++        seen = min(high, MOST_ROWS)
++        self.area.setFixedHeight(inside.sizeHint().height() * seen // max(high, 1) + 2 if self.rows else 0)
++        self.area.setVisible(bool(self.rows))
++        self.back.setVisible(bool(self.rows))
++        self.say("" if self.rows else tr(
++            "This model has no named sizes. The AI makes them with a model; by hand they are the variables of a "
++            "variable set, or the named cells of a spreadsheet"))  # fmt: skip
++        self.usable()
++
++    def _sizes(self):
++        """In the order they are written in (a set of variables has them by name)"""
++        order = {name: k for k, name in enumerate(written_sizes(self.doc))}
++        return sorted(DesignSizes.sizes_of(self.doc), key=lambda s: order.get(s[0], len(order)))
++
++    def usable(self):
++        self.back.setEnabled(any(abs(self.good[r] - r.first) > 1e-9 for r in self.rows))
++
++    def say(self, text):
++        self.said.setText(text)
++        self.said.setVisible(bool(text))
++        self.settle()
++
++    def read(self):
++        """The document was changed elsewhere (undo, another tool)"""
++        if self.closed or self.making or self.wanted:
++            return
++        sizes = self._sizes()
++        if [(s[0], s[1].Name, s[2]) for s in sizes] != [(r.name, r.table.Name, r.prop) for r in self.rows]:
++            self.fill()
++            return
++        for r, s in zip(self.rows, sizes):
++            if s[3] != self.good[r]:
++                self.good[r] = s[3]
++                r.show(s[3])
++        self.usable()
++
++    # -- a size is moved
++    def moved(self, row, value):
++        row.show(value)
++        self.wanted[row] = value
++        self.close_timer.stop()
++        self.make_timer.start(0 if self.took <= QUICK else REST)
++
++    def released(self):
++        if self.wanted:
++            self.make_timer.start(0)
++        else:
++            self.close_timer.start()
++
++    def go_back(self):
++        self.close_step()
++        self.wanted = {r: r.first for r in self.rows if abs(self.good[r] - r.first) > 1e-9}
++        for r, value in self.wanted.items():
++            r.show(value)
++        self.make()
++        self.close_step()
++
++    def make(self):
++        """The model with the sizes asked for"""
++        if self.closed or self.making or not self.wanted:
++            return
++        wanted, self.wanted = self.wanted, {}
++        self.making = True
++        slow = self.took > QUICK
++        if slow:
++            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
++        try:
++            if not self.open:
++                self.doc.openTransaction(tr("Change sizes"))
++                self.open = True
++            before = broken(self.doc)
++            timer = QtCore.QElapsedTimer()
++            timer.start()
++            failed = not self._put(wanted) or broken(self.doc) - before
++            self.took = timer.elapsed()
++            if failed:
++                self._put({r: self.good[r] for r in wanted})
++                self.say(tr("The model cannot be made with {}: back to {}").format(
++                    self._words(wanted), self._words({r: self.good[r] for r in wanted})))  # fmt: skip
++                for r in wanted:
++                    if r not in self.wanted:
++                        r.show(self.good[r])
++            else:
++                self.good.update(wanted)
++                if self.said.text():
++                    self.say("")
++        finally:
++            self.making = False
++            if slow:
++                QtWidgets.QApplication.restoreOverrideCursor()
++        self.usable()
++        if not any(r.slider.isSliderDown() for r in self.rows):
++            self.close_timer.start()
++
++    def _put(self, values):
++        try:
++            for r, value in values.items():
++                DesignSizes._set(r.table, r.prop, value)
++            self.doc.recompute()
++            return True
++        except Exception:  # noqa: BLE001 - (a value the property does not take)
++            return False
++
++    @staticmethod
++    def _words(values):
++        return "、".join("%s = %s" % (r.name, r.box.textFromValue(v) + r.box.suffix()) for r, v in values.items())
++
++    def close_step(self):
++        """What was moved is one step to undo"""
++        self.close_timer.stop()
++        if self.open:
++            self.open = False
++            self.doc.commitTransaction()
++
++    # -- the document
++    def _changed(self, doc):
++        if doc == self.doc and not self.making and not self.closed:
++            self.read_timer.start(0)
++
++    slotRecomputedDocument = slotUndoDocument = slotRedoDocument = _changed
++
++    def slotDeletedDocument(self, doc):
++        if doc == self.doc:
++            self.open = False
++            self.wanted = {}
++        super().slotDeletedDocument(doc)
++
++    def leave(self):
++        global _bar
++        if _bar is self:
++            _bar = None
++        for t in (self.make_timer, self.close_timer, self.read_timer):
++            t.stop()
++        self.close_step()
++
++
++def open_bar():
++    global _bar
++    if _bar is not None:
++        _bar.end()
++    _bar = SizesBar(App.ActiveDocument, view3d())
++    return _bar
++
++
++def has_sizes(doc):
++    return doc is not None and bool(DesignSizes.sizes_of(doc))
++
++
++class TrySizesCommand:
++    def GetResources(self):
++        return {
++            "Pixmap": os.path.join(os.path.dirname(os.path.abspath(__file__)), "TrySizes.svg"),
++            "MenuText": QT_TRANSLATE_NOOP("Unified_TrySizes", "Try the Sizes"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Unified_TrySizes",
++                "A slider for each size of the model: move it, and the model follows. For models made by the AI, "
++                "variable sets and spreadsheets with named cells. Again to close",
++            ),
++        }
++
++    def IsActive(self):
++        return _bar is not None or view3d() is not None
++
++    def Activated(self):
++        if _bar is not None:
++            same = _bar.viewport is view3d().graphicsView().viewport() if view3d() else True
++            _bar.end()
++            if same:
++                return
++        open_bar()
++
++
++Gui.addCommand("Unified_TrySizes", TrySizesCommand())
+diff --git a/src/Mod/Unified/TestAIGui.py b/src/Mod/Unified/TestAIGui.py
+index 846c4f48e..6d3fb86cd 100644
+--- a/src/Mod/Unified/TestAIGui.py
++++ b/src/Mod/Unified/TestAIGui.py
+@@ -84,6 +84,7 @@ class InTheWindowTest(unittest.TestCase):
+         AIChatGui.chat.install()
+         AIWatchGui.install()
+         self.watch = AIWatchGui.watch
++        self.watch.placed = None  # (of the test before)
+         if AIChatGui.chat.panel_open():
+             AIChatGui.chat.toggle()
+         self.doc = App.newDocument("Asked")
+@@ -161,6 +162,27 @@ class InTheWindowTest(unittest.TestCase):
+         way = self.view.getViewDirection()
+         self.assertTrue(way.isEqual(App.Vector(0, 0, -1), 1e-4), way)
+ 
++    def test_the_next_document_is_followed_too(self):
++        """Its view was taken for one the user had turned, and stayed inside the part"""
++        self.watch.leaving.stop()  # (of the test before)
++        self.watch.watching = True
++        try:
++            for size in (20, 300):
++                doc = App.newDocument("Next")
++                box = doc.addObject("Part::Box", "Box")
++                box.Length = box.Width = box.Height = size
++                doc.recompute()
++                wait(self.bar.isVisible, 5)  # (it moves to this view)
++                wait()
++                self.watch.show_work({"doc": doc.Name, "words": ""})
++                self.assertTrue(any(isinstance(r, AIWatchGui.Glide) for r in self.watch.running), size)
++                self.assertTrue(wait(lambda: not self.watch.running, 10))
++                view = AIWatchGui.view_of(doc.Name)
++                self.assertTrue(self.watch._in_sight(view, box.Shape.BoundBox), size)
++        finally:
++            self.watch.watching = False
++            self.watch.put_away()
++
+     def test_code_is_shown_before_it_runs(self):
+         box = self.doc.addObject("Part::Box", "Box")
+         self.doc.recompute()
+diff --git a/src/Mod/Unified/TestDesignFile.py b/src/Mod/Unified/TestDesignFile.py
+index b1e3e1eed..406bfc259 100644
+--- a/src/Mod/Unified/TestDesignFile.py
++++ b/src/Mod/Unified/TestDesignFile.py
+@@ -554,13 +554,13 @@ need wall(穴) >= 5
+ 
+     def test_what_is_wrong_is_called_by_its_name(self):
+         """Each of these was said to be something else, or nothing was said (trial report 2026-12)"""
+-        report = self.build("2x = 5\npart 箱 material=SS4OO\npart 箱\n底: extrude rect(60, 40 20\n板: extrude rect(60, 40) 20\n"
++        report = self.build("2x = 5\npart 箱 material=SS4OO\n\n底: extrude rect(60, 40 20\n板: extrude rect(60, 40) 20\n"
+                             "先: hole 5 8 on=板/top at=(10, 0)\ncut circle(4) 8 on=板/top at=(-10, 0)\n上: extrude rect(60, 40) 5 on=板/top\n"
+                             "part 棒\n底: extrude rect(6, 4) 20\nd: joint slide 棒 箱 to=5\ne: joint turn 棒 箱 to=5\n"
+                             "need diameter(先/inner) = 5\nneed area(棒/底/top) = 24\nneed area(底/top) = 24\n")  # fmt: skip
+         why = {row["line"]: row.get("why", "") for row in report.rows}
+         self.assertIn("2x", why[1])
+-        self.assertIn("SS400", why[2])
++        self.assertIn("SS400", why[2])  # (and the part is made: the lines below go on with it)
+         self.assertNotIn("板", why[4])  # (the line below was swallowed)
+         self.assertEqual([k for k, x in why.items() if x], [1, 2, 4, 12], why)
+         self.assertIn("“d”" if "“" in why[12] else "「d」", why[12])
+diff --git a/src/Mod/Unified/TestSizesGui.py b/src/Mod/Unified/TestSizesGui.py
+new file mode 100644
+index 000000000..122563b73
+--- /dev/null
++++ b/src/Mod/Unified/TestSizesGui.py
+@@ -0,0 +1,156 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The sizes of the model as sliders over the 3D view (SizesGui.py):
++#   FreeCAD -t TestSizesGui
++
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtWidgets
++
++import DesignFile
++import DesignKept
++import SizesGui
++
++
++def wait(ms=300):
++    timer = QtCore.QElapsedTimer()
++    timer.start()
++    while timer.elapsed() < ms:
++        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
++
++
++TEXT = """w = 60 (30..90)  # 幅
++h = 8
++part 板
++  base: extrude rect(w, 40) h
++  穴: cut circle(4) through on=base/top
++"""
++
++
++class SizesTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("Sizes")
++        self.doc.UndoMode = 1
++
++    def tearDown(self):
++        if SizesGui._bar is not None:
++            SizesGui._bar.end()
++        if self.doc is not None:
++            App.closeDocument(self.doc.Name)
++        wait(50)
++
++    def box(self):
++        table = self.doc.addObject("App::VarSet", "VarSet")
++        table.addProperty("App::PropertyLength", "Wide", "Sizes", "幅").Wide = 20
++        table.addProperty("App::PropertyInteger", "Many", "Sizes").Many = 3
++        box = self.doc.addObject("Part::Box", "Box")
++        box.setExpression("Length", "VarSet.Wide")
++        box.setExpression("Height", "VarSet.Many * 1 mm")
++        self.doc.recompute()
++        self.doc.clearUndos()
++        return table, box
++
++    def open(self):
++        Gui.runCommand("Unified_TrySizes")
++        return SizesGui._bar
++
++    def drag(self, bar, row, *values):
++        row.slider.setSliderDown(True)
++        for v in values:
++            row.slider.setValue(round(v * 10**row.places))
++            wait(400)
++        row.slider.setSliderDown(False)
++        wait(900)
++
++    def test_a_drag_is_one_step_to_undo(self):
++        table, box = self.box()
++        bar = self.open()
++        many, wide = bar.rows
++        self.assertEqual((wide.name, wide.box.suffix(), many.places), ("Wide", " mm", 0))
++        self.drag(bar, wide, 25, 30, 33)
++        self.assertAlmostEqual(box.Shape.BoundBox.XLength, 33)
++        self.assertEqual(self.doc.UndoCount, 1)
++        self.drag(bar, many, 5)
++        self.assertEqual(table.Many, 5)
++        self.assertEqual(self.doc.UndoCount, 2)
++        self.doc.undo()
++        self.doc.undo()
++        self.doc.recompute()
++        wait()
++        self.assertAlmostEqual(box.Shape.BoundBox.XLength, 20)
++        self.assertEqual((wide.box.value(), many.slider.value()), (20, 3))  # the bar follows
++        self.assertFalse(bar.back.isEnabled())
++
++    def test_as_before(self):
++        _table, box = self.box()
++        bar = self.open()
++        bar.rows[1].box.setValue(28)
++        bar.rows[0].box.setValue(4)
++        wait(900)
++        self.assertTrue(bar.back.isEnabled())
++        bar.back.click()
++        wait()
++        self.assertAlmostEqual(box.Shape.BoundBox.XLength, 20)
++        self.assertAlmostEqual(box.Shape.BoundBox.ZLength, 3)
++        self.assertFalse(bar.back.isEnabled())
++
++    def test_a_size_that_cannot_be_made(self):
++        table, box = self.box()
++        bar = self.open()
++        bar.rows[1].box.setValue(-4)
++        wait(900)
++        self.assertEqual(table.Wide.Value, 20)
++        self.assertEqual(bar.rows[1].box.value(), 20)
++        self.assertTrue(box.isValid())
++        self.assertAlmostEqual(box.Shape.BoundBox.XLength, 20)
++        self.assertIn("20", bar.said.text())
++        bar.rows[1].box.setValue(22)
++        wait(900)
++        self.assertFalse(bar.said.isVisible())
++
++    def test_a_model_of_a_design_text(self):
++        """What the AI makes: the ends that are written are the ends of the slider"""
++        report = DesignFile.build(TEXT, self.doc)
++        self.assertTrue(report.ok, report.rows)
++        DesignKept.remember(self.doc, TEXT)
++        bar = self.open()
++        w = next(r for r in bar.rows if r.name == "w")
++        self.assertEqual([r.name for r in bar.rows], ["w", "h"])
++        self.assertEqual((w.low, w.high), (30, 90))
++        w.box.setValue(80)
++        wait(900)
++        body = next(o for o in self.doc.Objects if o.TypeId == "PartDesign::Body")
++        self.assertAlmostEqual(body.Shape.BoundBox.XLength, 80, 3)
++
++    def test_cells_of_a_spreadsheet(self):
++        sheet = self.doc.addObject("Spreadsheet::Sheet", "Sheet")
++        sheet.set("A1", "12 mm")
++        sheet.setAlias("A1", "deep")
++        self.doc.recompute()
++        box = self.doc.addObject("Part::Box", "Box")
++        box.setExpression("Width", "Sheet.deep")
++        self.doc.recompute()
++        bar = self.open()
++        bar.rows[0].box.setValue(15)
++        wait(900)
++        self.assertAlmostEqual(box.Shape.BoundBox.YLength, 15)
++
++    def test_no_sizes(self):
++        self.doc.addObject("Part::Box", "Box")
++        bar = self.open()
++        self.assertTrue(bar.said.text())
++        self.assertFalse(bar.back.isVisible())
++
++    def test_the_document_closed_under_it(self):
++        self.box()
++        bar = self.open()
++        bar.rows[0].box.setValue(28)
++        App.closeDocument(self.doc.Name)
++        self.doc = None
++        wait()
++        self.assertIsNone(SizesGui._bar)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/TrySizes.svg b/src/Mod/Unified/TrySizes.svg
+new file mode 100644
+index 000000000..220851274
+--- /dev/null
++++ b/src/Mod/Unified/TrySizes.svg
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
++<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
++  <g fill="none" stroke-linecap="round">
++    <path d="M8 16H56M8 32H56M8 48H56" stroke="#0b1521" stroke-width="8"/>
++    <path d="M8 16H56M8 32H56M8 48H56" stroke="#d3d7cf" stroke-width="4"/>
++    <path d="M8 16H40M8 32H20M8 48H32" stroke="#3465a4" stroke-width="4"/>
++  </g>
++  <g fill="#729fcf" stroke="#0b1521" stroke-width="2">
++    <circle cx="40" cy="16" r="8"/><circle cx="20" cy="32" r="8"/><circle cx="32" cy="48" r="8"/>
++  </g>
++</svg>
+diff --git a/src/Mod/Unified/design-file.md b/src/Mod/Unified/design-file.md
+index f525e61fc..beb229d58 100644
+--- a/src/Mod/Unified/design-file.md
++++ b/src/Mod/Unified/design-file.md
+@@ -35,7 +35,7 @@ FreeCADCmd 箱.fcdesign --render 箱.png --design-check
+ - 数の上で **Alt+↑・Alt+↓** を押すと、1 ずつ（2.5 なら 0.1 ずつ）変わり、形も付いてきます。
+ - 形の面や縁を押すと「文に入れる: 底/top」と出ます。押すと、カーソルの所にその名前が入ります。
+ 
+-寸法は「寸法」という表に入り、画面で数字を変えると形が付いてきます（元の文字のファイルは変わりません）。
++寸法は「寸法」という表に入ります。上の道具の「寸法を試す」を押すと寸法ごとのつまみが並び、動かすと形が付いてきます（元の文字のファイルは変わりません）。
+ 文字のファイルを直して保存すると、画面のモデルもすぐ作り直されます（画面で手を加えたあとは、上書きせずに知らせるだけです）。
+ 
+ ## 今あるモデルを文にする
+-- 
+2.43.0
+
