@@ -1,0 +1,381 @@
+From d8fffc566d38b7714beb4c09a1e93d1847fc5f87 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 23 Dec 2026 21:33:54 +0900
+Subject: [PATCH 1346/1346] Unified: the conversation with the AI in a window
+ of its own
+
+It can stand on another screen, and comes back where it was. The panel
+at the side, the window and the field at the foot of the 3D view show
+the same conversation; buttons lead from one to the other.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/AIChatGui.py                  | 137 +++++++++++++++---
+ .../Gui/Resources/translations/Unified_ja.ts  |  12 +-
+ src/Mod/Unified/TestAIGui.py                  |  46 ++++++
+ src/Mod/Unified/ThemeColors.py                |   2 +
+ src/Mod/Unified/ai.md                         |   2 +
+ 5 files changed, 179 insertions(+), 20 deletions(-)
+
+diff --git a/src/Mod/Unified/AIChatGui.py b/src/Mod/Unified/AIChatGui.py
+index 11c682fcf..5abac17b9 100644
+--- a/src/Mod/Unified/AIChatGui.py
++++ b/src/Mod/Unified/AIChatGui.py
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+ """Where one talks with the AI: the bar at the foot of the 3D view (always there: ask for a part, or
+-point at something and say what to change), the side panel with the whole conversation, and the field of
+-the start page. One conversation (AISession.py) stands behind them; its looks are in AIViews.py.
++point at something and say what to change), the panel with the whole conversation (at the side, or in a
++window of its own that can stand on another screen), and the field of the start page. One conversation (AISession.py) stands behind them; its looks are in AIViews.py.
+ 
+ Everything works without the AI too: the bar can be put away (the preferences bring it back)."""
+ 
+@@ -35,7 +35,7 @@ def set_bar_wanted(on):
+ 
+ 
+ class ChatPanel(QtWidgets.QWidget):
+-    """The side panel: the whole conversation, the ones before it, and the field below"""
++    """The whole conversation, the ones before it, and the field below: at the side, or in its own window"""
+ 
+     def __init__(self, parent=None):
+         super().__init__(parent)
+@@ -58,6 +58,13 @@ class ChatPanel(QtWidgets.QWidget):
+         top.addStretch(1)
+         self.new_btn = icon_button("new", tr("New conversation (this one is kept)"), lambda _=False: session.new())
+         top.addWidget(self.new_btn)
++        self.to_side = icon_button("panel", tr("Show the whole conversation at the side"),
++                                   lambda _=False: chat.show(window=False))
++        self.to_window = icon_button("window", tr("Show the conversation in its own window"),
++                                     lambda _=False: chat.show(window=True))
++        self.to_foot = icon_button("foot", tr("Back to the foot of the 3D view"), lambda _=False: chat.put_back())
++        for button in (self.to_side, self.to_window, self.to_foot):
++            top.addWidget(button)
+         lay.addLayout(top)
+         self.transcript = AIViews.Transcript(session)
+         lay.addWidget(self.transcript, 1)
+@@ -87,6 +94,11 @@ class ChatPanel(QtWidgets.QWidget):
+         self.status.setVisible(bool(session.status))
+         self.new_btn.setEnabled(bool(session.entries))
+ 
++    def stands_in(self, window):
++        """Offer the places where it is not"""
++        self.to_side.setVisible(window)
++        self.to_window.setVisible(not window)
++
+     def fill_history(self):
+         menu = self.history_menu
+         menu.clear()
+@@ -102,10 +114,50 @@ class ChatPanel(QtWidgets.QWidget):
+             a.triggered.connect(lambda _=False, sid=it["id"]: session.open(sid))
+ 
+ 
++class ChatWindow(QtWidgets.QWidget):
++    """The window of the conversation. It stays above the main window, and closing it only hides it"""
++
++    def __init__(self, mw):
++        super().__init__(mw, Qt.Tool)
++        self.setObjectName("UnifiedAIWindow")
++        self.setWindowTitle(tr("AI"))
++        self.setMinimumSize(300, 240)
++        lay = QtWidgets.QVBoxLayout(self)
++        lay.setContentsMargins(0, 0, 0, 0)
++
++    def put(self, view):
++        """Where it was; the first time, or when that screen is gone, over the lower right of `view`"""
++        kept = QtCore.QByteArray.fromBase64(AIRuntime.params().GetString("WindowPlace", "").encode())
++        if not kept.isEmpty() and self.restoreGeometry(kept):
++            return  # (Qt brings it onto a screen that is there)
++        at = view.mapToGlobal(QtCore.QPoint(view.width(), view.height()))
++        wide, high = min(440, max(300, view.width())), min(560, max(240, view.height() - 24))
++        self.setGeometry(at.x() - wide - 24, at.y() - high - 24, wide, high)
++
++    def keep_place(self):
++        AIRuntime.params().SetString("WindowPlace", bytes(self.saveGeometry().toBase64()).decode())
++
++    def hideEvent(self, event):
++        self.keep_place()
++        super().hideEvent(event)
++        if chat.bar is not None:
++            chat.bar.later()
++
++    def closeEvent(self, event):
++        AIRuntime.params().SetBool("WindowOpen", False)
++        super().closeEvent(event)
++
++    def keyPressEvent(self, event):
++        if event.key() == Qt.Key_Escape:
++            chat.put_back()
++        else:
++            super().keyPressEvent(event)
++
++
+ class RequestBar(QtWidgets.QWidget):
+     """At the foot of the 3D view, in its middle: the field, and above it a card with the last turn (what
+     is being done, a question, the answer). Out of the way while a step or a sketch is worked on, and
+-    while the side panel is open"""
++    while the whole conversation is open"""
+ 
+     WIDEST = 680
+     CARD_MOST = 300
+@@ -129,7 +181,7 @@ class RequestBar(QtWidgets.QWidget):
+         self.status = quiet_label("")
+         self.status.setWordWrap(False)
+         top.addWidget(self.status, 1)
+-        top.addWidget(icon_button("panel", tr("Show the whole conversation at the side"), lambda _=False: chat.show()))
++        top.addWidget(icon_button("panel", tr("Show the whole conversation at the side"), lambda _=False: chat.show(window=False)))
+         top.addWidget(icon_button("close", tr("Close this answer (it stays in the conversation)"),
+                                   lambda _=False: self.close_card()))
+         inside.addLayout(top)
+@@ -138,6 +190,8 @@ class RequestBar(QtWidgets.QWidget):
+         lay.addWidget(self.card)
+         self.composer = AIViews.Composer(session)
+         self.suggestions = AIViews.Suggestions(self.composer, across=True)
++        self.composer.row.addWidget(icon_button("window", tr("Show the conversation in its own window"),
++                                                lambda _=False: chat.show(window=True)), 0, Qt.AlignBottom)
+         self.composer.row.addWidget(icon_button("close", tr("Put this field away (Preferences › AI brings it back)"),
+                                                 self.put_away), 0, Qt.AlignBottom)
+         lay.addWidget(self.suggestions)
+@@ -195,6 +249,9 @@ class RequestBar(QtWidgets.QWidget):
+ 
+     def look(self):
+         port = self.view_now()
++        if port is not None and chat.reopen:
++            chat.reopen = False
++            chat.show(window=True, focus=False)
+         now = (id(port) if port is not None else 0, port is not None and self.wanted())
+         if now != self.seen:
+             self.seen = now
+@@ -284,44 +341,88 @@ class RequestBar(QtWidgets.QWidget):
+ 
+ 
+ class Chat:
+-    """The side panel and the bar in the view"""
++    """The bar in the view, and the whole conversation at the side or in its own window"""
+ 
+     def __init__(self):
+         self.dock = None
++        self.window = None
+         self.panel = None
+         self.bar = None
++        self.reopen = False  # the window was open when FreeCAD was closed: open it with the first view
+ 
+     def panel_open(self):
+-        return self.dock is not None and self.dock.isVisible()
++        return any(place is not None and place.isVisible() for place in (self.dock, self.window))
+ 
+     def install(self):
+         """The bar in the 3D view, from the start"""
+         if self.bar is None:
++            self.reopen = AIRuntime.params().GetBool("WindowOpen", False)
+             self.bar = RequestBar(Gui.getMainWindow())
+-            QtWidgets.QApplication.instance().aboutToQuit.connect(session.shutdown)
++            QtWidgets.QApplication.instance().aboutToQuit.connect(self.leave)
+ 
+-    def show(self):
+-        mw = Gui.getMainWindow()
++    def leave(self):
++        if self.window is not None and self.window.isVisible():
++            self.window.keep_place()
++        session.shutdown()
++
++    def _side(self, mw):
+         if self.dock is None:
+             self.dock = QtWidgets.QDockWidget(tr("AI"), mw)
+             self.dock.setObjectName("Unified AI chat")
+-            self.panel = ChatPanel(self.dock)
+-            self.dock.setWidget(self.panel)
+             mw.addDockWidget(Qt.RightDockWidgetArea, self.dock)
+             mw.resizeDocks([self.dock], [380], Qt.Horizontal)
+             self.dock.visibilityChanged.connect(lambda _on: self.bar.later() if self.bar is not None else None)
++        return self.dock
++
++    def show(self, window=None, focus=True):
++        """Open the whole conversation. window: in its own window or at the side (None: as the last time)"""
++        mw, params = Gui.getMainWindow(), AIRuntime.params()
++        if window is None:
++            window = params.GetBool("InWindow", False)
++        params.SetBool("InWindow", window)
++        params.SetBool("WindowOpen", window)
++        if self.panel is None:
++            self.panel = ChatPanel()
+             if self.bar is None:
+-                QtWidgets.QApplication.instance().aboutToQuit.connect(session.shutdown)
+-        self.dock.show()
+-        self.dock.raise_()
++                QtWidgets.QApplication.instance().aboutToQuit.connect(self.leave)
++        if window:
++            if self.window is None:
++                self.window = ChatWindow(mw)
++            place = self.window
++            if not place.isVisible():
++                place.put(self.bar.viewport if self.bar is not None and self.bar.viewport is not None else mw)
++            place.layout().addWidget(self.panel)
++            if self.dock is not None:
++                self.dock.hide()
++        else:
++            place = self._side(mw)
++            place.setWidget(self.panel)
++            if self.window is not None:
++                self.window.hide()
++        self.panel.stands_in(window)
++        self.panel.show()
++        if not focus:
++            place.setAttribute(Qt.WA_ShowWithoutActivating, True)
++        place.show()
++        place.setAttribute(Qt.WA_ShowWithoutActivating, False)
++        place.raise_()
+         if self.bar is not None:
+             self.bar.place()
+-        self.panel.input.setFocus()
++        if focus:
++            place.activateWindow()
++            self.panel.input.setFocus()
+         return self.panel
+ 
++    def put_back(self):
++        """Away with the whole conversation: the bar in the view goes on with it"""
++        AIRuntime.params().SetBool("WindowOpen", False)
++        for place in (self.dock, self.window):
++            if place is not None:
++                place.hide()
++
+     def toggle(self):
+         if self.panel_open():
+-            self.dock.hide()
++            self.put_back()
+         else:
+             self.show()
+ 
+@@ -374,7 +475,7 @@ class AIChatCommand:
+             "MenuText": QT_TRANSLATE_NOOP("Unified_AIChat", "AI"),
+             "ToolTip": QT_TRANSLATE_NOOP(
+                 "Unified_AIChat",
+-                "The conversation with the AI at the side: it looks at the model, changes it and checks the result. "
++                "The conversation with the AI, at the side or in its own window: it looks at the model, changes it and checks the result. "
+                 "Needs your Anthropic API key"),
+         }
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index a73875125..ed80b8bca 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1671,6 +1671,14 @@ FreeCAD を閉じるまで続きます。オンにしますか？</translation>
+         <source>and {0} more</source>
+         <translation>ほか {0} つ</translation>
+     </message>
++    <message>
++        <source>Show the conversation in its own window</source>
++        <translation>会話を別の窓に出す（ほかの画面にも置けます）</translation>
++    </message>
++    <message>
++        <source>Back to the foot of the 3D view</source>
++        <translation>3D の図の下に戻す</translation>
++    </message>
+ </context>
+ <context>
+     <name>Unified_AIChat</name>
+@@ -1679,8 +1687,8 @@ FreeCAD を閉じるまで続きます。オンにしますか？</translation>
+         <translation>AI</translation>
+     </message>
+     <message>
+-        <source>The conversation with the AI at the side: it looks at the model, changes it and checks the result. Needs your Anthropic API key</source>
+-        <translation>AI との会話を横に開く。AI がモデルを見て、直して、確かめます。Anthropic の API キーが要ります</translation>
++        <source>The conversation with the AI, at the side or in its own window: it looks at the model, changes it and checks the result. Needs your Anthropic API key</source>
++        <translation>AI との会話を、横か別の窓に開く。AI がモデルを見て、直して、確かめます。Anthropic の API キーが要ります</translation>
+     </message>
+ </context>
+ <context>
+diff --git a/src/Mod/Unified/TestAIGui.py b/src/Mod/Unified/TestAIGui.py
+index 6d3fb86cd..828a461f1 100644
+--- a/src/Mod/Unified/TestAIGui.py
++++ b/src/Mod/Unified/TestAIGui.py
+@@ -14,6 +14,7 @@ import Part
+ from PySide import QtCore, QtWidgets
+ 
+ import AIChatGui
++import AIViews
+ import AIRuntime
+ import AISession
+ import AIWatchGui
+@@ -204,6 +205,51 @@ class InTheWindowTest(unittest.TestCase):
+             AIChatGui.chat.toggle()
+         self.assertTrue(wait(self.bar.isVisible, 2))
+ 
++    def test_the_conversation_in_its_own_window(self):
++        chat = AIChatGui.chat
++        params = AIRuntime.params()
++        kept = {k: params.GetBool(k, False) for k in ("InWindow", "WindowOpen")}, params.GetString("WindowPlace", "")
++        params.SetString("WindowPlace", "")
++        try:
++            self.bar.composer.field.setPlainText("run code")
++            self.bar.composer.send()
++            self.assertTrue(wait(lambda: any(e["role"] == "ask" for e in session.entries), 10))
++            chat.show(window=True)
++            self.assertTrue(wait(lambda: not self.bar.isVisible(), 2))
++            window = chat.window
++            self.assertTrue(window.isWindow() and window.isVisible() and chat.panel.composer.isVisible())
++            self.assertTrue(any(isinstance(e, AIViews.AskEntry) for e in chat.panel.findChildren(AIViews.AskEntry)))
++            session.answer(True)
++            self.assertTrue(wait(lambda: not session.busy, 10))
++            window.setGeometry(60, 80, 420, 500)
++            wait()
++            chat.show(window=False)  # the same conversation, at the side
++            wait()
++            self.assertTrue(chat.dock.isVisible() and chat.dock.isAncestorOf(chat.panel))
++            self.assertFalse(window.isVisible())
++            chat.toggle()
++            self.assertTrue(wait(self.bar.isVisible, 2))
++            chat.show(window=True)
++            wait()
++            self.assertEqual((window.width(), window.height()), (420, 500))
++            self.assertTrue(window.isAncestorOf(chat.panel))
++            self.assertTrue(params.GetBool("WindowOpen", False))
++            window.close()  # hides it, and the field in the view is back
++            self.assertFalse(params.GetBool("WindowOpen", True))
++            self.assertTrue(wait(self.bar.isVisible, 2))
++            chat.toggle()  # the AI button: where it was the last time
++            self.assertTrue(wait(window.isVisible, 2))
++            chat.toggle()
++            self.assertTrue(wait(self.bar.isVisible, 2))
++            chat.reopen = True  # as after a start, when it was open at the end
++            self.bar.seen = None
++            self.assertTrue(wait(window.isVisible, 2))
++        finally:
++            chat.put_back()
++            for k, on in kept[0].items():
++                params.SetBool(k, on)
++            params.SetString("WindowPlace", kept[1])
++
+     def test_colours_follow_the_theme(self):
+         """What is dressed here can be read in a dark theme, and changes with it while it is open"""
+         import ThemeColors
+diff --git a/src/Mod/Unified/ThemeColors.py b/src/Mod/Unified/ThemeColors.py
+index 5352c7795..9ebb81469 100644
+--- a/src/Mod/Unified/ThemeColors.py
++++ b/src/Mod/Unified/ThemeColors.py
+@@ -55,6 +55,8 @@ STROKES = {
+     "new": [[(12, 5), (12, 19)], [(5, 12), (19, 12)]],
+     "close": [[(7, 7), (17, 17)], [(17, 7), (7, 17)]],
+     "panel": [[(4, 5), (20, 5), (20, 19), (4, 19), (4, 5)], [(14, 5), (14, 19)]],
++    "foot": [[(4, 5), (20, 5), (20, 19), (4, 19), (4, 5)], [(4, 14), (20, 14)]],
++    "window": [[(11, 5), (5, 5), (5, 19), (19, 19), (19, 13)], [(14, 4), (20, 4), (20, 10)], [(20, 4), (11, 13)]],
+     "down": [[(7, 10), (12, 15), (17, 10)]],
+ }
+ 
+diff --git a/src/Mod/Unified/ai.md b/src/Mod/Unified/ai.md
+index 024b44c82..f9bec683f 100644
+--- a/src/Mod/Unified/ai.md
++++ b/src/Mod/Unified/ai.md
+@@ -14,6 +14,8 @@ AI が変えたところは、全部まとめて元に戻せます。使わな
+ - **直す**: 面や辺をクリックしてから「ここを 2 mm 厚く」。何を選んでいるかは、欄の上に出て、いっしょに伝わります。
+ - **絵を渡す**: 手描きの図や写真を欄に貼り付けるか、絵のボタンから足します。
+ - **会話を続ける・さかのぼる**: 右上の「AI」で、会話の全部が横に開きます。前の会話の続きもできます。
++- **別の窓に出す**: 欄の右の、四角から矢印が出ているボタンで、会話が独立した窓になります。もう 1 台の画面にも置けます。
++  窓の右上のボタンで、横か、3D 画面の下に戻せます。大きさと場所は次も同じです（Wayland の画面では、場所は OS が決めます）。
+ 
+ ### 作業が目の前で進みます
+ 
+-- 
+2.43.0
+
