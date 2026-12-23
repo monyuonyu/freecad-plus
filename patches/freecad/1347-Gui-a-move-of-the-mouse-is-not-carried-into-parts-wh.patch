@@ -1,0 +1,220 @@
+From 362553cb5f1f7c923772136f48ca17b9a7b265c5 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 02:52:13 +0900
+Subject: [PATCH 1347/1348] Gui: a move of the mouse is not carried into parts
+ where nothing listens
+
+Every event went down to the last node of every part. With 600 parts that was more than half of the
+work of a move of the mouse (10 ms of the CPU, now 5). A root keeps whether something below may want
+events, until something below changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Gui/Selection/SoFCUnifiedSelection.cpp | 64 ++++++++++++++++++++++
+ src/Gui/Selection/SoFCUnifiedSelection.h   |  4 ++
+ src/Mod/Part/TestPartGui.py                | 62 +++++++++++++++++++++
+ 3 files changed, 130 insertions(+)
+
+diff --git a/src/Gui/Selection/SoFCUnifiedSelection.cpp b/src/Gui/Selection/SoFCUnifiedSelection.cpp
+index bb7765584..61913b2de 100644
+--- a/src/Gui/Selection/SoFCUnifiedSelection.cpp
++++ b/src/Gui/Selection/SoFCUnifiedSelection.cpp
+@@ -29,6 +29,8 @@
+ #include <cmath>
+ #include <limits>
+ #include <memory>
++#include <set>
++#include <string_view>
+ 
+ #include <Inventor/SoFullPath.h>
+ #include <Inventor/SoPickedPoint.h>
+@@ -1874,6 +1876,7 @@ void SoFCSelectionRoot::notify(SoNotList* list)
+         SoGroup::notify(list);
+         return;
+     }
++    eventsBelow.reset();
+     if (drawn) {
+         drawn->changedBelow();
+     }
+@@ -2674,8 +2677,69 @@ void SoFCSelectionRoot::rayPick(SoRayPickAction* action)
+     END_ACTION;
+ }
+ 
++namespace
++{
++/** Whether a node, or one below it, may do something with an event. Only what is known to pass every
++ * event by counts as doing nothing: shapes and what describes them, and the plain groups. By the type
++ * itself, not what it comes from: a manipulator is a SoTransform too. */
++bool maySeeEventsBelow(SoNode* node);
++
++bool maySeeEvents(SoNode* node)
++{
++    // (without the "So": Coin leaves it out of the names of its own)
++    static const std::set<std::string_view> groups {
++        "Group", "Separator", "Switch", "Annotation", "FCSeparator", "FCSelectionRoot"};
++    static const std::set<std::string_view> still {
++        "BrepFaceSet",     "BrepEdgeSet",  "BrepPointSet",    "IndexedFaceSet",  "IndexedLineSet",
++        "FaceSet",         "LineSet",      "PointSet",        "Coordinate3",     "Normal",
++        "NormalBinding",   "Material",     "MaterialBinding", "BaseColor",       "DrawStyle",
++        "ShapeHints",      "PolygonOffset", "LightModel",     "PickStyle",       "Transform",
++        "MatrixTransform", "Translation",  "Rotation",        "Scale",           "Complexity",
++        "Font",            "Text2",        "AsciiText",       "Info",            "FCBoundingBox",
++        "TransparencyType", "DepthBuffer", "Cube",            "Sphere",          "Cylinder",
++        "Cone",            "FCTransform",  "Texture2",        "Texture3",        "TextureCoordinate2",
++        "Environment"};
++    std::string_view name = node->getTypeId().getName().getString();
++    if (name.starts_with("So")) {
++        name.remove_prefix(2);
++    }
++    if (!groups.contains(name)) {
++        return !still.contains(name);
++    }
++    if (node->getTypeId() == Gui::SoFCSelectionRoot::getClassTypeId()) {
++        return static_cast<Gui::SoFCSelectionRoot*>(node)->takesEvents();
++    }
++    return maySeeEventsBelow(node);
++}
++
++bool maySeeEventsBelow(SoNode* node)
++{
++    // (with what a switch does not show now)
++    const SoChildList& children = *node->getChildren();
++    for (int i = 0; i < children.getLength(); ++i) {
++        if (maySeeEvents(children[i])) {
++            return true;
++        }
++    }
++    return false;
++}
++}  // namespace
++
++bool SoFCSelectionRoot::takesEvents()
++{
++    if (!eventsBelow) {
++        eventsBelow = maySeeEventsBelow(this);
++    }
++    return *eventsBelow;
++}
++
+ void SoFCSelectionRoot::handleEvent(SoHandleEventAction* action)
+ {
++    // Every move of the mouse was carried into every part, down to its last node, though there is
++    // seldom one that listens: with 600 parts more than half of the time of a move.
++    if (!takesEvents()) {
++        return;
++    }
+     BEGIN_ACTION;
+     inherited::handleEvent(action);
+     END_ACTION;
+diff --git a/src/Gui/Selection/SoFCUnifiedSelection.h b/src/Gui/Selection/SoFCUnifiedSelection.h
+index 389942c55..710f335e2 100644
+--- a/src/Gui/Selection/SoFCUnifiedSelection.h
++++ b/src/Gui/Selection/SoFCUnifiedSelection.h
+@@ -26,6 +26,7 @@
+ #include <cstddef>
+ #include <list>
+ #include <memory>
++#include <optional>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -310,6 +311,8 @@ public:
+     void pick(SoPickAction* action) override;
+     void rayPick(SoRayPickAction* action) override;
+     void handleEvent(SoHandleEventAction* action) override;
++    /// Whether something below may want what the mouse and the keys do (kept until something below changes)
++    bool takesEvents();
+     void search(SoSearchAction* action) override;
+     void getPrimitiveCount(SoGetPrimitiveCountAction* action) override;
+     void getBoundingBox(SoGetBoundingBoxAction* action) override;
+@@ -549,6 +552,7 @@ protected:
+     static bool placeHasItsOwnLook();
+     struct Drawn;
+     std::unique_ptr<Drawn> drawn;
++    std::optional<bool> eventsBelow;
+     bool pictureDueOnly = false;  // the notification under way asks for a picture, nothing changed
+ 
+     class Stack: public std::vector<SoNode*>
+diff --git a/src/Mod/Part/TestPartGui.py b/src/Mod/Part/TestPartGui.py
+index ffc823239..4afecdbf5 100644
+--- a/src/Mod/Part/TestPartGui.py
++++ b/src/Mod/Part/TestPartGui.py
+@@ -30,6 +30,7 @@ import FreeCADGui
+ import Part
+ import PartGui
+ import Sketcher
++from pivy import coin
+ from PySide import QtCore, QtWidgets
+ 
+ try:
+@@ -642,6 +643,67 @@ class SamePartMeshedOnceTestCases(unittest.TestCase):
+             self.assertEqual(self.drawn(obj), first, obj.Name)
+ 
+ 
++class ListenersInPartsTestCases(unittest.TestCase):
++    """What the mouse does is not carried into parts where nothing listens; whatever listens hears it,
++    from the moment it is put there"""
++
++    def setUp(self):
++        self.doc = FreeCAD.newDocument("ListenersInParts")
++        self.box = self.doc.addObject("Part::Box", "Box")
++        self.link = self.doc.addObject("App::Link", "Link")
++        self.link.LinkedObject = self.box
++        self.group = self.doc.addObject("App::Part", "Group")
++        self.inner = self.doc.addObject("Part::Box", "Inner")
++        self.group.addObject(self.inner)
++        self.doc.recompute()
++        self.heard = 0
++
++    def tearDown(self):
++        FreeCAD.closeDocument(self.doc.Name)
++
++    def move(self, obj):
++        """One move of the mouse, given to what is shown of an object: how often it was heard"""
++        event = coin.SoLocation2Event()
++        event.setPosition(coin.SbVec2s(5, 5))
++        action = coin.SoHandleEventAction(coin.SbViewportRegion(100, 100))
++        action.setEvent(event)
++        before = self.heard
++        action.apply(obj.ViewObject.RootNode)
++        return self.heard - before
++
++    def listener(self):
++        def hear(data, callback):
++            self.heard += 1
++
++        node = coin.SoEventCallback()
++        node.addEventCallback(coin.SoLocation2Event.getClassTypeId(), hear)
++        return node
++
++    def testHeardFromWhenItIsPutThere(self):
++        for shown, holder in (
++            (self.box, self.box),
++            (self.link, self.link),
++            (self.group, self.group),
++            (self.group, self.inner),
++        ):
++            with self.subTest(shown=shown.Name, holder=holder.Name):
++                self.assertEqual(self.move(shown), 0)
++                node, root = self.listener(), holder.ViewObject.RootNode
++                root.addChild(node)
++                self.assertEqual(self.move(shown), 1)
++                self.assertEqual(self.move(shown), 1)
++                root.removeChild(node)
++                self.assertEqual(self.move(shown), 0)
++
++    def testHeardWhenASwitchShowsIt(self):
++        switch = coin.SoSwitch()
++        switch.addChild(self.listener())
++        self.box.ViewObject.RootNode.addChild(switch)
++        self.assertEqual(self.move(self.box), 0)
++        switch.whichChild = 0
++        self.assertEqual(self.move(self.box), 1)
++
++
+ class HoldVisualsTestCases(unittest.TestCase):
+     """PartGui.holdVisuals: what is made and set meanwhile is drawn at its end"""
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,51 @@
+From 68d5bb18ef26df6396d1414fd173d5da38816974 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 06:37:32 +0900
+Subject: [PATCH 1348/1348] Gui: the size of a pixel at a part is worked out
+ without the matrices of the view
+
+They were made anew for each corner of each part in every picture (600 parts: 2 ms of 21). Right in
+every direction of a view in perspective now, and never coarser than it was.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Gui/Selection/SoFCUnifiedSelection.cpp | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/Gui/Selection/SoFCUnifiedSelection.cpp b/src/Gui/Selection/SoFCUnifiedSelection.cpp
+index 61913b2de..ae684fdd6 100644
+--- a/src/Gui/Selection/SoFCUnifiedSelection.cpp
++++ b/src/Gui/Selection/SoFCUnifiedSelection.cpp
+@@ -1852,15 +1852,26 @@ double SoFCSelectionRoot::halfPixel(SoState* state, const SbBox3f& box)
+     double pixel = std::numeric_limits<double>::max();
+     const SbVec3f eye = volume.getProjectionPoint();
+     const SbVec3f ahead = volume.getProjectionDirection();
++    // (not SbViewVolume::getWorldToScreenScale(), which makes the matrices of the view anew for every
++    // corner of every part, and near the sides of a view in perspective is right along one axis only)
++    const bool perspective = volume.getProjectionType() == SbViewVolume::PERSPECTIVE;
++    const double nearest = volume.getNearDist();
++    const double across = double(volume.getWidth()) / pixels[0];
+     constexpr int corners = 8;
+     for (int i = 0; i < corners; ++i) {
+         SbVec3f corner((i & 1) ? high[0] : low[0], (i & 2) ? high[1] : low[1], (i & 4) ? high[2] : low[2]);
+         matrix.multVecMatrix(corner, corner);
+-        if (volume.getProjectionType() == SbViewVolume::PERSPECTIVE
+-            && (corner - eye).dot(ahead) <= volume.getNearDist()) {
++        if (!perspective) {
++            pixel = across;
++            break;
++        }
++        const SbVec3f away = corner - eye;
++        const double depth = away.dot(ahead);
++        if (depth <= nearest) {
+             return 0.0;
+         }
+-        pixel = std::min<double>(pixel, volume.getWorldToScreenScale(corner, 1.0F / float(pixels[0])));
++        // farther a pixel is larger; seen askew, what sticks out towards the eye shows more
++        pixel = std::min(pixel, across * depth / nearest * depth / away.length());
+     }
+     if (!(larger > 0.0) || !(pixel > 0.0) || !std::isfinite(pixel)) {
+         return 0.0;
+-- 
+2.43.0
+
