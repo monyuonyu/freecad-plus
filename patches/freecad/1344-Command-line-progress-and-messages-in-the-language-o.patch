@@ -1,0 +1,672 @@
+From 989cb18d0322499796467e64ff925f5adf9cd25b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Wed, 23 Dec 2026 13:52:27 +0900
+Subject: [PATCH 1344/1344] Command line: progress and messages in the language
+ of the system, on Windows too
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/CliRun.cpp                            | 15 +++-
+ src/App/ProgramHelp.cpp                       | 11 ++-
+ src/Gui/Language/fallback_ja.tsv              | 24 ++++-
+ src/Mod/Part/PartViews.py                     | 10 +--
+ src/Mod/Unified/CliProgress.py                | 39 +++++---
+ src/Mod/Unified/CliWords.py                   | 26 ++++--
+ .../translations/UnifiedWording_ja.ts         | 88 +++++++++++++++++++
+ .../Gui/Resources/translations/Unified_ja.ts  |  8 +-
+ src/Mod/Unified/OutputsCache.py               |  8 +-
+ src/Mod/Unified/PartsShelf.py                 | 14 +--
+ src/Mod/Unified/PlateCut.py                   |  4 +-
+ src/Mod/Unified/TestCliExport.py              |  4 +-
+ src/Mod/Unified/TestCliWords.py               | 35 +++++++-
+ src/Mod/Unified/TestFieldReport.py            | 12 +--
+ src/Mod/Unified/TestHelp.py                   |  2 +-
+ src/Mod/Unified/Update.py                     | 16 ++--
+ 16 files changed, 243 insertions(+), 73 deletions(-)
+
+diff --git a/src/App/CliRun.cpp b/src/App/CliRun.cpp
+index ce6d10038..ecda0d01d 100644
+--- a/src/App/CliRun.cpp
++++ b/src/App/CliRun.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <filesystem>
++#include <format>
+ #include <functional>
+ #include <iomanip>
+ #include <iostream>
+@@ -712,17 +713,23 @@ void Application::processCmdLineFiles()
+         const bool sayOpening = asked && mConfig["RenderProgress"] == "1" && mConfig["RunMode"] == "Exit"
+             && !models.empty();
+         const auto openStart = std::chrono::steady_clock::now();
++        const std::string opening = sayOpening ? Base::FileInfo(models.front()).fileName() : std::string();
+         if (sayOpening) {
+-            std::cerr << "進行: " << Base::FileInfo(models.front()).fileName() << " を開く …" << std::endl;
++            std::cerr << (ProgramHelp::japanese() ? std::format("進行: {} を開く …", opening)
++                                                  : std::format("Progress: opening {} …", opening))
++                      << std::endl;
+         }
+         const std::list<std::string> processed = processFiles(files);
+         if (sayOpening) {
+             const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - openStart).count();
+             // not "opened" for a file that was not (its error is printed above this line)
+             const bool opened = std::ranges::find(processed, models.front()) != processed.end();
+-            std::cerr << "進行: " << Base::FileInfo(models.front()).fileName()
+-                      << (opened ? " を開いた " : " を開けなかった ") << std::fixed << std::setprecision(1)
+-                      << secs << " 秒" << std::endl;
++            std::cerr << (ProgramHelp::japanese()
++                              ? std::format("進行: {} {} {:.1f} 秒", opening,
++                                            opened ? "を開いた" : "を開けなかった", secs)
++                              : std::format("Progress: {} {} {:.1f} s", opened ? "opened" : "could not open",
++                                            opening, secs))
++                      << std::endl;
+         }
+         if (files.empty()) {
+             if (mConfig["RunMode"] == "Exit")
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index 7041aa5d4..a8d60441e 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -5,6 +5,10 @@
+ // Japanese, and 20 lines of broken UTF-8 (Boost.program_options wraps descriptions by bytes).
+ // Now: a short page, topics, --help all; one language a locale; the table laid out here.
+ 
++#ifdef _WIN32
++# include <windows.h>
++#endif
++
+ #include <algorithm>
+ #include <cstdlib>
+ #include <memory>
+@@ -110,7 +114,12 @@ bool japanese()
+             return std::string(value).rfind("ja", 0) == 0;
+         }
+     }
++#ifdef _WIN32
++    // Windows sets none of them: its display language
++    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_JAPANESE;
++#else
+     return false;
++#endif
+ }
+ 
+ std::size_t displayWidth(const std::string& text)
+@@ -1058,7 +1067,7 @@ const Topic topicList[] = {
+      "make again only the outputs that changed, show the model again when its file changes",
+      "変わった出力だけ作り直す、ファイルやスクリプトが変わったら画面に出し直す",
+      R"~(  A run with --outputs-cache makes again only the outputs whose model, options or release changed. What each output is made of is recorded, at each run with --outputs-cache (or --force), in .freecad-plus/outputs.json beside the model (a plain run leaves no folder; the folder ignores itself in git): a digest of each object (its properties, the BRep of its shape, its colours), of the options (and the files they name) and the release; and the digest of each file written. An output whose record is the same and whose files are there as written is left alone, said in a line:
+-    変わっていないので飛ばした: x.png
++    Unchanged, skipped: x.png
+   The pictures of --render-list are skipped one by one, the plates of --export-plates plate by plate; a sheet of drawings changed does not make the pictures again. The design check skipped keeps its exit code. --force makes everything again.
+ )~",
+      R"~(  --outputs-cache を付けると、モデル・オプション・版が変わった出力だけを作り直します。何から作ったかは、--outputs-cache（か --force）を付けた実行のたびに、モデルの隣の .freecad-plus/outputs.json に記録します（付けない実行ではフォルダを作りません。フォルダは git に入りません）: 物ごとの要約（プロパティ・形の BRep・色）、オプション（名前を渡したファイルの中身も）と版、書いたファイルの要約。記録が同じで、ファイルも書いたときのままなら作らず、次のように出します:
+diff --git a/src/Gui/Language/fallback_ja.tsv b/src/Gui/Language/fallback_ja.tsv
+index 5aa48679d..66f36a666 100644
+--- a/src/Gui/Language/fallback_ja.tsv
++++ b/src/Gui/Language/fallback_ja.tsv
+@@ -2734,8 +2734,8 @@ Changes to a standard view	標準ビューに変更
+ Changes to the model can be undone. The code can also do things outside FreeCAD, so read it first.	モデルの変更は元に戻せます。コードは FreeCAD の外のこともできるので、読んでから決めてください。
+ Changes whether to show each link array element as individual objects	それぞれのリンク整列要素を個別のオブジェクトとして表示するかどうかを変更します。
+ Changes which workbench will be activated and shown\nafter FreeCAD launches	FreeCAD起動後にどのワークベンチをアクティブにして表示するかを選択
+-Changing the model	モデルを変えています
+-Changing: {0}	変更: {0}
++Running the steps	手順を実行しています
++Running: {0}	実行: {0}
+ Character	文字
+ Character used to indicate diameter dimensions	直径寸法を表すために使用する記号
+ Check	チェック
+@@ -17722,6 +17722,26 @@ z88r path	z88rのパス
+ {0} must be one of {1}, not {2!r}	{0} は {1} のどれかです（{2!r} は使えません）
+ {0} numbers are needed: {1}	数が {0} 個要ります: {1}
+ {0} of {1} routed, errors {2}, warnings {3}	{1} 本中 {0} 本の経路、エラー {2}、警告 {3}
++Progress: {0}	進行: {0}
++{0} {1:.1f} s ({2:.1f} s since the start)	{0} {1:.1f} 秒（開始から {2:.1f} 秒）
++Unchanged, skipped: {0}	変わっていないので飛ばした: {0}
++3D page {0}	3D のページ {0}
++Drawing {0}	図面 {0}
++Hidden lines	隠れ線の処理
++Cutting drawings of the plates	板の切り出し図
++MuJoCo model	MuJoCo のモデル
++Mass and centre	質量と重心
++Placing by faces and axes	面と軸で置く
++STEP summary	STEP の情報
++Assembly order	組立順の確認
++Cable routes	配線の経路
++Parts list	部品表
++Conditions of the design	設計の条件
++Moving the joints	関節を動かす
++Choosing the parts	部品を選ぶ
++Rough temperature rise	温度上昇の目安
++Rough strength and loosening	強度とゆるみの目安
++Fit in the printer	造形範囲に入るか
+ {0} overlaps in red	重なり {0} 件を赤で
+ {0} overlaps in {1}	{1} の重なり: {0} 件
+ {0} parts touch each other but not the ground: {1} (closest: {2} to {3}, {4:.3f} mm)	{0} 個の部品が互いには触れているが、土台につながっていない: {1}（いちばん近いのは {2} と {3}、{4:.3f} mm）
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index c208a7586..ac129bce9 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -1727,7 +1727,7 @@ def cli_main():
+         view_kw["highlight"] = view_kw.get("highlight", []) + [(s, color) for _, color, _, shapes in marked for s in shapes]
+         detail = ", ".join([detail] * bool(detail) + ["%s: %s" % (said, name) for name, _, said, _ in marked])
+     if render_list:
+-        with _OptionErrors("--render-list", render_list), _step("絵 %s" % render_list):
++        with _OptionErrors("--render-list", render_list), _step(translate("CommandLine", "Picture {0}").format(render_list)):
+             for out in render_many(doc, render_list, view=view, size=size, style=style, deflection=deflection,
+                                    colors=colors, replaced=replaced, cache=cache,
+                                    cache_options=options(*_RENDER_KEYS), **view_kw):  # fmt: skip
+@@ -1735,7 +1735,7 @@ def cli_main():
+     png_key = cache.key("--render", options(*_RENDER_KEYS)) if png else None
+     if png and not cache.skip(png, png_key):
+         views = [_view_arg(v) for v in _split_views(view)]
+-        with _OptionErrors("--render", png), _step("絵 %s" % png):
++        with _OptionErrors("--render", png), _step(translate("CommandLine", "Picture {0}").format(png)):
+             files = render(doc, png, view=views if len(views) > 1 else views[0], size=size, style=style,
+                            deflection=deflection, colors=colors, replaced=replaced, **view_kw)  # fmt: skip
+             for out in files:
+@@ -1755,7 +1755,7 @@ def cli_main():
+         modes = {"svg": _edge_mode(edges, "all"), "poly": _edge_mode(edges, "all"),
+                  "pptx": _edge_mode(edges, "outline")}  # fmt: skip
+         need_edges = any(modes[k] == "all" for k, out in (("svg", svg), ("poly", poly), ("pptx", pptx)) if out)
+-        with _step("隠れ線の処理"):
++        with _step(translate("CommandLine", "Hidden lines")):
+             data = project(doc, view=_view_arg(_split_views(view)[0]), edges=need_edges, deflection=deflection,
+                            colors=colors, **view_kw)  # fmt: skip
+         if not data["items"]:
+@@ -1813,7 +1813,7 @@ def cli_main():
+             import Bom
+ 
+             bom = Bom.page_rows(doc, files=build == "files")
+-        with _OptionErrors("--export-web", web), _step("3D のページ %s" % web):
++        with _OptionErrors("--export-web", web), _step(translate("CommandLine", "3D page {0}").format(web)):
+             PartWebView.export(doc, web, deflection=deflection, exclude=split(_config("WebExclude")),
+                                simplify=split(_config("WebSimplify")), colors=colors,
+                                small=PartWebView.parse_small(_config("WebSmall")), steps=steps, bom=bom,
+@@ -1826,7 +1826,7 @@ def cli_main():
+         import DrawingPdf
+ 
+         width = _config("DrawingLineWidth")
+-        with _OptionErrors("--export-drawings", drawings), _step("図面 %s" % drawings):
++        with _OptionErrors("--export-drawings", drawings), _step(translate("CommandLine", "Drawing {0}").format(drawings)):
+             files = DrawingPdf.export(doc, drawings, line_width=float(width) if width else None,
+                                       check_layout=bool(_config("DrawingCheckLayout")))  # fmt: skip
+             for name in files:
+diff --git a/src/Mod/Unified/CliProgress.py b/src/Mod/Unified/CliProgress.py
+index 12e0bc9ab..6f6ad7f99 100644
+--- a/src/Mod/Unified/CliProgress.py
++++ b/src/Mod/Unified/CliProgress.py
+@@ -18,6 +18,8 @@ import time
+ 
+ import FreeCAD as App
+ 
++from CliWords import QT_TRANSLATE_NOOP, translate
++
+ _T0 = time.monotonic()
+ 
+ 
+@@ -47,7 +49,7 @@ def enabled():
+ def say(text):
+     """One line on standard error when the progress is on"""
+     if enabled():
+-        sys.stderr.write("進行: %s\n" % text)
++        sys.stderr.write(translate("CommandLine", "Progress: {0}").format(text) + "\n")
+         sys.stderr.flush()
+ 
+ 
+@@ -59,7 +61,7 @@ def note(text):
+ 
+ def wrote(path, detail=""):
+     """The line for a file that was written"""
+-    note(App.Qt.translate("CommandLine", "Wrote {0}").format(path) + (" (%s)" % detail if detail else ""))
++    note(translate("CommandLine", "Wrote {0}").format(path) + (" (%s)" % detail if detail else ""))
+ 
+ 
+ @contextlib.contextmanager
+@@ -72,19 +74,32 @@ def step(label, start_line=True):
+     if start_line:
+         say("%s …" % label)
+     yield  # a step that fails says nothing more: its error is the line that follows
+-    say("%s %.1f 秒（開始から %.1f 秒）" % (label, time.monotonic() - t, _process_seconds()))
++    say(translate("CommandLine", "{0} {1:.1f} s ({2:.1f} s since the start)").format(
++        label, time.monotonic() - t, _process_seconds()))
+ 
+ 
+ # what the options of runCliMain are called in the progress lines (None: its steps say themselves)
+-LABELS = {"DesignCheckCli": "設計の検査", "PlateCut": "板の切り出し図", "MjcfExport": "MuJoCo のモデル",
+-          "PartViews": None, "MassReport": "質量と重心", "MatePlace": "面と軸で置く",
+-          "StepTools": "STEP の情報", "AssemblySequence": "組立順の確認", "CableRoute": "配線の経路",
+-          "Bom": "部品表", "Requirements": "設計の条件", "ShapeNames": None,
+-          "JointTree": "関節を動かす", "OnlyParts": "部品を選ぶ"}  # fmt: skip
+-
+-# the rough estimates (--thermal, --beam / --pullout / --loosening, --print-fit)
+-LABELS.update({"ThermalEstimate": "温度上昇の目安", "QuickStrength": "強度とゆるみの目安", "PrintFit": "造形範囲に入るか"})
++LABELS = {
++    "PartViews": None,
++    "ShapeNames": None,
++    "DesignCheckCli": QT_TRANSLATE_NOOP("CommandLine", "Design check"),
++    "PlateCut": QT_TRANSLATE_NOOP("CommandLine", "Cutting drawings of the plates"),
++    "MjcfExport": QT_TRANSLATE_NOOP("CommandLine", "MuJoCo model"),
++    "MassReport": QT_TRANSLATE_NOOP("CommandLine", "Mass and centre"),
++    "MatePlace": QT_TRANSLATE_NOOP("CommandLine", "Placing by faces and axes"),
++    "StepTools": QT_TRANSLATE_NOOP("CommandLine", "STEP summary"),
++    "AssemblySequence": QT_TRANSLATE_NOOP("CommandLine", "Assembly order"),
++    "CableRoute": QT_TRANSLATE_NOOP("CommandLine", "Cable routes"),
++    "Bom": QT_TRANSLATE_NOOP("CommandLine", "Parts list"),
++    "Requirements": QT_TRANSLATE_NOOP("CommandLine", "Conditions of the design"),
++    "JointTree": QT_TRANSLATE_NOOP("CommandLine", "Moving the joints"),
++    "OnlyParts": QT_TRANSLATE_NOOP("CommandLine", "Choosing the parts"),
++    "ThermalEstimate": QT_TRANSLATE_NOOP("CommandLine", "Rough temperature rise"),
++    "QuickStrength": QT_TRANSLATE_NOOP("CommandLine", "Rough strength and loosening"),
++    "PrintFit": QT_TRANSLATE_NOOP("CommandLine", "Fit in the printer"),
++}
+ 
+ 
+ def label_of(module):
+-    return LABELS.get(module, module)
++    label = LABELS.get(module, module)
++    return translate("CommandLine", label) if label else label
+diff --git a/src/Mod/Unified/CliWords.py b/src/Mod/Unified/CliWords.py
+index 4e7dc70d3..92fb2201c 100644
+--- a/src/Mod/Unified/CliWords.py
++++ b/src/Mod/Unified/CliWords.py
+@@ -39,6 +39,25 @@ def reason(error):
+     return translate("OSError", said) if said else str(error)
+ 
+ 
++def language():
++    """The language of the user as two letters ("ja"), "" when nothing says it: the one chosen in the
++    preferences (General > Language, saved as "Japanese"); if none was chosen, the system's: LC_ALL,
++    LC_MESSAGES, LANG in the order of gettext, and on Windows, which sets none of them, the display
++    language (App::ProgramHelp::japanese goes by the same order)"""
++    import os
++
++    chosen = App.ParamGet("User parameter:BaseApp/Preferences/General").GetString("Language", "")
++    if chosen:
++        return "ja" if chosen.startswith("Japanese") else ""
++    said = next((os.environ[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if os.environ.get(k)), "")
++    if not said and os.name == "nt":
++        import ctypes
++        import locale
++
++        said = locale.windows_locale.get(ctypes.windll.kernel32.GetUserDefaultUILanguage(), "")
++    return said[:2]
++
++
+ _translators = None
+ 
+ 
+@@ -49,12 +68,7 @@ def _cli_translators():
+         return _translators
+     import os
+     _translators = []
+-    # the language chosen in the preferences (General > Language, saved as "Japanese"); if none was
+-    # chosen, the system's, in the order of gettext: LC_ALL, LC_MESSAGES, LANG (LANG=C with
+-    # LC_ALL=ja_JP.UTF-8 stayed in English)
+-    lang = App.ParamGet("User parameter:BaseApp/Preferences/General").GetString("Language", "")
+-    env = next((os.environ[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if os.environ.get(k)), "")
+-    code = {"Japanese": "ja"}.get(lang) or (env[:2] if not lang else "")
++    code = language()
+     if not code:
+         return _translators
+     try:
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 443f4557b..cb6aa725c 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -642,6 +642,94 @@ so that self intersection is avoided.</source>
+ </context>
+ <context>
+     <name>CommandLine</name>
++    <message>
++      <source>Progress: {0}</source>
++      <translation>進行: {0}</translation>
++    </message>
++    <message>
++      <source>{0} {1:.1f} s ({2:.1f} s since the start)</source>
++      <translation>{0} {1:.1f} 秒（開始から {2:.1f} 秒）</translation>
++    </message>
++    <message>
++      <source>Unchanged, skipped: {0}</source>
++      <translation>変わっていないので飛ばした: {0}</translation>
++    </message>
++    <message>
++      <source>Picture {0}</source>
++      <translation>絵 {0}</translation>
++    </message>
++    <message>
++      <source>3D page {0}</source>
++      <translation>3D のページ {0}</translation>
++    </message>
++    <message>
++      <source>Drawing {0}</source>
++      <translation>図面 {0}</translation>
++    </message>
++    <message>
++      <source>Hidden lines</source>
++      <translation>隠れ線の処理</translation>
++    </message>
++    <message>
++      <source>Design check</source>
++      <translation>設計の検査</translation>
++    </message>
++    <message>
++      <source>Cutting drawings of the plates</source>
++      <translation>板の切り出し図</translation>
++    </message>
++    <message>
++      <source>MuJoCo model</source>
++      <translation>MuJoCo のモデル</translation>
++    </message>
++    <message>
++      <source>Mass and centre</source>
++      <translation>質量と重心</translation>
++    </message>
++    <message>
++      <source>Placing by faces and axes</source>
++      <translation>面と軸で置く</translation>
++    </message>
++    <message>
++      <source>STEP summary</source>
++      <translation>STEP の情報</translation>
++    </message>
++    <message>
++      <source>Assembly order</source>
++      <translation>組立順の確認</translation>
++    </message>
++    <message>
++      <source>Cable routes</source>
++      <translation>配線の経路</translation>
++    </message>
++    <message>
++      <source>Parts list</source>
++      <translation>部品表</translation>
++    </message>
++    <message>
++      <source>Conditions of the design</source>
++      <translation>設計の条件</translation>
++    </message>
++    <message>
++      <source>Moving the joints</source>
++      <translation>関節を動かす</translation>
++    </message>
++    <message>
++      <source>Choosing the parts</source>
++      <translation>部品を選ぶ</translation>
++    </message>
++    <message>
++      <source>Rough temperature rise</source>
++      <translation>温度上昇の目安</translation>
++    </message>
++    <message>
++      <source>Rough strength and loosening</source>
++      <translation>強度とゆるみの目安</translation>
++    </message>
++    <message>
++      <source>Fit in the printer</source>
++      <translation>造形範囲に入るか</translation>
++    </message>
+     <message>
+       <source>replaced the file that was there</source>
+       <translation>前のファイルを置き換えました</translation>
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index f56584f94..bf3848e46 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -1324,8 +1324,8 @@
+         <translation>モデルを見ています</translation>
+     </message>
+     <message>
+-        <source>Changing: {0}</source>
+-        <translation>変更: {0}</translation>
++        <source>Running: {0}</source>
++        <translation>実行: {0}</translation>
+     </message>
+     <message>
+         <source>Taking a look at the view</source>
+@@ -1484,8 +1484,8 @@
+         <translation>モデルの変更は元に戻せます。コードは FreeCAD の外のこともできるので、読んでから決めてください。</translation>
+     </message>
+     <message>
+-        <source>Changing the model</source>
+-        <translation>モデルを変えています</translation>
++        <source>Running the steps</source>
++        <translation>手順を実行しています</translation>
+     </message>
+     <message>
+         <source>Close this answer (it stays in the conversation)</source>
+diff --git a/src/Mod/Unified/OutputsCache.py b/src/Mod/Unified/OutputsCache.py
+index ccab7f98f..1cd3cd7d2 100644
+--- a/src/Mod/Unified/OutputsCache.py
++++ b/src/Mod/Unified/OutputsCache.py
+@@ -13,7 +13,7 @@ folder has a .gitignore of its own):
+ 
+ With --outputs-cache (or the preference Mod/Unified/OutputsCache), an output whose key is the same
+ and whose files are still there as written is not made again:
+-「変わっていないので飛ばした: x.png」. --force makes everything again (and records it).
++"Unchanged, skipped: x.png". --force makes everything again (and records it).
+ 
+ In a script:
+     cache = OutputsCache.Run(doc)
+@@ -32,6 +32,8 @@ import time
+ 
+ import FreeCAD as App
+ 
++from CliWords import translate
++
+ CACHE_DIR = ".freecad-plus"
+ CACHE_FILE = "outputs.json"
+ FORMAT = 1
+@@ -289,13 +291,13 @@ class Run:
+         return bool(files) and all(file_digest(self._abs(f)) == h for f, h in files.items())
+ 
+     def skip(self, path, key, quiet=False):
+-        """True (and the line 「変わっていないので飛ばした」) when the output can be left as it is:
++        """True (and a line that says so) when the output can be left as it is:
+         --outputs-cache, not --force, and unchanged"""
+         if not self.use or self.force or not self.unchanged(path, key):
+             return False
+         self.skipped.append(path)
+         if not quiet:
+-            say("変わっていないので飛ばした: %s" % path)
++            say(translate("CommandLine", "Unchanged, skipped: {0}").format(path))
+         return True
+ 
+     def status(self, path):
+diff --git a/src/Mod/Unified/PartsShelf.py b/src/Mod/Unified/PartsShelf.py
+index 9bcc68191..75a283d6c 100644
+--- a/src/Mod/Unified/PartsShelf.py
++++ b/src/Mod/Unified/PartsShelf.py
+@@ -27,6 +27,7 @@ import os
+ import FreeCAD as App
+ import UnifiedFiles
+ 
++import CliWords
+ import SnapMath
+ from CliWords import translate
+ from DocObjects import visible
+@@ -41,18 +42,7 @@ def QT_TRANSLATE_NOOP(context, text):
+ 
+ def japanese():
+     """The names of new things in Japanese (the interface is Japanese, or the system is)."""
+-    lang = App.ParamGet("User parameter:BaseApp/Preferences/General").GetString("Language", "")
+-    if lang:
+-        return lang.startswith("Japanese")
+-    loc = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
+-    if loc.startswith("ja"):
+-        return True
+-    try:
+-        import locale
+-
+-        return (locale.getlocale()[0] or "").lower().startswith(("ja", "japanese"))
+-    except Exception:
+-        return False
++    return CliWords.language() == "ja"
+ 
+ 
+ def joined(items):
+diff --git a/src/Mod/Unified/PlateCut.py b/src/Mod/Unified/PlateCut.py
+index 6c13f9ccf..1fbe91c9e 100644
+--- a/src/Mod/Unified/PlateCut.py
++++ b/src/Mod/Unified/PlateCut.py
+@@ -252,8 +252,8 @@ def export(doc=None, out_dir="plates", thin=0.2, cache=None, not_flat=None):
+             if done and done.get("name") not in used:
+                 used.add(done["name"])
+                 found.append(done["summary"])
+-                OutputsCache.say("変わっていないので飛ばした: %s" % ", ".join(
+-                    os.path.join(out_dir, f) for f in done["summary"]["files"]))
++                OutputsCache.say(translate("CommandLine", "Unchanged, skipped: {0}").format(", ".join(
++                    os.path.join(out_dir, f) for f in done["summary"]["files"])))
+                 continue
+         got = _sheet_of(s, thin)
+         if not got:
+diff --git a/src/Mod/Unified/TestCliExport.py b/src/Mod/Unified/TestCliExport.py
+index 9ea4a5983..73051d1bd 100644
+--- a/src/Mod/Unified/TestCliExport.py
++++ b/src/Mod/Unified/TestCliExport.py
+@@ -1928,8 +1928,8 @@ class CommandLineMessagesTest(unittest.TestCase):
+             self.assertNotIn("Traceback", log)
+             if option != "-o":
+                 self.assertIn("%s: cannot write" % option, log)
+-                # the progress lines ("進行: ...", on by default, --quiet: none) are not the error
+-                errors = [x for x in log.strip().splitlines() if not x.startswith("進行: ")]
++                # the progress lines ("Progress: ...", on by default, --quiet: none) are not the error
++                errors = [x for x in log.strip().splitlines() if not x.startswith(("進行: ", "Progress: "))]
+                 self.assertEqual(len(errors), 1, log)
+ 
+     def test_folders_made_for_a_file_not_written_are_removed(self):
+diff --git a/src/Mod/Unified/TestCliWords.py b/src/Mod/Unified/TestCliWords.py
+index 1a92f74c8..a375608c1 100644
+--- a/src/Mod/Unified/TestCliWords.py
++++ b/src/Mod/Unified/TestCliWords.py
+@@ -7,6 +7,7 @@ import re
+ import subprocess
+ import tempfile
+ import unittest
++from unittest import mock
+ 
+ import FreeCAD as App
+ 
+@@ -26,8 +27,8 @@ class CliWordsTest(unittest.TestCase):
+         doc.saveAs(self.box)
+         App.closeDocument(doc.Name)
+ 
+-    def say(self, *args):
+-        env = {**os.environ, "LANG": "ja_JP.UTF-8", "LC_ALL": "ja_JP.UTF-8"}
++    def say(self, *args, lang="ja_JP.UTF-8"):
++        env = {**os.environ, "LANG": lang, "LC_ALL": lang}
+         done = subprocess.run([DrawingPdf._freecadcmd(), *args], capture_output=True, timeout=300, env=env,
+                               cwd=self.dir, stdin=subprocess.DEVNULL)  # fmt: skip
+         return done.returncode, (done.stdout + done.stderr).decode("utf-8", "replace")
+@@ -53,6 +54,36 @@ class CliWordsTest(unittest.TestCase):
+                 self.assertRegex(said, "[ぁ-ん]")
+                 self.assertIsNone(SENTENCE.search(said), said)
+ 
++    def test_the_progress_in_the_language_of_the_user(self):
++        for lang, words, others in (("ja_JP.UTF-8", ["進行: 箱.FCStd を開いた", "進行: 絵 a.png", "進行: 設計の検査", "秒（開始から"], "Progress"),
++                                    ("en_US.UTF-8", ["Progress: opened 箱.FCStd", "Progress: Picture a.png", "Progress: Design check", "s since the start"], "進行")):  # fmt: skip
++            code, said = self.say(self.box, "--render", "a.png", "--size", "80x60", "--design-check", lang=lang)
++            for word in words:
++                self.assertIn(word, said)
++            self.assertNotIn(others, said)
++
++    def test_the_language_where_no_variable_says_it(self):
++        """Windows sets no LANG: the display language (all was in English there, 2026-12)"""
++        import ctypes
++
++        import CliWords
++
++        class Windows:
++            def GetUserDefaultUILanguage(self):
++                return self.said
++
++        windll = type("windll", (), {"kernel32": Windows()})
++        group = App.ParamGet("User parameter:BaseApp/Preferences/General")
++        self.assertEqual(group.GetString("Language", ""), "")
++        with mock.patch.dict(os.environ, {"LC_ALL": "", "LC_MESSAGES": "", "LANG": ""}):
++            self.assertEqual(CliWords.language(), "" if os.name != "nt" else CliWords.language())
++            with mock.patch.object(os, "name", "nt"), mock.patch.object(ctypes, "windll", windll, create=True):
++                for said, language in ((0x0411, "ja"), (0x0409, "en"), (0xFFFF, "")):
++                    Windows.said = said
++                    self.assertEqual(CliWords.language(), language)
++                os.environ["LANG"] = "ja_JP.UTF-8"
++                self.assertEqual(CliWords.language(), "ja")
++
+     def test_what_was_done_is_said_in_japanese(self):
+         for args in (["-o", "写し.FCStd"], ["-o", "箱.step"], ["-o", "箱.pdf"], ["-o", "箱.svg"], ["--bom", "表.csv"],
+                      ["--design-check"], ["--mass"], ["--require", "size_x(箱) >= 5; gap(箱, ふた) >= 1"], ["--faces"], ["--render", "絵.png"],
+diff --git a/src/Mod/Unified/TestFieldReport.py b/src/Mod/Unified/TestFieldReport.py
+index 8e740ded6..2d103f150 100644
+--- a/src/Mod/Unified/TestFieldReport.py
++++ b/src/Mod/Unified/TestFieldReport.py
+@@ -379,20 +379,20 @@ class ProgressTest(Base):
+         png = os.path.join(self.tmp, "a.png")
+         code, out, err = run(model, "--render", png, "--size", "200x150")
+         self.assertEqual(code, 0, err)
+-        self.assertIn("進行: 絵 %s" % png, err)
+-        self.assertRegex(err, r"秒（開始から [0-9.]+ 秒）")
+-        self.assertNotIn("進行", out)
++        self.assertIn("Progress: Picture %s" % png, err)
++        self.assertRegex(err, r"[0-9.]+ s \([0-9.]+ s since the start\)")
++        self.assertNotIn("Progress", out)
+         code, out, err = run(model, "--render", png, "--size", "200x150", "--quiet")
+         self.assertEqual(code, 0, err)
+-        self.assertNotIn("進行", err)
++        self.assertNotIn("Progress", err)
+         # the JSON of the design check on stdout stays JSON with the progress on, --json changes nothing
+         code, out, err = run(model, "--design-check", "--json")
+-        self.assertIn("進行: 設計の検査", err)
++        self.assertIn("Progress: Design check", err)
+         self.assertIn("checks", json.loads(out))
+         # no step goes by the name of its module
+         code, out, err = run(model, "--only", "Box", "--mass", "--json")
+         self.assertEqual(code, 0, err)
+-        self.assertNotRegex(err, r"進行: [A-Za-z]+ ")
++        self.assertNotRegex(err, r"Progress: [A-Za-z]+(Cli|Report|Tools|Views) ")
+ 
+     def test_output_says_what_it_wrote_on_stderr(self):
+         """-o: one line with the file and its size on stderr (nothing was said, 2026-12); stdout
+diff --git a/src/Mod/Unified/TestHelp.py b/src/Mod/Unified/TestHelp.py
+index 0d6d06c24..71248212a 100644
+--- a/src/Mod/Unified/TestHelp.py
++++ b/src/Mod/Unified/TestHelp.py
+@@ -18,7 +18,7 @@ TOPICS = ["design-check", "contact", "assembly", "cables", "estimates", "step",
+           "fasteners", "bom", "board", "update", "rebuild", "scripts", "examples", "all"]  # fmt: skip
+ LOCALES = {"ja": "ja_JP.UTF-8", "en": "C"}
+ # Japanese the English help keeps on purpose: names in the window and the group the cables go in
+-EN_KEEPS = ["密着させる", "基板を読み込む", "基板の取付穴", "ねじを置く", "配線", "変わっていないので飛ばした",
++EN_KEEPS = ["密着させる", "基板を読み込む", "基板の取付穴", "ねじを置く", "配線",
+             "見張るスクリプトを選ぶ", "変更を見張る"]  # fmt: skip
+ JA = re.compile("[぀-ヿ㐀-鿿＀-￯]")
+ 
+diff --git a/src/Mod/Unified/Update.py b/src/Mod/Unified/Update.py
+index 6bd7d27f2..64631a275 100644
+--- a/src/Mod/Unified/Update.py
++++ b/src/Mod/Unified/Update.py
+@@ -377,18 +377,12 @@ def cli_install():
+ 
+ 
+ def _japanese():
+-    """Whether the messages are in Japanese: the language chosen in the preferences, else the
+-    system's (LC_ALL, LC_MESSAGES, LANG, as gettext)"""
++    """Whether the messages are in Japanese (without FreeCAD, as with a plain python, in English)"""
+     try:
+-        import FreeCAD as App
+-
+-        lang = App.ParamGet("User parameter:BaseApp/Preferences/General").GetString("Language", "")
+-    except Exception:  # noqa: BLE001
+-        lang = ""
+-    if lang:
+-        return lang.startswith("Japanese")
+-    env = next((os.environ[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if os.environ.get(k)), "")
+-    return env.startswith("ja")
++        import CliWords
++    except ImportError:
++        return False
++    return CliWords.language() == "ja"
+ 
+ 
+ def newer_line(info, japanese=False):
+-- 
+2.43.0
+
