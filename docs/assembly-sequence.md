@@ -5,7 +5,7 @@
 
 ```
 freecadcmd-plus model.FCStd --assembly-sequence seq.json -o report.json --stills steps/ --video assembly.mp4
-freecadcmd-plus model.FCStd --assembly-sequence tree --service "Battery:+X:140"
+freecadcmd-plus model.FCStd --assembly-sequence auto --service "Battery:+X:140"
 ```
 
 ## 手順ごとに調べること
@@ -19,7 +19,8 @@ freecadcmd-plus model.FCStd --assembly-sequence tree --service "Battery:+X:140"
    置いた部品に当たらないかを調べます。円柱の大きさは呼び径ごとの表（下）で、**概略**です。
    ねじの情報（`FastenerShankStart`・`FastenerShankAxis` など）が無いねじは調べません（結果の `"tool": null`）。
    自分で書くときは**部品自身の座標**で（fasteners.md の「ねじの情報」）。
-3. **支え** — 新しい部品が、置いた部品のどれかに許容差（0.1 mm）より近いか。最初の部品は別。
+3. **支え** — 新しい部品が、置いた部品のどれかに許容差（0.1 mm）より近いか。最初の部品と、
+   床（モデルのいちばん低い所）に立つ部品は支えありとします。
    離れていれば「支えが無い（浮き）」と、いちばん近い部品とすき間を出します（警告）。
    いまは箱で絞ってから `distToShape` で測る、この機能だけの小さな検査です。設計の検査
    （DesignCheck）の接触の検査を共通に使えるようになったら、そちらに切り替えられます。
@@ -61,8 +62,14 @@ YAML でも同じ形です（`.yaml`・`.yml`）。手順の並びだけ（`[...
 | `service` | 取り出しの確認（下の `--service` と同じ書き方） |
 | `margin`, `tolerance`, `step` | 動き始めの余裕、支えの許容差（0.1 mm）、道筋を進める刻み（1 mm） |
 
-`--assembly-sequence tree` はファイルなしで、文書のツリーの順に 1 部品ずつ、上から（`-Z`）置きます。
+`--assembly-sequence auto` はファイルなしで、差し込める順番と向きを部品の形から求めます
+（ツリーの順で組める所はその順のまま）。`--stills`・`--video` だけを付けた時もこれです。
+
+`--assembly-sequence tree` は、文書のツリーの順に 1 部品ずつ、上から（`-Z`）置きます。
 「ねじを置く」のねじは軸に沿って、その座金はねじと一緒に入れます。
+
+画面では「組み立てを見る」で、順番と向きを形から求めて、1 部品ずつ入る様子を見られます
+（ツリーの順で差し込めるところはツリーの順のまま。工具の空きと支えは見ません）。
 
 ## 組み立てを見せるページ
 
@@ -115,7 +122,7 @@ FreeCADCmd model.FCStd --assembly-sequence seq.json --export-web model.html
 ## 取り出し（保守）の確認
 
 ```
-freecadcmd-plus model.FCStd --assembly-sequence tree --service "Battery:+X:140" --service "Fan:+Z"
+freecadcmd-plus model.FCStd --assembly-sequence auto --service "Battery:+X:140" --service "Fan:+Z"
 freecadcmd-plus model.FCStd --service "Battery:+X:140"        手順は調べず、取り出しだけ
 ```
 

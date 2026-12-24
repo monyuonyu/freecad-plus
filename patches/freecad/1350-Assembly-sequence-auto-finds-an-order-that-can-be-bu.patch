@@ -1,0 +1,280 @@
+From f7eed5e5e6b3da8f32bb601f2373fc9fe895bf3b Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 10:12:18 +0900
+Subject: [PATCH 1350/1351] Assembly sequence: auto finds an order that can be
+ built, from the shapes
+
+Each part is held as it goes in, where that can be. The pictures and the video
+take this order when none is given.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/CliOptions.cpp                  |  8 +++----
+ src/App/ProgramHelp.cpp                 | 12 +++++-----
+ src/Mod/Unified/AssemblyOrder.py        | 24 +++++++++++++++++++-
+ src/Mod/Unified/AssemblySequence.py     |  8 ++++++-
+ src/Mod/Unified/TestAssemblyOrder.py    |  6 ++---
+ src/Mod/Unified/TestAssemblySequence.py | 30 +++++++++++++++++++++++++
+ src/Mod/Unified/assembly-sequence.md    |  9 +++++---
+ 7 files changed, 78 insertions(+), 19 deletions(-)
+
+diff --git a/src/App/CliOptions.cpp b/src/App/CliOptions.cpp
+index 7d4a0c51b..c7ccec567 100644
+--- a/src/App/CliOptions.cpp
++++ b/src/App/CliOptions.cpp
+@@ -163,7 +163,7 @@ const std::vector<Group>& groups()
+              {"contact-tolerance", "DesignCheckContactTolerance", Takes::Value, "",
+               "With --design-check contact (or all): parts closer than this (mm, default 0.1) touch"},
+              {"assembly-sequence", "AssemblySequence", Takes::Value, "",
+-              "Check an assembly order: the parts placed one at a time (a JSON or YAML file of steps, or tree for the document tree's order from above), each step's insertion path, the tool room of its screws and its support checked against the parts placed before; a summary on stdout, -o report.json for the JSON; exit code 1 when blocked"},
++              "Check an assembly order: the parts placed one at a time (a JSON or YAML file of steps, auto for an order and directions that can be built, found from the shapes, or tree for the document tree's order from above), each step's insertion path, the tool room of its screws and its support checked against the parts placed before; a summary on stdout, -o report.json for the JSON; exit code 1 when blocked"},
+              {"service", "AssemblyService", Takes::Values, "\n",
+               "With --assembly-sequence: can a part be pulled out, \"Battery:+X:140\" (label or name, * and ? match; the direction it moves; mm); give it more than once for several"},
+              {"stills", "AssemblyStills", Takes::Value, "",
+@@ -324,16 +324,16 @@ void implied(const po::variables_map& vm, std::map<std::string, std::string>& co
+     if (given({"vibrating"}) && !given({"loosening"})) {
+         config["Loosening"] = "1";
+     }
+-    // --service alone pulls out only, the pictures take the order of the tree
++    // --service alone pulls out only, the pictures take an order that can be built, from the shapes
+     if (!given({"assembly-sequence"})) {
+         if (given({"stills", "video", "frames-dir"})) {
+-            config["AssemblySequence"] = "tree";
++            config["AssemblySequence"] = "auto";
+         }
+         else if (given({"service"})) {
+             config["AssemblySequence"] = "none";
+         }
+         else if (given({"frames-per-step"})) {
+-            config["AssemblySequence"] = "tree";
++            config["AssemblySequence"] = "auto";
+         }
+     }
+     if (given({"force"})) {
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index cb1d9ff64..e1967806f 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -434,8 +434,8 @@ const OptionText optionTexts[] = {
+      "立体。kicad-plus mech export --step。わざと触れさせた所は重なりにならない）"},
+     // the assembly sequence, the cables
+     {"assembly-sequence", "assembly",
+-     "組立順を調べる: 部品を 1 つずつ置き（手順の JSON か YAML のファイル、または tree で文書の"
+-     "ツリーの順に上から）、手順ごとに差し込む道筋・ねじの工具の空き・支えを、それまでに置いた部品と"
++     "組立順を調べる: 部品を 1 つずつ置き（手順の JSON か YAML のファイル、auto で差し込める"
++     "順番と向きを形から求める、tree で文書のツリーの順に上から）、手順ごとに差し込む道筋・ねじの工具の空き・支えを、それまでに置いた部品と"
+      "比べる。標準出力に要約、-o report.json で JSON。当たれば終了コード 1"},
+     {"service", "assembly",
+      "--assembly-sequence で、部品を取り出せるか: \"Battery:+X:140\"（ラベルか名前、* と ?。動く"
+@@ -676,7 +676,7 @@ const Topic topicList[] = {
+ )~",
+      R"~(  部品を決めた順に 1 つずつ置き、そのたびに、それまでに置いた部品だけを相手に調べます。1. 差し込む道筋: 部品を向きに沿って動かしたとき、置いた部品に当たらないか（当たる部品、動き始めからの距離と置く所の手前の距離）。2. ねじの工具: 頭の上に同軸の円柱（六角レンチ・ドライバ・ソケットの概略。呼び径 M2〜M12 の表、ファイルで変えられる）が当たらないか。3. 支え: 置いた部品に触れているか（最初の部品は別。触れていなければ「支えが無い（浮き）」）。
+ )~",
+-     R"~(  The file of steps (JSON or YAML); tree: the document tree's order, each from above (-Z), screws placed by the fastener tool along their axis:
++     R"~(  The file of steps (JSON or YAML); auto: an order and directions that can be built, found from the shapes (the order of the tree where that works; also what --stills and --video take without this option); tree: the document tree's order, each from above (-Z), screws placed by the fastener tool along their axis:
+     {"steps": ["BasePlate", {"part": "Bracket", "direction": "-Z"},
+                {"parts": ["Screw*", "Washer*"], "direction": "axis"},
+                {"part": "Battery", "direction": "-X", "distance": 60}]}
+@@ -686,12 +686,12 @@ const Topic topicList[] = {
+   Exit status 1 when a path, a tool or a pull-out is blocked (floating is a warning).
+     @P@ model.FCStd --assembly-sequence seq.json -o report.json --stills steps/ \
+         --video assembly.mp4
+-    @P@ model.FCStd --assembly-sequence tree --service "Battery:+X:140"
++    @P@ model.FCStd --assembly-sequence auto --service "Battery:+X:140"
+   A page that shows the parts going together (a step's "note" is a sentence shown with it):
+     @P@ model.FCStd --assembly-sequence seq.json --export-web model.html
+   More in assembly-sequence.md (Help > How to use freecad-plus).
+ )~",
+-     R"~(  手順のファイル（JSON か YAML）。tree なら文書のツリーの順に上から（-Z）、「ねじを置く」のねじは軸に沿って:
++     R"~(  手順のファイル（JSON か YAML）。auto なら差し込める順番と向きを形から求める（ツリーの順で組める所はその順のまま。--stills・--video だけを付けた時もこれ）。tree なら文書のツリーの順に上から（-Z）、「ねじを置く」のねじは軸に沿って:
+     {"steps": ["BasePlate", {"part": "Bracket", "direction": "-Z"},
+                {"parts": ["六角穴付きボルト*", "平座金*"], "direction": "axis"},
+                {"part": "Battery", "direction": "-X", "distance": 60}]}
+@@ -701,7 +701,7 @@ const Topic topicList[] = {
+   終了コード: 道筋・工具・取り出しのどれかが当たれば 1（浮きは警告）。
+     @P@ model.FCStd --assembly-sequence seq.json -o report.json --stills steps/ \
+         --video assembly.mp4
+-    @P@ model.FCStd --assembly-sequence tree --service "Battery:+X:140"
++    @P@ model.FCStd --assembly-sequence auto --service "Battery:+X:140"
+   組み立てを見せるページ（手順の "note" は一緒に出る一言）:
+     @P@ model.FCStd --assembly-sequence seq.json --export-web model.html
+   詳しくは assembly-sequence.md（ヘルプ › freecad-plus の使い方）。
+diff --git a/src/Mod/Unified/AssemblyOrder.py b/src/Mod/Unified/AssemblyOrder.py
+index 3dfb02224..6f9e588f0 100644
+--- a/src/Mod/Unified/AssemblyOrder.py
++++ b/src/Mod/Unified/AssemblyOrder.py
+@@ -5,6 +5,9 @@ The model is taken apart: what can be pulled out straight, past all parts that a
+ last one of the tree first. The other way round that is an order to build it in. So the order of the tree is kept
+ wherever it can be built, and a part is put earlier only where it could not go in any more.
+ 
++Nor is a part put where nothing holds it yet, when that can be helped: what is built stands on the ground, or is
++one piece (a table may be built on its top).
++
+ A part comes off away from what it sits on, when it can: a foot down, not sideways along what it carries.
+ 
+ Whether a part is free in a direction: rays from points a hair inside its surface, against the triangles of the
+@@ -271,9 +274,27 @@ def take_apart(parts, turns, margin, progress=None):
+         """The parts still there that are in the way; near: only on the piece of the way that is shown"""
+         return [o for o, gap in room.in_the_way(name, way).items() if o in left and (not near or gap < far(name, way))]
+ 
++    def in_the_air(there):
++        """How many of the parts hang loose: neither on the ground nor all in one piece"""
++        rest, loose = set(there), 0
++        while rest:
++            piece, edge = set(), [rest.pop()]
++            while edge:
++                name = edge.pop()
++                piece.add(name)
++                found = room.beside(name) & rest
++                rest -= found
++                edge.extend(found)
++            if len(piece) < len(there) and piece.isdisjoint(ground):
++                loose += len(piece)
++        return loose
++
+     def next_off():
+-        for near in (False, True):
++        now = in_the_air(left)
++        for held, near in ((True, False), (True, True), (False, False), (False, True)):
+             for name in reversed(order):
++                if held and in_the_air(left - {name}) > now:
++                    continue
+                 first, alone = None, left.isdisjoint(room.beside(name))
+                 for way in ways[name]:
+                     if blocked(name, way, near):
+@@ -287,6 +308,7 @@ def take_apart(parts, turns, margin, progress=None):
+         return min(((name, way, blocked(name, way, True)) for name in reversed(order) for way in ways[name]),
+                    key=lambda found: len(found[2]))  # fmt: skip
+ 
++    ground = {n for n, p in parts.items() if p.low[2] <= low[2] + SEAT}
+     order, left, out = list(parts), set(parts), []
+     while len(order) > 1:
+         name, way, through = next_off()
+diff --git a/src/Mod/Unified/AssemblySequence.py b/src/Mod/Unified/AssemblySequence.py
+index 4b9959741..b2f106883 100644
+--- a/src/Mod/Unified/AssemblySequence.py
++++ b/src/Mod/Unified/AssemblySequence.py
+@@ -5,6 +5,7 @@ the work instructions (user trial 2026-12).
+ 
+     FreeCADCmd model.FCStd --assembly-sequence seq.json -o report.json \\
+         --stills steps/ --video assembly.mp4 --service "Battery:+X:140"
++    FreeCADCmd model.FCStd --assembly-sequence auto     an order that can be built, from the shapes
+     FreeCADCmd model.FCStd --assembly-sequence tree     the document tree's order, from above
+ 
+ Each step, against the parts placed before it only:
+@@ -1475,7 +1476,7 @@ def _progress(text):
+ 
+ 
+ def cli_main():
+-    """--assembly-sequence seq.json|tree [-o report.json] [--stills d] [--frames-dir d]
++    """--assembly-sequence seq.json|auto|tree [-o report.json] [--stills d] [--frames-dir d]
+     [--video out.mp4] [--service "Part:+X:140"] [--frames-per-step 12] [--size 640x480] [--view iso]"""
+     doc = App.ActiveDocument
+     if doc is None:
+@@ -1484,6 +1485,11 @@ def cli_main():
+     src = _cfg("AssemblySequence")
+     if src == "none":  # --service alone: the pull-out checks only
+         spec = {"steps": [], "source": "none"}
++    elif src == "auto":
++        import AssemblyOrder
++
++        _progress("順番と向きを形から求める …")
++        spec = AssemblyOrder.sequence(doc)
+     else:
+         spec = None if src in ("", "tree", "-", "1") else load_sequence(src)
+     services = [s for s in _cfg("AssemblyService").split("\n") if s.strip()]
+diff --git a/src/Mod/Unified/TestAssemblyOrder.py b/src/Mod/Unified/TestAssemblyOrder.py
+index eadd7d897..33f300f77 100644
+--- a/src/Mod/Unified/TestAssemblyOrder.py
++++ b/src/Mod/Unified/TestAssemblyOrder.py
+@@ -49,10 +49,8 @@ class AssemblyOrderTest(unittest.TestCase):
+         self.put("Tray", self.tray())
+         self.put("Core", Part.makeBox(20, 20, 20), (10, 10, 3))
+         steps = self.steps()
+-        self.assertGreater(steps["Tray"][0], steps["Lid"][0])  # as in the tree: turned over, and built from below
+-        self.assertEqual(self.through, {})
+-        # the core goes in before what closes the tray
+-        self.assertLess(steps["Core"][0], steps["Tray"][0])
++        order = sorted(steps, key=lambda n: steps[n][0])
++        self.assertEqual(order, ["Tray", "Core", "Lid"])  # the core would hang under the lid with nothing to hold it
+ 
+     def test_from_the_side_and_from_below(self):
+         self.put("Housing", Part.makeBox(60, 40, 40).cut(Part.makeBox(57, 34, 34, V(3, 3, 3))))  # open on +X
+diff --git a/src/Mod/Unified/TestAssemblySequence.py b/src/Mod/Unified/TestAssemblySequence.py
+index 36bf2fb95..0d442255a 100644
+--- a/src/Mod/Unified/TestAssemblySequence.py
++++ b/src/Mod/Unified/TestAssemblySequence.py
+@@ -107,6 +107,36 @@ class TestAssemblySequence(unittest.TestCase):
+         self.assertEqual(len(screw), 1)
+         self.assertEqual(len(screw[0]["parts"]), 2)
+ 
++    def test_auto_finds_an_order_that_can_be_built(self):
++        """The lid and the floor come first in the tree, and do not touch: what is between them goes in before one of them"""
++        import io
++        from contextlib import redirect_stdout
++
++        for name, size, at in (("Lid", (40, 40, 2), (0, 0, 12)), ("Floor", (40, 40, 2), (0, 0, 0)),
++                               ("Core", (20, 20, 10), (10, 10, 2))):  # fmt: skip
++            o = self.doc.addObject("Part::Box", name)
++            o.Length, o.Width, o.Height = size
++            o.Placement.Base = App.Vector(*at)
++        self.doc.recompute()
++        out = os.path.join(self.tmp, "auto.json")
++        keys = {"AssemblySequence": "auto", "AssemblySequenceOut": out, "CliJson": "1"}
++        before = {k: App.ConfigGet(k) for k in keys}
++        try:
++            for k, v in keys.items():
++                App.ConfigSet(k, v)
++            with redirect_stdout(io.StringIO()):
++                AS.cli_main()
++        finally:
++            for k, v in before.items():
++                App.ConfigSet(k, v)
++        with open(out, encoding="utf-8") as f:
++            rep = json.load(f)
++        self.assertEqual(rep["sequence"], "shape")
++        self.assertTrue(rep["summary"]["ok"], AS.summary_text(rep))
++        names = [s["name"] for s in rep["steps"]]
++        self.assertEqual(names, ["Lid", "Core", "Floor"])
++        self.assertEqual(rep["summary"]["warnings"], 0, "each part is held as it goes in")
++
+     def test_blocked_path_names_blocker(self):
+         model(self.doc)
+         spec = {"steps": ["BasePlate", "Case", "Lid", {"part": "Battery", "direction": "-Z", "distance": 40}]}
+diff --git a/src/Mod/Unified/assembly-sequence.md b/src/Mod/Unified/assembly-sequence.md
+index 337ef09cb..12fc93eb8 100644
+--- a/src/Mod/Unified/assembly-sequence.md
++++ b/src/Mod/Unified/assembly-sequence.md
+@@ -5,7 +5,7 @@
+ 
+ ```
+ freecadcmd-plus model.FCStd --assembly-sequence seq.json -o report.json --stills steps/ --video assembly.mp4
+-freecadcmd-plus model.FCStd --assembly-sequence tree --service "Battery:+X:140"
++freecadcmd-plus model.FCStd --assembly-sequence auto --service "Battery:+X:140"
+ ```
+ 
+ ## 手順ごとに調べること
+@@ -61,7 +61,10 @@ YAML でも同じ形です（`.yaml`・`.yml`）。手順の並びだけ（`[...
+ | `service` | 取り出しの確認（下の `--service` と同じ書き方） |
+ | `margin`, `tolerance`, `step` | 動き始めの余裕、支えの許容差（0.1 mm）、道筋を進める刻み（1 mm） |
+ 
+-`--assembly-sequence tree` はファイルなしで、文書のツリーの順に 1 部品ずつ、上から（`-Z`）置きます。
++`--assembly-sequence auto` はファイルなしで、差し込める順番と向きを部品の形から求めます
++（ツリーの順で組める所はその順のまま）。`--stills`・`--video` だけを付けた時もこれです。
++
++`--assembly-sequence tree` は、文書のツリーの順に 1 部品ずつ、上から（`-Z`）置きます。
+ 「ねじを置く」のねじは軸に沿って、その座金はねじと一緒に入れます。
+ 
+ 画面では「組み立てを見る」で、順番と向きを形から求めて、1 部品ずつ入る様子を見られます
+@@ -118,7 +121,7 @@ FreeCADCmd model.FCStd --assembly-sequence seq.json --export-web model.html
+ ## 取り出し（保守）の確認
+ 
+ ```
+-freecadcmd-plus model.FCStd --assembly-sequence tree --service "Battery:+X:140" --service "Fan:+Z"
++freecadcmd-plus model.FCStd --assembly-sequence auto --service "Battery:+X:140" --service "Fan:+Z"
+ freecadcmd-plus model.FCStd --service "Battery:+X:140"        手順は調べず、取り出しだけ
+ ```
+ 
+-- 
+2.43.0
+

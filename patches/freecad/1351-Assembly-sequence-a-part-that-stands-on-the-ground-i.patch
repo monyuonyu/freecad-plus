@@ -1,0 +1,102 @@
+From d5921e22a5070e75abb5f39eb6ba34efb293c48e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 10:12:57 +0900
+Subject: [PATCH 1351/1351] Assembly sequence: a part that stands on the ground
+ is held
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/ProgramHelp.cpp                 | 4 ++--
+ src/Mod/Unified/AssemblySequence.py     | 9 ++++++---
+ src/Mod/Unified/TestAssemblySequence.py | 9 +++++++++
+ src/Mod/Unified/assembly-sequence.md    | 3 ++-
+ 4 files changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index e1967806f..7cbfd55ab 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -672,9 +672,9 @@ const Topic topicList[] = {
+      "組立順の確認（--assembly-sequence）",
+      "each step's insertion path, tool room and support; pictures and a video of the steps",
+      "組立順の確認: 差し込む道筋・工具の空き・支え、手順の絵と動画",
+-     R"~(  The parts are placed one at a time in the given order; each step is checked against the parts placed before it only: 1. the insertion path: moved along its direction, the part hits no placed part (the blocking part, the travel from the start and the distance left to the seat); 2. the tool of a screw: a cylinder coaxial above the head (a hex key, screwdriver or socket, approximate, by size M2-M12; the file can change it) hits nothing; 3. the support: the part touches a placed part (the first one excepted), else "floating".
++     R"~(  The parts are placed one at a time in the given order; each step is checked against the parts placed before it only: 1. the insertion path: moved along its direction, the part hits no placed part (the blocking part, the travel from the start and the distance left to the seat); 2. the tool of a screw: a cylinder coaxial above the head (a hex key, screwdriver or socket, approximate, by size M2-M12; the file can change it) hits nothing; 3. the support: the part touches a placed part (the first one and those on the floor, the lowest point of the model, excepted), else "floating".
+ )~",
+-     R"~(  部品を決めた順に 1 つずつ置き、そのたびに、それまでに置いた部品だけを相手に調べます。1. 差し込む道筋: 部品を向きに沿って動かしたとき、置いた部品に当たらないか（当たる部品、動き始めからの距離と置く所の手前の距離）。2. ねじの工具: 頭の上に同軸の円柱（六角レンチ・ドライバ・ソケットの概略。呼び径 M2〜M12 の表、ファイルで変えられる）が当たらないか。3. 支え: 置いた部品に触れているか（最初の部品は別。触れていなければ「支えが無い（浮き）」）。
++     R"~(  部品を決めた順に 1 つずつ置き、そのたびに、それまでに置いた部品だけを相手に調べます。1. 差し込む道筋: 部品を向きに沿って動かしたとき、置いた部品に当たらないか（当たる部品、動き始めからの距離と置く所の手前の距離）。2. ねじの工具: 頭の上に同軸の円柱（六角レンチ・ドライバ・ソケットの概略。呼び径 M2〜M12 の表、ファイルで変えられる）が当たらないか。3. 支え: 置いた部品に触れているか（最初の部品と、床（モデルのいちばん低い所）に立つ部品は別。触れていなければ「支えが無い（浮き）」）。
+ )~",
+      R"~(  The file of steps (JSON or YAML); auto: an order and directions that can be built, found from the shapes (the order of the tree where that works; also what --stills and --video take without this option); tree: the document tree's order, each from above (-Z), screws placed by the fastener tool along their axis:
+     {"steps": ["BasePlate", {"part": "Bracket", "direction": "-Z"},
+diff --git a/src/Mod/Unified/AssemblySequence.py b/src/Mod/Unified/AssemblySequence.py
+index b2f106883..11a70c1ca 100644
+--- a/src/Mod/Unified/AssemblySequence.py
++++ b/src/Mod/Unified/AssemblySequence.py
+@@ -18,7 +18,8 @@ Each step, against the parts placed before it only:
+ 2. the tool of a screw (Fastener.place): a cylinder, coaxial above the head, of the diameter
+    and length of a hex key, screwdriver or socket of the screw's size (TOOLS, approximate),
+    must not hit a placed part.
+-3. the support: the part touches a placed part (within the tolerance), or it is the first.
++3. the support: the part touches a placed part (within the tolerance), stands on the ground (the lowest
++   point of the model, as in the contact check), or is the first.
+    Else 「支えが無い（浮き）」 with the nearest part and the gap, measured as the contact check of
+    DesignCheck measures it (DesignCheck.nearest_contact).
+ 
+@@ -1014,9 +1015,10 @@ def check_step(step, placed, opt, doc):
+             res["support"] = {"supported": True, "first": True}
+         else:
+             name, gap = nearest(step.shape, placed, opt["tolerance"])
+-            ok = gap <= opt["tolerance"]
++            ground = min(s.BoundBox.ZMin for s in step.shapes) <= opt.get("floor", -math.inf) + opt["tolerance"]
++            ok = ground or gap <= opt["tolerance"]
+             res["support"] = {"supported": ok, "first": False, "nearest": _label(doc, name) if name else None,
+-                              "gap": _r(gap, 3) if gap != float("inf") else None}  # fmt: skip
++                              "gap": _r(gap, 3) if gap != float("inf") else None, "ground": ground}  # fmt: skip
+             if not ok:
+                 issues.append({"severity": WARNING, "code": "floating",
+                                "part": _label(doc, name) if name else None,
+@@ -1117,6 +1119,7 @@ def check(doc=None, spec=None, service=(), progress=None, **opt):
+         file_opt["tools"] = {str(k): tuple(float(x) for x in val) for k, val in spec["tools"].items()}
+     opt = options(file_opt, **opt)
+     steps, shapes, rest = build_steps(doc, spec)
++    opt["floor"] = min((s.BoundBox.ZMin for s in shapes.values()), default=-math.inf)
+     placed = []
+     results = []
+     _PREP.clear()
+diff --git a/src/Mod/Unified/TestAssemblySequence.py b/src/Mod/Unified/TestAssemblySequence.py
+index 0d442255a..f9f4e6a2b 100644
+--- a/src/Mod/Unified/TestAssemblySequence.py
++++ b/src/Mod/Unified/TestAssemblySequence.py
+@@ -181,6 +181,15 @@ class TestAssemblySequence(unittest.TestCase):
+         self.assertIn("支えが無い（浮き）", AS.summary_text(rep))
+         self.assertAlmostEqual(sp["support"]["gap"], 45.0, delta=0.01)
+ 
++    def test_a_part_on_the_ground_is_held(self):
++        for name, at in (("Left", 0), ("Right", 100)):
++            o = self.doc.addObject("Part::Box", name)
++            o.Placement.Base = App.Vector(at, 0, 0)
++        self.doc.recompute()
++        rep = AS.check(self.doc, {"steps": ["Left", "Right"]}).report
++        self.assertEqual(self.codes(self.step(rep, 2)), [])
++        self.assertTrue(self.step(rep, 2)["support"]["ground"])
++
+     def test_service(self):
+         model(self.doc)
+         rep = AS.check(self.doc, {"steps": ["BasePlate", "Case", "Battery", "Lid"]},
+diff --git a/src/Mod/Unified/assembly-sequence.md b/src/Mod/Unified/assembly-sequence.md
+index 12fc93eb8..4c66f328e 100644
+--- a/src/Mod/Unified/assembly-sequence.md
++++ b/src/Mod/Unified/assembly-sequence.md
+@@ -19,7 +19,8 @@ freecadcmd-plus model.FCStd --assembly-sequence auto --service "Battery:+X:140"
+    置いた部品に当たらないかを調べます。円柱の大きさは呼び径ごとの表（下）で、**概略**です。
+    ねじの情報（`FastenerShankStart`・`FastenerShankAxis` など）が無いねじは調べません（結果の `"tool": null`）。
+    自分で書くときは**部品自身の座標**で（fasteners.md の「ねじの情報」）。
+-3. **支え** — 新しい部品が、置いた部品のどれかに許容差（0.1 mm）より近いか。最初の部品は別。
++3. **支え** — 新しい部品が、置いた部品のどれかに許容差（0.1 mm）より近いか。最初の部品と、
++   床（モデルのいちばん低い所）に立つ部品は支えありとします。
+    離れていれば「支えが無い（浮き）」と、いちばん近い部品とすき間を出します（警告）。
+    いまは箱で絞ってから `distToShape` で測る、この機能だけの小さな検査です。設計の検査
+    （DesignCheck）の接触の検査を共通に使えるようになったら、そちらに切り替えられます。
+-- 
+2.43.0
+

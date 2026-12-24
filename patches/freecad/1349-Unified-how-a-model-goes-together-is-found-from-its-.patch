@@ -1,0 +1,1463 @@
+From 39ce6ea15b8c6513f86f6b0489b092028f99c820 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 09:54:40 +0900
+Subject: [PATCH 1349/1351] Unified: how a model goes together is found from
+ its shapes, and shown part by part
+
+"See It Built" plays the steps in the view: the parts go in one by one, from the
+side each can go in. The order is that of the tree where it can be built that way.
+The page for the browser takes the same steps.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/CliOptions.cpp                        |   2 +-
+ src/App/ProgramHelp.cpp                       |   4 +-
+ src/Mod/Part/PartViews.py                     |   4 +-
+ src/Mod/Unified/AssemblyOrder.py              | 321 +++++++++++++++
+ src/Mod/Unified/AssemblySequence.py           |  22 +-
+ src/Mod/Unified/Build.svg                     |  12 +
+ src/Mod/Unified/BuildGui.py                   | 375 ++++++++++++++++++
+ src/Mod/Unified/CMakeLists.txt                |   4 +-
+ src/Mod/Unified/CommandAliases.py             |   1 +
+ src/Mod/Unified/FootBarGui.py                 |  38 ++
+ .../translations/UnifiedWording_ja.ts         |  59 ++-
+ src/Mod/Unified/Gui/Workbench.cpp             |   2 +
+ src/Mod/Unified/InitGui.py                    |   2 +
+ src/Mod/Unified/TestAssemblyOrder.py          | 132 ++++++
+ src/Mod/Unified/TestBuildGui.py               | 171 ++++++++
+ src/Mod/Unified/ThemeColors.py                |   7 +-
+ src/Mod/Unified/UnifiedFiles.py               |  12 +-
+ src/Mod/Unified/assembly-sequence.md          |   3 +
+ src/Mod/Unified/conversion.md                 |   2 +-
+ 19 files changed, 1151 insertions(+), 22 deletions(-)
+ create mode 100644 src/Mod/Unified/AssemblyOrder.py
+ create mode 100644 src/Mod/Unified/Build.svg
+ create mode 100644 src/Mod/Unified/BuildGui.py
+ create mode 100644 src/Mod/Unified/TestAssemblyOrder.py
+ create mode 100644 src/Mod/Unified/TestBuildGui.py
+
+diff --git a/src/App/CliOptions.cpp b/src/App/CliOptions.cpp
+index 3ee018a0b..7d4a0c51b 100644
+--- a/src/App/CliOptions.cpp
++++ b/src/App/CliOptions.cpp
+@@ -118,7 +118,7 @@ const std::vector<Group>& groups()
+              {"web-small", "WebSmall", Takes::Value, "",
+               "With --export-web: small parts (screws and the like) in coarser triangles: the largest size in mm (the diagonal of the outline)[,how many times coarser]; default auto (3 % of the model's diagonal, 6 times), 0 turns it off; e.g. --web-small 40,8"},
+              {"web-build", "WebBuild", Takes::Value, "",
+-              "With --export-web: the page also shows how the parts go together, in the order of the tree (nothing is checked; --assembly-sequence gives another order and checks it), and the parts to buy and to make (with the fields of --bom). list: that; files: the page also holds the STEP file of each part that is made and the DXF of the plates, to save from it"},
++              "With --export-web: the page also shows how the parts go together, in an order found from their shapes (the order of the tree where it can be built; tools and support are not checked: --assembly-sequence checks them and takes another order), and the parts to buy and to make (with the fields of --bom). list: that; files: the page also holds the STEP file of each part that is made and the DXF of the plates, to save from it"},
+              {"export-drawings", "ExportDrawings", Takes::Value, "",
+               "Write the drawing pages (TechDraw) as PDF: one page to this file, more to <name>_<page>.pdf"},
+              {"check-layout", "DrawingCheckLayout", Takes::Nothing, "",
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index a8d60441e..cb1d9ff64 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -276,8 +276,8 @@ const OptionText optionTexts[] = {
+      "--export-web で小さい部品（ねじなど）を粗い三角形で書く: 大きさの上限 mm（外形の対角）[,粗さの"
+      "倍率]。既定は auto（模型の対角の 3 %、倍率 6）、0 で切る。例: --web-small 40,8"},
+     {"web-build", "export",
+-     "--export-web のページに「作る」を付ける: 組み立ての手順（ツリーの順。検査はしない。順番を変える・"
+-     "検査するなら --assembly-sequence）と、買う物・作る物の一覧（--bom の欄つき）。list: それだけ、"
++     "--export-web のページに「作る」を付ける: 組み立ての手順（形から求めた、差し込める順番と向き。工具と支えは見ない。順番を"
++     "変える・検査するなら --assembly-sequence）と、買う物・作る物の一覧（--bom の欄つき）。list: それだけ、"
+      "files: 作る部品の STEP と板の DXF もページに入れて、そこから保存できるようにする"},
+     {"export-svg", "export",
+      "隠れ線を消した図を SVG に書く（見える面を塗り、見える辺を線に）"},
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index ac129bce9..64ad831fb 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -1805,10 +1805,10 @@ def cli_main():
+             last = AssemblySequence.last_result
+             if last is not None and last.doc is doc:
+                 steps = AssemblySequence.web_steps(last)
+-        if build and not steps:  # in the order of the tree, nothing checked
++        if build and not steps:  # an order found from the shapes; tools and support are not checked
+             import AssemblySequence
+ 
+-            steps = AssemblySequence.steps_of_tree(doc)
++            steps = AssemblySequence.steps_by_shape(doc)
+         if steps:
+             import Bom
+ 
+diff --git a/src/Mod/Unified/AssemblyOrder.py b/src/Mod/Unified/AssemblyOrder.py
+new file mode 100644
+index 000000000..3dfb02224
+--- /dev/null
++++ b/src/Mod/Unified/AssemblyOrder.py
+@@ -0,0 +1,321 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The order to put the parts together in, and the way each goes in, from their shapes (組む順番).
++
++The model is taken apart: what can be pulled out straight, past all parts that are still there, comes off, the
++last one of the tree first. The other way round that is an order to build it in. So the order of the tree is kept
++wherever it can be built, and a part is put earlier only where it could not go in any more.
++
++A part comes off away from what it sits on, when it can: a foot down, not sideways along what it carries.
++
++Whether a part is free in a direction: rays from points a hair inside its surface, against the triangles of the
++others, and from the others back to it, so that a small head on a big plate is seen too. A hair, since a part touches what holds it; more for a screw, whose thread is drawn into its hole.
++
++    AssemblyOrder.sequence(doc)    {"steps": [...]} for AssemblySequence.build_steps
++"""
++
++import FreeCAD as App
++import numpy as np
++
++POINTS = 320  # on the surface of a part
++HAIR = 0.2  # mm: how far inside its surface the rays of a part start
++THREAD = 0.2  # of the diameter of a screw: what its thread cuts into its hole
++FEW = 0.006  # the share of the rays that may hit: an edge that grazes
++DEEP = 2.0  # mm: parts drawn this far into each other do not hold each other, or nothing would go together
++SEAT = 0.5  # mm: what is this near under a part carries it
++UP = (0.0, 0.0, 1.0)
++
++
++class Part:
++    """A part as triangles, and points a hair inside its surface"""
++
++    def __init__(self, shape, screw=None):
++        box = shape.BoundBox
++        self.size = max(box.DiagonalLength, 1e-6)
++        fine = min(max(self.size / 400, 0.02), 1.0)
++        points, triangles = shape.tessellate(fine)
++        points = np.array([tuple(p) for p in points], dtype=float).reshape(-1, 3)
++        self.triangles = points[np.array(triangles, dtype=int).reshape(-1, 3)]
++        self.low, self.high = points.min(axis=0), points.max(axis=0)
++        self.screw = screw  # (start, axis, length, diameter) of its shank, or None
++        thin = min(box.XLength, box.YLength, box.ZLength)
++        self.hair = THREAD * screw[3] if screw else min(max(HAIR, 1.5 * fine), max(0.3 * thin, 1e-3))
++        self.points = self._inside(self.hair)
++        self.deep = self._inside(max(min(DEEP, 0.3 * thin), self.hair))
++
++    def _inside(self, hair):
++        """Points spread over the surface by its area, always the same ones"""
++        a, b, c = self.triangles[:, 0], self.triangles[:, 1], self.triangles[:, 2]
++        normals = np.cross(b - a, c - a)
++        areas = np.linalg.norm(normals, axis=1)
++        if not areas.sum() > 0:
++            return self.triangles[:0, 0]
++        ways = np.cumsum(areas) / areas.sum()
++        at = np.minimum(np.searchsorted(ways, (np.arange(POINTS) + 0.5) / POINTS), len(areas) - 1)
++        rng = np.random.default_rng(1)
++        u, v = rng.random(POINTS), rng.random(POINTS)
++        over = u + v > 1
++        u[over], v[over] = 1 - u[over], 1 - v[over]
++        spots = a[at] + u[:, None] * (b - a)[at] + v[:, None] * (c - a)[at]
++        spots -= normals[at] / areas[at][:, None] * hair
++        if self.screw:  # also those at the end of the shank stay inside the thread
++            along, off = self._from_shank(spots)
++            half = self.screw[3] / 2
++            spots = spots[(off <= half - self.hair) | (off > half) | (along < 0)]
++        return spots
++
++    def _from_shank(self, points):
++        """How far along the shank of the screw points are, and how far off its axis"""
++        start, axis = np.array(self.screw[0]), np.array(self.screw[1])
++        along = (points - start) @ axis
++        return along, np.linalg.norm(points - start - along[:, None] * axis, axis=1)
++
++    def beside(self, screw):
++        """Its points, without those in the thread of a screw: drawn into the hole it is in"""
++        if not screw.screw:
++            return self.points
++        along, off = screw._from_shank(self.points)
++        return self.points[(off > screw.screw[3] / 2 + self.hair) | (along < 0) | (along > screw.screw[2])]
++
++    def long(self, way):
++        """How long the part is along a direction"""
++        along = self.triangles.reshape(-1, 3) @ way
++        return float(along.max() - along.min())
++
++
++def _frame(way):
++    """Two directions across the way"""
++    side = np.zeros(3)
++    side[int(np.argmin(np.abs(way)))] = 1.0
++    u = np.cross(way, side)
++    u /= np.linalg.norm(u)
++    return np.stack([u, np.cross(way, u), way])
++
++
++class Room:
++    """What is in the way of what"""
++
++    def __init__(self, parts):
++        self.parts = parts  # {name: Part}
++        self.names = list(parts)
++        self.turned = {}  # {way: (frame, {name: (triangles in the frame, low, high)})}
++        self.pairs = {}  # {frozenset of two names: whether they are drawn into each other}
++        self.seats = {}  # {(name, way): {name of a part it sits on when it comes off that way}}
++        self.boxes = {}  # {name: {name of a part that touches its box}}
++        self.known = {}  # {(name, way): {name of a part in the way: how far off it is}}
++
++    def _turn(self, way):
++        if way not in self.turned:
++            frame = _frame(np.array(way))
++            seen = {name: _Seen(p.triangles @ frame.T) for name, p in self.parts.items()}
++            low, high = (np.array([getattr(s, end) for s in seen.values()]).T for end in ("low", "high"))
++            self.turned[way] = frame, seen, low, high
++        return self.turned[way]
++
++    def in_the_way(self, name, way):
++        """{name: distance} of the parts that the part would hit on its way, however far"""
++        key = name, way
++        if key not in self.known:
++            self.known[key] = self._look(name, way)
++        return self.known[key]
++
++    def beside(self, name):
++        """The parts whose box touches its own"""
++        if name not in self.boxes:
++            part = self.parts[name]
++            self.boxes[name] = {o for o, p in self.parts.items() if o != name
++                                and (p.low <= part.high + SEAT).all() and (p.high >= part.low - SEAT).all()}  # fmt: skip
++        return self.boxes[name]
++
++    def carried_by(self, name, way):
++        """The parts it sits on, the other way"""
++        key = name, way
++        if key not in self.seats:
++            part = self.parts[name]
++            found = self._look(name, tuple(0.0 - x for x in way), self.beside(name))
++            self.seats[key] = {o for o, gap in found.items() if gap < part.hair + self.parts[o].hair + SEAT}
++        return self.seats[key]
++
++    def _look(self, name, way, among=None):
++        frame, seen, low, high = self._turn(way)
++        part, mine, found = self.parts[name], seen[name], {}
++        ahead = high[2] >= mine.low[2]
++        for k in (0, 1):
++            ahead &= (low[k] <= mine.high[k]) & (high[k] >= mine.low[k])
++        for i in np.flatnonzero(ahead):
++            other = self.names[i]
++            if other == name or (among is not None and other not in among):
++                continue
++            theirs = seen[other]
++            to, back = part.beside(self.parts[other]) @ frame.T, self.parts[other].beside(part) @ frame.T
++            gaps = np.concatenate((_first(to, theirs, 1.0), _first(back, mine, -1.0)))
++            if len(gaps) and not self.drawn_into(name, other):
++                found[other] = float(gaps.min())
++        return found
++
++    def drawn_into(self, name, other):
++        key = frozenset((name, other))
++        if key not in self.pairs:
++            frame, seen, _low, _high = self._turn(UP)
++            a, b = seen[name], seen[other]
++            meet = not ((a.low > b.high).any() or (b.low > a.high).any())
++            self.pairs[key] = meet and any(
++                len(_first(self.parts[p].deep @ frame.T, seen[q], 1.0, inside=True)) for p, q in ((name, other), (other, name)))
++        return self.pairs[key]
++
++
++class _Seen:
++    """The triangles of a part in a frame whose z is the way, and the box of each: (3, n), a line for x, y and z"""
++
++    def __init__(self, triangles):
++        a, b, c = triangles[:, 0].T, triangles[:, 1].T, triangles[:, 2].T
++        least, most = np.minimum(np.minimum(a, b), c), np.maximum(np.maximum(a, b), c)
++        self.low, self.high = least.min(axis=1), most.max(axis=1)
++        # twice the area as seen along z, more than 0 for one that looks up. (One that stands along z hits nothing)
++        area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
++        flat = np.abs(area) > 1e-9
++        self.corners = a[:, flat], b[:, flat], c[:, flat]
++        self.least, self.most, self.area = least[:, flat], most[:, flat], area[flat]
++
++
++def _first(points, seen, up, inside=False):
++    """How far off the triangles are that the points come to on their way up (1) or down (-1) the z axis; nothing
++    when only an edge is grazed. Out of a part is no hit, unless those are asked for: the points inside of it"""
++    none = np.empty(0)
++    asked = len(points)
++    points = points.T
++    kept = (points[0] >= seen.low[0]) & (points[0] <= seen.high[0]) & (points[1] >= seen.low[1]) & (points[1] <= seen.high[1])
++    points = points[:, kept]
++    if not points.shape[1]:
++        return none
++    low, high = points.min(axis=1), points.max(axis=1)
++    least, most = seen.least, seen.most
++    near = (most[2] >= low[2]) if up > 0 else (least[2] <= high[2])
++    for k in (0, 1):
++        near &= (least[k] <= high[k]) & (most[k] >= low[k])
++    near = np.flatnonzero(near)
++    if not len(near):
++        return none
++    # the points in the box of each triangle: those between its ends along one side, the one that leaves the fewest
++    # (the triangles of a rail are all as long as the rail), then the rest
++    chosen = None
++    for k in (0, 1):
++        order = np.argsort(points[k])
++        line = points[k, order]
++        begin = np.searchsorted(line, least[k, near])
++        many = np.searchsorted(line, most[k, near], side="right") - begin
++        if chosen is None or many.sum() < chosen[2].sum():
++            chosen = k, begin, many, order
++    side, start, count, order = chosen
++    points = points[:, order]
++    t = np.repeat(near, count)
++    p = np.arange(len(t)) + np.repeat(start - np.cumsum(count) + count, count)
++    other = points[1 - side, p]
++    boxed = (other >= least[1 - side, t]) & (other <= most[1 - side, t])
++    t, p = t[boxed], p[boxed]
++    (a, b, c), area = (corner[:, t] for corner in seen.corners), seen.area[t]
++    x, y = points[0, p] - a[0], points[1, p] - a[1]
++    v = (x * (c[1] - a[1]) - y * (c[0] - a[0])) / area
++    w = ((b[0] - a[0]) * y - (b[1] - a[1]) * x) / area
++    far = up * (a[2] + v * (b[2] - a[2]) + w * (c[2] - a[2]) - points[2, p])
++    hit = (v >= 0) & (w >= 0) & (v + w <= 1) & (far > 0)
++    p, far, out = p[hit], far[hit], (up * area > 0)[hit]
++    # of each point the nearest one
++    order = np.lexsort((far, p))
++    p, far, out = p[order], far[order], out[order]
++    nearest = np.ones(len(p), dtype=bool)
++    nearest[1:] = p[1:] != p[:-1]
++    gaps = far[nearest & (out if inside else ~out)]
++    return gaps if len(gaps) > max(1, FEW * asked) else none
++
++
++def _ways(part, turn, low, high):
++    """The directions a part may come off in, the best first: a screw back along its shank; others up, to the
++    nearest side, along their own axes when they stand at an angle, down"""
++    out = []
++
++    def add(way):
++        way = np.array(way, dtype=float)
++        way = tuple(float(x) for x in np.round(way / np.linalg.norm(way), 6) + 0.0)
++        if not any(np.dot(way, w) > 0.9999 for w in out):
++            out.append(way)
++
++    if part.screw:
++        add([-x for x in part.screw[1]])
++    add(UP)
++    sides = [(high[0] - part.low[0], (1, 0, 0)), (part.high[0] - low[0], (-1, 0, 0)),
++             (high[1] - part.low[1], (0, 1, 0)), (part.high[1] - low[1], (0, -1, 0))]  # fmt: skip
++    for _far, way in sorted(sides, key=lambda s: s[0]):
++        add(way)
++    own = [turn.multVec(App.Vector(*v)) for v in ((0, 0, 1), (1, 0, 0), (0, 1, 0))]
++    for v in sorted(own + [v * -1 for v in own], key=lambda v: -v.z):
++        if v.z > -0.999:
++            add(tuple(v))
++    add((0, 0, -1))
++    return out
++
++
++def take_apart(parts, turns, margin, progress=None):
++    """[(name, the way it comes off, how far to be clear, [the parts it goes through])], the first one off first"""
++    room = Room(parts)
++    low = np.min([p.low for p in parts.values()], axis=0)
++    high = np.max([p.high for p in parts.values()], axis=0)
++    ways = {n: _ways(p, turns[n], low, high) for n, p in parts.items()}
++    long = {}
++
++    def far(name, way):
++        if (name, way) not in long:
++            long[name, way] = parts[name].long(np.array(way)) + margin
++        return long[name, way]
++
++    def blocked(name, way, near):
++        """The parts still there that are in the way; near: only on the piece of the way that is shown"""
++        return [o for o, gap in room.in_the_way(name, way).items() if o in left and (not near or gap < far(name, way))]
++
++    def next_off():
++        for near in (False, True):
++            for name in reversed(order):
++                first, alone = None, left.isdisjoint(room.beside(name))
++                for way in ways[name]:
++                    if blocked(name, way, near):
++                        continue
++                    if alone or not left.isdisjoint(room.carried_by(name, way)):
++                        return name, way, []
++                    first = first or way
++                if first:
++                    return name, first, []
++        # each holds another: the one with the fewest in its way goes through them
++        return min(((name, way, blocked(name, way, True)) for name in reversed(order) for way in ways[name]),
++                   key=lambda found: len(found[2]))  # fmt: skip
++
++    order, left, out = list(parts), set(parts), []
++    while len(order) > 1:
++        name, way, through = next_off()
++        out.append((name, way, far(name, way), through))
++        order.remove(name)
++        left.remove(name)
++        if progress:
++            progress(len(out), len(parts))
++    out.append((order[0], UP, far(order[0], UP), []))
++    return out
++
++
++def sequence(doc, progress=None):
++    """The steps to build the model in, for AssemblySequence.build_steps. "through": {name: [names]} of the parts
++    that cannot go in straight, and what they are shown to go through"""
++    import AssemblySequence as AS
++    import DesignCheck
++
++    parts, turns = {}, {}
++    for name, shape in AS._parts(doc).items():
++        obj = doc.getObject(name)
++        shank = AS._shank(obj)
++        parts[name] = Part(shape, shank and (tuple(shank[0]), tuple(shank[1]), shank[2], shank[3]))
++        turns[name] = DesignCheck._global_placement(obj).Rotation
++    if not parts:
++        return {"steps": [], "source": "shape", "through": {}}
++    off = take_apart(parts, turns, AS.MARGIN, progress)
++    return {
++        "steps": [{"part": name, "direction": [0.0 - x for x in way], "distance": far} for name, way, far, _ in reversed(off)],
++        "source": "shape",
++        "through": {name: through for name, _way, _far, through in off if through},
++    }
+diff --git a/src/Mod/Unified/AssemblySequence.py b/src/Mod/Unified/AssemblySequence.py
+index 1c8243ad5..4b9959741 100644
+--- a/src/Mod/Unified/AssemblySequence.py
++++ b/src/Mod/Unified/AssemblySequence.py
+@@ -1360,14 +1360,26 @@ def web_steps(result):
+     return out
+ 
+ 
+-def steps_of_tree(doc):
+-    """The steps for the page in the order of the tree, nothing checked (that takes minutes for a
+-    big assembly); None when there are not two parts to put together"""
++def steps_by_shape(doc, progress=None):
++    """The steps for the page and the window, in the order of the tree where it can be built that way, each part
++    along a way that is free (AssemblyOrder). Not checked further (the tools, the support): that takes minutes for
++    a big assembly. None when there are not two parts to put together"""
++    import AssemblyOrder
++
+     try:
+-        steps, shapes, _rest = build_steps(doc, tree_sequence(doc))
++        spec = AssemblyOrder.sequence(doc, progress)
++        steps, shapes, _rest = build_steps(doc, spec)
+     except (RuntimeError, ValueError):
+         return None  # no solid parts (a mesh, a point cloud)
+-    return web_steps(Result(doc, steps, shapes, {})) if len(shapes) > 1 else None
++    if len(shapes) < 2:
++        return None
++    for st in steps:
++        through = [n for o in st.objs for n in spec["through"].get(o.Name, ())]
++        if through:
++            st.result = {"issues": [{"severity": ERROR, "message": translate(
++                "AssemblySequence", "It cannot go in straight: {0} is in the way").format(
++                    ", ".join(dict.fromkeys(doc.getObject(n).Label for n in through)))}]}  # fmt: skip
++    return web_steps(Result(doc, steps, shapes, {}))
+ 
+ 
+ last_result = None  # of cli_main, for the page of --export-web of the same run
+diff --git a/src/Mod/Unified/Build.svg b/src/Mod/Unified/Build.svg
+new file mode 100644
+index 000000000..328af1aef
+--- /dev/null
++++ b/src/Mod/Unified/Build.svg
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
++<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
++  <g stroke="#0b1521" stroke-width="2" stroke-linejoin="round">
++    <path d="M6 44L32 54L58 44V52L32 62L6 52Z" fill="#888a85"/>
++    <path d="M6 44L32 34L58 44L32 54Z" fill="#d3d7cf"/>
++    <path d="M18 14L32 20L46 14V24L32 30L18 24Z" fill="#3465a4"/>
++    <path d="M18 14L32 8L46 14L32 20Z" fill="#729fcf"/>
++  </g>
++  <path d="M32 33V44M27 40L32 45L37 40" fill="none" stroke="#0b1521" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
++  <path d="M32 33V44M27 40L32 45L37 40" fill="none" stroke="#8ae234" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
++</svg>
+diff --git a/src/Mod/Unified/BuildGui.py b/src/Mod/Unified/BuildGui.py
+new file mode 100644
+index 000000000..08a29fc82
+--- /dev/null
++++ b/src/Mod/Unified/BuildGui.py
+@@ -0,0 +1,375 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""See how it goes together (組み立てを見る): a bar over the 3D view that builds the model step by step, each
++part going in along a way that is free. Only on the screen: the document does not change, but for the words that
++are written for a step. The page of --export-web shows the same steps.
++"""
++
++import math
++import os
++
++import FreeCAD as App
++import FreeCADGui as Gui
++from PySide import QtCore, QtGui, QtWidgets
++
++import AssemblySequence
++import DesignCheck
++from FootBarGui import FootBar, keep_above, view3d
++from ThemeColors import dress, dress_icon
++
++translate = App.Qt.translate
++CONTEXT = "Unified_Build"
++MOVE = 1000  # ms a part takes to go in
++REST = 450  # ms before the next one
++FRAME = 16  # ms
++FINE = 100  # places of the slider in one step
++
++_bar = None
++
++
++def QT_TRANSLATE_NOOP(context, text):
++    return text
++
++
++def tr(text):
++    return translate(CONTEXT, text)
++
++
++class Stopped(Exception):
++    pass
++
++
++def find_steps(doc):
++    """The steps, with a window to stop it when it takes long; None when stopped, [] when there are none"""
++    said = QtWidgets.QProgressDialog(tr("Looking how the parts go together…"), tr("Stop"), 0, 100, Gui.getMainWindow())
++    said.setWindowTitle(tr("See how it goes together"))
++    said.setWindowModality(QtCore.Qt.WindowModal)
++    said.setMinimumDuration(700)
++
++    def progress(done, of):
++        said.setValue(done * 99 // of)
++        if said.wasCanceled():
++            raise Stopped
++
++    try:
++        return AssemblySequence.steps_by_shape(doc, progress) or []
++    except Stopped:
++        return None
++    finally:
++        said.reset()
++        said.deleteLater()
++
++
++class Stage:
++    """The parts in one view: each away, on its way, or in its place. The ones of the step are in a colour"""
++
++    def __init__(self, doc, view, steps):
++        from pivy import coin
++
++        self.coin = coin
++        self.doc = doc
++        self.steps = steps
++        self.ways = [[App.Placement(App.Vector(*k[4:7]), App.Rotation(*k[:4])) for k in s["keys"]] for s in steps]
++        self.away = {}  # {name: (its switch, what the switch showed)}
++        self.moved = {}  # {name: (its root, the transform put into it, the placement of what it is in)}
++        self.colored = {}  # {name: (its root, the colour put into it)}
++        self.names = [[n for item in s["items"] for n in item] for s in steps]
++
++    def show(self, at):
++        """at: how many steps are done; 2.4: two, and the third part of the way in"""
++        now = min(int(at), len(self.steps))
++        for k, names in enumerate(self.names):
++            for name in names:
++                self._hide(name, k > now or (k == now and at == now))
++                if k != now or at == now:
++                    self._place(name, None)
++        last = now if at > now else now - 1
++        new = set(self.names[last]) if 0 <= last < len(self.steps) and at < len(self.steps) else set()
++        for name in new.symmetric_difference(self.colored):
++            self._color(name, name in new)
++        if at > now:
++            pose = self._pose(self.ways[now], at - now)
++            for name in self.names[now]:
++                self._place(name, pose)
++
++    @staticmethod
++    def _pose(way, f):
++        f = 0.5 - 0.5 * math.cos(math.pi * f)
++        k = min(int(f * (len(way) - 1)), len(way) - 2)
++        return way[k].slerp(way[k + 1], f * (len(way) - 1) - k)
++
++    def _hide(self, name, away):
++        if away == (name in self.away):
++            return
++        if not away:
++            switch, shown = self.away.pop(name)
++            if switch.whichChild.getValue() == -1:
++                switch.whichChild = shown
++            return
++        obj = self.doc.getObject(name)
++        if obj is not None and obj.ViewObject is not None:
++            switch = obj.ViewObject.SwitchNode
++            self.away[name] = switch, switch.whichChild.getValue()
++            switch.whichChild = -1
++
++    def _color(self, name, on):
++        if not on:
++            self._take_out(*self.colored.pop(name))
++            return
++        obj = self.doc.getObject(name)
++        if obj is not None and obj.ViewObject is not None:
++            paint, root = self.coin.SoMaterial(), obj.ViewObject.RootNode
++            paint.diffuseColor = AssemblySequence.COLOR_NEW
++            paint.setOverride(True)
++            root.insertChild(paint, 0)
++            self.colored[name] = root, paint
++
++    @staticmethod
++    def _take_out(root, node):
++        k = root.findChild(node)
++        if k >= 0:
++            root.removeChild(k)
++
++    def _place(self, name, pose):
++        if pose is None:
++            if name in self.moved:
++                self._take_out(*self.moved.pop(name)[:2])
++            return
++        if name not in self.moved:
++            obj = self.doc.getObject(name)
++            if obj is None or obj.ViewObject is None:
++                return
++            node, root = self.coin.SoTransform(), obj.ViewObject.RootNode
++            root.insertChild(node, 0)
++            own = obj.Placement if hasattr(obj, "Placement") else App.Placement()
++            self.moved[name] = root, node, DesignCheck._global_placement(obj).multiply(own.inverse())
++        _root, node, of = self.moved[name]
++        here = of.inverse().multiply(pose).multiply(of)
++        node.translation = tuple(here.Base)
++        node.rotation = here.Rotation.Q
++
++    def close(self):
++        for name in list(self.moved):
++            self._place(name, None)
++        for name in list(self.away):
++            self._hide(name, False)
++        for name in list(self.colored):
++            self._color(name, False)
++
++
++class BuildBar(FootBar):
++    """The bar at the foot of the 3D view: play, one step on and back, and what the step is"""
++
++    def __init__(self, doc, view, steps):
++        super().__init__("UnifiedBuild", doc, view)
++        self.steps = steps
++        self.stage = Stage(doc, view, steps)
++        self.at = 0.0
++        self.goal = 0
++        self.told = None  # the step that is said
++        self.play = self._button("play", tr("Play, and stop (space)"), self.toggle)
++        self.play.setObjectName("UnifiedBuildPlay")
++        self._button("back", tr("One step back"), self.back)
++        self._button("on", tr("One step on"), self.on)
++        column = QtWidgets.QVBoxLayout()
++        column.setSpacing(3)
++        line = QtWidgets.QHBoxLayout()
++        self.count = QtWidgets.QLabel()
++        dress(self.count, "color: {quiet};")
++        self.title = QtWidgets.QLabel()
++        dress(self.title, "font-weight: bold;")
++        self.title.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
++        line.addWidget(self.count)
++        line.addWidget(self.title, 1)
++        column.addLayout(line)
++        self.slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
++        self.slider.setObjectName("UnifiedBuildSlider")
++        self.slider.setRange(0, len(steps) * FINE)
++        self.slider.setPageStep(FINE)
++        self.slider.valueChanged.connect(self.slid)
++        column.addWidget(self.slider)
++        self.note = QtWidgets.QLineEdit()
++        self.note.setPlaceholderText(tr("A word for this step, for example: tighten it only later"))
++        self.note.editingFinished.connect(self.keep_note)
++        column.addWidget(self.note)
++        self.bad = QtWidgets.QLabel()
++        self.bad.setWordWrap(True)
++        dress(self.bad, "color: {bad};")
++        column.addWidget(self.bad)
++        self.row.addLayout(column, 1)
++        self.timer = QtCore.QTimer(self)
++        self.timer.setInterval(FRAME)
++        self.timer.timeout.connect(self.step)
++        self.clock = QtCore.QElapsedTimer()
++        self.rest = 0.0
++        space = QtGui.QShortcut(QtGui.QKeySequence(QtCore.Qt.Key_Space), self)
++        space.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
++        space.activated.connect(self.toggle)
++        import RulerGui
++
++        RulerGui.close()  # (its lines are where the parts really are)
++        self.go(0.0)
++        self.begin(tr("Close: the model as it was (Esc)"))
++        box = App.BoundBox()
++        for shape in DesignCheck.parts(doc).values():
++            box.add(shape.BoundBox)
++        keep_above(view, box, self.viewport.height() - self.viewport.mapFrom(self.parentWidget(), self.pos()).y())
++        self.toggle()
++
++    def _button(self, icon, tip, slot):
++        b = QtWidgets.QToolButton()
++        dress_icon(b, icon, "accent" if icon == "play" else "quiet")
++        b.setIconSize(QtCore.QSize(24, 24) if icon == "play" else QtCore.QSize(18, 18))
++        b.setAutoRaise(True)
++        b.setToolTip(tip)
++        b.clicked.connect(slot)
++        self.row.addWidget(b)
++        return b
++
++    # -- the time
++    def playing(self):
++        return self.timer.isActive()
++
++    def _run(self, goal):
++        self.goal = goal
++        self.rest = 0.0
++        self.clock.start()
++        self.timer.start()
++        self._icon()
++
++    def stop(self):
++        self.timer.stop()
++        self._icon()
++
++    def _icon(self):
++        dress_icon(self.play, "pause" if self.playing() else "play", "accent")
++
++    def toggle(self):
++        if self.playing():
++            self.stop()
++            return
++        if self.at >= len(self.steps):
++            self.go(0.0)
++        self._run(len(self.steps))
++
++    def on(self):
++        self.stop()
++        if self.at < len(self.steps):
++            self._run(int(self.at) + 1)
++
++    def back(self):
++        self.stop()
++        self.go(max(math.ceil(self.at) - 1, 0))
++
++    def step(self):
++        """One picture on"""
++        spent = min(self.clock.restart(), 100)  # (a slow model moves on slowly, it does not jump)
++        if self.rest > 0:
++            self.rest -= spent
++            return
++        at = self.at + spent / MOVE
++        if int(at) > int(self.at):
++            at = int(at)
++            self.rest = REST
++        self.go(at)
++        if at >= self.goal:
++            self.stop()
++
++    def slid(self, value):
++        self.stop()
++        self.go(value / FINE)
++
++    def go(self, at):
++        self.at = at
++        self.stage.show(at)
++        self.slider.blockSignals(True)
++        self.slider.setValue(round(at * FINE))
++        self.slider.blockSignals(False)
++        self.tell()
++
++    # -- what is said
++    def number(self):
++        """The step that goes in, or that went in last"""
++        return min(max(math.ceil(self.at) - 1, 0), len(self.steps) - 1)
++
++    def tell(self):
++        k = self.number()
++        if k == self.told:
++            return
++        self.keep_note()
++        self.told = k
++        s = self.steps[k]
++        self.count.setText("%d / %d" % (k + 1, len(self.steps)))
++        self.title.setText(s["name"])
++        self.title.setToolTip(s["name"])
++        self.note.setText(s["note"])
++        shown = self.bad.isVisibleTo(self)
++        self.bad.setText(s["bad"])
++        self.bad.setVisible(bool(s["bad"]))
++        if shown != bool(s["bad"]):
++            self.settle()
++
++    def keep_note(self):
++        if self.told is None or self.closed:
++            return
++        s = self.steps[self.told]
++        text = " ".join(self.note.text().split())
++        if text == s["note"]:
++            return
++        s["note"] = text
++        self.doc.openTransaction(tr("A word for a step"))
++        AssemblySequence.set_note([o for n in self.stage.names[self.told] if (o := self.doc.getObject(n))], text)
++        self.doc.commitTransaction()
++
++    # -- the document
++    def slotRecomputedDocument(self, doc):
++        if doc == self.doc and not self.closed:
++            QtCore.QTimer.singleShot(0, self.end)  # (the parts, and so the steps, may be others now)
++
++    def leave(self):
++        global _bar
++        if _bar is self:
++            _bar = None
++        self.timer.stop()
++        self.stage.close()
++
++    def end(self):
++        self.keep_note()
++        super().end()
++
++
++class BuildCommand:
++    def GetResources(self):
++        return {
++            "Pixmap": os.path.join(os.path.dirname(os.path.abspath(__file__)), "Build.svg"),
++            "MenuText": QT_TRANSLATE_NOOP("Unified_Build", "See How It Goes Together"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Unified_Build",
++                "Builds the model step by step, each part going in where it can: the order is found from the shapes. "
++                "Only on the screen, the model does not change. Again to close",
++            ),
++        }
++
++    def IsActive(self):
++        return _bar is not None or view3d() is not None
++
++    def Activated(self):
++        global _bar
++        if _bar is not None:
++            same = _bar.viewport is view3d().graphicsView().viewport() if view3d() else True
++            _bar.end()
++            if same:
++                return
++        doc, view = App.ActiveDocument, view3d()
++        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
++        try:
++            steps = find_steps(doc)
++        finally:
++            QtWidgets.QApplication.restoreOverrideCursor()
++        if steps:
++            _bar = BuildBar(doc, view, steps)
++        elif steps is not None:
++            QtWidgets.QMessageBox.information(Gui.getMainWindow(), tr("See how it goes together"), tr(
++                "There are not two parts in this model to put together. Parts are the solids of their own in the tree"))  # fmt: skip
++
++
++Gui.addCommand("Unified_Build", BuildCommand())
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 5dd814f61..23e119510 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -134,12 +134,12 @@ list(APPEND Unified_Scripts Bom.py TestBom.py bom.md drawings.md requirements.md
+ # The assembly sequence check (組立順の確認, --assembly-sequence): each step's insertion path, the
+ # room for the tool of its screws, its support; the pictures and the video of the steps; the
+ # pull-out of a part for service ("FreeCADCmd -t TestAssemblySequence")
+-list(APPEND Unified_Scripts AssemblySequence.py TestAssemblySequence.py assembly-sequence.md)
++list(APPEND Unified_Scripts AssemblyOrder.py TestAssemblyOrder.py AssemblySequence.py TestAssemblySequence.py assembly-sequence.md)
+ # Cable routing (配線の経路, --cables): a route around the parts, its length and bend radii, the
+ # cable as a tube for the design check, the room to plug and unplug ("FreeCADCmd -t TestCableRoute")
+ list(APPEND Unified_Scripts CableRoute.py TestCableRoute.py cable-route.md)
+ if(BUILD_GUI)
+-    list(APPEND Unified_Scripts CableRouteGui.py RequirementsGui.py TestRequirementsGui.py FootBarGui.py LookInsideGui.py TestLookInsideGui.py SizesGui.py TestSizesGui.py TrySizes.svg RulerGui.py TestRulerGui.py
++    list(APPEND Unified_Scripts CableRouteGui.py RequirementsGui.py TestRequirementsGui.py FootBarGui.py LookInsideGui.py TestLookInsideGui.py SizesGui.py TestSizesGui.py TrySizes.svg BuildGui.py TestBuildGui.py Build.svg RulerGui.py TestRulerGui.py
+          DesignTextGui.py TestDesignTextGui.py)
+ endif(BUILD_GUI)
+ # The frames of a motion made into a video (the design check's sweeps, the assembly sequence)
+diff --git a/src/Mod/Unified/CommandAliases.py b/src/Mod/Unified/CommandAliases.py
+index 79828ce47..2365b8f5d 100644
+--- a/src/Mod/Unified/CommandAliases.py
++++ b/src/Mod/Unified/CommandAliases.py
+@@ -57,6 +57,7 @@ ALIASES = {
+     "Part_Section": ["断面", "断面線", "Section"],
+     # the view cut open (engine field test 0.7.7: "断面" did not find it)
+     "Unified_LookInside": ["断面", "分解", "中を見る", "切って見る", "断面で見る", "分解して見る", "ばらす", "Section", "Cut", "Exploded view"],
++    "Unified_Build": ["組み立て", "組立", "組み立てる", "組立順", "作り方", "手順", "手順書", "組み立ての順番", "動画", "Assembly steps", "Build it", "Instructions"],
+     "Unified_TrySizes": ["寸法を動かす", "寸法を変える", "寸法を試す", "つまみ", "スライダー", "変数", "パラメーター", "Slider", "Parameters", "Try it"],
+     "Std_ToggleClipPlane": ["断面", "断面で見る", "切って見る", "中を見る", "クリッピング", "Clipping", "Section view"],
+     "Part_CrossSections": ["輪切り", "等間隔の断面", "スライス", "Slice", "Cross sections"],
+diff --git a/src/Mod/Unified/FootBarGui.py b/src/Mod/Unified/FootBarGui.py
+index 6a37423f6..11c7d065f 100644
+--- a/src/Mod/Unified/FootBarGui.py
++++ b/src/Mod/Unified/FootBarGui.py
+@@ -4,6 +4,8 @@ panel. A bar follows the size of its view, goes with it and with its document, a
+ Esc. Several stand one above the other. Marks draws lines and numbers on the model for them.
+ """
+ 
++import math
++
+ import FreeCAD as App
+ import FreeCADGui as Gui
+ from PySide import QtCore, QtGui, QtWidgets
+@@ -24,6 +26,42 @@ def view_widget(view):
+     return view.graphicsView()
+ 
+ 
++def keep_above(view, box, foot):
++    """The camera goes back and aside until the box is seen above the height of what stands at the foot of the view
++    (px); it stays where it is when the box is seen already"""
++    widget = view.graphicsView().viewport()
++    ratio = widget.devicePixelRatioF()
++    wide, high = widget.width() * ratio, widget.height() * ratio
++    edge = 0.03 * high
++    low, room = foot * ratio + edge, high - foot * ratio - 2 * edge
++    if room < 0.2 * high or not box.isValid():
++        return
++    camera = view.getCameraNode()
++    corners = [box.getPoint(i) for i in range(8)]
++    for turn in range(6):
++        seen = [view.getPointOnViewport(p) for p in corners]
++        left, right = min(p[0] for p in seen), max(p[0] for p in seen)
++        bottom, top = min(p[1] for p in seen), max(p[1] for p in seen)
++        if left >= -1 and right <= wide + 1 and bottom >= low - edge and top <= high + 1:
++            return
++        way = App.Vector(*view.getViewDirection())
++        eye = App.Vector(*camera.position.getValue().getValue())
++        back = max(1.0, (right - left) / (wide - 2 * edge), (top - bottom) / room)
++        far = (box.Center - eye).dot(way)
++        if hasattr(camera, "height"):
++            tall = camera.height.getValue() * back
++            camera.height = tall
++        else:
++            eye -= way * far * (back - 1)
++            tall = 2 * far * back * math.tan(camera.heightAngle.getValue() / 2)
++        # what is in the middle now goes to the middle of the room there is
++        aside = App.Rotation(*camera.orientation.getValue().getValue())
++        x = ((left + right) / 2 - wide / 2) / back
++        y = ((bottom + top) / 2 - high / 2) / back - (low + room / 2 - high / 2)
++        eye += (aside.multVec(App.Vector(1, 0, 0)) * x + aside.multVec(App.Vector(0, 1, 0)) * y) * (tall / high)
++        camera.position = tuple(eye)
++
++
+ class FootBar(QtWidgets.QFrame):
+     WIDEST = 760  # 0: as wide as what is on it
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 2e3aa0c55..48f6e18b0 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -13354,8 +13354,8 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+ <context>
+     <name>UnifiedFiles</name>
+     <message>
+-        <source>Makes one file that anyone can open in a browser, also on a phone. The steps are in the order of the tree. The shop, part number and price written on the parts are in it too.</source>
+-        <translation>だれでもブラウザやスマホで開ける、1 つのファイルを作ります。組み立ての順番はツリーの順です。部品に書いてある購入先・品番・単価も入ります。</translation>
++        <source>Makes one file that anyone can open in a browser, also on a phone. The steps are in an order that can be built, found from the shapes. The shop, part number and price written on the parts are in it too.</source>
++        <translation>だれでもブラウザやスマホで開ける、1 つのファイルを作ります。組み立ての順番は、差し込める順を形から求めます。部品に書いてある購入先・品番・単価も入ります。</translation>
+     </message>
+     <message>
+         <source>Put in the STEP and DXF files of the parts to make</source>
+@@ -13891,6 +13891,10 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+ </context>
+ <context>
+     <name>AssemblySequence</name>
++    <message>
++        <source>It cannot go in straight: {0} is in the way</source>
++        <translation>まっすぐには入りません（{0} に当たります）</translation>
++    </message>
+     <message>
+         <source>A word for the one who puts it together, shown with its step in the 3D page</source>
+         <translation>組む人への一言。3D のページで、この部品の手順と一緒に出ます</translation>
+@@ -13943,6 +13947,57 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <translation>この 2 つの間は測れません</translation>
+     </message>
+ </context>
++<context>
++    <name>Unified_Build</name>
++    <message>
++        <source>Looking how the parts go together…</source>
++        <translation>部品の組み合わせ方を調べています…</translation>
++    </message>
++    <message>
++        <source>Stop</source>
++        <translation>中止</translation>
++    </message>
++    <message>
++        <source>See how it goes together</source>
++        <translation>組み立てを見る</translation>
++    </message>
++    <message>
++        <source>Play, and stop (space)</source>
++        <translation>再生・一時停止（スペースキー）</translation>
++    </message>
++    <message>
++        <source>One step back</source>
++        <translation>1 手順もどる</translation>
++    </message>
++    <message>
++        <source>One step on</source>
++        <translation>1 手順すすむ</translation>
++    </message>
++    <message>
++        <source>A word for this step, for example: tighten it only later</source>
++        <translation>この手順へのひとこと（例: ここでは仮締めにする）</translation>
++    </message>
++    <message>
++        <source>Close: the model as it was (Esc)</source>
++        <translation>閉じます。モデルは元のままです（Esc）</translation>
++    </message>
++    <message>
++        <source>A word for a step</source>
++        <translation>手順のひとこと</translation>
++    </message>
++    <message>
++        <source>See How It Goes Together</source>
++        <translation>組み立てを見る</translation>
++    </message>
++    <message>
++        <source>Builds the model step by step, each part going in where it can: the order is found from the shapes. Only on the screen, the model does not change. Again to close</source>
++        <translation>部品が 1 つずつ入っていく様子を、順番に見せます。順番と入れる向きは、形から求めます。画面だけのことで、モデルは変わりません。もう一度押すと閉じます</translation>
++    </message>
++    <message>
++        <source>There are not two parts in this model to put together. Parts are the solids of their own in the tree</source>
++        <translation>組み立てる部品が 2 つ以上ありません。ツリーで別々になっている立体を、部品として数えます</translation>
++    </message>
++</context>
+ <context>
+     <name>Unified_TrySizes</name>
+     <message>
+diff --git a/src/Mod/Unified/Gui/Workbench.cpp b/src/Mod/Unified/Gui/Workbench.cpp
+index e9b3f5841..146abcc07 100644
+--- a/src/Mod/Unified/Gui/Workbench.cpp
++++ b/src/Mod/Unified/Gui/Workbench.cpp
+@@ -369,6 +369,7 @@ Gui::ToolBarItem* Workbench::classicToolBars() const
+     *check << "Unified_Ruler"
+            << "Unified_LookInside"
+            << "Unified_TrySizes"
++           << "Unified_Build"
+            << "Unified_DesignCheck"
+            << "Unified_CableRoute"
+            << "Unified_AIChat"
+@@ -441,6 +442,7 @@ void addToolStrip(Gui::ToolBarItem& strip)
+           << "Unified_Ruler"
+           << "Unified_LookInside"
+           << "Unified_TrySizes"
++          << "Unified_Build"
+           << "Separator"
+           << "Unified_NewDrawing"
+           << "Unified_PlacePart"
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index 947b94a91..49e80c1a8 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -70,6 +70,8 @@ class UnifiedWorkbench(Workbench):
+         load_optional("LookInsideGui")
+         # The sizes of the model as sliders
+         load_optional("SizesGui")
++        # The model put together step by step
++        load_optional("BuildGui")
+         # 測る: 縁・面・点を押すだけ。画面の下の帯
+         load_optional("RulerGui")
+         # 変更を見張る: ファイルやモデルを作るスクリプトが変わったら開き直す（--watch・--watch-script）
+diff --git a/src/Mod/Unified/TestAssemblyOrder.py b/src/Mod/Unified/TestAssemblyOrder.py
+new file mode 100644
+index 000000000..eadd7d897
+--- /dev/null
++++ b/src/Mod/Unified/TestAssemblyOrder.py
+@@ -0,0 +1,132 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The order to put parts together in, from their shapes (AssemblyOrder.py):
++#   FreeCADCmd -t TestAssemblyOrder
++
++import unittest
++
++import FreeCAD as App
++import Part
++
++import AssemblyOrder
++import AssemblySequence as AS
++
++V = App.Vector
++
++
++class AssemblyOrderTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("Order")
++
++    def tearDown(self):
++        App.closeDocument(self.doc.Name)
++
++    def put(self, name, shape, base=(0, 0, 0), turn=None):
++        obj = self.doc.addObject("Part::Feature", name)
++        obj.Shape = shape
++        obj.Placement = App.Placement(V(*base), turn or App.Rotation())
++        return obj
++
++    def steps(self):
++        self.doc.recompute()
++        spec = AssemblyOrder.sequence(self.doc)
++        self.assertEqual(sorted(s["part"] for s in spec["steps"]), sorted(o.Name for o in self.doc.Objects))
++        self.through = spec["through"]
++        return {s["part"]: (k, tuple(round(x, 3) for x in s["direction"])) for k, s in enumerate(spec["steps"])}
++
++    def tray(self):
++        return Part.makeBox(50, 50, 30).cut(Part.makeBox(44, 44, 30, V(3, 3, 3)))
++
++    def test_the_order_of_the_tree_is_kept(self):
++        self.put("Tray", self.tray())
++        self.put("Core", Part.makeBox(20, 20, 20), (10, 10, 3))
++        self.put("Lid", Part.makeBox(50, 50, 3), (0, 0, 30))
++        down = (0, 0, -1)
++        self.assertEqual(self.steps(), {"Tray": (0, down), "Core": (1, down), "Lid": (2, down)})
++        self.assertEqual(self.through, {})
++
++    def test_a_lid_that_is_first_in_the_tree(self):
++        self.put("Lid", Part.makeBox(50, 50, 3), (0, 0, 30))
++        self.put("Tray", self.tray())
++        self.put("Core", Part.makeBox(20, 20, 20), (10, 10, 3))
++        steps = self.steps()
++        self.assertGreater(steps["Tray"][0], steps["Lid"][0])  # as in the tree: turned over, and built from below
++        self.assertEqual(self.through, {})
++        # the core goes in before what closes the tray
++        self.assertLess(steps["Core"][0], steps["Tray"][0])
++
++    def test_from_the_side_and_from_below(self):
++        self.put("Housing", Part.makeBox(60, 40, 40).cut(Part.makeBox(57, 34, 34, V(3, 3, 3))))  # open on +X
++        self.put("Drawer", Part.makeBox(50, 30, 30), (5, 5, 5))
++        self.put("Foot", Part.makeBox(10, 10, 8), (10, 10, -8))
++        steps = self.steps()
++        self.assertEqual(steps["Drawer"], (1, (-1, 0, 0)))
++        self.assertEqual(steps["Foot"], (2, (0, 0, 1)))
++
++    def test_a_screw_holds_what_is_under_its_head(self):
++        """The screw is before the plate in the tree, and its thread is drawn into the hole"""
++        block = Part.makeBox(40, 40, 20).cut(Part.makeCylinder(1.65, 15, V(20, 20, 5)))
++        self.put("Block", block)
++        screw = Part.makeCylinder(3.5, 4, V(0, 0, 0)).fuse(Part.makeCylinder(2, 14, V(0, 0, -14)))
++        obj = self.put("Screw", screw, (20, 20, 25))
++        for kind, name, value in (("Vector", "Start", V(0, 0, 0)), ("Vector", "Axis", V(0, 0, -1)),
++                                  ("Float", "Length", 14), ("Float", "Diameter", 4)):  # fmt: skip
++            obj.addProperty("App::Property" + kind, "FastenerShank" + name)
++            setattr(obj, "FastenerShank" + name, value)
++        self.put("Plate", Part.makeBox(40, 40, 5).cut(Part.makeCylinder(2.25, 5, V(20, 20, 0))), (0, 0, 20))
++        down = (0, 0, -1)
++        self.assertEqual(self.steps(), {"Block": (0, down), "Plate": (1, down), "Screw": (2, down)})
++
++    def test_a_peg_at_an_angle(self):
++        turn = App.Rotation(V(0, 1, 0), 30)
++        hole = Part.makeCylinder(5, 60, V(0, 0, -30))
++        hole.Placement = App.Placement(V(0, 0, 20), turn)
++        self.put("Block", Part.makeBox(80, 80, 40, V(-40, -40, 0)).cut(hole))
++        self.put("Peg", Part.makeCylinder(5, 40, V(0, 0, -20)), (0, 0, 20), turn)
++        way = turn.multVec(V(0, 0, 1)) * -1
++        steps = self.steps()
++        self.assertEqual(steps["Peg"], (1, tuple(round(x, 3) for x in way)))
++        self.assertEqual(self.through, {})
++
++    def test_a_ball_in_a_closed_box(self):
++        self.put("Box", Part.makeBox(40, 40, 40).cut(Part.makeBox(30, 30, 30, V(5, 5, 5))))
++        self.put("Ball", Part.makeSphere(12), (20, 20, 20))
++        steps = AS.steps_by_shape(self.doc)
++        self.assertEqual([s["name"] for s in steps], ["Box", "Ball"])
++        self.assertIn("Box", steps[1]["bad"])
++
++    def test_parts_drawn_into_each_other(self):
++        """A mattress drawn into the corners of the posts still goes on from above, a pin with a press fit
++        along its hole"""
++        for i in range(4):
++            self.put("Post%d" % i, Part.makeBox(50, 50, 300), (450 * (i % 2), 250 * (i // 2), 0))
++        self.put("Mattress", Part.makeBox(460, 260, 100), (20, 20, 100))
++        self.put("Hub", Part.makeBox(40, 40, 30).cut(Part.makeCylinder(4.8, 30, V(20, 20, 0))), (600, 0, 0))
++        self.put("Pin", Part.makeCylinder(5, 50), (620, 20, -10))
++        steps = self.steps()
++        self.assertEqual(self.through, {})
++        self.assertEqual([k for k, _way in steps.values()], list(range(7)))
++        self.assertEqual(steps["Mattress"][1], (0, 0, -1))
++        self.assertEqual(steps["Pin"][1][:2], (0, 0))
++
++    def test_the_steps_of_the_page(self):
++        """Four of the same are one step, each goes in the whole of its way, a word on a part is kept"""
++        self.put("Top", Part.makeBox(100, 60, 5), (0, 0, 40))
++        for i in range(4):
++            leg = self.put("Leg%03d" % i, Part.makeBox(5, 5, 40), (90 * (i % 2), 50 * (i // 2), 0))
++            leg.Label = "脚%03d" % i
++        AS.set_note([self.doc.Top], "裏返して置く")
++        steps = AS.steps_by_shape(self.doc)
++        self.assertEqual([s["name"] for s in steps], ["Top", "脚 × 4"])
++        self.assertEqual(steps[0]["note"], "裏返して置く")
++        self.assertAlmostEqual(steps[1]["keys"][0][6], -45, 3)  # from below, their length and a little more
++        self.assertFalse(steps[1]["bad"])
++
++    def test_nothing_to_put_together(self):
++        self.put("Alone", Part.makeBox(1, 1, 1))
++        self.assertIsNone(AS.steps_by_shape(self.doc))
++        self.doc.removeObject("Alone")
++        self.assertIsNone(AS.steps_by_shape(self.doc))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/TestBuildGui.py b/src/Mod/Unified/TestBuildGui.py
+new file mode 100644
+index 000000000..ec272d497
+--- /dev/null
++++ b/src/Mod/Unified/TestBuildGui.py
+@@ -0,0 +1,171 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# The model put together step by step in the 3D view (BuildGui.py):
++#   FreeCAD -t TestBuildGui
++
++import unittest
++
++import FreeCAD as App
++import FreeCADGui as Gui
++import Part
++from PySide import QtCore, QtWidgets
++
++import AssemblySequence
++import BuildGui
++
++V = App.Vector
++
++
++def wait(ms=300, until=None):
++    timer = QtCore.QElapsedTimer()
++    timer.start()
++    while timer.elapsed() < ms and not (until and until()):
++        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
++
++
++class BuildTest(unittest.TestCase):
++    def setUp(self):
++        self.doc = App.newDocument("Build")
++        self.doc.UndoMode = 1
++
++    def tearDown(self):
++        if BuildGui._bar is not None:
++            BuildGui._bar.end()
++        if self.doc is not None:
++            App.closeDocument(self.doc.Name)
++        wait(50)
++
++    def model(self):
++        """A tray in a container that is turned over, a core and a lid"""
++        group = self.doc.addObject("App::Part", "Group")
++        group.Placement = App.Placement(V(100, 0, 0), App.Rotation(V(1, 0, 0), 180))
++        shapes = {"Tray": Part.makeBox(50, 50, 30).cut(Part.makeBox(44, 44, 30, V(3, 3, 3))),
++                  "Core": Part.makeBox(20, 20, 20, V(10, 10, 3)), "Lid": Part.makeBox(50, 50, 3, V(0, 0, 30))}  # fmt: skip
++        for name, shape in shapes.items():
++            obj = self.doc.addObject("Part::Feature", name)
++            obj.Shape = shape
++            group.addObject(obj)
++        self.doc.recompute()
++        self.doc.clearUndos()
++        Gui.ActiveDocument.ActiveView.viewIsometric()
++        Gui.SendMsgToActiveView("ViewFit")
++
++    def open(self):
++        Gui.runCommand("Unified_Build")
++        bar = BuildGui._bar
++        self.assertIsNotNone(bar)
++        return bar
++
++    def seen(self):
++        """The parts that are shown, and how far each is from its place in the model"""
++        from pivy import coin
++
++        out = {}
++        for name in ("Tray", "Core", "Lid"):
++            obj = self.doc.getObject(name)
++            if obj.ViewObject.SwitchNode.whichChild.getValue() == -1:
++                continue
++            search = coin.SoSearchAction()
++            search.setNode(obj.ViewObject.RootNode)
++            search.apply(Gui.ActiveDocument.ActiveView.getSceneGraph())
++            path = search.getPath()
++            path.append(obj.ViewObject.SwitchNode)
++            get = coin.SoGetMatrixAction(coin.SbViewportRegion(100, 100))
++            get.apply(path)
++            at = V(*get.getMatrix().multVecMatrix(coin.SbVec3f(0, 0, 0)).getValue())
++            out[name] = tuple(round(x, 2) for x in at - self.doc.Group.Placement.multVec(V()))
++        return out
++
++    def test_step_by_step(self):
++        self.model()
++        bar = self.open()
++        self.assertTrue(bar.playing())
++        bar.stop()
++        self.assertEqual([s["name"] for s in bar.steps], ["Tray", "Core", "Lid"])
++        bar.slider.setValue(0)
++        self.assertEqual(self.seen(), {})
++        bar.slider.setValue(BuildGui.FINE)
++        self.assertEqual(self.seen(), {"Tray": (0, 0, 0)})
++        self.assertEqual((bar.count.text(), bar.title.text()), ("1 / 3", "Tray"))
++        bar.slider.setValue(BuildGui.FINE * 3 // 2)  # the group is turned over: the core goes in from below
++        self.assertEqual(self.seen(), {"Tray": (0, 0, 0), "Core": (0, 0, -12.5)})
++        self.assertEqual(bar.title.text(), "Core")
++        bar.back()
++        self.assertEqual(self.seen(), {"Tray": (0, 0, 0)})
++        bar.on()
++        wait(4000, lambda: not bar.playing())
++        self.assertEqual(self.seen(), {"Tray": (0, 0, 0), "Core": (0, 0, 0)})
++        bar.play.click()
++        wait(6000, lambda: not bar.playing())
++        self.assertEqual(len(self.seen()), 3)
++        self.assertEqual(bar.count.text(), "3 / 3")
++
++    def test_the_model_is_as_before(self):
++        self.model()
++        self.doc.Lid.Visibility = True
++        children = {o.Name: o.ViewObject.RootNode.getNumChildren() for o in self.doc.Objects}
++        shown = {o.Name: o.ViewObject.SwitchNode.whichChild.getValue() for o in self.doc.Objects}
++        bar = self.open()
++        bar.slider.setValue(BuildGui.FINE * 3 // 2)
++        Gui.runCommand("Unified_Build")  # again: closed
++        self.assertIsNone(BuildGui._bar)
++        self.assertEqual({o.Name: o.ViewObject.RootNode.getNumChildren() for o in self.doc.Objects}, children)
++        self.assertEqual({o.Name: o.ViewObject.SwitchNode.whichChild.getValue() for o in self.doc.Objects}, shown)
++        self.assertEqual(self.doc.UndoCount, 0)
++
++    def test_the_model_is_seen_above_the_bar(self):
++        self.model()
++        view = Gui.ActiveDocument.ActiveView
++        for kind in ("Perspective", "Orthographic"):
++            with self.subTest(kind):
++                view.setCameraType(kind)
++                view.viewIsometric()
++                view.fitAll()
++                wait(1000)  # (the camera is on its way)
++                bar = self.open()
++                self.addCleanup(bar.end)
++                wait(100)
++                port = bar.viewport
++                low = port.height() - (bar.mapToGlobal(QtCore.QPoint(0, 0)).y() - port.mapToGlobal(QtCore.QPoint(0, 0)).y())
++                box = App.BoundBox()
++                for name in ("Tray", "Lid"):
++                    box.add(BuildGui.DesignCheck.parts(self.doc)[name].BoundBox)
++                seen = [view.getPointOnViewport(box.getPoint(i)) for i in range(8)]
++                self.assertGreaterEqual(min(y for _x, y in seen), low)
++                self.assertLessEqual(max(y for _x, y in seen), port.height())
++                self.assertGreater(max(y for _x, y in seen) - min(y for _x, y in seen), 0.4 * port.height())
++                bar.end()
++
++    def test_a_word_for_a_step(self):
++        self.model()
++        bar = self.open()
++        bar.slider.setValue(BuildGui.FINE * 2)
++        bar.note.setText("二人で")
++        bar.back()  # another step: what was written stays with its own
++        self.assertEqual(bar.note.text(), "")
++        self.assertEqual(AssemblySequence.note_of([self.doc.Core]), "二人で")
++        self.assertEqual(self.doc.UndoCount, 1)
++        bar.end()
++        bar = self.open()
++        self.assertEqual([s["note"] for s in bar.steps], ["", "二人で", ""])
++
++    def test_the_document_closed_under_it(self):
++        self.model()
++        self.open()
++        App.closeDocument(self.doc.Name)
++        self.doc = None
++        wait()
++        self.assertIsNone(BuildGui._bar)
++
++    def test_the_model_changes_under_it(self):
++        self.model()
++        bar = self.open()
++        bar.slider.setValue(BuildGui.FINE)
++        self.doc.Lid.Shape = Part.makeBox(60, 60, 3)
++        self.doc.recompute()
++        wait()
++        self.assertIsNone(BuildGui._bar)
++        self.assertEqual(len(self.seen()), 3)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/ThemeColors.py b/src/Mod/Unified/ThemeColors.py
+index 9ebb81469..455015d19 100644
+--- a/src/Mod/Unified/ThemeColors.py
++++ b/src/Mod/Unified/ThemeColors.py
+@@ -58,7 +58,12 @@ STROKES = {
+     "foot": [[(4, 5), (20, 5), (20, 19), (4, 19), (4, 5)], [(4, 14), (20, 14)]],
+     "window": [[(11, 5), (5, 5), (5, 19), (19, 19), (19, 13)], [(14, 4), (20, 4), (20, 10)], [(20, 4), (11, 13)]],
+     "down": [[(7, 10), (12, 15), (17, 10)]],
++    "play": [[(8, 5), (19, 12), (8, 19), (8, 5)]],
++    "pause": [[(7, 6), (9, 6), (9, 18), (7, 18), (7, 6)], [(15, 6), (17, 6), (17, 18), (15, 18), (15, 6)]],
++    "back": [[(15, 6), (8, 12), (15, 18)]],
++    "on": [[(9, 6), (16, 12), (9, 18)]],
+ }
++FILLED = ("stop", "play", "pause")
+ 
+ 
+ def icon(name, color):
+@@ -72,7 +77,7 @@ def icon(name, color):
+         p.setPen(QtGui.QPen(color, 2, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+         for line in STROKES[name]:
+             shape = QtGui.QPolygonF([QtCore.QPointF(*at) for at in line])
+-            if name == "stop":
++            if name in FILLED:
+                 p.setBrush(color)
+                 p.drawPolygon(shape)
+             else:
+diff --git a/src/Mod/Unified/UnifiedFiles.py b/src/Mod/Unified/UnifiedFiles.py
+index 1a254069c..8e3ffef18 100644
+--- a/src/Mod/Unified/UnifiedFiles.py
++++ b/src/Mod/Unified/UnifiedFiles.py
+@@ -149,15 +149,15 @@ def kind_of_document(doc):
+ 
+ def write_web_page(doc, path, lang=None, files=False, progress=None):
+     """The document as one HTML file to look at in a browser: distances, sections, the parts pulled
+-    apart, and how they go together, in the order of the tree (nothing is checked: that takes
+-    minutes for a big assembly; --assembly-sequence does it). files: with the STEP and DXF files of
++    apart, and how they go together, in an order found from their shapes (tools and support are not
++    checked: that takes minutes for a big assembly; --assembly-sequence does it). files: with the STEP and DXF files of
+     the parts that are made. Returns the path."""
+     import AssemblySequence
+     import Bom
+     import PartViews
+     import PartWebView
+ 
+-    steps = AssemblySequence.steps_of_tree(doc)
++    steps = AssemblySequence.steps_by_shape(doc)
+     bom = Bom.page_rows(doc, files) if steps else None
+     return PartWebView.export(doc, path, title=doc.Label, small="auto", steps=steps, bom=bom,
+                               joints=PartViews._joints(doc), lang=lang, progress=progress)  # fmt: skip
+@@ -399,8 +399,8 @@ class ExportWebCommand:
+         d.setWindowTitle(title)
+         lay = QtWidgets.QVBoxLayout(d)
+         text = QtWidgets.QLabel(translate(
+-            "UnifiedFiles", "Makes one file that anyone can open in a browser, also on a phone. The steps are in the "
+-            "order of the tree. The shop, part number and price written on the parts are in it too."))
++            "UnifiedFiles", "Makes one file that anyone can open in a browser, also on a phone. The steps are in an "
++            "order that can be built, found from the shapes. The shop, part number and price written on the parts are in it too."))
+         text.setWordWrap(True)
+         text.setMinimumWidth(380)
+         lay.addWidget(text)
+@@ -439,7 +439,7 @@ class ExportWebCommand:
+ 
+         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+         try:
+-            d.steps = AssemblySequence.steps_of_tree(App.ActiveDocument) or []
++            d.steps = AssemblySequence.steps_by_shape(App.ActiveDocument) or []
+         finally:
+             QtWidgets.QApplication.restoreOverrideCursor()
+         if not d.steps:
+diff --git a/src/Mod/Unified/assembly-sequence.md b/src/Mod/Unified/assembly-sequence.md
+index dde09300a..337ef09cb 100644
+--- a/src/Mod/Unified/assembly-sequence.md
++++ b/src/Mod/Unified/assembly-sequence.md
+@@ -64,6 +64,9 @@ YAML でも同じ形です（`.yaml`・`.yml`）。手順の並びだけ（`[...
+ `--assembly-sequence tree` はファイルなしで、文書のツリーの順に 1 部品ずつ、上から（`-Z`）置きます。
+ 「ねじを置く」のねじは軸に沿って、その座金はねじと一緒に入れます。
+ 
++画面では「組み立てを見る」で、順番と向きを形から求めて、1 部品ずつ入る様子を見られます
++（ツリーの順で差し込めるところはツリーの順のまま。工具の空きと支えは見ません）。
++
+ ## 組み立てを見せるページ
+ 
+ `--export-web` を一緒に付けると、ブラウザで開ける 1 つの HTML に「作る」が付きます（ネット不要、スマートフォンでも）。
+diff --git a/src/Mod/Unified/conversion.md b/src/Mod/Unified/conversion.md
+index 3528a1093..389458a33 100644
+--- a/src/Mod/Unified/conversion.md
++++ b/src/Mod/Unified/conversion.md
+@@ -66,7 +66,7 @@
+ - 「**3D プリント用（3MF・STL）…**」: 選んだ部品（選んでいなければ全部）を、網を調べてから書き出します。「直してから書き出す…」もあります。
+ - 「**ほかの CAD へ（STEP）…**」: 選んだ部品（選んでいなければ全部）を STEP に。
+ - 「**2D（図面の DXF・PDF）…**」: 図面のページを DXF か PDF に（図面が無ければ先に作ります）。
+-- 「**ブラウザやスマホで見る 3D のページ…**」: 1 つの HTML ファイルに。FreeCAD が無くても、分解・断面・計測、組立のジョイントをつかんで動かすこと、組み立ての順番（ツリーの順）、材料・道具・買う物・作る物の一覧を見られます。作る部品の STEP・DXF を入れるかは、書き出す前の窓で選べます。同じ窓の「手順ごとの一言を書く…」で、「仮締めにする」「2人で持つ」のような一言を手順に付けられます（部品のプロパティ `BuildNote` に残る。スクリプトや AI からは `AssemblySequence.set_note([部品], "一言")`）。
++- 「**ブラウザやスマホで見る 3D のページ…**」: 1 つの HTML ファイルに。FreeCAD が無くても、分解・断面・計測、組立のジョイントをつかんで動かすこと、組み立ての順番（形から求めた、差し込める順）、材料・道具・買う物・作る物の一覧を見られます。作る部品の STEP・DXF を入れるかは、書き出す前の窓で選べます。同じ窓の「手順ごとの一言を書く…」で、「仮締めにする」「2人で持つ」のような一言を手順に付けられます（部品のプロパティ `BuildNote` に残る。スクリプトや AI からは `AssemblySequence.set_note([部品], "一言")`）。
+ - 「**書き出す…**」: どの形式でも。保存の窓でファイルの種類を選びます。
+ 
+ 検索（Ctrl+K）では「書き出す」「エクスポート」「保存の形式」「読み込む」などの言葉で出てきます。
+-- 
+2.43.0
+
