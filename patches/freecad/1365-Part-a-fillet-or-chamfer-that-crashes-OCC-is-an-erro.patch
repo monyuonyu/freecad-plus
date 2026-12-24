@@ -1,0 +1,307 @@
+From 9e3802e963d338ba5c40647fa666e7c56f7d087f Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 19:08:11 +0900
+Subject: [PATCH 1365/1365] Part: a fillet or chamfer that crashes OCC is an
+ error, not the end of the program
+
+The exception thrown by the signal handler ended the program at the first OCC function that had something
+to destroy. The handler now jumps back to the caller, and the exception is thrown from there.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/FeatureChamfer.cpp           |  3 +-
+ src/Mod/Part/App/FeatureFillet.cpp            | 10 ++-
+ src/Mod/Part/App/SignalException.cpp          | 64 +++++++++++++++++++
+ src/Mod/Part/App/SignalException.h            | 11 ++++
+ src/Mod/Part/App/TopoShapeExpansion.cpp       | 26 ++++++--
+ src/Mod/Part/parttests/TopoShapeTest.py       | 13 ++++
+ .../translations/UnifiedWording_ja.ts         |  8 +++
+ 7 files changed, 128 insertions(+), 7 deletions(-)
+
+diff --git a/src/Mod/Part/App/FeatureChamfer.cpp b/src/Mod/Part/App/FeatureChamfer.cpp
+index cd61fafa6..e1d84062d 100644
+--- a/src/Mod/Part/App/FeatureChamfer.cpp
++++ b/src/Mod/Part/App/FeatureChamfer.cpp
+@@ -105,8 +105,7 @@ App::DocumentObjectExecReturn* Chamfer::execute()
+         }
+         Edges.setValues(edges);
+ 
+-        Part::SignalException sig;
+-        mkChamfer.Build();
++        Part::catchCrash([&mkChamfer] { mkChamfer.Build(); });
+         if (!mkChamfer.IsDone()) {
+             return new App::DocumentObjectExecReturn(QT_TRANSLATE_NOOP(
+                 "Exception",
+diff --git a/src/Mod/Part/App/FeatureFillet.cpp b/src/Mod/Part/App/FeatureFillet.cpp
+index dfe06ea13..761fbb0f5 100644
+--- a/src/Mod/Part/App/FeatureFillet.cpp
++++ b/src/Mod/Part/App/FeatureFillet.cpp
+@@ -26,6 +26,7 @@
+ 
+ #include <BRepFilletAPI_MakeFillet.hxx>
+ #include <ChFiDS_ErrorStatus.hxx>
++#include <OSD_Signal.hxx>
+ #include <Precision.hxx>
+ #include <TopExp.hxx>
+ #include <TopExp_Explorer.hxx>
+@@ -38,6 +39,7 @@
+ #include <Base/Exception.h>
+ 
+ #include "FeatureFillet.h"
++#include "SignalException.h"
+ #include "TopoShapeOpCode.h"
+ 
+ 
+@@ -116,7 +118,7 @@ App::DocumentObjectExecReturn* Fillet::execute()
+         Edges.setValues(edges);
+ 
+         // Explicitly build so OCC diagnostics are available on failure.
+-        mkFillet.Build();
++        Part::catchCrash([&mkFillet] { mkFillet.Build(); });
+         if (!mkFillet.IsDone()) {
+             int nFaulty = mkFillet.NbFaultyContours();
+             if (nFaulty > 0) {
+@@ -180,6 +182,12 @@ App::DocumentObjectExecReturn* Fillet::execute()
+         this->Shape.setValue(res.makeElementShape(mkFillet, baseTopoShape, Part::OpCodes::Fillet));
+         return Part::FilletBase::execute();
+     }
++    catch (const OSD_Signal&) {
++        return new App::DocumentObjectExecReturn(
++            "Fillet failed: the calculation broke down where the edges meet. "
++            "Try a smaller radius, or fillet the edges one after the other."
++        );
++    }
+     catch (Standard_Failure& e) {
+         return new App::DocumentObjectExecReturn(e.GetMessageString());
+     }
+diff --git a/src/Mod/Part/App/SignalException.cpp b/src/Mod/Part/App/SignalException.cpp
+index ff5b0d2f0..2a473b68e 100644
+--- a/src/Mod/Part/App/SignalException.cpp
++++ b/src/Mod/Part/App/SignalException.cpp
+@@ -28,6 +28,7 @@
+ # include <boost/stacktrace.hpp>
+ # include <stdexcept>
+ # include <iostream>
++# include <csetjmp>
+ # include <csignal>
+ # include <OSD.hxx>
+ # include <OSD_WhoAmI.hxx>
+@@ -59,12 +60,23 @@ using namespace Part;
+ #if defined(__GNUC__) && defined(FC_OS_LINUX)
+ static OSD_SignalMode OSD_WasSetSignal = OSD_SignalMode_AsIs;  // NOLINT
+ 
++// Where the running catchCrash() of this thread is to be left to
++static thread_local sigjmp_buf* wayOut = nullptr;  // NOLINT
++
++static void leaveCrash(const int theSignal)
++{
++    if (wayOut) {
++        siglongjmp(*wayOut, theSignal);
++    }
++}
++
+ static void SegvHandler(const int theSignal, siginfo_t* theSigInfo, const Standard_Address /*theContext*/)
+ {
+     std::cerr << "\nStacktrace:" << std::endl;
+     std::cerr << "SIGSEGV signal raised: " << theSignal << std::endl;
+     std::cerr << boost::stacktrace::stacktrace() << std::endl;
+     std::cerr << "\n" << std::endl;
++    leaveCrash(theSignal);
+     if (theSigInfo != nullptr) {
+         sigset_t set;
+         sigemptyset(&set);
+@@ -89,6 +101,10 @@ static void throw_exc(const int theSignal, siginfo_t* /*theSigInfo*/, const Stan
+         perror("sigaction");
+     }
+ 
++    if (theSignal == SIGFPE || theSignal == SIGILL || theSignal == SIGBUS) {
++        leaveCrash(theSignal);
++    }
++
+     sigset_t set;
+     sigemptyset(&set);
+     switch (theSignal) {
+@@ -233,4 +249,52 @@ SignalException::~SignalException()
+     }
+ #endif
+ }
++
++#if defined(__GNUC__) && defined(FC_OS_LINUX)
++// Returns the signal that ended the work, or 0. Nothing here has a destructor: it is jumped into.
++static int runUntilCrash(const std::function<void()>& work, sigjmp_buf& here)
++{
++    if (const int signal = sigsetjmp(here, 1)) {
++        return signal;
++    }
++    work();
++    return 0;
++}
++#endif
++
++void Part::catchCrash(const std::function<void()>& work)
++{
++#if defined(__GNUC__) && defined(FC_OS_LINUX)
++    struct WayOut
++    {
++        sigjmp_buf here;
++        sigjmp_buf* outer = wayOut;
++        WayOut()
++        {
++            wayOut = &here;
++        }
++        ~WayOut()
++        {
++            wayOut = outer;
++        }
++    };
++
++    SignalException handlers;
++    WayOut way;
++    switch (runUntilCrash(work, way.here)) {
++        case 0:
++            break;
++        case SIGFPE:
++            throw Standard_NumericError("SIGFPE Arithmetic exception detected");
++        case SIGILL:
++            throw OSD_SIGILL("SIGILL 'illegal instruction' detected.");
++        case SIGBUS:
++            throw OSD_SIGBUS("SIGBUS 'bus error' detected.");
++        default:
++            throw OSD_SIGSEGV("SIGSEGV 'segmentation violation' detected.");
++    }
++#else
++    work();
++#endif
++}
+ // NOLINTEND(concurrency-mt-unsafe, cppcoreguidelines-pro-type-member-init)
+diff --git a/src/Mod/Part/App/SignalException.h b/src/Mod/Part/App/SignalException.h
+index c89ba3799..a5d136f71 100644
+--- a/src/Mod/Part/App/SignalException.h
++++ b/src/Mod/Part/App/SignalException.h
+@@ -23,6 +23,8 @@
+ 
+ #pragma once
+ 
++#include <functional>
++
+ #include <Mod/Part/PartGlobal.h>
+ 
+ namespace Part
+@@ -43,4 +45,13 @@ private:
+     [[maybe_unused]] bool enabled {false};
+ };
+ 
++/** Runs a computation of OCC that may crash. A crash comes out of here as an exception (OSD_Signal, or
++ * Standard_NumericError), whatever it went through on its way.
++ *
++ * An exception thrown by the signal handler itself does not do: it ends the program at the first
++ * function that has something to destroy and did not expect to throw there. So the handler jumps back
++ * here, and the exception is thrown from here. What the computation held is lost, not freed.
++ * For what runs in this thread only: a computation that is shared out among threads may hold a lock. */
++PartExport void catchCrash(const std::function<void()>& work);
++
+ }  // namespace Part
+diff --git a/src/Mod/Part/App/TopoShapeExpansion.cpp b/src/Mod/Part/App/TopoShapeExpansion.cpp
+index d8b2bc931..d7af4ce7a 100644
+--- a/src/Mod/Part/App/TopoShapeExpansion.cpp
++++ b/src/Mod/Part/App/TopoShapeExpansion.cpp
+@@ -117,6 +117,7 @@
+ #include <Base/Sequencer.h>
+ #include <Base/Tools.h>
+ #include <SignalException.h>
++#include <StdFail_NotDone.hxx>
+ #include <ShapeAnalysis_FreeBoundsProperties.hxx>
+ #include <BRepFeat_MakeRevol.hxx>
+ 
+@@ -4327,13 +4328,20 @@ TopoShape& TopoShape::makeElementFillet(
+         mkFillet.Add(radius1, radius2, TopoDS::Edge(edge));
+     }
+     // OCC may crash on some fillets (#25289): turn the signal into an exception
+-    Part::SignalException sig;
+     try {
++        Part::catchCrash([&mkFillet] { mkFillet.Build(); });
++        if (!mkFillet.IsDone()) {
++            throw StdFail_NotDone("BRep_API: command not done");
++        }
+         return makeElementShape(mkFillet, shape, op);
+     }
+-    catch (const OSD_Signal& e) {
++    catch (const OSD_Signal&) {
+         // the algorithm crashed: do not query its diagnostics
+-        FC_THROWM(Base::CADKernelError, "Fillet failed: " << e.GetMessageString());
++        FC_THROWM(
++            Base::CADKernelError,
++            "Fillet failed: the calculation broke down where the edges meet. "
++            "Try a smaller radius, or fillet the edges one after the other."
++        );
+     }
+     catch (const Standard_Failure& e) {
+         // Build() was called lazily inside Shape(); diagnostics are now populated.
+@@ -4454,10 +4462,20 @@ TopoShape& TopoShape::makeElementChamfer(
+                 break;
+         }
+     }
+-    Part::SignalException sig;
+     try {
++        Part::catchCrash([&mkChamfer] { mkChamfer.Build(); });
++        if (!mkChamfer.IsDone()) {
++            throw StdFail_NotDone("BRep_API: command not done");
++        }
+         return makeElementShape(mkChamfer, shape, op);
+     }
++    catch (const OSD_Signal&) {
++        FC_THROWM(
++            Base::CADKernelError,
++            "Chamfer failed: the calculation broke down where the edges meet. "
++            "Try a smaller size, or chamfer the edges one after the other."
++        );
++    }
+     catch (const Standard_Failure& e) {
+         std::string msg = e.GetMessageString();
+         if (msg.find("command not done") != std::string::npos) {
+diff --git a/src/Mod/Part/parttests/TopoShapeTest.py b/src/Mod/Part/parttests/TopoShapeTest.py
+index e6fa9eea8..744e2efa2 100644
+--- a/src/Mod/Part/parttests/TopoShapeTest.py
++++ b/src/Mod/Part/parttests/TopoShapeTest.py
+@@ -781,6 +781,19 @@ class TopoShapeTest(unittest.TestCase, TopoShapeAssertions):
+         if fillet.ElementMapVersion != "":  # Should be '4' as of Mar 2023.
+             self.assertEqual(fillet.ElementMapSize, 42)
+ 
++    def testTopoShapeFilletThatCrashesOCC(self):
++        """A hole next to a corner that is rounded on its three sides: OCC reads outside of its data"""
++        body = Part.makeBox(120, 70, 12, App.Vector(-60, -35, 0))
++        for x, y in ((-47, -22), (47, -22), (47, 22), (-47, 22)):
++            body = body.cut(Part.makeCylinder(4.5, 12, App.Vector(x, y, 0)))
++        corner = lambda v: abs(abs(v.X) - 60) < 0.01 and abs(abs(v.Y) - 35) < 0.01
++        edges = [e for e in body.Edges if all(map(corner, e.Vertexes)) and e.BoundBox.ZMax > 11]
++        self.assertEqual(len(edges), 8)
++        with self.assertRaises(App.Base.CADKernelError) as caught:
++            body.makeFillet(10, edges)
++        self.assertIn("Fillet failed", str(caught.exception))
++        self.assertTrue(body.makeFillet(3, edges).isValid())  # (the program goes on as before)
++
+     def testTopoShapeMakeChamfer(self):
+         # Act
+         chamfer = self.doc.Box1.Shape.makeChamfer(0.1, self.doc.Box1.Shape.Faces[0].Edges)
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 7effa86ce..417f6d209 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -3837,6 +3837,14 @@ Intersecting sketch entities or multiple faces in a sketch are not allowed for m
+         <source>Fillet partially applied: some edges could not be filleted. Reduce the radius or fillet edges individually.</source>
+         <translation>丸めが一部の縁にしかできませんでした。半径を小さくするか、縁を 1 本ずつ丸めてください。</translation>
+     </message>
++    <message>
++        <source>Fillet failed: the calculation broke down where the edges meet. Try a smaller radius, or fillet the edges one after the other.</source>
++        <translation>丸めを作れません。縁が集まる所で計算が行き詰まりました。半径を小さくするか、縁を1つずつ丸めてください。</translation>
++    </message>
++    <message>
++        <source>Chamfer failed: the calculation broke down where the edges meet. Try a smaller size, or chamfer the edges one after the other.</source>
++        <translation>面取りを作れません。縁が集まる所で計算が行き詰まりました。大きさを小さくするか、縁を1つずつ面取りしてください。</translation>
++    </message>
+     <message>
+         <source>Chamfer failed: the parameters are incompatible with this shape geometry. Try reducing the size, selecting fewer edges, or ensuring the selected edges have sufficient width.</source>
+         <translation>面取りを作れません。この形に合わない大きさです。小さくするか、縁を減らすか、縁のまわりに幅があるかを確かめてください。</translation>
+-- 
+2.43.0
+

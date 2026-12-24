@@ -1,0 +1,251 @@
+From 0fe028e9ed8b3d3bde6b221f6250c9a0d4528d40 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 19:00:03 +0900
+Subject: [PATCH 1363/1365] Unified: the tree is told when a part is back in
+ the picture
+
+A part taken out of the picture while a stand-in was drawn kept the icon of a hidden one afterwards.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/BuildGui.py          |  9 +++------
+ src/Mod/Unified/CMakeLists.txt       |  2 +-
+ src/Mod/Unified/LiveMotionGui.py     | 22 +++++++++-------------
+ src/Mod/Unified/OutOfPicture.py      | 21 +++++++++++++++++++++
+ src/Mod/Unified/RequirementsGui.py   | 18 +++++++-----------
+ src/Mod/Unified/TestLiveReloadGui.py | 21 +++++++++++++++++++++
+ 6 files changed, 62 insertions(+), 31 deletions(-)
+ create mode 100644 src/Mod/Unified/OutOfPicture.py
+
+diff --git a/src/Mod/Unified/BuildGui.py b/src/Mod/Unified/BuildGui.py
+index 08a29fc82..040f037e9 100644
+--- a/src/Mod/Unified/BuildGui.py
++++ b/src/Mod/Unified/BuildGui.py
+@@ -13,6 +13,7 @@ from PySide import QtCore, QtGui, QtWidgets
+ 
+ import AssemblySequence
+ import DesignCheck
++import OutOfPicture
+ from FootBarGui import FootBar, keep_above, view3d
+ from ThemeColors import dress, dress_icon
+ 
+@@ -101,15 +102,11 @@ class Stage:
+         if away == (name in self.away):
+             return
+         if not away:
+-            switch, shown = self.away.pop(name)
+-            if switch.whichChild.getValue() == -1:
+-                switch.whichChild = shown
++            self.away.pop(name).back()
+             return
+         obj = self.doc.getObject(name)
+         if obj is not None and obj.ViewObject is not None:
+-            switch = obj.ViewObject.SwitchNode
+-            self.away[name] = switch, switch.whichChild.getValue()
+-            switch.whichChild = -1
++            self.away[name] = OutOfPicture.Aside(obj)
+ 
+     def _color(self, name, on):
+         if not on:
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 3d0adf7f0..cae77f950 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -200,7 +200,7 @@ list(APPEND Unified_Scripts CheckMemory.py TestCheckMemory.py)
+ # .freecad-plus/outputs.json beside the model) and the window that follows its files and the
+ # script that builds the model (変更を見張る, --watch): "FreeCADCmd -t TestOutputsCache",
+ # "FreeCADCmd -t TestLiveReload", "FreeCAD -t TestLiveReloadGui"
+-list(APPEND Unified_Scripts OutputsCache.py TestOutputsCache.py LiveReload.py TestLiveReload.py
++list(APPEND Unified_Scripts OutOfPicture.py OutputsCache.py TestOutputsCache.py LiveReload.py TestLiveReload.py
+     LiveApply.py LiveFile.py LiveLink.py TestLiveApply.py)
+ if(BUILD_GUI)
+     list(APPEND Unified_Scripts LiveReloadGui.py LiveMotionGui.py TestLiveReloadGui.py)
+diff --git a/src/Mod/Unified/LiveMotionGui.py b/src/Mod/Unified/LiveMotionGui.py
+index 47efde36c..706947068 100644
+--- a/src/Mod/Unified/LiveMotionGui.py
++++ b/src/Mod/Unified/LiveMotionGui.py
+@@ -18,6 +18,7 @@ from PySide import QtCore, QtWidgets
+ import AIWatchGui
+ import FootBarGui
+ import MeasureMath
++import OutOfPicture
+ 
+ LASTS = 0.55  # seconds
+ WORDS = 3000  # ms that the changed sizes stand beside the part
+@@ -98,9 +99,7 @@ class Moving:
+         self._draw(still, mesh, look)
+         self.hidden = None
+         if not self.fades and obj is not None:
+-            self.hidden = obj.ViewObject.SwitchNode
+-            self.was = self.hidden.whichChild.getValue()
+-            self.hidden.whichChild = -1
++            self.hidden = OutOfPicture.Aside(obj)
+         self.part(0.0)
+         self.scene.add(self.root)
+ 
+@@ -167,8 +166,8 @@ class Moving:
+                     field.setValues(0, len(start), start + (end - start) * way)
+ 
+     def end(self):
+-        if self.hidden is not None and self.hidden.whichChild.getValue() == -1:
+-            self.hidden.whichChild = self.was
++        if self.hidden is not None:
++            self.hidden.back()
+         self.scene.drop(self.root)
+ 
+ 
+@@ -392,14 +391,12 @@ class Film:
+         self.next = 0
+         self.standing = {}  # name of the object: its stand-in
+         self.glows = []
+-        self.switches = []
++        self.away = {}  # name of the part: OutOfPicture.Aside
+         last = {part: k for k, (_, _, _, part) in enumerate(steps)}
+         self.last = last
+         self.doc = doc
+         for part in last:
+-            node = doc.getObject(part).ViewObject.SwitchNode
+-            self.switches.append((part, node, node.whichChild.getValue()))
+-            node.whichChild = -1
++            self.away[part] = OutOfPicture.Aside(doc.getObject(part))
+             if part in before:  # it was there: seen as it was until its first step
+                 self.standing[part] = Moving(self.scene, None, before[part], before[part], look_of(doc.getObject(part)))
+         for name, look in used.items():
+@@ -436,15 +433,14 @@ class Film:
+                 self.glows.append(AIWatchGui.Glow(self.view, faces))
+ 
+     def _reveal(self, part):
+-        for name, node, value in self.switches:
+-            if name == part and node.whichChild.getValue() == -1:
+-                node.whichChild = value
++        if part in self.away:
++            self.away.pop(part).back()
+ 
+     def end(self):
+         for one in [*self.standing.values(), *self.glows]:
+             one.end()
+         self.standing, self.glows = {}, []
+-        for part, _, _ in self.switches:
++        for part in list(self.away):
+             self._reveal(part)
+ 
+ 
+diff --git a/src/Mod/Unified/OutOfPicture.py b/src/Mod/Unified/OutOfPicture.py
+new file mode 100644
+index 000000000..c31e0ad21
+--- /dev/null
++++ b/src/Mod/Unified/OutOfPicture.py
+@@ -0,0 +1,21 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""A part taken out of the picture while something else is drawn in its place"""
++
++
++class Aside:
++    """Its Visibility stays as it is. What asks for an icon in the meantime, as the tree does, takes the
++    part for a hidden one: it is told when the part is back"""
++
++    def __init__(self, obj):
++        self.part = obj.ViewObject
++        self.switch = self.part.SwitchNode
++        self.was = self.switch.whichChild.getValue()
++        self.switch.whichChild = -1
++
++    def back(self):
++        try:
++            if self.switch.whichChild.getValue() == -1:  # (else it was shown or hidden by hand)
++                self.switch.whichChild = self.was
++            self.part.signalChangeIcon()
++        except (ReferenceError, RuntimeError):
++            pass  # it was deleted
+diff --git a/src/Mod/Unified/RequirementsGui.py b/src/Mod/Unified/RequirementsGui.py
+index b1046be74..758947701 100644
+--- a/src/Mod/Unified/RequirementsGui.py
++++ b/src/Mod/Unified/RequirementsGui.py
+@@ -11,6 +11,7 @@ from PySide import QtCore, QtGui, QtWidgets
+ 
+ import DesignCheck
+ import DesignCheckGui
++import OutOfPicture
+ import Requirements
+ import TaskPanelsGui
+ 
+@@ -188,7 +189,7 @@ class LoadPicture:
+     """A part under its load, bent (more than it is) and coloured, in place of the part: on the screen only"""
+ 
+     def __init__(self):
+-        self.node = self.view = self.switch = None
++        self.node = self.view = self.away = None
+ 
+     def show(self, view, obj, skin):
+         """-> how many times the bending is drawn"""
+@@ -223,10 +224,8 @@ class LoadPicture:
+             sep.addChild(n)
+         view.getSceneGraph().addChild(sep)
+         self.node, self.view = sep, view
+-        switch = getattr(obj.ViewObject, "SwitchNode", None)
+-        if switch is not None:
+-            self.switch = (switch, switch.whichChild.getValue())
+-            switch.whichChild = coin.SO_SWITCH_NONE
++        if getattr(obj.ViewObject, "SwitchNode", None) is not None:
++            self.away = OutOfPicture.Aside(obj)
+         return times
+ 
+     def clear(self):
+@@ -235,12 +234,9 @@ class LoadPicture:
+                 self.view.getSceneGraph().removeChild(self.node)
+             except Exception:  # noqa: BLE001 (the view is closed)
+                 pass
+-        if self.switch is not None:
+-            try:
+-                self.switch[0].whichChild = self.switch[1]
+-            except Exception:  # noqa: BLE001
+-                pass
+-        self.node = self.view = self.switch = None
++        if self.away is not None:
++            self.away.back()
++        self.node = self.view = self.away = None
+ 
+ 
+ class RequirementsPanel:
+diff --git a/src/Mod/Unified/TestLiveReloadGui.py b/src/Mod/Unified/TestLiveReloadGui.py
+index f12684cbb..481cb21be 100644
+--- a/src/Mod/Unified/TestLiveReloadGui.py
++++ b/src/Mod/Unified/TestLiveReloadGui.py
+@@ -35,6 +35,25 @@ def _placed(camera):
+     return [l.strip() for l in camera.splitlines() if l.strip().split(" ")[0] in ("position", "orientation")]
+ 
+ 
++def _icons(obj):
++    """How the icons of the object look in the tree"""
++    tree = next(t for t in Gui.getMainWindow().findChildren(QtWidgets.QTreeWidget) if t.metaObject().className() == "Gui::TreeWidget")
++    found = tree.findItems(obj.Label, QtCore.Qt.MatchExactly | QtCore.Qt.MatchRecursive)
++    pictures = [i.icon(0).pixmap(32, 16).toImage() for i in found]
++    return [[p.pixelColor(x, y).rgba() for x in range(p.width()) for y in range(p.height())] for p in pictures]
++
++
++def _icons_when_shown(obj):
++    """The same after the object was hidden and shown again"""
++    obj.ViewObject.Visibility = False
++    wait(400)
++    hidden = _icons(obj)
++    obj.ViewObject.Visibility = True
++    wait(400)
++    assert hidden != _icons(obj)
++    return _icons(obj)
++
++
+ def wait(ms):
+     wait_for(lambda: False, ms)
+ 
+@@ -175,6 +194,8 @@ class WatchGuiTest(unittest.TestCase):
+         self.assertEqual(node.whichChild.getValue(), -1)
+         self.assertTrue(wait_for(lambda: not LiveMotionGui.busy(doc.Name), 8000))
+         self.assertGreaterEqual(node.whichChild.getValue(), 0)
++        wait(400)  # the tree draws its icons a little later
++        self.assertEqual(_icons(doc.Cut), _icons_when_shown(doc.Cut))  # and not as that of a hidden part
+         self.assertFalse(doc.Plate.ViewObject.Visibility)
+         self._ended(run)
+         self.assertTrue(wait_for(lambda: doc.FileName == made))
+-- 
+2.43.0
+
