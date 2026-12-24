@@ -41,7 +41,7 @@ freecad-plus が FreeCAD に足した機能の説明です。どのページも�
 |---|---|---|
 | [図面を作る](drawings.md) | 3D のモデルから部品図: 中心線、全体・穴の位置・段・長穴の寸法、穴の表の記号、重ならない並べ方 | `drawings` |
 | [形式の変換と書き出し](conversion.md) | `-o` で形式を変える、DWG の平面図、ブラウザの 3D、SVG・PowerPoint、図面の PDF、板の切断図 | `export`・`drawings` |
-| [変わった分だけ作り直す・変更を見張る](rebuild-watch.md) | 変わった出力だけを作り直す（`--outputs-cache`）、ファイルやスクリプトが変わったら画面に出し直す（`--watch`） | `rebuild` |
+| [変わった分だけ作り直す・作業の途中を画面で見る](rebuild-watch.md) | 変わった出力だけを作り直す（`--outputs-cache`）、コマンドラインの作業を 1 手ずつ画面に映す（`--live`） | `rebuild` |
 | [更新とランチャー](update.md) | 新しい版の確認と取得、`freecad-plus`・`freecadcmd-plus` のランチャー | `update` |
 
 スクリプトから使う関数の一覧は `FreeCADCmd --help scripts`、そのまま貼って使える流れは `FreeCADCmd --help examples` にあります。

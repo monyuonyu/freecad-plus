@@ -1,0 +1,182 @@
+From b29bad8c4a208aa8f71d790257c6a0f40c32af10 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 14:06:35 +0900
+Subject: [PATCH 1354/1355] App: a document takes over the element names of a
+ later version of its file
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/Document.cpp      | 17 +++++++++++++++++
+ src/App/Document.h        | 12 ++++++++++++
+ src/App/Document.pyi      | 11 +++++++++++
+ src/App/DocumentPyImp.cpp | 15 +++++++++++++++
+ src/App/StringHasher.cpp  | 34 ++++++++++++++++++++++++++++++++++
+ src/App/StringHasher.h    |  8 ++++++++
+ 6 files changed, 97 insertions(+)
+
+diff --git a/src/App/Document.cpp b/src/App/Document.cpp
+index 7521e0f33..0e5e7702c 100644
+--- a/src/App/Document.cpp
++++ b/src/App/Document.cpp
+@@ -1406,6 +1406,23 @@ StringHasherRef Document::getStringHasher(const int idx) const
+     return hasher;
+ }
+ 
++bool Document::takeStringHasher(const Document& other)
++{
++    const bool extended = d->Hasher->merge(*other.d->Hasher);
++    if (!extended) {
++        d->Hasher = other.d->Hasher;
++    }
++    // The index of a table in the content of a property is the one it has in the other document
++    d->hashers.clear();
++    for (const auto& hasher : other.d->hashers.right) {
++        const bool own = hasher.second == other.d->Hasher;
++        d->hashers.right.insert(
++            HasherMap::right_map::value_type(hasher.first, own ? d->Hasher : hasher.second)
++        );
++    }
++    return extended;
++}
++
+ struct DocExportStatus
+ {
+     Document::ExportStatus status;
+diff --git a/src/App/Document.h b/src/App/Document.h
+index cd89962db..0c4f8c9d4 100644
+--- a/src/App/Document.h
++++ b/src/App/Document.h
+@@ -1233,6 +1233,18 @@ public:
+      */
+     StringHasherRef getStringHasher(int index = -1) const;
+ 
++    /**
++     * @brief Know the element names of another document.
++     *
++     * To be called before the content of properties is taken over from a document that began as
++     * the same file: the names of elements in there refer to the string table of that document.
++     *
++     * @return True when the table of this document could be extended. False when it had to be
++     * replaced: shapes and links that were in this document keep the names of the old table, and
++     * have to be taken over from the other document, too.
++     */
++    bool takeStringHasher(const Document& other);
++
+     /**
+      * @brief Get the links to a given object.
+      *
+diff --git a/src/App/Document.pyi b/src/App/Document.pyi
+index 66f92ad3d..7ae3e47f4 100644
+--- a/src/App/Document.pyi
++++ b/src/App/Document.pyi
+@@ -426,6 +426,17 @@ class Document(PropertyContainer):
+         """
+         ...
+ 
++    def takeElementNames(self, other: Document, /) -> bool:
++        """
++        Know the element names of another document that began as the same file, so that the content
++        of its properties can be taken over with restorePropertyContent.
++
++        Returns:
++            True if the string table of this document could be extended. False if it had to be
++            replaced: then shapes and links have to be taken over as well when they are equal.
++        """
++        ...
++
+     def purgeTouched(self) -> None:
+         """
+         Purge the touched state of all objects
+diff --git a/src/App/DocumentPyImp.cpp b/src/App/DocumentPyImp.cpp
+index 37c29b842..86890cbcf 100644
+--- a/src/App/DocumentPyImp.cpp
++++ b/src/App/DocumentPyImp.cpp
+@@ -1152,6 +1152,21 @@ int DocumentPy::setCustomAttributes(const char* attr, PyObject*)
+     return 0;
+ }
+ 
++PyObject* DocumentPy::takeElementNames(PyObject* args)
++{
++    PyObject* other = nullptr;
++    if (!PyArg_ParseTuple(args, "O!", &DocumentPy::Type, &other)) {
++        return nullptr;
++    }
++
++    PY_TRY
++    {
++        const Document* from = static_cast<DocumentPy*>(other)->getDocumentPtr();
++        return Py::new_reference_to(Py::Boolean(getDocumentPtr()->takeStringHasher(*from)));
++    }
++    PY_CATCH;
++}
++
+ PyObject* DocumentPy::getLinksTo(PyObject* args)
+ {
+     PyObject* pyobj = Py_None;
+diff --git a/src/App/StringHasher.cpp b/src/App/StringHasher.cpp
+index cdced9ba0..5925abebd 100644
+--- a/src/App/StringHasher.cpp
++++ b/src/App/StringHasher.cpp
+@@ -741,6 +741,40 @@ StringID* StringHasher::insert(const StringIDRef& sid)
+     return res->second;
+ }
+ 
++bool StringHasher::merge(const StringHasher& other)
++{
++    if (&other == this) {
++        return true;
++    }
++    std::vector<const StringID*> added;
++    for (const auto& theirs : other._hashes->right) {
++        const auto mine = _hashes->right.find(theirs.first);
++        if (mine != _hashes->right.end()) {
++            if (!StringIDHasher()(mine->second, theirs.second)) {
++                return false;
++            }
++        }
++        else if (_hashes->left.find(theirs.second) != _hashes->left.end()) {
++            return false;  // the same string under another id
++        }
++        else {
++            added.push_back(theirs.second);
++        }
++    }
++    // In the order of the ids: an entry only refers to older ones
++    for (const StringID* theirs : added) {
++        StringIDRef sid(new StringID(theirs->_id, theirs->_data, theirs->_flags));
++        sid._sid->_flags.setFlag(StringID::Flag::Marked, false);
++        sid._sid->_postfix = theirs->_postfix;
++        sid._sid->_sids.reserve(theirs->_sids.size());
++        for (const auto& part : theirs->_sids) {
++            sid._sid->_sids.push_back(getID(part.value(), part.getIndex()));
++        }
++        insert(sid);
++    }
++    return true;
++}
++
+ void StringHasher::restoreStream(std::istream& stream, std::size_t count)
+ {
+     _hashes->clear();
+diff --git a/src/App/StringHasher.h b/src/App/StringHasher.h
+index 1681d9ff6..618536d61 100644
+--- a/src/App/StringHasher.h
++++ b/src/App/StringHasher.h
+@@ -756,6 +756,14 @@ public:
+     void setThreshold(int threshold);
+     int getThreshold() const;
+ 
++    /** Take over the entries of another table under the ids they have there
++     *
++     * For two tables that began as one, such as those of a file and of a later version of it.
++     *
++     * @return False, with nothing taken over, when an id stands for different strings in the two
++     */
++    bool merge(const StringHasher& other);
++
+     /** Clear internal marks
+      *
+      * The internal marks on internally stored StringID instances are used to
+-- 
+2.43.0
+

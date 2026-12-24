@@ -1,0 +1,2980 @@
+From 22c9ba5c4be6babe12d9eb560169af6fe7e03b50 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 14:06:35 +0900
+Subject: [PATCH 1355/1355] The open window follows the work of the command
+ line, step by step
+
+Each recompute of a command line reaches the window that has the file open. Moved
+parts glide, changed sizes stretch and changed faces glow; what one recompute made
+appears in the order it was made. Only the parts that differ are read, so the
+camera, the tree, the selection and undo stay. The button to watch for changes is
+gone: the window always follows.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App/CliOptions.cpp                        |   6 +-
+ src/App/ProgramHelp.cpp                       |  21 +-
+ src/Gui/Language/fallback_ja.tsv              |  89 ++-
+ src/Mod/Unified/CMakeLists.txt                |   5 +-
+ src/Mod/Unified/CommandAliases.py             |   6 +-
+ src/Mod/Unified/CommandCatalog.json           |  14 -
+ .../translations/UnifiedWording_ja.ts         |  59 +-
+ src/Mod/Unified/Gui/Workbench.cpp             |   4 +-
+ src/Mod/Unified/Init.py                       |   9 +
+ src/Mod/Unified/InitGui.py                    |   2 +-
+ src/Mod/Unified/LiveApply.py                  | 260 ++++++++
+ src/Mod/Unified/LiveFile.py                   |  76 +++
+ src/Mod/Unified/LiveLink.py                   | 248 ++++++++
+ src/Mod/Unified/LiveMotionGui.py              | 561 ++++++++++++++++++
+ src/Mod/Unified/LiveReloadGui.py              | 216 +++++--
+ src/Mod/Unified/TestHelp.py                   |   2 +-
+ src/Mod/Unified/TestLiveApply.py              | 316 ++++++++++
+ src/Mod/Unified/TestLiveReload.py             |  10 +-
+ src/Mod/Unified/TestLiveReloadGui.py          | 201 ++++++-
+ src/Mod/Unified/help-index.md                 |   2 +-
+ src/Mod/Unified/rebuild-watch.md              |  30 +-
+ 21 files changed, 1970 insertions(+), 167 deletions(-)
+ create mode 100644 src/Mod/Unified/LiveApply.py
+ create mode 100644 src/Mod/Unified/LiveFile.py
+ create mode 100644 src/Mod/Unified/LiveLink.py
+ create mode 100644 src/Mod/Unified/LiveMotionGui.py
+ create mode 100644 src/Mod/Unified/TestLiveApply.py
+
+diff --git a/src/App/CliOptions.cpp b/src/App/CliOptions.cpp
+index c7ccec567..8b748b631 100644
+--- a/src/App/CliOptions.cpp
++++ b/src/App/CliOptions.cpp
+@@ -254,9 +254,11 @@ const std::vector<Group>& groups()
+              {"no-launchers", "NoLaunchers", Takes::Nothing, "",
+               "With --update: download only, leave the launchers as they are"},
+              {"watch", "Watch", Takes::Nothing, "",
+-              "GUI: watch the files opened (and the script of --watch-script, or the one kept in the document) and show them again when they change on disk; never over changes not saved"},
++              "GUI: always on now, kept for older scripts: the files opened are shown again when they change on disk; never over changes not saved"},
++             {"live", "Live", Takes::Nothing, "",
++              "Command line: show the work in the window of freecad-plus that is open, step by step, also of a new document (a file that is open there is followed without this)"},
+              {"watch-script", "WatchScript", Takes::Value, "",
+-              "GUI: the Python script that builds the model: run again when it changes, its document put in place of the one shown (implies --watch)"},
++              "GUI: the Python script that builds the model: run again when it changes, its document put in place of the one shown"},
+          }},
+     };
+     return all;
+diff --git a/src/App/ProgramHelp.cpp b/src/App/ProgramHelp.cpp
+index 7cbfd55ab..9994f2ec6 100644
+--- a/src/App/ProgramHelp.cpp
++++ b/src/App/ProgramHelp.cpp
+@@ -541,12 +541,13 @@ const OptionText optionTexts[] = {
+      "「変わっていないので飛ばした」。何から作ったかは実行のたびにモデルの隣の "
+      ".freecad-plus/outputs.json に記録する（設定 Mod/Unified/OutputsCache でも有効）"},
+     {"force", "rebuild", "--outputs-cache で、すべての出力を作り直す（記録もし直す）"},
+-    {"watch", "rebuild",
+-     "画面: 開いたファイル（と --watch-script か文書に覚えたスクリプト）を見張り、ディスクで"
+-     "変わったら表示し直す。保存していない変更があれば読み直さない"},
++    {"watch", "rebuild", "前の版の名残（画面はいつも、開いているファイルに付いていく）"},
++    {"live", "rebuild",
++     "コマンド: 作業の途中を、開いている freecad-plus の画面に 1 手ずつ映す。新しく作る文書も"
++     "映る（画面で開いているファイルなら、これが無くても映る）"},
+     {"watch-script", "rebuild",
+      "画面: モデルを作る Python のスクリプト。変わったら実行し直し、できた文書を今の文書と"
+-     "入れ替える（--watch も付く）"},
++     "入れ替える"},
+     {"hidden", "scripts",
+      "画面のときだけ: メインウィンドウを出さず、入力ファイルを処理したら終わる。画面の要るスクリプト"
+      "（絵の保存など）を動かすために"},
+@@ -1062,8 +1063,8 @@ const Topic topicList[] = {
+ )~"},
+ 
+     {"rebuild",
+-     "Only what changed (--outputs-cache), the window that follows the files (--watch)",
+-     "変わった分だけ作り直す（--outputs-cache）・ファイルの変更を画面に（--watch）",
++     "Only what changed (--outputs-cache), the window that follows the work (--live)",
++     "変わった分だけ作り直す（--outputs-cache）・作業の途中を画面に（--live）",
+      "make again only the outputs that changed, show the model again when its file changes",
+      "変わった出力だけ作り直す、ファイルやスクリプトが変わったら画面に出し直す",
+      R"~(  A run with --outputs-cache makes again only the outputs whose model, options or release changed. What each output is made of is recorded, at each run with --outputs-cache (or --force), in .freecad-plus/outputs.json beside the model (a plain run leaves no folder; the folder ignores itself in git): a digest of each object (its properties, the BRep of its shape, its colours), of the options (and the files they name) and the release; and the digest of each file written. An output whose record is the same and whose files are there as written is left alone, said in a line:
+@@ -1078,8 +1079,8 @@ const Topic topicList[] = {
+     @P@ model.FCStd --outputs-cache --render-list views.json --export-web model.html \
+         --export-drawings out/sheet.pdf --mass mass.json
+     @P@ model.FCStd --outputs-cache --force --render iso.png   everything again
+-  In the window: 変更を見張る (Ctrl+K) or the start option --watch. When the .FCStd changes on disk and the document has no changes not saved, it is opened again, the camera and the selection kept. A script that builds the model (--watch-script, or 見張るスクリプトを選ぶ, kept in the document): run again when it changes, its new document in place of the one shown; an error goes to the report view and the model stays. Changes not saved are never read over: the status bar says so.
+-    freecad-plus model.FCStd --watch
++  In the window nothing has to be turned on. While a command line works on a file that is open there, every recompute is shown before it is saved: parts glide to their new place, new ones are built one step after the other (--live: new documents, too). When the .FCStd changes on disk, only what differs is changed, as one step of Undo. A script that builds the model (--watch-script, or 見張るスクリプトを選ぶ, kept in the document): run again when it changes, its new document in place of the one shown; an error goes to the report view and the model stays. Changes not saved are never read over: the status bar says so.
++    @P@ edit.py --live
+     freecad-plus --watch-script build.py
+   More in rebuild-watch.md (Help > How to use freecad-plus).
+ )~",
+@@ -1087,8 +1088,8 @@ const Topic topicList[] = {
+     @P@ model.FCStd --outputs-cache --render-list views.json --export-web model.html \
+         --export-drawings out/sheet.pdf --mass mass.json
+     @P@ model.FCStd --outputs-cache --force --render iso.png   すべて作り直す
+-  画面では「変更を見張る」（Ctrl+K）か、起動のオプション --watch。.FCStd がディスクで変わり、文書に保存していない変更が無ければ開き直します（カメラと選択はそのまま）。モデルを作るスクリプト（--watch-script か「見張るスクリプトを選ぶ」。文書に覚える）は、変わったら実行し直し、できた文書を今の文書と入れ替えます。エラーはレポートビューに出し、モデルはそのまま。保存していない変更の上には読み直さず、ステータスバーで知らせます。
+-    freecad-plus model.FCStd --watch
++  画面では何もしなくても映ります。開いているファイルをコマンドラインで直すと、保存の前でも、計算のたびに途中が映ります: 部品は新しい位置へ滑り、新しい物は作った順に 1 手ずつ現れます（--live を付けると新しい文書も）。.FCStd がディスクで変わったときは、違う所だけを直します（「元に戻す」1 回で戻せます）。モデルを作るスクリプト（--watch-script か「見張るスクリプトを選ぶ」。文書に覚える）は、変わったら実行し直し、できた文書を今の文書と入れ替えます。エラーはレポートビューに出し、モデルはそのまま。保存していない変更の上には読み直さず、ステータスバーで知らせます。
++    @P@ edit.py --live
+     freecad-plus --watch-script build.py
+   詳しくは rebuild-watch.md（ヘルプ › freecad-plus の使い方）。
+ )~"},
+diff --git a/src/Gui/Language/fallback_ja.tsv b/src/Gui/Language/fallback_ja.tsv
+index 66f36a666..85ec11a10 100644
+--- a/src/Gui/Language/fallback_ja.tsv
++++ b/src/Gui/Language/fallback_ja.tsv
+@@ -565,6 +565,7 @@
+ --ignore-pairs: cannot read {0}: {1}	--ignore-pairs: {0} を読めません: {1}
+ --install-launchers: Linux only (Windows: the installer makes the shortcuts)	--install-launchers: Linux だけです（Windows ではインストーラがショートカットを作ります）
+ --install-launchers: give the AppImage (or its squashfs-root folder): not run from one	--install-launchers: AppImage（か、その squashfs-root フォルダ）を渡してください。いまは AppImage から動いていません
++--live: no window of freecad-plus is open; the work goes on without it	--live: freecad-plus の画面が開いていないので、映さずに続けます
+ --mass-density: cannot read {0}: {1}	--mass-density: {0} を読めません: {1}
+ --mass-density: {0} is not a JSON object {{"pattern": material}}	--mass-density: {0} は {{"名前": 材料}} の形の JSON ではありません
+ --mass: no document is open	--mass: 開いている文書がありません
+@@ -664,6 +665,7 @@
+ 3D navigation	3Dナビゲーション
+ 3D output, unchecked for 2D output	3D 出力（チェックを外すと 2D 出力）
+ 3D page for a browser	ブラウザで見る 3D のページ
++3D page {0}	3D のページ {0}
+ 3D point	3D点
+ 3D/BIM Tools	3D/BIM ツール
+ 3MF (keeps units; most slicers)	3MF（単位が残る。多くのスライサーで使える）
+@@ -876,6 +878,7 @@ A single fence post	フェンスの支柱1本
+ A single section of the fence	フェンスの1区画
+ A single selected face must have four edges.	単一の選択面は4本のエッジを持つ必要があります。
+ A sketch that describes the cutting tool	切断の道具の形を表すスケッチ
++A slider for each size of the model: move it, and the model follows. For models made by the AI, variable sets and spreadsheets with named cells. Again to close	モデルの寸法を 1 つずつつまみで動かすと、形がついてきます。AI が作ったモデル、変数セット、マスに名前を付けたスプレッドシートで使えます。もう一度押すと閉じます
+ A slot to save the OpenInventor representation of this object, if enabled	有効な場合に、このオブジェクトの OpenInventor 表現を保存する領域
+ A smaller radius often works: the rounding has to fit on the faces next to the edge.	半径を小さくすると作れることが多いです（丸めは辺の両側の面に収まる大きさまで）。
+ A smaller size often works: the chamfer has to fit on the faces next to the edge.	大きさを小さくすると作れることが多いです（面取りは辺の両側の面に収まる大きさまで）。
+@@ -892,7 +895,9 @@ A translation suffix to use, for example "fr"\nto get French translation of the
+ A transparency value for this material	このマテリアルの透明度
+ A unit to express the measurement.\nLeave blank for system default.\nUse 'arch' to force US arch notation	測定値の単位。\nシステムのデフォルトを使う場合は空白のままにします。\nアメリカ建築表記にするには「arch」を使用します。
+ A user-defined description for this statement.	このステートメントのユーザー定義の説明です。
++A word for a step	手順のひとこと
+ A word for the one who puts it together, shown with its step in the 3D page	組む人への一言。3D のページで、この部品の手順と一緒に出ます
++A word for this step, for example: tighten it only later	この手順へのひとこと（例: ここでは仮締めにする）
+ A&lias	エイリアス (&A)
+ A&xonometric	不等角投影(&X)
+ AI chat	AI チャット
+@@ -1442,6 +1447,7 @@ All settings will be cleared.	すべての設定がクリアされます。
+ All shape types can be selected	全ての図形タイプを選択できます
+ All shapes must be coplanar	シェイプは全て同一平面上にある必要があります。
+ All shapes must be planar	シェイプは全て平面である必要があります。
++All sizes as they were when this bar was opened	この帯を開いたときの寸法に、全部戻します
+ All steps in effect	全部の手順が有効
+ All types	全てのタイプ
+ All visible objects	表示中のすべてのオブジェクト
+@@ -1807,6 +1813,7 @@ Arrow type	矢印のタイプ
+ Arrowhead size	矢印先端のサイズ
+ Arrowhead style	矢印先端のスタイル
+ As Is	そのまま
++As before	元の寸法に戻す
+ Ask	尋ねる
+ Ask AI	AI に頼む
+ Ask again next time	次回も確認する
+@@ -1822,6 +1829,7 @@ Assembly Format	アセンブリ形式
+ Assembly Joints	アセンブリ ジョイント
+ Assembly drawing	組立図
+ Assembly joint	組立のジョイント
++Assembly order	組立順の確認
+ Assembly per document	ドキュメントごとのアセンブリ数
+ Assembly per document in sub-directory	サブディレクトリ内のドキュメントごとのアセンブリ数
+ Assembly workbench	組立の作業台
+@@ -2096,6 +2104,7 @@ BSW whitworth	BSWウィットウォース
+ Back	戻る
+ Back (Y)	奥の数（Y）
+ Back to how it was before this step	この手順を始める前に戻します
++Back to the foot of the 3D view	3D の図の下に戻す
+ Back&ground	背景(&G)
+ Backface color	裏面の色
+ Backface pass	バックフェイスパス
+@@ -2207,6 +2216,7 @@ Beginning of the body	ボディーの先頭
+ Behavior	動作
+ Behaviour Overrides	動作の上書き
+ Behind	後ろ
++Being changed from the command line: {0}	コマンドラインで作業中: {0}
+ Belarusian	ベラルーシ語
+ Belongs to another body	他のボディーに属しています。
+ Belongs to another part	他のパーツに属しています。
+@@ -2385,6 +2395,7 @@ Building Outline	建物の外形線
+ Building US (ft-in, sqft, cft)	建築：国際フィート（ft-in, sqft, cft）
+ BuildingPart	ビルディング・パート
+ Builds a regular solid	正多面体を作成
++Builds the model step by step, each part going in where it can: the order is found from the shapes. Only on the screen, the model does not change. Again to close	部品が 1 つずつ入っていく様子を、順番に見せます。順番と入れる向きは、形から求めます。画面だけのことで、モデルは変わりません。もう一度押すと閉じます
+ Built-In Preference Packs	組み込みのユーザー設定パック
+ Built-in Parameters	組み込みパラメーター
+ Builtin	ビルトイン
+@@ -2437,6 +2448,7 @@ Cable Route	配線の通り道
+ Cable file	配線のファイル
+ Cable files (*.json *.yaml *.yml)	配線のファイル (*.json *.yaml *.yml)
+ Cable route	配線の通り道
++Cable routes	配線の経路
+ Cache	キャッシュ
+ Cache Directory	キャッシュ用のディレクトリ
+ Cache size limit	キャッシュサイズ上限
+@@ -2717,9 +2729,12 @@ Change line attributes	線の属性を変更
+ Change material	マテリアルを変更
+ Change screw	ねじを変える
+ Change size of grid based on view area.	見えている範囲に合わせてグリッドの大きさを変える。
++Change sizes	寸法を変える
+ Change the key…	キーを変える…
+ Change type	タイプを変更
+ Change value	値を変更
++Changed from the command line	コマンドラインでの変更
++Changed from the command line and saved: {0}	コマンドラインで変更して保存しました: {0}
+ Changes	変更内容
+ Changes all values to default values	すべての値をデフォルト値に変更
+ Changes solver attributes and runs the calculations for the selected solver	ソルバー属性を変更し、選択したソルバーのための計算を実行
+@@ -2734,8 +2749,6 @@ Changes to a standard view	標準ビューに変更
+ Changes to the model can be undone. The code can also do things outside FreeCAD, so read it first.	モデルの変更は元に戻せます。コードは FreeCAD の外のこともできるので、読んでから決めてください。
+ Changes whether to show each link array element as individual objects	それぞれのリンク整列要素を個別のオブジェクトとして表示するかどうかを変更します。
+ Changes which workbench will be activated and shown\nafter FreeCAD launches	FreeCAD起動後にどのワークベンチをアクティブにして表示するかを選択
+-Running the steps	手順を実行しています
+-Running: {0}	実行: {0}
+ Character	文字
+ Character used to indicate diameter dimensions	直径寸法を表すために使用する記号
+ Check	チェック
+@@ -2869,6 +2882,7 @@ Choose what point to use on the second selected feature	2番目に選択した
+ Choose what point to use on the second selected feature.	2番目に選択したフィーチャーでどのポイントを使用するか選択
+ Choose which field provides shapes elevations:	シェイプの高さを与えるフィールドを選択してください：
+ Choose…	選ぶ…
++Choosing the parts	部品を選ぶ
+ Chord length	弦長
+ Circle	円
+ Circle Centerlines	円の中心線
+@@ -3048,7 +3062,8 @@ Close this answer (it stays in the conversation)	この答えを閉じる（会
+ Close this band	この帯を閉じる
+ Close this dialog?	このダイアログを閉じますか？
+ Close wire	閉じた連線
+-Close: the model as it was (Esc)	閉じて元の表示に戻します（Esc）
++Close: the model as it was (Esc)	閉じます。モデルは元のままです（Esc）
++Close: the sizes stay as they are now (Esc)	閉じます。寸法は今のまま残ります（Esc）
+ Closed	閉じる
+ Closed (no holes)	すき間なく閉じている（3D プリントできる）
+ Closed curve	閉じた曲線
+@@ -3229,6 +3244,7 @@ Concentric circles	同心円
+ Concentricity	同心度
+ Condition	条件
+ Condition of the design	条件を書く
++Conditions of the design	設計の条件
+ Conditions to Meet	満たすべき条件…
+ Conditions to meet…	満たすべき条件…
+ Cone	円錐
+@@ -4322,6 +4338,7 @@ Cutting Y	カット位置 Y
+ Cutting Z	カット位置 Z
+ Cutting angle	切削角度
+ Cutting diameter	切削直径
++Cutting drawings of the plates	板の切り出し図
+ Cutting edge angle	切込み角
+ Cutting edge height	切れ刃高さ
+ Cutting edge length	切れ刃長さ
+@@ -5110,6 +5127,7 @@ Drawing style	描画スタイル
+ Drawing the sketch “{}”	スケッチ「{}」を描いています
+ Drawing view	図面のビュー
+ Drawing view shows nothing	何も映っていない図面の投影図
++Drawing {0}	図面 {0}
+ Drawings	図面
+ Draws a cut line on the source view. Otherwise, only the change marks, arrows and symbols will be displayed.	元のビューに切断線を描画します。設定されていない場合は、変更マーク、矢印、記号のみが表示されます。
+ Draws an outline on a flat face or a plane.	平らな面や平面の上に、輪郭を描きます。
+@@ -6329,6 +6347,7 @@ Fit B-Spline Curve	Bスプライン曲線をフィットさせる
+ Fit B-Spline Surface	Bスプラインサーフェスをフィットさせる
+ Fit B-spline	B-スプラインに合わせる
+ Fit cylinder	円筒に合わせる
++Fit in the printer	造形範囲に入るか
+ Fit plane	面に合わせる
+ Fit polynomial surface	多項式サーフェスに合わせる
+ Fit sphere	球体に合わせる
+@@ -6943,6 +6962,7 @@ Hidden line	かくれ線
+ Hidden line color	かくれ線の色
+ Hidden line mode	かくれ線モード
+ Hidden line style	かくれ線のスタイル
++Hidden lines	隠れ線の処理
+ Hidden outline edges	外形エッジ非表示
+ Hidden parts were not checked	見えていない部品は調べていない
+ Hidden sewn edges	縫い合わせエッジ非表示
+@@ -7964,6 +7984,7 @@ Isometric	等角投影
+ Issue Camera &Position	カメラ位置を指定(&P)
+ Issue progress messages while building view geometry	ビュージオメトリー構築中に進捗状況メッセージを表示
+ Issues the camera position to the console and to a macro, to easily recall this position	簡単に位置を呼び出せるようにコンソールとマクロにカメラ位置を表示
++It cannot go in straight: {0} is in the way	まっすぐには入りません（{0} に当たります）
+ It doesn't seem there are any post processor scripts installed. Please add some into your macro directory and make sure the file name ends with &quot;_post.py&quot;.	ポストプロセッサー用スクリプトがインストールされていないようです。マクロ・ディレクトリに追加されていること、ファイル名が「_post.py」で終わっていることを確認してください。
+ It is currently unsupported to move external geometry to another visual layer. External geometry will be omitted	外部ジオメトリーの別の表示レイヤーへの移動は現在サポートされていません。外部ジオメトリーは省略されます。
+ It is not possible to create a subtractive feature without a base feature available	利用可能なベースフィーチャーがない場合、減算フィーチャーは作成できません。
+@@ -8529,6 +8550,7 @@ Look Inside (Cut, Pull Apart)	断面・分解
+ Looking at the model	モデルを見ています
+ Looking for more themes? You can obtain them using <a href="freecad:Std_AddonMgr">Addon Manager</a>.	さらに多くのテーマをお探しですか？ <a href="freecad:Std_AddonMgr">アドオン・マネージャー</a>を使用して取得できます。
+ Looking for more themes? You can obtain them using the <a href="freecad:Std_AddonMgr">Addon Manager</a>.	さらに多くのテーマをお探しですか？ <a href="freecad:Std_AddonMgr">アドオン・マネージャー</a>を使用して取得できます。
++Looking how the parts go together…	部品の組み合わせ方を調べています…
+ Loose	あそび
+ Loose fit	すきまばめ
+ Low	低
+@@ -8664,7 +8686,7 @@ Makes a hole. Click a flat face where the hole should go, or pick a sketch with
+ Makes a mirror image of the picked feature on the other side.	選んだ形を、鏡に映したように反対側にも作ります。
+ Makes a mirrored copy of the picked part.	選んだ部品の、鏡に映した写しを作ります。
+ Makes lines of equal parameterization	等パラメーターの線を作成
+-Makes one file that anyone can open in a browser, also on a phone. The steps are in the order of the tree. The shop, part number and price written on the parts are in it too.	だれでもブラウザやスマホで開ける、1 つのファイルを作ります。組み立ての順番はツリーの順です。部品に書いてある購入先・品番・単価も入ります。
++Makes one file that anyone can open in a browser, also on a phone. The steps are in an order that can be built, found from the shapes. The shop, part number and price written on the parts are in it too.	だれでもブラウザやスマホで開ける、1 つのファイルを作ります。組み立ての順番は、差し込める順を形から求めます。部品に書いてある購入先・品番・単価も入ります。
+ Makes separate plane face from every wire independently. No support for holes; wires can be on different planes.	各ワイヤーごとに独立に分かれた平面フェイスを作成。ホールはサポートされていません。またワイヤーは異なる平面上に存在できます。
+ Makes the inter-row and inter-col spacing the same if clicked	クリックされた場合、行間と列間のスペースが等しくなります
+ Making the shape	形を作っています
+@@ -8724,6 +8746,7 @@ Marks this object to be recomputed	このオブジェクトを再計算を指定
+ Marlin post processor	Marlin ポストプロセッサー
+ Mass	質量
+ Mass Properties	質量プロパティ
++Mass and centre	質量と重心
+ Mass flow rate	質量流量
+ Mass of {}	{} の重さ
+ MassProperties	質量プロパティ
+@@ -9244,7 +9267,9 @@ Moves the working plane without changing its\norientation. If no point is select
+ Moves this view to an existing page	このビューを既存のページに移動します
+ Moves to the home position	ホーム位置へ移動する
+ Moves: <b>{}</b>	動かす: <b>{}</b>
++Moving the joints	関節を動かす
+ Moving the joints from end to end	関節を端から端まで動かしています
++MuJoCo model	MuJoCo のモデル
+ Multi common failed	共通部分を求められませんでした
+ Multi cut failed	切り取りに失敗しました
+ Multi fuse failed	結合に失敗しました
+@@ -9533,7 +9558,6 @@ No job object	ジョブオブジェクトがありません
+ No key is stored.	キーはまだありません。
+ No legacy results (use enhanced solver)	旧形式の結果を出力しない（拡張ソルバーを使用）
+ No line	線なし
+-No longer watching the files	ファイルの見張りをやめました
+ No magnet (Alt)	磁石なし（Alt）
+ No matching preset on this tool. Open the tool from the library to add presets.	このツールに一致するプリセットがありません。プリセットを追加するには、ライブラリからツールを開いてください。
+ No message	メッセージなし
+@@ -10051,6 +10075,8 @@ One screen: parts, assemblies and drawings are made here, without changing workb
+ One selected edge is not a valid line.	選択されたエッジの1つが有効な直線ではありません。
+ One side	片側
+ One sided	片側
++One step back	1 手順もどる
++One step on	1 手順すすむ
+ One-item containers: {0} (their parts are not checked against each other; a modelling choice, not an exclusion)	「ひとつの物」の入れ物: {0} 個（中の部品どうしは調べません。作り方の選択で、除外とは別です）
+ Online Help	オンラインヘルプ
+ Online mode	オンラインモード
+@@ -10511,6 +10537,7 @@ Parts Shelf	部品の棚
+ Parts as single solid	パーツを単一のソリッドとして扱う
+ Parts children	パーツの子要素
+ Parts children: the children of parts will be added to the bill of materials	パーツの子要素: パーツの子要素が部品表に追加されます。
++Parts list	部品表
+ Parts not joined to the ground	土台につながっていない部品
+ Parts overlap	部品どうしの干渉
+ Parts run into each other when a joint moves	動かすと部品どうしが重なる
+@@ -10742,6 +10769,7 @@ Placement:	配置:
+ Places a door at a given location	指定した位置にドアを配置します
+ Places a robot in the scene	シーン内にロボットを配置する
+ Places the selected sketch on one of the global coordinate planes.\nThis will clear the AttachmentSupport property.	選択したスケッチをグローバル座標面の1つの上に配置します。\n存在する場合はAttachmentSupportプロパティが消去されます。
++Placing by faces and axes	面と軸で置く
+ Plain and spring washer	平座金とばね座金
+ Plain background	単色の背景
+ Plain text files	プレーンテキストファイル
+@@ -10770,6 +10798,7 @@ Play	再生
+ Play backward	逆再生
+ Play forward	通常再生
+ Play simulation	シミュレーションを再生
++Play, and stop (space)	再生・一時停止（スペースキー）
+ Please save the document first	先に文書を保存してください
+ Please select or create a property set first in which the new property should be placed.	新しいプロパティを入れるプロパティセットを、先に選択または作成してください。
+ Please select the STEP output format your are willing to get	出力する STEP の形式を選んでください
+@@ -11077,6 +11106,7 @@ Program version	プログラムのバージョン
+ Programmer	プログラマー
+ Progress	進捗状況
+ Progress Indicator	進捗インジケーター
++Progress: {0}	進行: {0}
+ Progression	等比
+ Progression Inverted	等比（反転）
+ ProjGroup	三面図
+@@ -11967,6 +11997,8 @@ Rotations	回転
+ Rotations are only valid for beam and shell elements	回転はビーム要素、シェル要素でのみ有効
+ Rotations in 3D will use current cursor position as center for rotation	3D回転では現在のカーソル位置が回転中心として使用されます。
+ Rough Stock	荒材ストック
++Rough strength and loosening	強度とゆるみの目安
++Rough temperature rise	温度上昇の目安
+ Roughness sampling length	粗さのサンプリング長さ
+ Round	円
+ Round corner	丸い角
+@@ -12002,7 +12034,9 @@ Run, and don't ask again	実行して、以後はたずねない
+ Running External Program	外部プログラムを実行
+ Running Gmsh…	Gmshを実行中…
+ Running the design check	設計の検査をしています
++Running the steps	手順を実行しています
+ Running {0} again ...	{0} を実行し直しています…
++Running: {0}	実行: {0}
+ Runs test cases to verify console messages	コンソールメッセージを確認するためのテストケースを実行
+ Runs the calculations for the selected solver	選択したソルバーの計算を実行
+ Runs the equation given in the field below,\noutputs the results to the Min and Max fields\nand colors the result mesh accordingly	以下の場の値に与えられた方程式を実行し、結果を最小・最大の欄に出力し、結果に応じて結果メッシュを色付けします。
+@@ -12023,6 +12057,7 @@ SQL Query:	SQL クエリ：
+ STEP Export Settings	STEP エクスポート設定
+ STEP Import Settings	STEP インポートの設定
+ STEP Input File	STEP入力ファイル
++STEP summary	STEP の情報
+ STEP with colors	色付きSTEP
+ STEPZ (Zipped STEP)	STEPZ(圧縮 STEP)
+ STEPZ Zip File Type	STEPZ（zip で圧縮した STEP）
+@@ -12317,6 +12352,8 @@ Sectional Edges	断面エッジ
+ Sections	断面
+ Sections 2 selected shapes	選択した2つのシェイプを分割
+ Sections the mesh with the selected plane	選択した平面でメッシュを分割
++See How It Goes Together	組み立てを見る
++See how it goes together	組み立てを見る
+ Seed value for jitter randomness	ジッター乱数のシード値
+ Segment	セグメント
+ Segment Length	区間の長さ
+@@ -13210,13 +13247,13 @@ Show tab bar on mouse over when auto hide	自動非表示時にマウスオー
+ Show text labels for key hours on the sun path	太陽の軌道上の主な時刻に文字ラベルを表示します
+ Show the Draft Scale Widget in the Draft Workbench	ドラフトワークベンチにドラフトスケールウィジェットを表示
+ Show the Draft Snap Widget in the Draft Workbench	ドラフトワークベンチにドラフトスナップウィジェットを表示
++Show the conversation in its own window	会話を別の窓に出す（ほかの画面にも置けます）
+ Show the cut in the 3D view	3D ビューに切断を表示します
+ Show the grid during commands	コマンドの中にグリッドを表示
+ Show the importer dialog when importing a file	ファイルインポート時にインポート機能ダイアログを表示
+ Show the individual array elements	個々の整列要素を表示
+ Show the individual array elements (only for Link arrays)	個々の整列要素を表示 (リンク整列のみ)
+ Show the label in the 3D view	3D ビューにラベルを表示します
+-Show the model again when its file changes on disk, or the script that builds it (See Choose Script to Watch); never over changes not saved	ファイルがディスクで変わったら、またはモデルを作るスクリプトが変わったら、モデルを出し直します（「見張るスクリプトを選ぶ」）。保存していない変更の上には読み直しません
+ Show the object in the 3d view	3D ビューにオブジェクトを表示する
+ Show the object in the tree view	ツリーにオブジェクトを表示する
+ Show the other settings of this tool	この道具のほかの設定を出す
+@@ -14451,7 +14488,7 @@ The PAT file used by this object	このオブジェクトで使用されるPAT
+ The PAT pattern file for geometric hatching	図形のハッチングに使う PAT 模様ファイル
+ The Path the fence should follow	フェンスが沿うパス
+ The Plot add-on is not installed. Install it to enable this feature.	プロットアドオンがインストールされていません。この機能を有効にするにはインストールしてください。
+-The Python script that builds this model: run again when it changes and its model shown in place of this one (kept in the document; watching is turned on)	このモデルを作る Python のスクリプト。変わったら実行し直し、できたモデルを今のモデルと入れ替えます（文書に覚え、見張りも始めます）
++The Python script that builds this model: run again when it changes and its model shown in place of this one (kept in the document)	このモデルを作る Python のスクリプト。変わったら実行し直し、できたモデルを今のモデルと入れ替えます（文書に覚えます）
+ The Sketch has malformed constraints!	スケッチに不正な拘束があります!
+ The Snap modifier key	スナップの修飾キー
+ The URL of a BIM server instance (www.bimserver.org) to connect to.	接続する BIM サーバーインスタンス（www.bimserver.org）の URL です。
+@@ -14582,6 +14619,7 @@ The color the data bin area is drawn with	データ区分領域を描画する
+ The color the line and the markers are drawn with	線とマーカーを描画する際の色
+ The color used for highlighting preselected objects in the 3D view	3Dビューで事前選択したオブジェクトを強調表示するために使用される色
+ The color used for highlighting selected objects in the 3D view	3Dビューで選択したオブジェクトを強調表示するために使用される色
++The command line is done; {0} is not saved (Undo takes it back)	コマンドラインの作業が終わりました。{0} は保存されていません（「元に戻す」で戻せます）
+ The compass direction of the sun (0° is North)	太陽の方位（0° が北）
+ The components of this block	このブロックのコンポーネント
+ The components of this window	この窓の構成要素
+@@ -14590,7 +14628,7 @@ The computed floor area of this floor	このフロアの計算された床面積
+ The computed length of the extrusion path	計算された押し出しパスの長さ
+ The constrain modifier key	拘束の修飾キー
+ The constraint has invalid index information and is malformed.	この拘束には無効なインデックス情報が含まれており、形式が正しくありません。
+-The conversation with the AI at the side: it looks at the model, changes it and checks the result. Needs your Anthropic API key	AI との会話を横に開く。AI がモデルを見て、直して、確かめます。Anthropic の API キーが要ります
++The conversation with the AI, at the side or in its own window: it looks at the model, changes it and checks the result. Needs your Anthropic API key	AI との会話を、横か別の窓に開く。AI がモデルを見て、直して、確かめます。Anthropic の API キーが要ります
+ The coolant mode to be used for this operation	この工程で使用する冷却モード
+ The coordinates of the point through which the axis of rotation passes.\nChange the direction of the axis itself in the property editor.	回転軸が通過する点の座標。\nプロパティ・エディターより軸自身の方向を変更できます。
+ The country of this site	この敷地の国
+@@ -14949,6 +14987,7 @@ The mesh kernel	メッシュの本体
+ The minimum distance for adaptive sampling. e.g. Sample: 1.0mm, Min Sample: 0.1mm	適応サンプリングの最小距離。例: サンプル: 1.0mm、最小サンプル: 0.1mm
+ The minor radius of the holes of this element	この要素の穴の短半径
+ The mirroring axis	ミラーリングの軸
++The model cannot be made with {}: back to {}	{} では形を作れないので、{} に戻しました
+ The model description of this equipment	この設備品の型式の説明
+ The model has changed since the last check. Click to check again and see the list.	前の検査のあとで形が変わっています。押すと調べ直して一覧を出します。
+ The model was changed in the window. Those changes are not in the text and are lost when it is made again. Make it again?	形が画面で変更されています。その変更は文には無いので、作り直すと消えます。作り直しますか？
+@@ -15432,6 +15471,7 @@ There are no attachment modes that fit selected objects. Select something else.
+ There are no modes that accept the selected set of subelements	選択したサブ要素セットに合うモードがありません。
+ There are no other bodies to move to	移動先となる他のボディーがありません。
+ There are no parts to put together	組み立てる部品がありません
++There are not two parts in this model to put together. Parts are the solids of their own in the tree	組み立てる部品が 2 つ以上ありません。ツリーで別々になっている立体を、部品として数えます
+ There are some in:	こちらにはあります:
+ There are: {}	あるのは: {}
+ There is currently no active document to complete the operation	操作を完了するためのアクティブなドキュメントが現在ありません。
+@@ -15556,6 +15596,7 @@ This material already exists in this library. Save as a new material?	このマ
+ This material is used by:	このマテリアルは以下で使用されています：
+ This may lead to the opening of various windows	様々なウィンドウが開くことになるかもしれません。
+ This mesh is an invalid solid	このメッシュは無効なソリッドです
++This model has no named sizes. The AI makes them with a model; by hand they are the variables of a variable set, or the named cells of a spreadsheet	このモデルには、名前の付いた寸法がまだありません。AI に形を頼むと一緒に作られます。自分で作るときは、変数セットの変数か、スプレッドシートの名前を付けたマスにします
+ This name is already used. Please choose a different name.	その名前はすでに使用されています。別の名前を選んでください。
+ This object belongs to another body and it contains external geometry. Cross-reference not allowed.	このオブジェクトは別のボディーに属していて外部ジオメトリーを含んでいます。相互参照することはできません。
+ This object belongs to another body, can't link.	このオブジェクトは別のボディーに属していてリンクできません。
+@@ -16086,6 +16127,8 @@ True = make face between original wire and offset.	オン = 元の線とオフ
+ True=2 curves with each 3 control points, False=1 curve with 4 control points.	True=それぞれ3つの制御点を持つ2曲線、False=4つの制御点を持つ1曲線
+ True=external Gear, False=internal Gear	True=外歯車、False=内歯車
+ Truss	トラス
++Try the Sizes	寸法を試す
++Try the sizes	寸法を動かして試す
+ Try to align group of views	ビューのグループの整列を試みます
+ Tube	チューブ
+ Tuple	タプル
+@@ -16196,6 +16239,7 @@ Unable to upgrade these objects	これらのオブジェクトはアップグレ
+ Unbind	バインド解除
+ Unbind Cells	セルのバインドを解除
+ Unbind cells	セルのバインドを解除
++Unchanged, skipped: {0}	変わっていないので飛ばした: {0}
+ Uncheck this to skip invisible objects when exporting, which is useful for CADs that do not support invisibility STEP styling.	エクスポート時に不可視オブジェクトをスキップするにはチェックを外してください。これは、不可視STEPスタイルをサポートしていないCADで役立ちます。
+ Unchecked to suppress tool-change (M6)	チェックを外すとツール交換 (M6) を抑制します
+ Unclone	クローンを解除
+@@ -16716,8 +16760,6 @@ Warp factor	たわみ係数
+ Warps the geometry along a vector field by a certain factor	ベクトル場に従って一定の係数でジオメトリーをたわめる
+ Washers	座金
+ Washers:	座金：
+-Watch Changes	変更を見張る
+-Watching the open files for changes	開いているファイルの変更を見張っています
+ Waterline	ウォーターライン
+ Wave Bottom	波の底
+ Wave Height	波の高さ
+@@ -17667,6 +17709,7 @@ width = 60          # change a number and press Ctrl+Enter\nheight = 20\n\npart
+ with {}	{} で
+ worst	最も悪い値
+ written	書き出し
++wrong	誤りがあります
+ z88r path	z88rのパス
+ {0:.2f} mm left	残り {0:.2f} mm
+ {0:.3g} MPa of the {1:g} MPa of {2}; a guide, no proof	{0:.3g} MPa（{2} は {1:g} MPa まで）。目安で、保証ではありません
+@@ -17693,6 +17736,8 @@ z88r path	z88rのパス
+ {0} cannot be moved: its placement is set by a formula or an attachment	{0} は動かせない: 配置が式か取り付けで決まっている
+ {0} cannot be written: {1}	{0} に書き込めません: {1}
+ {0} cannot be {1}: its size or its place is not a number (a broken shape; --design-check says what is wrong with it)	{0} は{1}できません: 大きさか位置が数になっていません（壊れた形。どこが悪いかは --design-check で）
++{0} changed from the command line; not shown: the document has changes not saved	{0} がコマンドラインで変わりましたが、保存していない変更があるので映していません
++{0} changed on disk	{0} がディスクで変わりました
+ {0} changed on disk and was read again	{0} がディスクで変わったので読み直しました
+ {0} changed on disk; not read again: the document has changes not saved	{0} がディスクで変わりましたが、保存していない変更があるので読み直しませんでした
+ {0} consists of {1} separate pieces	{0} が {1} 個に分かれている（形が切れていないか）
+@@ -17711,7 +17756,9 @@ z88r path	z88rのパス
+ {0} hidden parts were not checked for shapes, overlaps or floating: {1}	見えていない部品 {0} 個は、形・干渉・浮きを調べていない: {1}
+ {0} image planes: as pictures beside the DWG	画像 {0} 枚: DWG の隣に画像として置く
+ {0} interference(s) among {1} solids ({2} candidate pairs, boxes {3:.3f} s, booleans {4:.3f} s)	立体 {1} 個のうち重なり {0} 組（調べた組 {2}、箱 {3:.3f} 秒、重なりの計算 {4:.3f} 秒）
++{0} is another kind of object now	{0} が別の種類の物に変わりました
+ {0} is in the space to keep free {1} ({2:.1f} mm³)	{0} が確保する空間 {1} に入っている（{2:.1f} mm³）
++{0} is linked to another file	{0} が別のファイルにリンクしています
+ {0} is mapped to {1}, removing the former's Attachment Support to avoid cyclic dependency.	{0} は {1} にマッピングされているため、循環依存を避けるために前者のアタッチメントサポートを削除します。
+ {0} is not in the document	{0} は文書に無い
+ {0} is not the mechanical data of a board (a JSON object)	{0} は基板の機構データ（JSON のオブジェクト）ではありません
+@@ -17722,26 +17769,6 @@ z88r path	z88rのパス
+ {0} must be one of {1}, not {2!r}	{0} は {1} のどれかです（{2!r} は使えません）
+ {0} numbers are needed: {1}	数が {0} 個要ります: {1}
+ {0} of {1} routed, errors {2}, warnings {3}	{1} 本中 {0} 本の経路、エラー {2}、警告 {3}
+-Progress: {0}	進行: {0}
+-{0} {1:.1f} s ({2:.1f} s since the start)	{0} {1:.1f} 秒（開始から {2:.1f} 秒）
+-Unchanged, skipped: {0}	変わっていないので飛ばした: {0}
+-3D page {0}	3D のページ {0}
+-Drawing {0}	図面 {0}
+-Hidden lines	隠れ線の処理
+-Cutting drawings of the plates	板の切り出し図
+-MuJoCo model	MuJoCo のモデル
+-Mass and centre	質量と重心
+-Placing by faces and axes	面と軸で置く
+-STEP summary	STEP の情報
+-Assembly order	組立順の確認
+-Cable routes	配線の経路
+-Parts list	部品表
+-Conditions of the design	設計の条件
+-Moving the joints	関節を動かす
+-Choosing the parts	部品を選ぶ
+-Rough temperature rise	温度上昇の目安
+-Rough strength and loosening	強度とゆるみの目安
+-Fit in the printer	造形範囲に入るか
+ {0} overlaps in red	重なり {0} 件を赤で
+ {0} overlaps in {1}	{1} の重なり: {0} 件
+ {0} parts touch each other but not the ground: {1} (closest: {2} to {3}, {4:.3f} mm)	{0} 個の部品が互いには触れているが、土台につながっていない: {1}（いちばん近いのは {2} と {3}、{4:.3f} mm）
+@@ -17762,6 +17789,7 @@ Fit in the printer	造形範囲に入るか
+ {0} triangles, more than {1}	三角形が {0} 個あり、{1} 個を超えています
+ {0} writes {1}, not {2} (give a name ending in {3})	{0} が書くのは {1} で、{2} は書けません（{3} で終わる名前にしてください）
+ {0} x {1} could not be measured	{0} x {1} は測れませんでした
++{0} {1:.1f} s ({2:.1f} s since the start)	{0} {1:.1f} 秒（開始から {2:.1f} 秒）
+ {0} φ{1}: no hole or boss of the enclosure on its axis (within {2} mm)	{0} φ{1}: 軸の上（{2} mm 以内）に箱の穴もボスも無い
+ {0} φ{1}: {2} φ{3} of {4}, offset x {5}, y {6} mm ({7} mm)	{0} φ{1}: {4} の{2} φ{3}、ずれ x {5}・y {6} mm（{7} mm）
+ {0}: a 2D drawing as flat triangles: {1} object{2} of lines as bands {3:.2f} mm wide, {4} text{5} and {6} dimension{7} as the outlines of their letters (Mod/Unified DrawingMeshLineWidth)	{0}: 平面の図を平らな三角形にしました: 線の物 {1} 個は幅 {3:.2f} mm の帯に、文字 {4} 個と寸法 {6} 個は字の輪郭に（Mod/Unified DrawingMeshLineWidth）
+@@ -17901,6 +17929,7 @@ Fit in the printer	造形範囲に入るか
+ {} warning(s) found.	{} 件の警告が見つかりました。
+ {}({}) cannot be calculated	{}({}) は計算できません
+ {}, E = {:g} GPa; a guide, no proof	{}、E = {:g} GPa。目安で、保証ではありません
++{}. The part is made without a material	{}。部品は材質なしで作りました
+ {}: Data source not available	{}: データ元が利用できません
+ {}: an angle of {} is not between 0 and 180	{}: 角度 {} は 0 と 180 の間ではありません
+ {}: how far it gives way	{} のたわみ
+diff --git a/src/Mod/Unified/CMakeLists.txt b/src/Mod/Unified/CMakeLists.txt
+index 23e119510..3d0adf7f0 100644
+--- a/src/Mod/Unified/CMakeLists.txt
++++ b/src/Mod/Unified/CMakeLists.txt
+@@ -200,9 +200,10 @@ list(APPEND Unified_Scripts CheckMemory.py TestCheckMemory.py)
+ # .freecad-plus/outputs.json beside the model) and the window that follows its files and the
+ # script that builds the model (変更を見張る, --watch): "FreeCADCmd -t TestOutputsCache",
+ # "FreeCADCmd -t TestLiveReload", "FreeCAD -t TestLiveReloadGui"
+-list(APPEND Unified_Scripts OutputsCache.py TestOutputsCache.py LiveReload.py TestLiveReload.py)
++list(APPEND Unified_Scripts OutputsCache.py TestOutputsCache.py LiveReload.py TestLiveReload.py
++    LiveApply.py LiveFile.py LiveLink.py TestLiveApply.py)
+ if(BUILD_GUI)
+-    list(APPEND Unified_Scripts LiveReloadGui.py TestLiveReloadGui.py)
++    list(APPEND Unified_Scripts LiveReloadGui.py LiveMotionGui.py TestLiveReloadGui.py)
+ endif(BUILD_GUI)
+ 
+ # The A4 sheet with its title block in Japanese (the default sheet of new drawings)
+diff --git a/src/Mod/Unified/CommandAliases.py b/src/Mod/Unified/CommandAliases.py
+index 2365b8f5d..c4d480d33 100644
+--- a/src/Mod/Unified/CommandAliases.py
++++ b/src/Mod/Unified/CommandAliases.py
+@@ -170,10 +170,8 @@ ALIASES = {
+     "Std_Redo": ["やり直し", "リドゥ", "Redo"],
+     "Unified_AIChat": ["AI", "チャット", "相談", "Claude"],
+     "Unified_DesignCheck": ["検査", "設計の検査", "チェック", "DRC", "Check"],
+-    # 変更を見張る (LiveReloadGui.py): the file or the script that builds the model changed
+-    "Unified_WatchChanges": ["変更を見張る", "見張る", "自動で読み直す", "読み直す", "開き直す", "再読み込み", "リロード",
+-                             "ライブリロード", "ファイルの変更", "Watch", "Reload", "Live reload", "Auto reload"],
+-    "Unified_WatchScript": ["見張るスクリプトを選ぶ", "スクリプトを見張る", "モデルを作るスクリプト", "スクリプトで作る",
++    # the script that builds the model (LiveReloadGui.py)
++    "Unified_WatchScript": ["見張るスクリプトを選ぶ", "スクリプトを見張る", "モデルを作るスクリプト", "スクリプトで作る", "変更を見張る", "リロード", "自動で読み直す",
+                             "Watch script", "Build script"],
+     "Unified_ImportBoard": ["基板を読み込む", "基板", "プリント基板", "KiCad", "kicad-plus", "mech", "基板と箱",
+                             "ケースと基板", "筐体", "Board", "PCB"],
+diff --git a/src/Mod/Unified/CommandCatalog.json b/src/Mod/Unified/CommandCatalog.json
+index ada7f2d4d..8ad62c1f3 100644
+--- a/src/Mod/Unified/CommandCatalog.json
++++ b/src/Mod/Unified/CommandCatalog.json
+@@ -52613,20 +52613,6 @@
+ "wb": ""
+ },
+ {
+-"ctx": "Unified_WatchChanges",
+-"en": "Watch Changes",
+-"en_raw": "Watch Changes",
+-"icon": "view-refresh",
+-"ja": "変更を見張る",
+-"module": "",
+-"module_wb": "",
+-"name": "Unified_WatchChanges",
+-"places": [],
+-"tip_en": "Show the model again when its file changes on disk, or the script that builds it (See Choose Script to Watch); never over changes not saved",
+-"tip_ja": "ファイルがディスクで変わったら、またはモデルを作るスクリプトが変わったら、モデルを出し直します（「見張るスクリプトを選ぶ」）。保存していない変更の上には読み直しません",
+-"wb": ""
+-},
+-{
+ "ctx": "Unified_WatchScript",
+ "en": "Choose Script to Watch...",
+ "en_raw": "Choose Script to Watch...",
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 48f6e18b0..50aa04115 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -642,6 +642,22 @@ so that self intersection is avoided.</source>
+ </context>
+ <context>
+     <name>CommandLine</name>
++    <message>
++        <source>{0} is another kind of object now</source>
++        <translation>{0} が別の種類の物に変わりました</translation>
++    </message>
++    <message>
++        <source>{0} is linked to another file</source>
++        <translation>{0} が別のファイルにリンクしています</translation>
++    </message>
++    <message>
++        <source>Changed from the command line</source>
++        <translation>コマンドラインでの変更</translation>
++    </message>
++    <message>
++        <source>--live: no window of freecad-plus is open; the work goes on without it</source>
++        <translation>--live: freecad-plus の画面が開いていないので、映さずに続けます</translation>
++    </message>
+     <message>
+       <source>Progress: {0}</source>
+       <translation>進行: {0}</translation>
+@@ -15551,17 +15567,6 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <translation>先に選んだ部品を、後に選んだ部品に触れるまでまっすぐ動かします（食い込ませません）。向きはいちばん近い向き、先の部品の平らな面を選んでいればその面の外向き。重なっているときは、いちばん短い向きに出して触れたところで止めます。動かす部品、触れさせる相手の順に選んでから使います</translation>
+     </message>
+ </context>
+-<context>
+-    <name>Unified_WatchChanges</name>
+-    <message>
+-        <source>Watch Changes</source>
+-        <translation>変更を見張る</translation>
+-    </message>
+-    <message>
+-        <source>Show the model again when its file changes on disk, or the script that builds it (See Choose Script to Watch); never over changes not saved</source>
+-        <translation>ファイルがディスクで変わったら、またはモデルを作るスクリプトが変わったら、モデルを出し直します（「見張るスクリプトを選ぶ」）。保存していない変更の上には読み直しません</translation>
+-    </message>
+-</context>
+ <context>
+     <name>Unified_WatchScript</name>
+     <message>
+@@ -15569,12 +15574,32 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <translation>見張るスクリプトを選ぶ…</translation>
+     </message>
+     <message>
+-        <source>The Python script that builds this model: run again when it changes and its model shown in place of this one (kept in the document; watching is turned on)</source>
+-        <translation>このモデルを作る Python のスクリプト。変わったら実行し直し、できたモデルを今のモデルと入れ替えます（文書に覚え、見張りも始めます）</translation>
++        <source>The Python script that builds this model: run again when it changes and its model shown in place of this one (kept in the document)</source>
++        <translation>このモデルを作る Python のスクリプト。変わったら実行し直し、できたモデルを今のモデルと入れ替えます（文書に覚えます）</translation>
+     </message>
+ </context>
+ <context>
+     <name>LiveReload</name>
++    <message>
++        <source>{0} changed from the command line; not shown: the document has changes not saved</source>
++        <translation>{0} がコマンドラインで変わりましたが、保存していない変更があるので映していません</translation>
++    </message>
++    <message>
++        <source>Being changed from the command line: {0}</source>
++        <translation>コマンドラインで作業中: {0}</translation>
++    </message>
++    <message>
++        <source>Changed from the command line and saved: {0}</source>
++        <translation>コマンドラインで変更して保存しました: {0}</translation>
++    </message>
++    <message>
++        <source>The command line is done; {0} is not saved (Undo takes it back)</source>
++        <translation>コマンドラインの作業が終わりました。{0} は保存されていません（「元に戻す」で戻せます）</translation>
++    </message>
++    <message>
++        <source>{0} changed on disk</source>
++        <translation>{0} がディスクで変わりました</translation>
++    </message>
+     <message>
+         <source>design files</source>
+         <translation>設計ファイル</translation>
+@@ -15607,14 +15632,6 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>{0} ran again</source>
+         <translation>{0} を実行し直しました</translation>
+     </message>
+-    <message>
+-        <source>Watching the open files for changes</source>
+-        <translation>開いているファイルの変更を見張っています</translation>
+-    </message>
+-    <message>
+-        <source>No longer watching the files</source>
+-        <translation>ファイルの見張りをやめました</translation>
+-    </message>
+     <message>
+         <source>The script that builds the model</source>
+         <translation>モデルを作るスクリプト</translation>
+diff --git a/src/Mod/Unified/Gui/Workbench.cpp b/src/Mod/Unified/Gui/Workbench.cpp
+index 146abcc07..2b70ab204 100644
+--- a/src/Mod/Unified/Gui/Workbench.cpp
++++ b/src/Mod/Unified/Gui/Workbench.cpp
+@@ -372,8 +372,7 @@ Gui::ToolBarItem* Workbench::classicToolBars() const
+            << "Unified_Build"
+            << "Unified_DesignCheck"
+            << "Unified_CableRoute"
+-           << "Unified_AIChat"
+-           << "Unified_WatchChanges";
++           << "Unified_AIChat";
+ 
+     // Sketch tools: the toolbars of Sketcher, shown only while a sketch is edited
+     using Vis = Gui::ToolBarItem::DefaultVisibility;
+@@ -448,7 +447,6 @@ void addToolStrip(Gui::ToolBarItem& strip)
+           << "Unified_PlacePart"
+           << "Unified_PartsShelf"
+           << "Separator"
+-          << "Unified_WatchChanges"
+           << "Unified_OtherTools";
+ }
+ }  // namespace
+diff --git a/src/Mod/Unified/Init.py b/src/Mod/Unified/Init.py
+index 9429afa58..2653d11fa 100644
+--- a/src/Mod/Unified/Init.py
++++ b/src/Mod/Unified/Init.py
+@@ -128,3 +128,12 @@ try:
+     CheckOnSave.install()
+ except Exception as e:  # noqa: BLE001
+     FreeCAD.Console.PrintLog("CheckOnSave: %s\n" % e)
++
++# A window that has the document of this command line open follows the work (LiveLink.py; --live)
++try:
++    if FreeCAD.ConfigGet("RunMode") != "Gui":
++        import LiveLink
++
++        LiveLink.install()
++except Exception as e:  # noqa: BLE001
++    FreeCAD.Console.PrintLog("LiveLink: %s\n" % e)
+diff --git a/src/Mod/Unified/InitGui.py b/src/Mod/Unified/InitGui.py
+index 49e80c1a8..4a28eb1a0 100644
+--- a/src/Mod/Unified/InitGui.py
++++ b/src/Mod/Unified/InitGui.py
+@@ -74,7 +74,7 @@ class UnifiedWorkbench(Workbench):
+         load_optional("BuildGui")
+         # 測る: 縁・面・点を押すだけ。画面の下の帯
+         load_optional("RulerGui")
+-        # 変更を見張る: ファイルやモデルを作るスクリプトが変わったら開き直す（--watch・--watch-script）
++        # コマンドラインの作業を画面に映す・モデルを作るスクリプトが変わったら出し直す（--watch-script）
+         if load_optional("LiveReloadGui"):
+             import LiveReloadGui
+ 
+diff --git a/src/Mod/Unified/LiveApply.py b/src/Mod/Unified/LiveApply.py
+new file mode 100644
+index 000000000..70c01c113
+--- /dev/null
++++ b/src/Mod/Unified/LiveApply.py
+@@ -0,0 +1,260 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""What another program made of a document, brought into the one that is open: only the objects and
++the properties that differ are changed, as one step that Undo takes back. The window keeps its view,
++its tree and its selection, and what moved can be shown moving (LiveMotionGui.py).
++
++No Qt in here: "FreeCADCmd -t TestLiveApply"."""
++
++import contextlib
++import os
++import shutil
++import tempfile
++
++import FreeCAD as App
++
++import CliExport
++import LiveFile
++from CliWords import translate
++
++# What each program works out for itself from the rest
++DERIVED = {"Visibility", "_ElementMapVersion", "_Body"}
++MOST_WORDS = 3  # changed sizes told in words
++
++
++class NotAlike(RuntimeError):
++    """The difference cannot be brought over piece by piece: the file has to be read as a whole"""
++
++
++class Change:
++    def __init__(self):
++        self.new, self.gone = [], []  # names of objects
++        self.changed = {}  # name: [properties]
++        self.words = []  # (name of the object, "Length 50 mm → 80 mm")
++        self.prints = {}  # of the objects in the file followed; see follow_file()
++
++    def __bool__(self):
++        return bool(self.new or self.gone or self.changed)
++
++
++@contextlib.contextmanager
++def opened(path, written=None, same=()):
++    """The document of a file, without a window, whatever is open under the same name.
++    same: objects that are not looked at, left empty"""
++    active = App.ActiveDocument.Name if App.ActiveDocument is not None else None
++    folder = tempfile.mkdtemp(prefix="freecad-live-")
++    copy = os.path.join(folder, os.path.basename(path))
++    if same:
++        written.write_without(same, copy)
++    else:
++        shutil.copyfile(path, copy)
++    doc = App.openDocument(copy, hidden=True, temporary=True)
++    try:
++        if active in App.listDocuments():
++            App.setActiveDocument(active)
++        yield doc
++    finally:
++        App.closeDocument(doc.Name)
++        if active in App.listDocuments():
++            App.setActiveDocument(active)
++        shutil.rmtree(folder, ignore_errors=True)
++
++
++def _content(obj, prop):
++    try:
++        return bytes(obj.dumpPropertyContent(prop, Compression=0))
++    except Exception as e:  # noqa: BLE001
++        raise NotAlike("%s.%s: %s" % (obj.Name, prop, e)) from None
++
++
++def _is_shape(value):
++    return hasattr(value, "isPartner")
++
++
++def _same(old, new, prop):
++    a, b = getattr(old, prop, None), getattr(new, prop, None)
++    if _is_shape(a) and _is_shape(b):
++        if a.isNull() or b.isNull():
++            return a.isNull() == b.isNull()
++        if not a.Placement.isSame(b.Placement, 1e-12):
++            return False
++    elif isinstance(a, App.Placement) and isinstance(b, App.Placement):
++        return a.isSame(b, 1e-12)
++    elif isinstance(a, (bool, int, float, str, App.Vector, App.Units.Quantity)):
++        return type(a) is type(b) and a == b
++    # (once more: the seconds of the clock are in there)
++    return any(_content(old, prop) == _content(new, prop) for _ in range(2))
++
++
++def _looks(shape):
++    """What there is to see of a shape: the same model computed twice is not the same data, as
++    faces may come in another order and each remembers what was worked out about it"""
++    box = shape.BoundBox
++    return [len(shape.Faces), len(shape.Edges), len(shape.Vertexes)], [
++        box.XMin, box.YMin, box.ZMin, box.XMax, box.YMax, box.ZMax, shape.Length, shape.Area,
++        *(sum(v.Point[i] for v in shape.Vertexes) for i in range(3)),
++    ]  # fmt: skip
++
++
++def _looks_same(a, b):
++    if a.isNull() or b.isNull():
++        return a.isNull() == b.isNull()
++    (counts, sizes), (counts_b, sizes_b) = _looks(a), _looks(b)
++    return counts == counts_b and all(abs(p - q) <= 1e-9 * max(1, abs(p)) for p, q in zip(sizes, sizes_b))
++
++
++def _props(obj):
++    return [p for p in obj.PropertiesList if p not in DERIVED and "Transient" not in obj.getTypeOfProperty(p)]
++
++
++def _word(obj, prop, old, new):
++    """"Length 50 mm → 80 mm" of a size, else None"""
++    if isinstance(new, App.Units.Quantity) and isinstance(old, App.Units.Quantity):
++        name = App.Qt.translate("App::Property", prop)
++        return "%s %s → %s" % (name, old.UserString, new.UserString)
++    return None
++
++
++def bring_over(doc, other, same=(), names=None):
++    """doc made like other. What was changed; NotAlike when that is not possible (doc is as it was).
++    same: names of the objects known to be alike.  names: of all the objects there are to be (a body
++    left empty makes itself an origin)"""
++    change = Change()
++    names, had = names or {o.Name for o in other.Objects}, {o.Name for o in doc.Objects}
++    theirs = [o for o in other.Objects if o.Name in names and o.Name not in same]
++    for obj in theirs:
++        old = doc.getObject(obj.Name)
++        if old is not None and old.TypeId != obj.TypeId:
++            raise NotAlike(translate("CommandLine", "{0} is another kind of object now").format(obj.Label))
++        if any("XLink" in obj.getTypeIdOfProperty(p) and _abroad(obj, p) for p in obj.PropertiesList):
++            raise NotAlike(translate("CommandLine", "{0} is linked to another file").format(obj.Label))
++    undo = doc.UndoMode
++    if not undo:
++        doc.UndoMode = 1
++    doc.openTransaction(translate("CommandLine", "Changed from the command line"))
++    try:
++        # the names of faces and edges in there are entries of the other document's table
++        extended = doc.takeElementNames(other)
++        if same and not extended:
++            raise NotAlike("element names")  # all of the shapes are needed
++        for obj in theirs:
++            if doc.getObject(obj.Name) is None:
++                made = doc.addObject(obj.TypeId, obj.Name)
++                if made.Name != obj.Name:
++                    raise NotAlike(made.Name)
++        for obj in theirs:
++            here = doc.getObject(obj.Name)
++            is_new, props = obj.Name not in had, []
++            wanted = _props(obj)
++            for prop in [p for p in _props(here) if p not in wanted]:
++                here.removeProperty(prop)
++            # formulas last: they are read against the properties they are of
++            for prop in sorted(wanted, key=lambda p: p == "ExpressionEngine"):
++                if prop not in here.PropertiesList:
++                    here.addProperty(obj.getTypeIdOfProperty(prop), prop, obj.getGroupOfProperty(prop),
++                                     obj.getDocumentationOfProperty(prop))  # fmt: skip
++                elif _same(here, obj, prop):
++                    if extended or not _is_shape(getattr(obj, prop, None)):
++                        continue
++                before = getattr(here, prop, None)
++                here.restorePropertyContent(prop, _content(obj, prop))
++                if not is_new and _is_shape(before) and _looks_same(before, getattr(here, prop)):
++                    continue
++                props.append(prop)
++                word = None if is_new else _word(obj, prop, before, getattr(here, prop, None))
++                if word and len(change.words) < MOST_WORDS:
++                    change.words.append((obj.Name, word))
++            if is_new:
++                change.new.append(obj.Name)
++            elif props:
++                change.changed[obj.Name] = props
++        for name in [o.Name for o in reversed(doc.Objects) if o.Name not in names]:
++            if doc.getObject(name) is not None:
++                doc.removeObject(name)
++            if name in had:
++                change.gone.append(name)
++        _show_as(doc, theirs, change)
++        for obj in theirs:
++            here = doc.getObject(obj.Name)
++            if here is None:
++                raise NotAlike(obj.Name)
++            if "Up-to-date" in obj.State or "Touched" not in obj.State:
++                here.purgeTouched()
++        if {o.Name for o in doc.Objects} != names:
++            raise NotAlike("objects")
++        if change:
++            doc.commitTransaction()
++        else:
++            doc.abortTransaction()
++    except NotAlike:
++        doc.abortTransaction()
++        raise
++    except Exception as e:  # noqa: BLE001
++        doc.abortTransaction()
++        raise NotAlike(str(e)) from None
++    finally:
++        if not undo:
++            doc.UndoMode = undo
++    return change
++
++
++def _show_as(doc, theirs, change):
++    """What is shown and hidden. A command line has no window that hides the sketch of a pad or the base
++    of a cut when they are used, as the buttons do: that is done here"""
++    for obj in theirs:
++        here = doc.getObject(obj.Name)
++        if here is None or here.Visibility == obj.Visibility:
++            continue
++        if obj.Name in change.new:
++            here.Visibility = obj.Visibility
++        elif not CliExport._consumed(here) and here.getParentGeoFeatureGroup() is None:
++            here.Visibility = obj.Visibility
++            change.changed.setdefault(obj.Name, []).append("Visibility")
++    for name in change.new:
++        user = doc.getObject(name)
++        if user.hasExtension("App::GroupExtension"):
++            continue  # what is in it is not used up
++        for used in user.OutList:
++            if used.Visibility and used.isDerivedFrom("Part::Feature") and CliExport._consumed(used):
++                used.Visibility = False
++
++
++def _abroad(obj, prop):
++    value = getattr(obj, prop, None)
++    for one in value if isinstance(value, (list, tuple)) else [value]:
++        if isinstance(one, tuple):
++            one = one[0] if one else None
++        if getattr(one, "Document", None) not in (None, obj.Document):
++            return True
++    return False
++
++
++def follow_file(doc, path, since=None):
++    """doc made like the file; see bring_over().  since: the prints of the file that doc is like now
++    (Change.prints, prints_of()): what is the same in both is not read"""
++    try:
++        written = LiveFile.Written(path)
++    except LiveFile.NotReadable:
++        written = None
++    if written and since == written.prints:
++        change = Change()
++        change.prints = since
++        return change
++    same = written.same_as(since) & {o.Name for o in doc.Objects} if written and since else set()
++    for skip in [same, set()] if same else [set()]:
++        try:
++            with opened(path, written, skip) as other:
++                change = bring_over(doc, other, skip, set(written.prints) if skip else None)
++            break
++        except NotAlike as e:
++            if not skip:
++                raise
++            App.Console.PrintLog("LiveApply: all of it is read: %s\n" % e)
++    change.prints = written.prints if written else {}
++    return change
++
++
++def prints_of(path):
++    try:
++        return LiveFile.Written(path).prints
++    except LiveFile.NotReadable:
++        return {}
+diff --git a/src/Mod/Unified/LiveFile.py b/src/Mod/Unified/LiveFile.py
+new file mode 100644
+index 000000000..809b89c46
+--- /dev/null
++++ b/src/Mod/Unified/LiveFile.py
+@@ -0,0 +1,76 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""What a saved document says of each of its objects, found without opening it: two states of a model
++are compared by their files, and only what differs is read. Of a model of 600 parts of which one
++moved, one part is read.
++
++"FreeCADCmd -t TestLiveApply"."""
++
++import hashlib
++import re
++import zipfile
++
++OBJECT = re.compile(rb'^ {8}<Object name="([^"]+)".*?^ {8}</Object>$', re.M | re.S)
++KIND = re.compile(rb'^ {8}<Object type="[^"]+" name="([^"]+)"[^\n]*/>$', re.M)
++LAST_ID = re.compile(rb'(?: LastObjectId="\d+")?(?=>)')
++COUNT = re.compile(rb'<ObjectData Count="(\d+)"')
++FILE = re.compile(rb'(?<= file=")[^"]+(?=")')
++# Which objects, and nothing of what they are (an origin looks at its planes, and makes new ones)
++MEMBERS = re.compile(rb'<Property name="(?!OriginFeatures")[^>]*>\s*<LinkList .*?</LinkList>', re.S)
++QUOTED = re.compile(rb'="([^"]*)"')
++EMPTY = b'        <Object name="%s">\n            <Properties Count="0" TransientCount="0">\n            </Properties>\n        </Object>'
++
++
++class NotReadable(RuntimeError):
++    pass
++
++
++class Written:
++    """prints: {name of an object: what tells its state from another}"""
++
++    def __init__(self, path):
++        self.path = path
++        try:
++            with zipfile.ZipFile(path) as z:
++                self.text = z.read("Document.xml")
++                self.files = {i.filename.encode(): b"%d %d" % (i.CRC, i.file_size) for i in z.infolist()}
++        except (OSError, KeyError, zipfile.BadZipFile) as e:
++            raise NotReadable(str(e)) from None
++        self.blocks = {m[1]: m for m in OBJECT.finditer(self.text)}
++        count = COUNT.search(self.text)
++        if count is None or int(count[1]) != len(self.blocks):
++            raise NotReadable(path)
++        self.prints = {name.decode(): self._print(m[0]) for name, m in self.blocks.items()}
++
++    def _print(self, block):
++        return hashlib.blake2b(FILE.sub(lambda m: self.files.get(m[0], m[0]), block), digest_size=16).digest()
++
++    def same_as(self, prints):
++        """The names of the objects that are as they were in the file these prints are of"""
++        return {name for name, one in self.prints.items() if prints.get(name) == one}
++
++    def write_without(self, names, path):
++        """The document with only what is needed to read the objects that are not in names: what they are
++        made on (the faces of a sketch or a rounding) as it is, what they only list left empty"""
++        whole, listed, look = set(), set(), [n for n in self.blocks if n.decode() not in names]
++        while look:
++            name = look.pop()
++            if name not in whole:
++                whole.add(name)
++                block = self.blocks[name][0]
++                look += [n for n in QUOTED.findall(MEMBERS.sub(b"", block)) if n in self.blocks]
++                listed.update(n for n in QUOTED.findall(block) if n in self.blocks)
++        there = whole | listed
++        head, rest = self.text.split(b"<Objects ", 1)
++        last = max(m.end() for m in self.blocks.values())
++        lines = [m[0] for m in KIND.finditer(rest) if m[1] in there]
++        data = [self.blocks[n][0] if n in whole else EMPTY % n for n in self.blocks if n in there]
++        text = b"".join([
++            head, b'<Objects Count="%d"%s>\n' % (len(there), LAST_ID.search(rest)[0]), b"\n".join(lines),
++            b'\n    </Objects>\n    <ObjectData Count="%d">\n' % len(there), b"\n".join(data), self.text[last:],
++        ])  # fmt: skip
++        wanted = {f.decode() for f in FILE.findall(head + self.text[last:] + b"".join(data))}
++        with zipfile.ZipFile(self.path) as all_of_it, zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as out:
++            out.writestr("Document.xml", text)
++            for info in all_of_it.infolist():  # in their order: FreeCAD reads them one after the other
++                if info.filename in wanted:
++                    out.writestr(info.filename, all_of_it.read(info))
+diff --git a/src/Mod/Unified/LiveLink.py b/src/Mod/Unified/LiveLink.py
+new file mode 100644
+index 000000000..00be8e3c8
+--- /dev/null
++++ b/src/Mod/Unified/LiveLink.py
+@@ -0,0 +1,248 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""The window follows a command line at work, step by step, before anything is saved.
++
++A window says which files it has open, in a folder of the user's own (<user data>/live/<process>/
++window.json). A command line that recomputes one of them leaves a copy of the model there; with
++--live, of every document. The window (LiveReloadGui.py) picks up the last one and shows what
++changed. Files, not a port: nothing listens, nothing crosses the user's account, and a program that
++stops leaves nothing hanging.
++
++What goes over costs the command line at most a fifth of its time: when a copy takes long to write,
++the steps in between are left out.
++
++"FreeCADCmd -t TestLiveApply"."""
++
++import atexit
++import itertools
++import json
++import os
++import shutil
++import sys
++import time
++
++import FreeCAD as App
++
++SHARE = 4  # a copy is written after so many times what the last one took
++
++
++def home():
++    return os.path.join(App.getUserAppDataDir(), "live")
++
++
++def alive(pid):
++    if os.name == "nt":
++        import ctypes
++
++        kernel = ctypes.windll.kernel32
++        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
++        if not handle:
++            return False
++        code = ctypes.c_ulong()
++        kernel.GetExitCodeProcess(handle, ctypes.byref(code))
++        kernel.CloseHandle(handle)
++        return code.value == 259  # STILL_ACTIVE
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except OSError:
++        pass
++    return True
++
++
++def write_json(path, data):
++    """Whole or not at all: never read half written"""
++    with open(path + ".part", "w", encoding="utf-8") as f:
++        json.dump(data, f, ensure_ascii=False)
++    os.replace(path + ".part", path)
++
++
++def read_json(path):
++    try:
++        with open(path, encoding="utf-8") as f:
++            return json.load(f)
++    except (OSError, ValueError):
++        return None
++
++
++def same_file(a, b):
++    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
++
++
++# ------------------------------------------------------------------ the window
++
++
++class Window:
++    """The folder of this window"""
++
++    def __init__(self):
++        for old in os.listdir(home()) if os.path.isdir(home()) else []:
++            if not old.isdigit() or not alive(int(old)):
++                shutil.rmtree(os.path.join(home(), old), ignore_errors=True)
++        self.folder = os.path.join(home(), str(os.getpid()))
++        shutil.rmtree(self.folder, ignore_errors=True)
++        os.makedirs(self.folder, mode=0o700)
++        self.files = None
++        atexit.register(self.close)
++
++    def close(self):
++        shutil.rmtree(self.folder, ignore_errors=True)
++
++    def says(self, files):
++        files = sorted(files)
++        if files != self.files:
++            self.files = files
++            write_json(os.path.join(self.folder, "window.json"), {"files": files})
++
++    def arrived(self):
++        """[(note, path of the copy)] in their order, the last of each document; take(note) when done"""
++        last = {}
++        for name in sorted(n for n in os.listdir(self.folder) if n.endswith(".note")):
++            note = read_json(os.path.join(self.folder, name))
++            if note is None:
++                continue
++            note["note"] = name
++            key = (note["pid"], note["doc"])
++            old = last.get(key)
++            if old is not None and note.get("model"):
++                self.take(old)
++            elif old is not None:  # it only says that the model of the one before was saved
++                note["model"] = old.get("model")
++                write_json(os.path.join(self.folder, name), note)
++                self._drop(old["note"])
++            last[key] = note
++        return [(n, os.path.join(self.folder, n["model"]) if n.get("model") else None) for n in last.values()]
++
++    def take(self, note):
++        self._drop(note["note"])
++        if note.get("model"):
++            self._drop(note["model"])
++
++    def _drop(self, name):
++        try:
++            os.remove(os.path.join(self.folder, name))
++        except OSError:
++            pass
++
++
++# ------------------------------------------------------------------ the command line
++
++
++def windows():
++    """[(folder, files open there)] of the windows that run"""
++    out = []
++    for name in os.listdir(home()) if os.path.isdir(home()) else []:
++        if name.isdigit() and int(name) != os.getpid() and alive(int(name)):
++            says = read_json(os.path.join(home(), name, "window.json"))
++            if says is not None:
++                out.append((os.path.join(home(), name), says["files"]))
++    return out
++
++
++class Sender:
++    """Observes the documents of a command line and leaves copies for the windows"""
++
++    def __init__(self, everything=False):
++        self.everything = everything
++        self.number = itertools.count()
++        self.free = {}  # document: when the next copy may be written
++        self.late = set()  # documents with a step that was left out
++        self.shown = set()  # documents a window has seen something of
++        self.writing = False
++
++    def _goes_to(self, doc):
++        name = doc.FileName
++        all_windows = windows()
++        to = [folder for folder, files in all_windows if name and any(same_file(name, f) for f in files)]
++        if not to and self.everything:
++            to = [folder for folder, _ in all_windows][-1:]
++        return to
++
++    def _tell(self, folder, doc, model=None, **more):
++        stem = "%015d-%d-%d" % (time.time() * 1000, os.getpid(), next(self.number))
++        name = None
++        if model:
++            name = stem + ".FCStd"
++            shutil.copyfile(model, os.path.join(folder, name))
++        write_json(os.path.join(folder, stem + ".note"), {"pid": os.getpid(), "doc": doc.Name, "label": doc.Label,
++                                                          "file": os.path.abspath(doc.FileName) if doc.FileName else None,
++                                                          "model": name, **more})  # fmt: skip
++
++    def send(self, doc):
++        to = self._goes_to(doc)
++        if not to:
++            return
++        import CheckOnSave
++
++        begun = time.monotonic()
++        copy = os.path.join(to[0], "step-%d.FCStd" % os.getpid())
++        self.writing = True
++        try:
++            with CheckOnSave.silent():
++                doc.saveCopy(copy)
++            for folder in to:
++                self._tell(folder, doc, copy)
++        finally:
++            self.writing = False
++            for part in (copy, copy + ".part"):
++                if os.path.exists(part):
++                    os.remove(part)
++        self.shown.add(doc.Name)
++        self.late.discard(doc.Name)
++        end = time.monotonic()
++        self.free[doc.Name] = end + SHARE * (end - begun)
++
++    def _try(self, work, *args):
++        """Never in the way of what the command line is for"""
++        try:
++            work(*args)
++        except Exception as e:  # noqa: BLE001
++            App.Console.PrintLog("LiveLink: %s\n" % e)
++
++    def slotRecomputedDocument(self, doc):
++        if self.writing or doc.Temporary:
++            return
++        if time.monotonic() < self.free.get(doc.Name, 0):
++            self.late.add(doc.Name)
++            return
++        self._try(self.send, doc)
++
++    def slotFinishSaveDocument(self, doc, filename):
++        if self.writing or doc.Name not in self.shown or not doc.FileName or not same_file(filename, doc.FileName):
++            return
++        for folder in self._goes_to(doc):
++            self._try(lambda f=folder: self._tell(f, doc, saved=True))
++        self.shown.discard(doc.Name)
++        self.late.discard(doc.Name)
++
++    def slotDeletedDocument(self, doc):
++        self._end(doc)
++
++    def _end(self, doc):
++        """The document goes away: its last step, and that it was not saved"""
++        if doc.Name in self.late:
++            self._try(self.send, doc)
++        if doc.Name in self.shown:
++            self.shown.discard(doc.Name)
++            for folder in self._goes_to(doc):
++                self._try(lambda f=folder: self._tell(f, doc, over=True))
++
++    def finish(self):
++        for doc in list(App.listDocuments().values()):
++            self._end(doc)
++
++
++_sender = None
++
++
++def install():
++    """In a command line: follows its documents when a window is there to show them"""
++    global _sender
++    everything = App.ConfigGet("Live") == "1"
++    there = bool(windows())
++    if everything and not there:
++        sys.stderr.write(App.Qt.translate("CommandLine", "--live: no window of freecad-plus is open; the work goes on without it") + "\n")
++    if there and _sender is None:
++        _sender = Sender(everything)
++        App.addDocumentObserver(_sender)
++        atexit.register(_sender.finish)
+diff --git a/src/Mod/Unified/LiveMotionGui.py b/src/Mod/Unified/LiveMotionGui.py
+new file mode 100644
+index 000000000..47efde36c
+--- /dev/null
++++ b/src/Mod/Unified/LiveMotionGui.py
+@@ -0,0 +1,561 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++"""A change that comes from outside, seen as the work it was: what is new is made again before the
++eyes, one step after the other in the order it was made (the plate, the hole in it, the rounding);
++parts glide from where they stood to where they are, a size grows from what it was, and what is gone
++fades out.
++
++Only the picture moves: the document has its new state from the start, and nothing waits."""
++
++import time
++
++import numpy
++
++import FreeCAD as App
++import FreeCADGui as Gui
++import Part
++from PySide import QtCore, QtWidgets
++
++import AIWatchGui
++import FootBarGui
++import MeasureMath
++
++LASTS = 0.55  # seconds
++WORDS = 3000  # ms that the changed sizes stand beside the part
++MOST_MOVING = 400  # parts; more of them are there at once
++MOST_FACES = 1200  # of all shapes that change their form
++STEP = 0.42  # seconds of a step that made something new
++FILM = 5.0  # seconds of all of them, at most
++NO_STEP = ("Part::Part2DObject", "App::DatumElement", "App::LocalCoordinateSystem", "Part::Datum")  # drawn to work with
++QUICKEST = 0.05  # seconds of a step; when there are more steps than that leaves room for, several go together
++
++
++def _mesh(shape, fine):
++    """[(points, triangles)] a face, and the lines of the edges, in the space of the document"""
++    faces = [f.tessellate(fine) for f in shape.Faces]
++    lines = []
++    for e in shape.Edges:
++        if e.Length > 1e-6 and not e.Degenerated:
++            straight = type(e.Curve).__name__ in ("Line", "LineSegment")
++            lines.append(e.discretize(2 if straight else 25))
++    return faces, lines
++
++
++def _at_home(shape):
++    shape = shape.copy()
++    shape.Placement = App.Placement()
++    return shape
++
++
++def same_form(a, b):
++    """Whether two shapes differ in nothing but the place they stand at (one read from a file again
++    is no partner of what it was)"""
++    if a.isPartner(b):
++        return True
++    if [len(a.Faces), len(a.Edges), len(a.Vertexes)] != [len(b.Faces), len(b.Edges), len(b.Vertexes)]:
++        return False
++    size = max(a.BoundBox.DiagonalLength, 1e-9)
++    if abs(a.Area - b.Area) > 1e-9 * size**2 or abs(a.Length - b.Length) > 1e-9 * size:
++        return False
++    corners = []
++    for s in (a, b):
++        back = s.Placement.inverse()
++        corners.append(numpy.array([tuple(back * v.Point) for v in s.Vertexes]).reshape(-1, 3))
++    return bool((abs(corners[0] - corners[1]) <= 1e-9 * size).all())
++
++
++def _alike(old, new):
++    return (len(old[0]) == len(new[0]) and len(old[1]) == len(new[1])
++            and all(len(a[0]) == len(b[0]) for a, b in zip(old[0], new[0]))
++            and all(len(a) == len(b) for a, b in zip(old[1], new[1])))  # fmt: skip
++
++
++class Moving:
++    """One part on its way. A stand-in is drawn; the part itself is out of the picture meanwhile"""
++
++    def __init__(self, scene, obj, old, new, look):
++        from pivy import coin
++
++        self.coin = coin
++        self.shape, self.part_of = new or old, None
++        self.scene = scene
++        self.root = coin.SoSeparator()
++        pick = coin.SoPickStyle()
++        pick.style = coin.SoPickStyle.UNPICKABLE
++        self.root.addChild(pick)
++        self.turn = None
++        self.fades = None
++        if new is not None and same_form(old, new):  # somewhere else
++            self.ends = (old.Placement, new.Placement)
++            self.turn = coin.SoTransform()
++            self.root.addChild(self.turn)
++            mesh = still = _mesh(_at_home(new), self._fine(new))
++        else:
++            fine = self._fine(new or old)
++            still = _mesh(old.copy(), fine)
++            mesh = _mesh(new.copy(), fine) if new is not None else None
++            if mesh is None or not _alike(still, mesh):
++                self.fades, mesh = True, still
++        self._draw(still, mesh, look)
++        self.hidden = None
++        if not self.fades and obj is not None:
++            self.hidden = obj.ViewObject.SwitchNode
++            self.was = self.hidden.whichChild.getValue()
++            self.hidden.whichChild = -1
++        self.part(0.0)
++        self.scene.add(self.root)
++
++    @staticmethod
++    def _fine(shape):
++        return max(1e-3, shape.BoundBox.DiagonalLength * 0.002)
++
++    def _draw(self, old, new, look):
++        coin = self.coin
++        points = [[], []]
++        triangles = []
++        for (a, tri), (b, now) in zip(old[0], new[0]):
++            first = len(points[0])
++            points[0] += [tuple(p) for p in a]
++            points[1] += [tuple(p) for p in b]
++            for i, j, k in now:
++                triangles += [first + i, first + j, first + k, -1]
++        lines, counts = [[], []], []
++        for a, b in zip(old[1], new[1]):
++            lines[0] += [tuple(p) for p in a]
++            lines[1] += [tuple(p) for p in b]
++            counts.append(len(a))
++        both = coin.SoShapeHints()
++        both.vertexOrdering = coin.SoShapeHints.COUNTERCLOCKWISE
++        both.shapeType = coin.SoShapeHints.UNKNOWN_SHAPE_TYPE
++        faces, normal, binding = _numbers(points[0]), coin.SoNormal(), coin.SoNormalBinding()
++        binding.value = coin.SoNormalBinding.PER_VERTEX_INDEXED
++        corners = numpy.array(triangles, dtype="int32").reshape(-1, 4)[:, :3]
++        self.fill = coin.SoMaterial()
++        self.fill.diffuseColor = look[0]
++        self.glass = look[1]
++        self.fill.transparency = self.glass
++        self.at, mesh = coin.SoCoordinate3(), coin.SoIndexedFaceSet()
++        mesh.coordIndex.setValues(0, len(triangles), triangles)
++        for node in (both, self.fill, self.at, normal, binding, mesh):
++            self.root.addChild(node)
++        light, self.ink, wide = coin.SoLightModel(), coin.SoMaterial(), coin.SoDrawStyle()
++        light.model = coin.SoLightModel.BASE_COLOR
++        self.ink.diffuseColor = (0.1, 0.1, 0.1)
++        wide.lineWidth = 1.5
++        self.along, ink = coin.SoCoordinate3(), coin.SoLineSet()
++        if counts:
++            ink.numVertices.setValues(0, len(counts), counts)
++            for node in (light, self.ink, wide, self.along, ink):
++                self.root.addChild(node)
++        ends = _numbers(points[1])
++        self.moves = [(self.at.point, faces, ends), (self.along.point, *map(_numbers, lines)),
++                      (normal.vector, _normals(faces, corners), _normals(ends, corners))]  # fmt: skip
++        for field, start, _ in self.moves:
++            if len(start):
++                field.setValues(0, len(start), start)
++
++    def part(self, way):
++        """way: 0 as it was … 1 as it is"""
++        if self.turn is not None:
++            a, b = self.ends
++            self.turn.translation = tuple(a.Base + (b.Base - a.Base) * way)
++            self.turn.rotation = a.Rotation.slerp(b.Rotation, way).Q
++        elif self.fades:
++            self.fill.transparency = self.ink.transparency = self.glass + (1 - self.glass) * way
++        else:
++            for field, start, end in self.moves:
++                if len(start):
++                    field.setValues(0, len(start), start + (end - start) * way)
++
++    def end(self):
++        if self.hidden is not None and self.hidden.whichChild.getValue() == -1:
++            self.hidden.whichChild = self.was
++        self.scene.drop(self.root)
++
++
++def _numbers(points):
++    return numpy.array(points, dtype="float32").reshape(-1, 3)
++
++
++def _normals(points, corners):
++    """The normal at each point: of the triangles that meet there, each by its angle there (by their
++    number, a cylinder cut into long triangles gets pleats)"""
++    out = numpy.zeros_like(points)
++    if not len(corners):
++        return out
++    p = points[corners]
++    along = [_unit(p[:, (k + 1) % 3] - p[:, k]) for k in range(3)]
++    flat = _unit(numpy.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]))
++    for k in range(3):
++        angle = numpy.arccos(numpy.clip(-(along[k] * along[k - 1]).sum(1), -1, 1))
++        numpy.add.at(out, corners[:, k], flat * angle[:, None])
++    return _unit(out)
++
++
++def _unit(v):
++    return v / numpy.maximum(numpy.linalg.norm(v, axis=1, keepdims=True), 1e-12)
++
++
++class Place:
++    """The node the parts hang in: what is drawn there has their light and throws their shadows.
++    It is held (pivy does not): the document may be closed while something moves in it"""
++
++    def __init__(self, view, doc):
++        self.node = _node_of_parts(view, doc)
++        self.node.ref()
++
++    def __del__(self):
++        self.node.unref()
++
++    def add(self, one):
++        self.node.addChild(one)
++
++    def drop(self, one):
++        k = self.node.findChild(one)
++        if k >= 0:
++            self.node.removeChild(k)
++
++
++def _node_of_parts(view, doc):
++    from pivy import coin
++
++    scene, search = view.getSceneGraph(), coin.SoSearchAction()
++    for obj in doc.RootObjects:
++        if obj.ViewObject is None:
++            continue
++        search.reset()
++        search.setNode(obj.ViewObject.RootNode)
++        search.setSearchingAll(True)
++        search.apply(scene)
++        path = search.getPath()
++        if path is not None and path.getLength() > 1:
++            return path.getNodeFromTail(1)
++    return scene
++
++
++def _spread(view, box):
++    """(left, below, right, above) of a box in the picture, 0 … 1 being the edges of the view"""
++    port = view.graphicsView().viewport()
++    ratio = port.devicePixelRatioF()
++    at = [view.getPointOnViewport(box.getPoint(k)) for k in range(8)]
++    xs, ys = [x / (port.width() * ratio) for x, _y in at], [y / (port.height() * ratio) for _x, y in at]
++    return min(xs), min(ys), max(xs), max(ys)
++
++
++def _around(shapes):
++    box = App.BoundBox()
++    for s in shapes.values():
++        box.add(s.BoundBox)
++    return box
++
++
++def out_of_sight(view, before, now, touched):
++    """Whether one looked at the whole of it, and it has grown out of the picture since.
++    touched: shapes that are new, or somewhere else, or of another size"""
++    low = AIWatchGui.foot(view.graphicsView().viewport())
++
++    def beyond(shapes):
++        has = _spread(view, _around(shapes))
++        return has[0] < 0 or has[1] < low or has[2] > 1 or has[3] > 1
++
++    if not before or not touched or not beyond(touched) or not beyond(now):
++        return False
++    had, has = _spread(view, _around(before)), _spread(view, _around(now))
++    whole = had[0] > -0.3 and had[1] > -0.3 and had[2] < 1.3 and had[3] < 1.3
++    grown = has[0] < had[0] - 0.02 or has[1] < had[1] - 0.02 or has[2] > had[2] + 0.02 or has[3] > had[3] + 0.02
++    return whole and grown
++
++
++def look_of(obj):
++    try:
++        look = obj.ViewObject.ShapeAppearance[0]
++        return tuple(look.DiffuseColor[:3]), look.Transparency
++    except (AttributeError, IndexError):
++        return (0.8, 0.8, 0.8), 0.0
++
++
++def made_steps(doc, change, shown):
++    """[(object, shape in the space of the document, names it takes the place of, name of the part it is
++    seen in)] of what was made, in the order it was made.  shown: names of what is seen in the end"""
++    steps = []
++    fresh = set(change.new)
++    for obj in doc.Objects:
++        if obj.Name not in fresh or not hasattr(obj, "Shape") or obj.isDerivedFrom("PartDesign::Body"):
++            continue
++        if any(obj.isDerivedFrom(t) for t in NO_STEP):
++            continue
++        shape = Part.getShape(obj)
++        if shape.isNull() or not shape.Faces:
++            continue
++        around = obj.getParentGeoFeatureGroup()
++        if around is not None:
++            shape = shape.copy(False)
++            shape.Placement = around.getGlobalPlacement() * shape.Placement
++        inside = around is not None and around.isDerivedFrom("PartDesign::Body")
++        part = around.Name if inside else _seen_in(obj, shown)
++        if part is None:
++            continue  # made and not seen: a tool left hidden
++        eats = {o.Name for o in obj.OutListRecursive if hasattr(o, "Shape")}
++        if inside:
++            eats |= {o.Name for o in around.Group}
++        steps.append((obj, shape, eats, part))
++    return steps
++
++
++def _seen_in(obj, shown):
++    """What is seen in the end that has this object in it"""
++    if obj.Name in shown:
++        return obj.Name
++    return next((o.Name for o in obj.InListRecursive if o.Name in shown), None)
++
++
++class Before:
++    """What is seen of a document before a change; show() after it"""
++
++    def __init__(self, doc):
++        self.doc = doc
++        self.view = AIWatchGui.view_of(doc.Name)
++        self.shapes = AIWatchGui.shown_shapes(doc) if self.view is not None else {}
++        self.looks = {n: look_of(doc.getObject(n)) for n in self.shapes}
++
++    def show(self, change):
++        if self.view is None:
++            return
++        stop(self.doc.Name)
++        now = AIWatchGui.shown_shapes(self.doc)
++        moving, faces, budget = [], [], MOST_FACES
++        touched = _touched(self.doc, change)
++        steps = made_steps(self.doc, change, now)
++        in_steps = {part for _, _, _, part in steps}
++        for name, shape in now.items():
++            old = self.shapes.get(name)
++            if name in in_steps:
++                continue
++            if old is None:
++                faces += shape.Faces
++                continue
++            partner = name not in touched or same_form(old, shape)
++            if partner and shape.Placement.isSame(old.Placement, 1e-7):
++                continue
++            if not partner:
++                faces += AIWatchGui.new_faces(old, shape)
++                budget -= len(shape.Faces)
++            if len(moving) < MOST_MOVING and (partner or budget > 0):
++                moving.append((self.doc.getObject(name), old if not partner else _moved(shape, old), shape, self.looks[name]))
++        used = {n: s for n, s in self.shapes.items() if n not in now and any(n in eats for _, _, eats, _ in steps)}
++        moving += [(None, s, None, self.looks[n]) for n, s in self.shapes.items() if n not in now and n not in used][:MOST_MOVING]
++        if moving or faces or steps:
++            others = {n: s for n, s in now.items() if n in in_steps or n not in self.shapes}
++            others.update((m[0].Name, m[2]) for m in moving if m[2] is not None)
++            film = Film(self.view, self.doc, steps, self.shapes, {n: self.looks[n] for n in used}) if steps else None
++            show = Show(self.view, self.doc, moving, faces, self._words(change, now), film)
++            if now and (not self.shapes or out_of_sight(self.view, self.shapes, now, others)):
++                show.look_at(now, first=not self.shapes)
++
++    def _words(self, change, now):
++        marks = []
++        for name, word in change.words:
++            obj = self.doc.getObject(name)
++            while obj is not None and obj.Name not in now:
++                obj = obj.getParentGeoFeatureGroup() or next((o for o in obj.InList if o.Name in now), None)
++            if obj is not None:
++                marks.append(MeasureMath.Mark([now[obj.Name].BoundBox.Center], word))
++        return marks
++
++
++class Clock:
++    """The time of a movement: it stands while the window is busy, so that nothing of it is missed"""
++
++    LONGEST = 0.1  # seconds that one picture may take of it
++
++    def __init__(self):
++        self.time, self.last = 0.0, None
++
++    def tick(self):
++        now = time.monotonic()
++        if self.last is not None:
++            self.time += min(now - self.last, self.LONGEST)
++        self.last = now
++        return self.time
++
++
++class Film:
++    """The steps that made something new, one after the other. The parts they are seen in are out of the
++    picture until the last step is done"""
++
++    def __init__(self, view, doc, steps, before, used):
++        """before: the shapes seen before.  used: {name: look} of those that a step makes something else of"""
++        self.view, self.scene = view, Place(view, doc)
++        self.steps, self.before = steps, before
++        self.each = max(QUICKEST, min(STEP, FILM / len(steps)))
++        self.at_once = max(1, -(-len(steps) * QUICKEST // FILM))  # steps shown together
++        self.clock = Clock()
++        self.next = 0
++        self.standing = {}  # name of the object: its stand-in
++        self.glows = []
++        self.switches = []
++        last = {part: k for k, (_, _, _, part) in enumerate(steps)}
++        self.last = last
++        self.doc = doc
++        for part in last:
++            node = doc.getObject(part).ViewObject.SwitchNode
++            self.switches.append((part, node, node.whichChild.getValue()))
++            node.whichChild = -1
++            if part in before:  # it was there: seen as it was until its first step
++                self.standing[part] = Moving(self.scene, None, before[part], before[part], look_of(doc.getObject(part)))
++        for name, look in used.items():
++            self.standing[name] = Moving(self.scene, None, before[name], before[name], look)
++
++    def tick(self):
++        """False when it is over"""
++        self.glows = [g for g in self.glows if g.tick()]
++        due = int(self.clock.tick() / self.each * self.at_once) + 1
++        while self.next < min(due, len(self.steps)):
++            self._step(self.next, light=self.next >= due - 2)
++            self.next += 1
++        return self.next < len(self.steps) or bool(self.glows)
++
++    def _step(self, k, light):
++        obj, shape, eats, part = self.steps[k]
++        was = [self.before[n] for n in eats if n in self.before]  # what it is made from
++        for name in [n for n in self.standing if n in eats or n == part]:
++            gone = self.standing.pop(name)
++            was.append(gone.shape)
++            gone.end()
++        before = max(was, key=lambda s: s.BoundBox.DiagonalLength, default=None)
++        if self.last[part] == k:
++            self._reveal(part)
++            for name in [n for n, m in self.standing.items() if m.part_of == part]:
++                self.standing.pop(name).end()
++        else:
++            one = Moving(self.scene, None, shape, shape, look_of(self.doc.getObject(part)))
++            one.shape, one.part_of = shape, part
++            self.standing[obj.Name] = one
++        if light:
++            faces = AIWatchGui.new_faces(before, shape)
++            if faces:
++                self.glows.append(AIWatchGui.Glow(self.view, faces))
++
++    def _reveal(self, part):
++        for name, node, value in self.switches:
++            if name == part and node.whichChild.getValue() == -1:
++                node.whichChild = value
++
++    def end(self):
++        for one in [*self.standing.values(), *self.glows]:
++            one.end()
++        self.standing, self.glows = {}, []
++        for part, _, _ in self.switches:
++            self._reveal(part)
++
++
++def _moved(shape, old):
++    """The shape where the old one stood"""
++    shape = shape.copy(False)
++    shape.Placement = old.Placement
++    return shape
++
++
++def _touched(doc, change):
++    """The parts whose form may have changed: what was changed, and what it belongs to"""
++    names = set(change.changed) | set(change.new)
++    for name in list(names):
++        obj = doc.getObject(name)
++        around = obj.getParentGeoFeatureGroup() if obj is not None else None
++        if around is not None:
++            names.add(around.Name)
++    return names
++
++
++_shows = {}  # name of a document: Show
++
++
++def busy(name):
++    """Whether what was made is still being shown"""
++    one = _shows.get(name)
++    return one is not None and bool(one.film or one.parts)
++
++
++def stop(name):
++    one = _shows.pop(name, None)
++    if one is not None:
++        one.end()
++
++
++class Show(QtCore.QObject):
++    def __init__(self, view, doc, moving, faces, words, film=None):
++        super().__init__()
++        _shows[doc.Name] = self
++        self.name, self.view, self.scene = doc.Name, view, Place(view, doc)
++        self.parts = []
++        self.film = film
++        self.glide = None
++        for one in moving:
++            try:
++                self.parts.append(Moving(self.scene, *one))
++            except Exception as e:  # noqa: BLE001
++                App.Console.PrintLog("LiveMotion: %s\n" % e)
++        self.faces, self.glow, self.marks = faces, None, None
++        if words:
++            self.marks = FootBarGui.Marks(view)
++            self.marks.show(words)
++        self.time = Clock()
++        self.ticks = 0
++        self.clock = QtCore.QTimer(self)
++        self.clock.setInterval(15)
++        self.clock.timeout.connect(self.tick)
++        self.clock.start()
++
++    def look_at(self, shapes, first):
++        """The camera goes to where all of it is in sight"""
++        turn = App.Rotation(App.Vector(0, 0, 1), 45) * App.Rotation(App.Vector(1, 0, 0), 54.7356)
++        self.glide = AIWatchGui.Glide(self.view, _around(shapes), turn if first else None)
++
++    def tick(self):
++        try:
++            self._tick()
++        except (RuntimeError, ReferenceError):  # the view is gone
++            self.clock.stop()
++            _shows.pop(self.name, None)
++
++    def _tick(self):
++        if self.glide is not None and not self.glide.tick():
++            self.glide = None
++        gone = self.time.tick()
++        self.ticks += 1
++        if QtWidgets.QApplication.mouseButtons() == QtCore.Qt.LeftButton:  # the user goes on: all there at once
++            if self.film is not None:
++                self.film.end()
++                self.film = None
++            gone = self.time.time = max(gone, LASTS)
++        if self.film is not None and not self.film.tick():
++            self.film.end()
++            self.film = None
++        if self.parts or (self.glow is None and self.faces):
++            way = min(1.0, gone / LASTS) if self.parts else 1.0
++            for p in self.parts:
++                p.part(way * way * (3 - 2 * way))
++            if way >= 1:
++                for p in self.parts:
++                    p.end()
++                self.parts = []
++                if self.faces:
++                    self.glow = AIWatchGui.Glow(self.view, self.faces)
++                    self.faces = []
++        elif self.glow is not None and not self.glow.tick():
++            self.glow = None
++        if gone * 1000 > WORDS and self.marks is not None:
++            self.marks.close()
++            self.marks = None
++        if not (self.film or self.parts or self.glow or self.marks or self.glide or self.faces):
++            self.clock.stop()
++            if _shows.get(self.name) is self:
++                del _shows[self.name]
++
++    def end(self):
++        self.clock.stop()
++        for one in [*self.parts, self.glow, self.film]:
++            if one is not None:
++                one.end()
++        if self.marks is not None:
++            self.marks.close()
++        self.parts, self.glow, self.marks, self.film = [], None, None, None
+diff --git a/src/Mod/Unified/LiveReloadGui.py b/src/Mod/Unified/LiveReloadGui.py
+index 8157ceac7..7a2cf9b0d 100644
+--- a/src/Mod/Unified/LiveReloadGui.py
++++ b/src/Mod/Unified/LiveReloadGui.py
+@@ -1,9 +1,12 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+-"""変更を見張る: the open documents follow their files and the scripts that build them.
++"""The open documents follow their files, the scripts that build them and a command line at work on
++them, always: there is nothing to turn on.
+ 
+-Commands: Unified_WatchChanges (a toggle; the tool strip and Ctrl+K) and Unified_WatchScript
+-(見張るスクリプトを選ぶ: the script that builds the active document, kept in it). The start options
+---watch and --watch-script build.py turn it on (Application.cpp: the config Watch, WatchScript).
++A command line sends each step it recomputes, before anything is saved (LiveLink.py); what differs
++is brought into the open document (LiveApply.py) and seen as a movement (LiveMotionGui.py).
++
++Command: Unified_WatchScript (見張るスクリプトを選ぶ: the script that builds the active document, kept
++in it). The start option --watch-script build.py gives it (the config WatchScript).
+ 
+ A QFileSystemWatcher on each file and its folder (an editor that saves by writing a copy and
+ renaming it over the file takes the file out of the watcher: it is put back from the folder's
+@@ -12,6 +15,7 @@ signature is the one known (saved by FreeCAD itself, read already) is left alone
+ with changes not saved is never read over: the status bar says so.
+ """
+ 
++import functools
+ import os
+ import time
+ 
+@@ -19,6 +23,10 @@ import FreeCAD as App
+ import FreeCADGui as Gui
+ from PySide import QtCore, QtWidgets
+ 
++import Later
++import LiveApply
++import LiveLink
++import LiveMotionGui
+ import LiveReload
+ 
+ HERE = os.path.dirname(os.path.abspath(__file__))
+@@ -51,6 +59,11 @@ def _modified(doc):
+     return bool(gd is not None and gd.Modified)
+ 
+ 
++def _steps(doc):
++    """Another after a change here, or an Undo"""
++    return doc.UndoNames[:1] + [doc.UndoCount, doc.RedoCount]
++
++
+ def _select(doc, name, sub):
+     Gui.Selection.addSelection(doc.Name, name, sub)
+ 
+@@ -73,14 +86,25 @@ class Watcher(QtCore.QObject):
+         self.watched = {}  # path -> [kind, document name]
+         self.known = {}  # path -> signature last read or written by us
+         self.scripts = {}  # document name -> script given for it (--watch-script, the command)
++        self.link = None  # LiveLink.Window: what command lines send
++        self.from_outside = {}  # document name -> the undo steps it had after the last change from outside
++        self.streams = {}  # (process, its document) -> name of the document here
++        self.prints = {}  # document name -> (LiveFile prints of the file it is like, its undo steps then)
+         self.active = False
+         self.busy = False
+         self.reloads = 0  # what was done, for the tests
+         self.skipped = 0
++        self.follows = 0  # changes brought over piece by piece
+ 
+     # --------------------------------------------------------------------- on and off
+     def start(self):
+         self.active = True
++        try:
++            if App.ConfigGet("StartHidden") != "1":  # (nobody looks at a hidden window)
++                self.link = LiveLink.Window()
++                self.fs.addPath(self.link.folder)
++        except OSError as e:
++            App.Console.PrintLog("LiveLink: %s\n" % e)
+         App.addDocumentObserver(self._observer())
+         self.refresh()
+         self.poll.start()
+@@ -94,6 +118,9 @@ class Watcher(QtCore.QObject):
+         if paths:
+             self.fs.removePaths(paths)
+         self.watched.clear()
++        if self.link is not None:
++            self.link.close()
++            self.link = None
+         try:
+             App.removeDocumentObserver(self._observer())
+         except Exception:
+@@ -140,6 +167,20 @@ class Watcher(QtCore.QObject):
+                 self.known.setdefault(path, LiveReload.signature(path))
+             self.watched[path] = entry
+             self._watch(path)
++            if entry[0] == "file" and entry[1] not in self.prints:
++                self.prints[entry[1]] = None
++                self._learn_later(path, entry[1])
++        if self.link is not None:
++            self.link.says([p for p, (kind, _) in self.watched.items() if kind == "file"])
++
++    def _learn_later(self, path, name):
++        Later.later(500, functools.partial(self._learn, path, name), self)
++
++    def _learn(self, path, name):
++        """What the file says of each object, while the document is as the file is"""
++        doc = App.listDocuments().get(name)
++        if doc is not None and self.prints.get(name) is None and not _modified(doc) and LiveReload.signature(path) == self.known.get(path):
++            self.prints[name] = (LiveApply.prints_of(path), _steps(doc))
+ 
+     def _watch(self, path):
+         if os.path.exists(path) and path not in self.fs.files():
+@@ -155,6 +196,9 @@ class Watcher(QtCore.QObject):
+             self._arm()
+ 
+     def _folder_changed(self, folder):
++        if self.link is not None and folder == self.link.folder:
++            QtCore.QTimer.singleShot(0, self.take_steps)
++            return
+         # a save by rename: the new file is not watched any more; put it back, and look at it
+         for path in self.watched:
+             if os.path.dirname(path) == folder and LiveReload.signature(path) != self.known.get(path):
+@@ -178,6 +222,100 @@ class Watcher(QtCore.QObject):
+             self.handle(path)
+         self._arm()
+ 
++    # --------------------------------------------------------------------- a command line at work
++    def take_steps(self):
++        """What the command lines sent since"""
++        if self.link is None:
++            return
++        for note, model in self.link.arrived():
++            doc = App.listDocuments().get(self._stream(note))
++            if doc is None and model and not self.busy and not self._in_the_way(None):
++                doc = App.newDocument(note["doc"])
++                doc.Label = note["label"]
++                self.streams[(note["pid"], note["doc"])] = doc.Name
++                self._remember(doc)
++                Later.later(150, self.take_steps)  # its view has its size and its camera then
++                return
++            name = doc.Name if doc is not None else None
++            if self.busy or self._in_the_way(doc) or (name and LiveMotionGui.busy(name)):
++                Later.later(60, self.take_steps)  # what is there last is taken then
++                return
++            self.busy = True
++            try:
++                self._take_step(note, model, doc)
++            except Exception as e:  # noqa: BLE001
++                App.Console.PrintError("LiveLink: %s\n" % e)
++            finally:
++                self.busy = False
++                self.link.take(note)
++
++    def _stream(self, note):
++        """The name of the document here that a command line works on"""
++        if note["file"]:
++            for name, doc in App.listDocuments().items():
++                if doc.FileName and LiveLink.same_file(doc.FileName, note["file"]):
++                    return name
++        return self.streams.get((note["pid"], note["doc"]))
++
++    def _in_the_way(self, doc):
++        """The user is in the middle of something: a sketch, a task, a dialog"""
++        if QtCore.QThread.currentThread().loopLevel() > 1 or QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton:
++            return True
++        gd = Gui.getDocument(doc.Name) if doc is not None else None
++        return gd is not None and (gd.getInEdit() is not None or Gui.Control.activeDialog())
++
++    def _changed_here(self, doc):
++        """Whether the user changed it since, and did not save"""
++        return _modified(doc) and self.from_outside.get(doc.Name) != _steps(doc)
++
++    def _take_step(self, note, model, doc):
++        if doc is not None and self._changed_here(doc):
++            self.skipped += 1
++            _status(tr("{0} changed from the command line; not shown: the document has changes not saved").format(doc.Label))
++            return
++        if model and doc is not None:
++            self._follow(doc, model, tr("Being changed from the command line: {0}").format(note["label"]))
++        if doc is None:
++            return
++        if note.get("saved") and not doc.FileName:
++            doc.FileName = note["file"]
++            doc.Label = note["label"]
++        if note.get("saved"):
++            self.known[os.path.abspath(note["file"])] = None  # (compared once more when its event comes)
++            Gui.getDocument(doc.Name).Modified = False
++            _status(tr("Changed from the command line and saved: {0}").format(note["label"]))
++        elif note.get("over"):
++            Gui.getDocument(doc.Name).Modified = True  # what is seen is in no file: asked when it is closed
++            self._remember(doc)
++            _status(tr("The command line is done; {0} is not saved (Undo takes it back)").format(note["label"]))
++        self.refresh()
++
++    def _remember(self, doc):
++        self.from_outside[doc.Name] = _steps(doc)
++
++    def _follow(self, doc, path, words):
++        """doc made like the file, what changed shown as a movement. False when nothing differs"""
++        before = LiveMotionGui.Before(doc)
++        selection = LiveReload.selection_names(Gui.Selection.getSelectionEx(doc.Name))
++        try:
++            prints, steps = self.prints.get(doc.Name) or (None, None)
++            change = LiveApply.follow_file(doc, path, prints if steps == _steps(doc) else None)
++        finally:
++            Gui.Selection.clearSelection()
++            LiveReload._select_again(doc, _select, selection)
++        self._remember(doc)
++        self.prints[doc.Name] = (change.prints, _steps(doc))
++        Gui.getDocument(doc.Name).Modified = False
++        if not change:
++            return False
++        self.follows += 1
++        try:
++            before.show(change)
++        except Exception as e:  # noqa: BLE001  (the picture only; the document is right)
++            App.Console.PrintLog("LiveMotion: %s\n" % e)
++        _status(words)
++        return True
++
+     def handle(self, path):
+         """A watched file changed (after the quiet time): read again or run again"""
+         entry = self.watched.get(path)
+@@ -188,7 +326,7 @@ class Watcher(QtCore.QObject):
+             return  # gone for a moment (a rename), or what we read or saved ourselves
+         kind, name = entry
+         doc = App.listDocuments().get(name)
+-        if doc is not None and _modified(doc):
++        if doc is not None and self._changed_here(doc):
+             self.skipped += 1
+             _status(tr("{0} changed on disk; not read again: the document has changes not saved").format(
+                 os.path.basename(path)))
+@@ -210,7 +348,7 @@ class Watcher(QtCore.QObject):
+         path = os.path.abspath(path)
+         name = next((n for n, p in self.scripts.items() if p == path and n in App.listDocuments()), None)
+         doc = App.listDocuments().get(name)
+-        if self.busy or (doc is not None and _modified(doc) and not over_changes(doc)):
++        if self.busy or (doc is not None and self._changed_here(doc) and not over_changes(doc)):
+             return False
+         self.known[path] = LiveReload.signature(path)
+         self.busy = True
+@@ -222,6 +360,17 @@ class Watcher(QtCore.QObject):
+         return True
+ 
+     def _reload(self, doc):
++        path = os.path.abspath(doc.FileName)
++        try:
++            self._follow(doc, path, tr("{0} changed on disk").format(os.path.basename(path)))
++            self.known[path] = LiveReload.signature(path)
++            self.reloads += 1
++            return
++        except Exception as e:  # noqa: BLE001  (read as a whole then)
++            App.Console.PrintLog("LiveApply: %s\n" % e)
++        LiveMotionGui.stop(doc.Name)
++        self.prints[doc.Name] = None
++        self._learn_later(path, doc.Name)
+         selection = LiveReload.selection_names(Gui.Selection.getSelectionEx(doc.Name))
+         Gui.Selection.clearSelection()
+         try:
+@@ -271,6 +420,10 @@ class Watcher(QtCore.QObject):
+         """FreeCAD wrote this file: not a change from outside"""
+         path = os.path.abspath(filename)
+         self.known[path] = LiveReload.signature(path)
++        kind, name = self.watched.get(path, (None, None))
++        if kind == "file":
++            self.prints[name] = None
++            self._learn_later(path, name)
+ 
+ 
+ class _SaveObserver:
+@@ -281,6 +434,9 @@ class _SaveObserver:
+         self.watcher.saved(filename)
+ 
+     def slotDeletedDocument(self, doc):
++        LiveMotionGui.stop(doc.Name)
++        self.watcher.prints.pop(doc.Name, None)
++        self.watcher.from_outside.pop(doc.Name, None)
+         QtCore.QTimer.singleShot(0, self.watcher.refresh)
+ 
+ 
+@@ -323,49 +479,12 @@ def watcher():
+ 
+ 
+ def set_watching(on):
+-    """Turn watching on or off (the command's check mark follows)"""
++    """On from the start; off for the tests"""
+     w = watcher()
+     if on and not w.active:
+         w.start()
+-        _status(tr("Watching the open files for changes"))
+     elif not on and w.active:
+         w.stop()
+-        _status(tr("No longer watching the files"))
+-    action = _action()
+-    if action is not None and action.isChecked() != bool(on):
+-        action.blockSignals(True)
+-        action.setChecked(bool(on))
+-        action.blockSignals(False)
+-
+-
+-def _action():
+-    try:
+-        cmd = Gui.Command.get("Unified_WatchChanges")
+-        action = cmd.getAction()
+-        return action[0] if action else None
+-    except Exception:
+-        return None
+-
+-
+-class WatchChangesCommand:
+-    def GetResources(self):
+-        return {
+-            "Pixmap": "view-refresh",
+-            "MenuText": QT_TRANSLATE_NOOP("Unified_WatchChanges", "Watch Changes"),
+-            "ToolTip": QT_TRANSLATE_NOOP(
+-                "Unified_WatchChanges",
+-                "Show the model again when its file changes on disk, or the script that builds it "
+-                "(See Choose Script to Watch); never over changes not saved",
+-            ),
+-            "Checkable": False,
+-        }
+-
+-    def IsActive(self):
+-        return App.ActiveDocument is not None or watcher().active
+-
+-    def Activated(self, checked=None):
+-        # a checkable command gets the new state; from Gui.runCommand without one: switched
+-        set_watching(not watcher().active if checked is None else bool(checked))
+ 
+ 
+ class WatchScriptCommand:
+@@ -376,7 +495,7 @@ class WatchScriptCommand:
+             "ToolTip": QT_TRANSLATE_NOOP(
+                 "Unified_WatchScript",
+                 "The Python script that builds this model: run again when it changes and its model shown in "
+-                "place of this one (kept in the document; watching is turned on)",
++                "place of this one (kept in the document)",
+             ),
+         }
+ 
+@@ -394,15 +513,12 @@ class WatchScriptCommand:
+         set_watching(True)
+ 
+ 
+-Gui.addCommand("Unified_WatchChanges", WatchChangesCommand())
+ Gui.addCommand("Unified_WatchScript", WatchScriptCommand())
+ 
+ 
+ def start_from_command_line():
+-    """--watch, --watch-script build.py: on at the start; the script run once when no model is
+-    open (it shows the model)"""
+-    if App.ConfigGet("Watch") != "1":
+-        return
++    """On from the start. --watch-script build.py: the script run once when no model is open (it
++    shows the model)"""
+     script = App.ConfigGet("WatchScript")
+ 
+     def go():
+diff --git a/src/Mod/Unified/TestHelp.py b/src/Mod/Unified/TestHelp.py
+index 71248212a..eb35fb9b6 100644
+--- a/src/Mod/Unified/TestHelp.py
++++ b/src/Mod/Unified/TestHelp.py
+@@ -19,7 +19,7 @@ TOPICS = ["design-check", "contact", "assembly", "cables", "estimates", "step",
+ LOCALES = {"ja": "ja_JP.UTF-8", "en": "C"}
+ # Japanese the English help keeps on purpose: names in the window and the group the cables go in
+ EN_KEEPS = ["密着させる", "基板を読み込む", "基板の取付穴", "ねじを置く", "配線",
+-            "見張るスクリプトを選ぶ", "変更を見張る"]  # fmt: skip
++            "見張るスクリプトを選ぶ"]  # fmt: skip
+ JA = re.compile("[぀-ヿ㐀-鿿＀-￯]")
+ 
+ 
+diff --git a/src/Mod/Unified/TestLiveApply.py b/src/Mod/Unified/TestLiveApply.py
+new file mode 100644
+index 000000000..10ab456b1
+--- /dev/null
++++ b/src/Mod/Unified/TestLiveApply.py
+@@ -0,0 +1,316 @@
++# SPDX-License-Identifier: LGPL-2.1-or-later
++# What another program made of a document brought into the open one (LiveApply.py), and the folder
++# a command line and a window meet in (LiveLink.py):
++#   FreeCADCmd -t TestLiveApply
++
++import os
++import shutil
++import tempfile
++import unittest
++
++import FreeCAD as App
++import Part
++
++import CheckOnSave
++import LiveApply
++import LiveLink
++
++V = App.Vector
++
++
++class LiveCase(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp()
++        self.doc = App.newDocument("Live")
++        self.doc.UndoMode = 1
++        CheckOnSave.set_enabled(False)
++
++    def tearDown(self):
++        CheckOnSave.set_enabled(True)
++        for name in list(App.listDocuments()):
++            App.closeDocument(name)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def elsewhere(self, work):
++        """The document as another program made it: work(document) on a copy of it"""
++        path = os.path.join(self.tmp, "モデル.FCStd")
++        self.doc.saveCopy(path)
++        other = App.openDocument(path, hidden=True)
++        work(other)
++        other.recompute()
++        self.prints = LiveApply.prints_of(path)
++        out = os.path.join(self.tmp, "後.FCStd")
++        other.saveCopy(out)
++        App.closeDocument(other.Name)
++        return out
++
++    def follow(self, path):
++        return LiveApply.follow_file(self.doc, path)
++
++    def body(self):
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        sketch = body.newObject("Sketcher::SketchObject", "Sketch")
++        sketch.addGeometry(Part.Circle(V(), V(0, 0, 1), 5))
++        pad = body.newObject("PartDesign::Pad", "Pad")
++        pad.Profile, pad.Length = sketch, 10
++        self.doc.recompute()
++        return body
++
++
++class ApplyTest(LiveCase):
++    def test_nothing_changed(self):
++        self.body()
++        steps = self.doc.UndoCount
++        self.assertFalse(self.follow(self.elsewhere(lambda d: None)))
++        self.assertEqual(self.doc.UndoCount, steps)
++
++    def test_sizes_formulas_new_and_gone_in_one_step_of_undo(self):
++        body = self.body()
++        self.doc.addObject("Part::Box", "Box")
++        self.doc.addObject("Part::Cone", "Cone")
++        self.doc.recompute()
++
++        def work(d):
++            sheet = d.addObject("Spreadsheet::Sheet", "Sheet")
++            sheet.set("A1", "=7 mm")
++            sheet.setAlias("A1", "high")
++            d.Pad.Length = 25
++            d.Box.setExpression("Height", "Sheet.high")
++            d.removeObject("Cone")
++            part = d.addObject("App::Part", "Group")
++            part.addObject(d.addObject("Part::Sphere", "Ball"))
++            d.Box.addProperty("App::PropertyString", "Note", "Mine", "words").Note = "メモ"
++
++        steps = self.doc.UndoCount
++        change = self.follow(self.elsewhere(work))
++        self.assertEqual(self.doc.UndoCount, steps + 1)
++        self.assertAlmostEqual(body.Shape.BoundBox.ZMax, 25)
++        self.assertEqual(self.doc.Box.Height.Value, 7)
++        self.assertEqual(self.doc.Box.Note, "メモ")
++        self.assertEqual([o.Name for o in self.doc.Group.Group], ["Ball"])
++        self.assertIsNone(self.doc.getObject("Cone"))
++        self.assertIn("Ball", change.new)
++        self.assertEqual(change.gone, ["Cone"])
++        self.assertTrue(any("25" in w for _, w in change.words), change.words)
++        self.assertEqual([o.Name for o in self.doc.Objects if "Touched" in o.State], [])
++        self.assertTrue(self.doc.Ball.Visibility)
++        # it lives on here: the formula, the sketch
++        self.doc.Sheet.set("A1", "=9 mm")
++        self.doc.recompute()
++        self.assertEqual(self.doc.Box.Height.Value, 9)
++        self.doc.undo()
++        self.assertAlmostEqual(self.doc.Body.Shape.BoundBox.ZMax, 10)
++        self.assertIsNotNone(self.doc.getObject("Cone"))
++        self.assertEqual(sorted(App.listDocuments()), ["Live"])
++
++    def test_a_fillet_still_knows_its_edge(self):
++        """Names of edges made in the other program are known here: the model can be worked on"""
++        self.body()
++        for mine in (False, True):
++            if mine:  # this document has made names of its own since: the tables differ
++                self.tearDown()
++                self.setUp()
++                self.body()
++                path = self.elsewhere(self._rounded)
++                self.doc.addObject("PartDesign::Body", "Other").newObject("Sketcher::SketchObject", "Drawn")
++                self.doc.Drawn.addGeometry(Part.Circle(V(50, 0, 0), V(0, 0, 1), 3))
++                pad = self.doc.Other.newObject("PartDesign::Pad", "OtherPad")
++                pad.Profile, pad.Length = self.doc.Drawn, 4
++                self.doc.recompute()
++            else:
++                path = self.elsewhere(self._rounded)
++            with self.subTest(names_of_its_own=mine):
++                self.follow(path)
++                volume = self.doc.Fillet.Shape.Volume
++                self.assertNotIn("?", "".join(self.doc.Fillet.Base[1]))
++                self.doc.Pad.Length = 40
++                self.doc.recompute()
++                self.assertEqual(self.doc.Fillet.State, ["Up-to-date"])
++                self.assertEqual(self.doc.Hole.State, ["Up-to-date"])
++                self.assertAlmostEqual(self.doc.Fillet.Shape.BoundBox.ZMax, 40)
++                self.assertGreater(self.doc.Fillet.Shape.Volume, volume)
++                saved = os.path.join(self.tmp, "保存.FCStd")
++                self.doc.saveCopy(saved)
++                again = App.openDocument(saved, hidden=True)
++                again.Pad.Length = 30
++                again.recompute()
++                self.assertAlmostEqual(again.Fillet.Shape.BoundBox.ZMax, 30)
++                App.closeDocument(again.Name)
++
++    @staticmethod
++    def _rounded(d):
++        top = next(i for i, f in enumerate(d.Pad.Shape.Faces) if f.CenterOfMass.z > 9.9)
++        sketch = d.Body.newObject("Sketcher::SketchObject", "HoleSketch")
++        sketch.AttachmentSupport, sketch.MapMode = [(d.Pad, "Face%d" % (top + 1))], "FlatFace"
++        sketch.addGeometry(Part.Circle(V(), V(0, 0, 1), 2))
++        hole = d.Body.newObject("PartDesign::Pocket", "Hole")
++        hole.Profile, hole.Length = sketch, 3
++        d.recompute()
++        edge = next(i for i, e in enumerate(hole.Shape.Edges)
++                    if e.BoundBox.ZMin > 9.9 and abs(e.BoundBox.XMax - 5) < 1e-3)  # fmt: skip
++        fillet = d.Body.newObject("PartDesign::Fillet", "Fillet")
++        fillet.Base, fillet.Radius = (hole, ["Edge%d" % (edge + 1)]), 1
++
++    def test_another_kind_of_object_leaves_it_as_it_was(self):
++        self.doc.addObject("Part::Box", "Thing").Length = 12
++        self.doc.recompute()
++
++        def work(d):
++            d.removeObject("Thing")
++            d.addObject("Part::Sphere", "Thing")
++
++        with self.assertRaises(LiveApply.NotAlike):
++            self.follow(self.elsewhere(work))
++        self.assertEqual(self.doc.Thing.Length.Value, 12)
++        self.assertEqual(sorted(App.listDocuments()), ["Live"])
++
++    def test_what_is_used_up_is_hidden_as_the_buttons_do(self):
++        self.body()
++        self.doc.addObject("Part::Box", "Box")
++        self.doc.addObject("Part::Box", "Other")
++        self.doc.recompute()
++
++        def work(d):
++            tool = d.addObject("Part::Cylinder", "Tool")
++            cut = d.addObject("Part::Cut", "Cut")
++            cut.Base, cut.Tool = d.Box, tool
++            d.Other.Visibility = False
++
++        change = self.follow(self.elsewhere(work))
++        self.assertEqual([self.doc.getObject(n).Visibility for n in ("Box", "Tool", "Cut", "Other")], [False, False, True, False])
++        self.assertEqual(change.changed["Other"], ["Visibility"])
++        self.assertFalse(self.follow(self.elsewhere(lambda d: None)))
++
++    def test_into_an_empty_document(self):
++        self.body()
++        path = self.elsewhere(lambda d: None)
++        empty = App.newDocument("Empty")
++        change = LiveApply.follow_file(empty, path)
++        self.assertEqual({o.Name for o in empty.Objects}, {o.Name for o in self.doc.Objects})
++        self.assertAlmostEqual(empty.Body.Shape.Volume, self.doc.Body.Shape.Volume)
++        self.assertIn("Pad", change.new)
++        self.assertFalse(empty.Sketch.Visibility)
++        self.assertTrue(empty.Pad.Visibility and empty.Body.Visibility)
++
++
++class QuickApplyTest(ApplyTest):
++    """All of it once more, with only what differs in the files being read"""
++
++    def follow(self, path):
++        self.assertTrue(self.prints)
++        read, whole = [], LiveApply.opened
++
++        def opened(path, written=None, same=()):
++            read.append(len(same))
++            return whole(path, written, same)
++
++        LiveApply.opened = opened
++        try:
++            return LiveApply.follow_file(self.doc, path, self.prints)
++        finally:
++            LiveApply.opened = whole
++            self.read = read
++
++    def test_only_what_differs_is_read(self):
++        self.body()
++        for k in range(20):
++            self.doc.addObject("Part::Box", "Box%d" % k)
++        group = self.doc.addObject("App::Part", "Group")
++        group.addObjects([self.doc.Box1, self.doc.Box2])
++        self.doc.recompute()
++
++        def work(d):
++            d.Box3.Length = 25
++            d.Group.addObject(d.Box4)
++            d.addObject("Part::Fillet", "Round").Base = d.Box5  # its Label2 is "": an empty value before the link
++            d.Round.Edges = [(1, 1, 1)]
++
++        change = self.follow(self.elsewhere(work))
++        self.assertEqual(len(self.read), 1)  # at the first go
++        self.assertGreater(self.read[0], 20)
++        self.assertEqual(change.new, ["Round"])
++        self.assertIn("Box3", change.changed)
++        self.assertIn("Group", change.changed)
++        self.assertEqual(len(self.doc.Round.Shape.Faces), 7)
++        self.assertEqual(self.doc.Round.Base, self.doc.Box5)
++        self.assertAlmostEqual(self.doc.Box7.Shape.Volume, 1000)
++        self.doc.Box5.Length = 30
++        self.doc.recompute()
++        self.assertEqual(self.doc.Round.Shape.BoundBox.XLength, 30)
++
++    def test_a_file_that_says_nothing_new_is_not_opened(self):
++        self.body()
++        path = self.elsewhere(lambda d: None)
++        self.prints = LiveApply.prints_of(path)
++        self.assertFalse(self.follow(path))
++        self.assertEqual(self.read, [])
++
++
++class LinkTest(LiveCase):
++    def setUp(self):
++        super().setUp()
++        self.home, LiveLink.home = LiveLink.home, lambda: os.path.join(self.tmp, "live")
++        self.alone, LiveLink.windows = LiveLink.windows, self._windows
++        self.window = LiveLink.Window()
++
++    def tearDown(self):
++        LiveLink.home, LiveLink.windows = self.home, self.alone
++        super().tearDown()
++
++    def _windows(self):  # the window of this test runs in the same process
++        says = LiveLink.read_json(os.path.join(self.window.folder, "window.json"))
++        return [(self.window.folder, says["files"])] if says else []
++
++    def test_steps_arrive_the_last_one_counts(self):
++        path = os.path.join(self.tmp, "open.FCStd")
++        box = self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++        self.doc.saveAs(path)
++        sender = LiveLink.Sender()
++        sender.slotRecomputedDocument(self.doc)
++        self.assertEqual(self.window.arrived(), [])  # not open in the window
++        self.window.says([path])
++        for n in (20, 30):
++            box.Length = n
++            self.doc.recompute()
++            sender.free.clear()
++            sender.slotRecomputedDocument(self.doc)
++        sender.slotFinishSaveDocument(self.doc, path)
++        self.window.arrived()  # looked at while the window is busy: it is all there the next time
++        ((note, model),) = self.window.arrived()
++        self.assertTrue(note["saved"])
++        self.assertTrue(LiveLink.same_file(note["file"], path))
++        there = App.newDocument("There")
++        LiveApply.follow_file(there, model)
++        self.assertEqual(there.Box.Length.Value, 30)
++        self.window.take(note)
++        self.assertEqual(os.listdir(self.window.folder), ["window.json"])
++
++    def test_a_step_left_out_is_sent_at_the_end(self):
++        self.window.says([])
++        sender = LiveLink.Sender(everything=True)
++        box = self.doc.addObject("Part::Box", "Box")
++        self.doc.recompute()
++        sender.slotRecomputedDocument(self.doc)
++        box.Length = 77
++        self.doc.recompute()
++        sender.free[self.doc.Name] = float("inf")
++        sender.slotRecomputedDocument(self.doc)
++        self.assertEqual(sender.late, {self.doc.Name})
++        sender.finish()
++        ((note, model),) = self.window.arrived()
++        self.assertTrue(note["over"])
++        there = App.newDocument("There")
++        LiveApply.follow_file(there, model)
++        self.assertEqual(there.Box.Length.Value, 77)
++
++    def test_a_window_that_is_gone_is_forgotten(self):
++        dead = os.path.join(LiveLink.home(), "99999999")
++        os.makedirs(dead)
++        self.window.close()
++        LiveLink.Window()
++        self.assertFalse(os.path.exists(dead))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/Mod/Unified/TestLiveReload.py b/src/Mod/Unified/TestLiveReload.py
+index 9fc6c6d43..3df888c64 100644
+--- a/src/Mod/Unified/TestLiveReload.py
++++ b/src/Mod/Unified/TestLiveReload.py
+@@ -138,19 +138,15 @@ class ReloadTest(unittest.TestCase):
+ 
+ 
+ class SearchTest(unittest.TestCase):
+-    """Ctrl+K finds 変更を見張る and 見張るスクリプトを選ぶ by the words people use"""
++    """Ctrl+K finds 見張るスクリプトを選ぶ by the words people use"""
+ 
+     def test_words(self):
+         import CommandAliases
+         import CommandSearchCore as core
+ 
+         entries = core.prepare(core.load_catalog()["commands"], CommandAliases.ALIASES)
+-        placed = {"Unified_WatchChanges"}
+-        for query in ("変更を見張る", "見張る", "リロード", "再読み込み", "自動で読み直す", "Live reload", "Watch"):
+-            found = core.search(query, entries, placed=placed)
+-            self.assertTrue(found, query)
+-            self.assertEqual(found[0]["name"], "Unified_WatchChanges", query)
+-        for query in ("見張るスクリプトを選ぶ", "スクリプトを見張る", "Watch script"):
++        placed = set()
++        for query in ("見張るスクリプトを選ぶ", "スクリプトを見張る", "変更を見張る", "Watch script"):
+             found = core.search(query, entries, placed=placed)
+             self.assertTrue(found, query)
+             self.assertEqual(found[0]["name"], "Unified_WatchScript", query)
+diff --git a/src/Mod/Unified/TestLiveReloadGui.py b/src/Mod/Unified/TestLiveReloadGui.py
+index a8c9e177d..a79d29837 100644
+--- a/src/Mod/Unified/TestLiveReloadGui.py
++++ b/src/Mod/Unified/TestLiveReloadGui.py
+@@ -11,8 +11,12 @@ import unittest
+ 
+ import FreeCAD as App
+ import FreeCADGui as Gui
++import Part
+ from PySide import QtCore, QtWidgets
+ 
++import AIWatchGui
++import LiveApply
++import LiveMotionGui
+ import LiveReloadGui
+ 
+ 
+@@ -37,6 +41,7 @@ def wait(ms):
+ 
+ class WatchGuiTest(unittest.TestCase):
+     def setUp(self):
++        LiveReloadGui.set_watching(True)
+         self.tmp = tempfile.mkdtemp()
+         self.path = os.path.join(self.tmp, "watched.FCStd")
+         try:
+@@ -99,25 +104,199 @@ class WatchGuiTest(unittest.TestCase):
+             f.write(text + "  穴: hole 3 through on=底/topp\n")
+         self.assertTrue(wait_for(lambda: volume() == [4000]), volume())
+ 
+-    def test_the_toggle_command(self):
+-        self.assertIn("Unified_WatchChanges", Gui.listCommands())
++    def test_on_from_the_start_nothing_to_press(self):
++        self.assertNotIn("Unified_WatchChanges", Gui.listCommands())
+         self.assertIn("Unified_WatchScript", Gui.listCommands())
+-        action = Gui.Command.get("Unified_WatchChanges").getAction()[0]
+-        self.assertTrue(action.isCheckable())
+-        self.assertFalse(action.isChecked())
+-        action.trigger()
+-        self.assertTrue(action.isChecked())
+         self.assertTrue(LiveReloadGui.watcher().active)
+         self.assertIn(os.path.abspath(self.path), LiveReloadGui.watcher().fs.files())
+-        action.trigger()
+-        self.assertFalse(action.isChecked())
+-        self.assertFalse(LiveReloadGui.watcher().active)
+-        self.assertEqual(LiveReloadGui.watcher().fs.files(), [])
++
++    def _command_line(self, code, *options):
++        """A command line beside this window: the script run, its output"""
++        script = os.path.join(self.tmp, "work.py")
++        with open(script, "w", encoding="utf-8") as f:
++            f.write("import FreeCAD as App, time, os\npath = %r\n" % self.path + code)
++        exe = next(p for p in (os.path.join(App.getHomePath(), "bin", n) for n in ("FreeCADCmd", "freecadcmd", "FreeCADCmd.exe"))
++                   if os.path.exists(p))  # fmt: skip
++        run = QtCore.QProcess()
++        run.setProcessChannelMode(QtCore.QProcess.MergedChannels)
++        run.start(exe, [*options, script])
++        self.addCleanup(run.kill)
++        return run
++
++    def _ended(self, run):
++        self.assertTrue(wait_for(lambda: run.state() == QtCore.QProcess.NotRunning, 60000))
++        return bytes(run.readAll()).decode("utf-8", "replace")
++
++    def test_a_command_line_is_followed_before_it_saves(self):
++        run = self._command_line(
++            "d = App.openDocument(path)\n"
++            "for n in (20, 30, 40):\n"
++            "    d.Box.Length = n\n    d.recompute()\n    time.sleep(1.2)\n"
++        )
++        seen = []
++
++        def look():
++            v = self.doc.Box.Length.Value
++            if not seen or seen[-1] != v:
++                seen.append(v)
++            return v == 40
++
++        self.assertTrue(wait_for(look, 60000), seen)
++        self.assertEqual(seen, [10, 20, 30, 40])
++        self.assertEqual(self.doc.Box.Shape.BoundBox.XLength, 40)
++        out = self._ended(run)
++        self.assertNotIn("Error", out)
++        # it ended without saving: what is seen is in no file
++        self.assertTrue(wait_for(lambda: Gui.getDocument(self.doc.Name).Modified))
++        self.doc.undo()
++        self.assertEqual(self.doc.Box.Length.Value, 30)
++
++    def test_it_saves_and_the_window_has_the_same(self):
++        run = self._command_line("d = App.openDocument(path)\nd.Box.Length = 33\nd.recompute()\nd.save()\n")
++        self.assertTrue(wait_for(lambda: self.doc.Box.Length.Value == 33, 60000))
++        self._ended(run)
++        wait(1500)
++        self.assertFalse(Gui.getDocument(self.doc.Name).Modified)
++        self.assertEqual(self.doc.Box.Length.Value, 33)
++        self.assertEqual(os.listdir(LiveReloadGui.watcher().link.folder), ["window.json"])
++
++    def test_a_new_document_with_live_made_step_by_step(self):
++        made = os.path.join(self.tmp, "made.FCStd")
++        run = self._command_line(
++            "d = App.newDocument('Made')\n"
++            "b = d.addObject('Part::Box', 'Plate'); b.Length, b.Width, b.Height = 60, 40, 5\n"
++            "c = d.addObject('Part::Cylinder', 'Tool'); c.Radius = 5; c.Placement.Base = App.Vector(20, 20, 0)\n"
++            "k = d.addObject('Part::Cut', 'Cut'); k.Base, k.Tool = b, c\n"
++            "d.recompute()\nd.saveAs(%r)\n" % made, "--live")  # fmt: skip
++        self.assertTrue(wait_for(lambda: any(d.Label == "Made" for d in App.listDocuments().values()), 60000))
++        doc = next(d for d in App.listDocuments().values() if d.Label == "Made")
++        self.assertTrue(wait_for(lambda: LiveMotionGui.busy(doc.Name), 8000))  # shown one after the other
++        node = doc.Cut.ViewObject.SwitchNode
++        self.assertEqual(node.whichChild.getValue(), -1)
++        self.assertTrue(wait_for(lambda: not LiveMotionGui.busy(doc.Name), 8000))
++        self.assertGreaterEqual(node.whichChild.getValue(), 0)
++        self.assertFalse(doc.Plate.ViewObject.Visibility)
++        self._ended(run)
++        self.assertTrue(wait_for(lambda: doc.FileName == made))
++
++    def test_only_what_has_a_form_is_a_step(self):
++        body = self.doc.addObject("PartDesign::Body", "Body")
++        ball = body.newObject("PartDesign::AdditiveSphere", "Ball")
++        self.doc.recompute()
++        change = LiveApply.Change()
++        change.new = [o.Name for o in self.doc.Objects if o.Name != "Box"]  # with its origin, axes and planes
++        steps = LiveMotionGui.made_steps(self.doc, change, AIWatchGui.shown_shapes(self.doc))
++        self.assertEqual([(s[0].Name, s[3]) for s in steps], [(ball.Name, body.Name)])
++
++    def test_the_camera_follows_what_grows_out_of_the_picture(self):
++        view = Gui.getDocument(self.doc.Name).ActiveView
++        view.setCameraType("Orthographic")
++        view.viewIsometric()
++        view.fitAll()
++        wait(700)
++
++        def grown(size):
++            before = LiveMotionGui.Before(self.doc)
++            self.doc.Box.Length = size
++            self.doc.recompute()
++            change = LiveApply.Change()
++            change.changed["Box"] = ["Length", "Shape"]
++            camera = AIWatchGui.look(view.getCameraNode())
++            before.show(change)
++            wait(900)
++            return not AIWatchGui.same_look(view.getCameraNode(), camera)
++
++        self.assertTrue(grown(200))
++        left, below, right, above = LiveMotionGui._spread(view, self.doc.Box.Shape.BoundBox)
++        self.assertGreaterEqual(min(left, below), 0)
++        self.assertLessEqual(max(right, above), 1)
++        self.assertFalse(grown(190))  # still in sight: the view stays
++        view.getCameraNode().height = view.getCameraNode().height.getValue() / 8  # the user looks at a corner
++        self.assertFalse(grown(400))
++
++    def test_what_a_step_uses_stands_there_until_then(self):
++        before = LiveMotionGui.Before(self.doc)
++        ball = self.doc.addObject("Part::Sphere", "Ball")
++        cut = self.doc.addObject("Part::Cut", "Cut")
++        cut.Base, cut.Tool = self.doc.Box, ball
++        self.doc.recompute()
++        self.doc.Box.Visibility = ball.Visibility = False
++        change = LiveApply.Change()
++        change.new = ["Ball", "Cut"]
++        before.show(change)
++        show = LiveMotionGui._shows[self.doc.Name]
++        self.assertEqual(show.parts, [])  # nothing fades
++        self.assertEqual(list(show.film.standing), ["Box"])
++        self.assertTrue(wait_for(lambda: "Ball" in show.film.standing))
++        self.assertIn("Box", show.film.standing)
++        self.assertTrue(wait_for(lambda: not LiveMotionGui.busy(self.doc.Name)))
++        self.assertGreaterEqual(cut.ViewObject.SwitchNode.whichChild.getValue(), 0)
++
++    def test_what_only_moved_keeps_its_form_on_the_way(self):
++        a = Part.makeBox(10, 20, 30)
++        b = Part.Shape()
++        b.importBrepFromString(a.exportBrepToString())  # as it comes from a file
++        b.Placement = App.Placement(App.Vector(50, 0, 0), App.Rotation(App.Vector(0, 0, 1), 180))
++        self.assertFalse(a.isPartner(b))
++        self.assertTrue(LiveMotionGui.same_form(a, b))
++        self.assertFalse(LiveMotionGui.same_form(a, Part.makeBox(10, 20, 31)))
++        self.assertFalse(LiveMotionGui.same_form(a, Part.makeBox(10, 20, 30, App.Vector(1, 0, 0)).fuse(b)))
++        place = LiveMotionGui.Place(Gui.getDocument(self.doc.Name).ActiveView, self.doc)
++        moving = LiveMotionGui.Moving(place, None, a, b, ((0.8, 0.8, 0.8), 0.0))
++        moving.part(0.5)
++        self.assertEqual(moving.turn.translation.getValue().getValue(), (25, 0, 0))
++        self.assertAlmostEqual(App.Rotation(*moving.turn.rotation.getValue().getValue()).Angle, 1.5708, 3)
++        moving.end()
++
++    def test_what_moved_is_seen_moving_and_the_picture_is_left_as_it_was(self):
++        view = Gui.getDocument(self.doc.Name).ActiveView
++        parts = LiveMotionGui.Place(view, self.doc).node
++        self.assertGreaterEqual(parts.findChild(self.doc.Box.ViewObject.RootNode), 0)
++        nodes = parts.getNumChildren()
++        before = LiveMotionGui.Before(self.doc)
++        self.doc.Box.Length = 30
++        self.doc.recompute()
++        change = LiveApply.Change()
++        change.changed["Box"] = ["Length", "Shape"]
++        change.words = [("Box", "Length 10 mm → 30 mm")]
++        before.show(change)
++        show = LiveMotionGui._shows[self.doc.Name]
++        moving = show.parts[0]
++        self.assertFalse(moving.fades)
++        wide = lambda: max(p[0] for p in moving.at.point.getValues())  # noqa: E731
++        moving.part(0.5)
++        self.assertAlmostEqual(wide(), 20, 4)
++        self.assertTrue(wait_for(lambda: self.doc.Name not in LiveMotionGui._shows, 8000))
++        self.assertGreater(show.ticks, 10)
++        self.assertEqual(parts.getNumChildren(), nodes)
++        self.assertGreaterEqual(self.doc.Box.ViewObject.SwitchNode.whichChild.getValue(), 0)
++
++    def test_the_document_closed_while_something_moves(self):
++        for watched in (True, False):  # stopped when it closes, or left to itself
++            LiveReloadGui.set_watching(watched)
++            doc = App.newDocument("Closing")
++            box = doc.addObject("Part::Box", "Box")
++            doc.recompute()
++            wait(200)
++            before = LiveMotionGui.Before(doc)
++            box.Length = 30
++            doc.recompute()
++            change = LiveApply.Change()
++            change.changed["Box"] = ["Length", "Shape"]
++            before.show(change)
++            wait(100)
++            self.assertIn("Closing", LiveMotionGui._shows)
++            App.closeDocument("Closing")
++            wait(1500)
++            self.assertNotIn("Closing", LiveMotionGui._shows)
+ 
+     def test_a_file_changed_on_disk_is_read_again_camera_kept(self):
+         view = Gui.getDocument(self.doc.Name).ActiveView
++        view.setCameraType("Orthographic")
+         view.viewTop()
+         view.fitAll()
++        wait(700)
++        view.getCameraNode().height = view.getCameraNode().height.getValue() / 8  # looks at a corner of it
+         camera = view.getCamera()
+         LiveReloadGui.set_watching(True)
+         w = LiveReloadGui.watcher()
+diff --git a/src/Mod/Unified/help-index.md b/src/Mod/Unified/help-index.md
+index 11568e66d..86dee5729 100644
+--- a/src/Mod/Unified/help-index.md
++++ b/src/Mod/Unified/help-index.md
+@@ -41,7 +41,7 @@ freecad-plus が FreeCAD に足した機能の説明です。どのページも
+ |---|---|---|
+ | [図面を作る](drawings.md) | 3D のモデルから部品図: 中心線、全体・穴の位置・段・長穴の寸法、穴の表の記号、重ならない並べ方 | `drawings` |
+ | [形式の変換と書き出し](conversion.md) | `-o` で形式を変える、DWG の平面図、ブラウザの 3D、SVG・PowerPoint、図面の PDF、板の切断図 | `export`・`drawings` |
+-| [変わった分だけ作り直す・変更を見張る](rebuild-watch.md) | 変わった出力だけを作り直す（`--outputs-cache`）、ファイルやスクリプトが変わったら画面に出し直す（`--watch`） | `rebuild` |
++| [変わった分だけ作り直す・作業の途中を画面で見る](rebuild-watch.md) | 変わった出力だけを作り直す（`--outputs-cache`）、コマンドラインの作業を 1 手ずつ画面に映す（`--live`） | `rebuild` |
+ | [更新とランチャー](update.md) | 新しい版の確認と取得、`freecad-plus`・`freecadcmd-plus` のランチャー | `update` |
+ 
+ スクリプトから使う関数の一覧は `FreeCADCmd --help scripts`、そのまま貼って使える流れは `FreeCADCmd --help examples` にあります。
+diff --git a/src/Mod/Unified/rebuild-watch.md b/src/Mod/Unified/rebuild-watch.md
+index 59856f7d9..5b1a9203c 100644
+--- a/src/Mod/Unified/rebuild-watch.md
++++ b/src/Mod/Unified/rebuild-watch.md
+@@ -1,4 +1,4 @@
+-# 変わった分だけ作り直す・変更を見張る
++# 変わった分だけ作り直す・作業の途中を画面で見る
+ 
+ ## 何をするか
+ 
+@@ -7,28 +7,38 @@
+ 
+ - **変わった分だけ作り直す（`--outputs-cache`）**: 出力ごとに「何から作ったか」を記録し、次の実行で
+   それが同じなら作らずに「変わっていないので飛ばした: x.png」と出します。
+-- **変更を見張る（`--watch`・「変更を見張る」）**: 開いている .FCStd がディスクで変わったら、または
+-  モデルを作る Python のスクリプトが変わったら、画面のモデルを出し直します。
++- **作業の途中を画面で見る**: freecad-plus の画面を開いたままコマンドラインでモデルを直すと、その様子が
++  1 手ずつ画面に映ります。押すボタンはありません。
+ 
+ ## 画面での使い方
+ 
+-道具の列の「**変更を見張る**」（Ctrl+K で「見張る」「リロード」でも出ます）を押すと見張りが始まり、もう一度
+-押すと止まります。起動のときに `--watch` を付けても始まります。
++画面でモデルを開いておき、別の端末からコマンドラインで同じファイルを直すだけです。
+ 
+-- 開いている .FCStd がほかのプログラム（スクリプト・別の FreeCAD・同期ソフト）で書き換わると、開き直します。
+-  カメラの向きと、選んでいた物（名前が同じなら）はそのままです。
++```
++FreeCADCmd edit.py              画面で開いているファイルを直す → 途中も画面に映る
++FreeCADCmd make.py --live       新しく作る文書も画面に映す
++```
++
++- **保存の前から映ります**。スクリプトが `recompute()` するたびに、その時点のモデルが画面へ届きます。
++  動いた部品は滑って移り、大きさの変わった部品は伸び縮みし、変わった面が光ります。変わった寸法は
++  「長さ 50 mm → 80 mm」のように出ます。
++- **一度の計算でまとめて作った物は、作った順に 1 手ずつ現れます**（板を作る → 穴を開ける → 角を丸める）。
++  全部で長くても 5 秒ほどです。待たずに触れば、すぐに最後の形になります。
++- カメラの向き・ツリー・選んでいた物はそのままです。1 回の変更は「元に戻す」1 回で戻せます。
++- コマンドラインが保存せずに終わったときは、映ったモデルが「保存していない変更」として残ります。
++- 送る手間はコマンドラインの時間の 2 割までです。重いモデルで計算が続くときは、間の手を飛ばして新しいものを映します。
++- 開いている .FCStd がほかのプログラム（別の FreeCAD・同期ソフト）で書き換わったときも、違う所だけを直します。
+ - 「**見張るスクリプトを選ぶ…**」でモデルを作るスクリプトを選ぶと、スクリプトを保存するたびに実行し直し、
+   できた文書を今の文書と入れ替えます。スクリプトは文書に覚えるので（文書の Meta の `WatchScript`）、
+   次に開いたときも見張ります。スクリプトが新しい文書を作らず、開いている文書に作る作り方なら、その文書のまま
+   計算し直します。
+ - スクリプトがエラーになったときは、レポートビューに理由（トレースバック）を出し、画面のモデルは前のままです。
+-- **保存していない変更があるときは読み直しません**。ステータスバーに「保存していない変更があるので
+-  読み直しませんでした」と出ます。保存すると、ディスクの変更は上書きされます。
++- **画面で直して保存していない文書には、上から重ねません**。ステータスバーで知らせます。
++  保存すると、ディスクの変更は上書きされます。
+ - 名前を変えて保存するエディタ（一時ファイルに書いて置き換える）でも見張れます。続けて何度も書かれたときは、
+   静かになってから 0.3 秒後に 1 回だけ読み直します。FreeCAD が自分で保存したときは読み直しません。
+ 
+ ```
+-freecad-plus model.FCStd --watch               開いたファイルを見張る
+ freecad-plus --watch-script build.py           スクリプトを実行して表示し、変わったら実行し直す
+ freecad-plus model.FCStd --watch-script build.py
+ ```
+-- 
+2.43.0
+
