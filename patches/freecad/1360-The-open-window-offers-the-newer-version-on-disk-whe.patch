@@ -1,0 +1,218 @@
+From 464c12a3674460081c1992c306a28689aff2a233 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 17:06:35 +0900
+Subject: [PATCH 1360/1362] The open window offers the newer version on disk
+ when it has changes not saved
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../translations/UnifiedWording_ja.ts         | 28 ++++++++
+ src/Mod/Unified/LiveReloadGui.py              | 72 ++++++++++++++++++-
+ src/Mod/Unified/TestLiveReloadGui.py          | 24 +++++++
+ 3 files changed, 123 insertions(+), 1 deletion(-)
+
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index ad91a086f..7effa86ce 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -15612,6 +15612,34 @@ need wall(箱) &gt;= 2      # 守りたいこと。作るたびに確かめる
+         <source>design files</source>
+         <translation>設計ファイル</translation>
+     </message>
++    <message>
++        <source>{0}: there is a newer version on disk</source>
++        <translation>{0}: ディスクに新しい版があります</translation>
++    </message>
++    <message>
++        <source>Not shown yet: there are changes here that are not saved</source>
++        <translation>ここに保存していない変更があるので、まだ映していません</translation>
++    </message>
++    <message>
++        <source>Show the newer version</source>
++        <translation>新しい版を映す</translation>
++    </message>
++    <message>
++        <source>The changes made here go; Undo brings them back</source>
++        <translation>ここでの変更は消えます。「元に戻す」で戻せます</translation>
++    </message>
++    <message>
++        <source>Go on as it is (saving writes over the newer version on disk)</source>
++        <translation>このまま続ける（保存すると、ディスクの新しい版に上書きします）</translation>
++    </message>
++    <message>
++        <source>{0}: the newer version is shown (Undo brings back what was here)</source>
++        <translation>{0}: 新しい版を映しました（「元に戻す」で、さっきの状態に戻せます）</translation>
++    </message>
++    <message>
++        <source>The newer version cannot be shown over the changes: save them under another name and open {0} again</source>
++        <translation>変更の上に新しい版を映せませんでした。別の名前で保存してから、{0} を開き直してください</translation>
++    </message>
+     <message>
+         <source>{0} changed on disk; not read again: the document has changes not saved</source>
+         <translation>{0} がディスクで変わりましたが、保存していない変更があるので読み直しませんでした</translation>
+diff --git a/src/Mod/Unified/LiveReloadGui.py b/src/Mod/Unified/LiveReloadGui.py
+index 7a2cf9b0d..e809f13ca 100644
+--- a/src/Mod/Unified/LiveReloadGui.py
++++ b/src/Mod/Unified/LiveReloadGui.py
+@@ -12,7 +12,8 @@ A QFileSystemWatcher on each file and its folder (an editor that saves by writin
+ renaming it over the file takes the file out of the watcher: it is put back from the folder's
+ event), the events let through after 300 ms of quiet (LiveReload.Debouncer). A file whose
+ signature is the one known (saved by FreeCAD itself, read already) is left alone. A document
+-with changes not saved is never read over: the status bar says so.
++with changes not saved is never read over: a bar at the foot of its view says so, with a button that
++takes the new version (one step of Undo).
+ """
+ 
+ import functools
+@@ -23,11 +24,13 @@ import FreeCAD as App
+ import FreeCADGui as Gui
+ from PySide import QtCore, QtWidgets
+ 
++import FootBarGui
+ import Later
+ import LiveApply
+ import LiveLink
+ import LiveMotionGui
+ import LiveReload
++from ThemeColors import dress
+ 
+ HERE = os.path.dirname(os.path.abspath(__file__))
+ 
+@@ -330,8 +333,12 @@ class Watcher(QtCore.QObject):
+             self.skipped += 1
+             _status(tr("{0} changed on disk; not read again: the document has changes not saved").format(
+                 os.path.basename(path)))
++            if kind == "file":
++                NewerBar.tell(doc, path, functools.partial(self.take_newer, path))
+             return
+         self.known[path] = sig
++        if doc is not None:
++            NewerBar.settled(doc.Name)
+         self.busy = True
+         try:
+             if kind == "file" and doc is not None:
+@@ -342,6 +349,28 @@ class Watcher(QtCore.QObject):
+             self.busy = False
+         self.refresh()
+ 
++    def take_newer(self, path):
++        """The button of NewerBar: the document made like the file, over the changes not saved. It is
++        one step of Undo; when that cannot be done nothing is changed"""
++        doc = App.listDocuments().get(self.watched.get(path, (None, None))[1])
++        if self.busy or doc is None:
++            return
++        self.busy = True
++        try:
++            self._follow(doc, path, tr("{0}: the newer version is shown (Undo brings back what was here)").format(
++                os.path.basename(path)))
++            self.known[path] = LiveReload.signature(path)
++            self.reloads += 1
++        except Exception as e:  # noqa: BLE001  (said; the document stays)
++            App.Console.PrintLog("LiveApply: %s\n" % e)
++            _status(tr("The newer version cannot be shown over the changes: save them under another name and open {0} "
++                       "again").format(os.path.basename(path)))  # fmt: skip
++            return
++        finally:
++            self.busy = False
++        NewerBar.settled(doc.Name)
++        self.refresh()
++
+     def make_now(self, path, over_changes):
+         """Run the script or the design file again because it was asked for; over_changes(doc): whether
+         what was changed in the window since may go. True when it ran"""
+@@ -422,10 +451,51 @@ class Watcher(QtCore.QObject):
+         self.known[path] = LiveReload.signature(path)
+         kind, name = self.watched.get(path, (None, None))
+         if kind == "file":
++            NewerBar.settled(name)
+             self.prints[name] = None
+             self._learn_later(path, name)
+ 
+ 
++class NewerBar(FootBarGui.FootBar):
++    """The file has a newer version than the document, which has changes not saved: said until it is
++    settled, not for the eight seconds of the status bar (the window had a * and nothing told that it
++    showed an old state; field report, 2026-12-24)"""
++
++    WIDEST = 0
++    bars = {}  # {name of the document: its bar}
++
++    @classmethod
++    def tell(cls, doc, path, take):
++        view = _view_of(doc)
++        if doc.Name in cls.bars or view is None or not hasattr(view, "graphicsView"):
++            return
++        cls.bars[doc.Name] = cls(doc, view, path, take)
++
++    @classmethod
++    def settled(cls, name):
++        bar = cls.bars.get(name)
++        if bar is not None:
++            bar.end()
++
++    def __init__(self, doc, view, path, take):
++        super().__init__("NewerBar", doc, view)
++        self.name = doc.Name
++        self.row.addWidget(QtWidgets.QLabel(tr("{0}: there is a newer version on disk").format(os.path.basename(path))))
++        why = QtWidgets.QLabel(tr("Not shown yet: there are changes here that are not saved"))
++        dress(why, "color: {quiet};")
++        self.row.addWidget(why)
++        self.take = QtWidgets.QPushButton(tr("Show the newer version"))
++        self.take.setToolTip(tr("The changes made here go; Undo brings them back"))
++        dress(self.take, "QPushButton { background: {accent}; color: {on_accent}; border: none; border-radius: 6px; "
++                         "padding: 4px 12px; }")  # fmt: skip
++        self.take.clicked.connect(take)
++        self.row.addWidget(self.take)
++        self.begin(tr("Go on as it is (saving writes over the newer version on disk)"))
++
++    def leave(self):
++        self.bars.pop(self.name, None)
++
++
+ class _SaveObserver:
+     def __init__(self, watcher):
+         self.watcher = watcher
+diff --git a/src/Mod/Unified/TestLiveReloadGui.py b/src/Mod/Unified/TestLiveReloadGui.py
+index a79d29837..f12684cbb 100644
+--- a/src/Mod/Unified/TestLiveReloadGui.py
++++ b/src/Mod/Unified/TestLiveReloadGui.py
+@@ -325,12 +325,36 @@ class WatchGuiTest(unittest.TestCase):
+         self.assertTrue(wait_for(lambda: w.skipped > skipped), "no notice")
+         self.assertEqual(w.reloads, reloads)
+         self.assertEqual(self.doc.Box.Length.Value, 21)
++        self.assertTrue(LiveReloadGui.NewerBar.bars[self.doc.Name].isVisible())
+         self.doc.save()  # FreeCAD's own save: not read again
++        self.assertEqual(LiveReloadGui.NewerBar.bars, {})
+         Gui.getDocument(self.doc.Name).Modified = False
+         wait(1200)
+         self.assertEqual(w.reloads, reloads)
+         self.assertEqual(self.doc.Box.Length.Value, 21)
+ 
++    def test_the_newer_version_on_disk_is_offered(self):
++        self.doc.UndoMode = 1
++        self.doc.openTransaction("by hand")
++        self.doc.Box.Length = 21
++        self.doc.recompute()
++        self.doc.commitTransaction()
++        Gui.getDocument(self.doc.Name).Modified = True
++        self._write_other(42)
++        bars = LiveReloadGui.NewerBar.bars
++        self.assertTrue(wait_for(lambda: self.doc.Name in bars), "no bar")
++        bar = bars[self.doc.Name]
++        self.assertLessEqual(bar.sizeHint().width(), bar.width())
++        if os.environ.get("NEWER_SHOT"):
++            wait(300)
++            Gui.getMainWindow().grab().save(os.environ["NEWER_SHOT"])
++        bar.take.click()
++        self.assertTrue(wait_for(lambda: self.doc.Box.Length.Value == 42), "not taken")
++        self.assertIsNotNone(self.doc.getObject("Cylinder"))
++        self.assertEqual(bars, {})
++        self.doc.undo()
++        self.assertEqual(self.doc.Box.Length.Value, 21)
++
+     def test_a_script_run_again_when_it_changes(self):
+         script = os.path.join(self.tmp, "build.py")
+         with open(script, "w", encoding="utf-8") as f:
+-- 
+2.43.0
+

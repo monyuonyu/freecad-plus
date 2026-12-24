@@ -1,0 +1,611 @@
+From 61958fd5d0debc6643d88871f5ea29ffd340b0bb Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 16:58:00 +0900
+Subject: [PATCH 1358/1362] L key and its swing in the assembly check; a screw
+ sits on the face given; parts a section did not cut
+
+- tool {short, swing}: the room an L key needs, all around the screw in steps of 5 degrees
+- Fastener.place: a flat face given is the seat, also when the part has one further out
+- Design check and --section: the halves have to lie on their sides of the plane too
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/ViewTools.cpp                |  34 +++-
+ src/Mod/Part/PartViews.py                     |   3 +-
+ src/Mod/Unified/AssemblySequence.py           | 147 ++++++++++++++----
+ src/Mod/Unified/DesignCheck.py                |  28 ++--
+ src/Mod/Unified/Fastener.py                   |  39 ++++-
+ .../translations/UnifiedWording_ja.ts         |   4 +-
+ .../Gui/Resources/translations/Unified_ja.ts  |   8 +-
+ src/Mod/Unified/TestAssemblySequence.py       |  33 ++++
+ src/Mod/Unified/TestFastener.py               |  20 +++
+ src/Mod/Unified/assembly-sequence.md          |  15 +-
+ src/Mod/Unified/design-check.md               |   2 +-
+ 11 files changed, 274 insertions(+), 59 deletions(-)
+
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index 929424a01..6127ed6be 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -718,14 +718,28 @@ double volumeOf(const TopoDS_Shape& shape)
+     return props.Mass();
+ }
+ 
++// Whether no vertex of the shape is more than 1 um beyond the plane, on the side its normal
++// points to (side 1) or on the other (side -1)
++bool within(const TopoDS_Shape& shape, const gp_Pln& plane, int side)
++{
++    for (TopExp_Explorer it(shape, TopAbs_VERTEX); it.More(); it.Next()) {
++        const gp_Vec away(plane.Location(), BRep_Tool::Pnt(TopoDS::Vertex(it.Current())));
++        if (side * away.Dot(gp_Vec(plane.Axis().Direction())) > 1e-3) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ // Whether a cut of the shape is worth measuring: nothing was left of a shape on both sides of the
+-// plane, or it has a face thinner than 0.01 mm (as DesignCheck._find_scar). Solids only
+-bool mayLoseMaterial(const TopoDS_Shape& shape, const TopoDS_Shape& result)
++// plane, or something was left beyond it, or the shape has a face thinner than 0.01 mm (as
++// DesignCheck._find_scar). Solids only
++bool mayLoseMaterial(const TopoDS_Shape& shape, const TopoDS_Shape& result, const gp_Pln& plane)
+ {
+     if (!TopExp_Explorer(shape, TopAbs_SOLID).More()) {
+         return false;
+     }
+-    if (!TopExp_Explorer(result, TopAbs_FACE).More()) {
++    if (!TopExp_Explorer(result, TopAbs_FACE).More() || !within(result, plane, 1)) {
+         return true;
+     }
+     for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
+@@ -739,15 +753,17 @@ bool mayLoseMaterial(const TopoDS_Shape& shape, const TopoDS_Shape& result)
+     return false;
+ }
+ 
+-// Whether what the cut kept and what it took away make up the shape again
+-bool keepsVolume(const TopoDS_Shape& shape, BRepAlgoAPI_Cut& cut, const TopoDS_Shape& tool, double fuzzy)
++// Whether what the cut kept and what it took away lie on their sides of the plane and make up the
++// shape again. The volumes alone are not enough: a part was kept whole, with nothing taken away
++bool keepsVolume(const TopoDS_Shape& shape, BRepAlgoAPI_Cut& cut, const TopoDS_Shape& tool, double fuzzy, const gp_Pln& plane)
+ {
+     const double whole = volumeOf(shape);
+     if (whole <= 0) {
+         return true;  // nothing to go by
+     }
+     auto taken = boolean<BRepAlgoAPI_Common>(shape, tool, fuzzy);
+-    return taken && std::fabs(volumeOf(cut.Shape()) + volumeOf(taken->Shape()) - whole) < 1e-4 * whole;
++    return taken && within(cut.Shape(), plane, 1) && within(taken->Shape(), plane, -1)
++        && std::fabs(volumeOf(cut.Shape()) + volumeOf(taken->Shape()) - whole) < 1e-4 * whole;
+ }
+ 
+ }  // namespace
+@@ -879,7 +895,9 @@ std::vector<SceneItem> Part::ViewTools::sectionItems(
+         };
+         std::unique_ptr<BRepAlgoAPI_Cut> made = boolean<BRepAlgoAPI_Cut>(in.shape, tool, 0.0);
+         double shift = 0.0;  // of the plane that was cut with, along N
+-        if (made && mayLoseMaterial(in.shape, made->Shape()) && !keepsVolume(in.shape, *made, tool, 0.0)) {
++        const gp_Pln wanted(P, N);
++        if (made && mayLoseMaterial(in.shape, made->Shape(), wanted)
++            && !keepsVolume(in.shape, *made, tool, 0.0, wanted)) {
+             // Two earlier cuts nearly in the same place left faces too thin for the boolean: it
+             // drops solids and says nothing. Once more with a tolerance that takes such faces as
+             // one, then with the plane a hair aside: no picture shows 0.02 mm.
+@@ -891,7 +909,7 @@ std::vector<SceneItem> Part::ViewTools::sectionItems(
+                 move.SetTranslation(gp_Vec(N) * aside);
+                 const TopoDS_Shape moved = tool.Moved(TopLoc_Location(move));
+                 auto again = boolean<BRepAlgoAPI_Cut>(in.shape, moved, fuzzy);
+-                if (again && keepsVolume(in.shape, *again, moved, fuzzy)) {
++                if (again && keepsVolume(in.shape, *again, moved, fuzzy, wanted.Transformed(move))) {
+                     made = std::move(again);
+                     shift = aside;
+                     good = true;
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index 86f3d5574..eec9f39b2 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -788,8 +788,7 @@ def _tell_section_problems(made, entries, section):
+         _SECTIONS_TOLD.add(key)
+         App.Console.PrintWarning((translate(
+             "CommandLine", "--section: {0} could not be cut and is shown whole") if whole else translate(
+-            "CommandLine", "--section: {0} loses material where it is cut: the picture shows less of it than there "
+-            "is. Two cuts nearly in the same place are the usual cause (see --design-check)")).format(e.label) + "\n")
++            "CommandLine", "--section: {0} cannot be cut properly here: the picture shows it wrong. Two cuts nearly in the same place are the usual cause (see --design-check)")).format(e.label) + "\n")
+ 
+ 
+ def _hex(color, shade=1.0):
+diff --git a/src/Mod/Unified/AssemblySequence.py b/src/Mod/Unified/AssemblySequence.py
+index 11a70c1ca..f881aa885 100644
+--- a/src/Mod/Unified/AssemblySequence.py
++++ b/src/Mod/Unified/AssemblySequence.py
+@@ -107,7 +107,9 @@ TOOLS = {
+     "M10": {"key": 16.0, "socket": 23.0, "length": 130.0},
+     "M12": {"key": 18.0, "socket": 26.0, "length": 150.0},
+ }
+-TOOL_NAMES = {"key": "六角レンチ・ドライバ", "socket": "ソケットレンチ"}
++TOOL_NAMES = {"key": "六角レンチ・ドライバ", "socket": "ソケットレンチ", "l_key": "L 形の六角レンチ"}
++KEY_SWING = 60.0  # degrees a hexagon is turned before the key can be put in anew
++KEY_STEP = 5.0    # the directions the long side of an L key is tried in, degrees apart
+ 
+ COLOR_PLACED = (0.74, 0.76, 0.80)
+ COLOR_NEW = (1.0, 0.55, 0.10)
+@@ -829,29 +831,109 @@ def _head_only(screw_shape, start, axis, length, d):
+ 
+ 
+ def tool_for(screw_obj, overrides=None, step_tool=None):
+-    """(kind, diameter, length, size) of the tool of a screw: the step's "tool", the sequence's
+-    "tools" for its size, else TOOLS; None when it has no size"""
++    """(kind, diameter, length, size, L key) of the tool of a screw: the step's "tool", the
++    sequence's "tools" for its size, else TOOLS; None when it has no size. L key: (how far its
++    short side stands out of the head, degrees it has to swing), or None for a straight tool"""
+     kind, size = _fastener_data(screw_obj)
+     tkind = "socket" if kind == "hex_bolt" else "key"
+-    if isinstance(step_tool, dict):
+-        return (tkind, float(step_tool["diameter"]), float(step_tool["length"]), size)
+-    if overrides and size in overrides:
+-        d, L = overrides[size]
+-        return (tkind, float(d), float(L), size)
++    given = step_tool if isinstance(step_tool, dict) else (overrides or {}).get(size)
++    if isinstance(given, dict):
++        return _given_tool(given, tkind, size)
++    if given:
++        d, L = given
++        return (tkind, float(d), float(L), size, None)
+     row = TOOLS.get(size)
+     if row is None:
+         return None
+-    return (tkind, row[tkind], row["length"], size)
+-
+-
+-def tool_shape(screw_shape, start, axis, diameter, length):
+-    """The tool as a cylinder coaxial with the screw, from the top of its head away from the tip"""
++    return (tkind, row[tkind], row["length"], size, None)
++
++
++def _given_tool(given, tkind, size):
++    for key in ("diameter", "length"):
++        if key not in given:
++            raise ValueError('工具には "diameter" と "length" が要ります（%s がありません）' % key)
++    d, L = float(given["diameter"]), float(given["length"])
++    if "short" not in given:
++        if "swing" in given:
++            raise ValueError('工具の "swing"（振る角度）は L 形のレンチだけです。"short"（頭から出る短い側の長さ）も書いてください')
++        return (tkind, d, L, size, None)
++    short, swing = float(given["short"]), float(given.get("swing", KEY_SWING))
++    if not 0 < d < short:
++        raise ValueError('L 形のレンチの "short" は太さ "diameter" より長くしてください')
++    if L <= d or not 0 < swing <= 360:
++        raise ValueError('L 形のレンチの "length" は太さより長く、"swing" は 0 より大きく 360 以下にしてください')
++    return ("l_key", d, L, size, (short, swing))
++
++
++def _key_sweep(center, axis, across, angle, step, diameter, length):
++    """Where the long side of an L key is while it turns from angle to angle + step (degrees):
++    wide as the key at the screw, wider toward its end"""
++    half = math.radians(step / 2.0)
++    way = App.Rotation(axis, angle + step / 2.0).multVec(across)
++    side = axis.cross(way)
++    r = diameter / 2.0
++    low = center - axis * r
++    end = way * length
++    near, far = side * r, side * (r + length * math.tan(half))
++    ring = [low - near, low + near, low + end + far, low + end - far]
++    return Part.Face(Part.makePolygon(ring + ring[:1])).extrude(axis * diameter)
++
++
++def key_room(head_top, out, diameter, length, short, swing, obstacles, tolerance):
++    """The room to turn an L key: its long side is tried all around in steps of KEY_STEP.
++    (degrees free in one go, the names in the way, the shape of the key and of its swing)"""
++    out = V(out).normalize()
++    across = out.cross(V(1, 0, 0) if abs(out.x) < 0.9 else V(0, 1, 0)).normalize()
++    center = head_top + out * (short - diameter / 2.0)
++    stem = Part.makeCylinder(diameter / 2.0, short, head_top, out)
++    disc = Part.makeCylinder(length / math.cos(math.radians(KEY_STEP / 2)) + diameter, diameter,
++                             center - out * (diameter / 2.0), out)
++    count = int(round(360.0 / KEY_STEP))
++    sweeps = [_key_sweep(center, out, across, k * KEY_STEP, KEY_STEP, diameter, length) for k in range(count)]
++    blocked, names, stopped = [set() for _ in range(count)], [], False
++    for name, shape in obstacles:
++        vol = _overlap(stem, shape)
++        if vol is not None and vol > tolerance:
++            names.append(name)
++            stopped = True
++            continue
++        if not shape.BoundBox.intersect(disc.BoundBox):
++            continue
++        near = shape.common(disc)  # the little of a large part that can be in the way
++        if near.isNull() or near.Volume <= tolerance:
++            continue
++        for k, sweep in enumerate(sweeps):
++            vol = _overlap(sweep, near)
++            if vol is None or vol > tolerance:
++                blocked[k].add(name)
++    if stopped:
++        return 0.0, names, stem
++    # the longest run of free directions, over the end of the circle too
++    free = [not b for b in blocked]
++    best, at, run = 0, 0, 0
++    for k in range(2 * count):
++        run = run + 1 if free[k % count] else 0
++        if run > best and run <= count:
++            best, at = run, k - run + 1
++    degrees = best * KEY_STEP
++    if degrees < swing:
++        names = sorted({n for b in blocked for n in b})
++    shown = [sweeps[(at + i) % count] for i in range(min(best or count, int(math.ceil(swing / KEY_STEP))))]
++    return degrees, names, Part.makeCompound([stem] + shown)
++
++
++def head_top(screw_shape, start, axis):
++    """Where the axis of the screw comes out of its head"""
+     if screw_shape.countElement("Vertex"):
+         lo = min(V(p.X, p.Y, p.Z).sub(start).dot(axis) for p in screw_shape.Vertexes)
+     else:
+         lo = _extent(screw_shape, axis)[0] - start.dot(axis)
+-    base = start + axis * lo
+-    return Part.makeCylinder(diameter / 2.0, length, base, axis * -1.0)
++    return start + axis * lo
++
++
++def tool_shape(screw_shape, start, axis, diameter, length):
++    """The tool as a cylinder coaxial with the screw, from the top of its head away from the tip"""
++    return Part.makeCylinder(diameter / 2.0, length, head_top(screw_shape, start, axis), axis * -1.0)
+ 
+ 
+ # ------------------------------------------------------------------ the check
+@@ -989,21 +1071,34 @@ def check_step(step, placed, opt, doc):
+         if spec is None:
+             res["tool"] = {"checked": False, "reason": "呼び径が表に無い"}
+         else:
+-            tkind, tdia, tlen, size = spec
++            tkind, tdia, tlen, size, l_key = spec
+             screw_shape = None
+             for ob, sh in zip(step.objs, step.shapes):
+                 if ob is o:
+                     screw_shape = sh
+-            tshape = tool_shape(screw_shape or step.shape, s0, axis, tdia, tlen)
+-            step.tool_shape = tshape
+             thits = []
+-            for name, ob in placed:
+-                vol = _overlap(tshape, ob)
+-                if vol is not None and vol > opt["overlap_mm3"]:
+-                    thits.append({"part": name, "label": _label(doc, name), "volume": _r(vol, 3)})
+-            res["tool"] = {"checked": True, "kind": tkind, "size": size, "diameter": tdia, "length": tlen,
+-                           "clear": not thits, "hits": thits}  # fmt: skip
+-            if thits:
++            res["tool"] = {"checked": True, "kind": tkind, "size": size, "diameter": tdia, "length": tlen}
++            if l_key:
++                short, swing = l_key
++                room, names, tshape = key_room(head_top(screw_shape or step.shape, s0, axis), axis * -1.0, tdia, tlen,
++                                               short, swing, placed, opt["overlap_mm3"])  # fmt: skip
++                thits = [{"part": n, "label": _label(doc, n)} for n in names]
++                res["tool"].update(short=short, swing=swing, free_angle=_r(room), clear=room >= swing, hits=thits)
++            else:
++                tshape = tool_shape(screw_shape or step.shape, s0, axis, tdia, tlen)
++                for name, ob in placed:
++                    vol = _overlap(tshape, ob)
++                    if vol is not None and vol > opt["overlap_mm3"]:
++                        thits.append({"part": name, "label": _label(doc, name), "volume": _r(vol, 3)})
++                res["tool"].update(clear=not thits, hits=thits)
++            step.tool_shape = tshape
++            if l_key and thits:
++                issues.append({"severity": ERROR, "code": "tool_blocked", "part": thits[0]["label"],
++                               "message": "%s を回せない: 続けて振れるのは %g° まで（要るのは %g°）。太さ %g mm・長い側 %g mm・"
++                                          "頭から出る短い側 %g mm で、%s に当たる"
++                                          % (TOOL_NAMES[tkind], room, swing, tdia, tlen, short,
++                                             "、".join(h["label"] for h in thits))})  # fmt: skip
++            elif thits:
+                 issues.append({"severity": ERROR, "code": "tool_blocked", "part": thits[0]["label"],
+                                "message": "工具が入らない: %s（%s の概略、直径 %g mm・長さ %g mm、頭の上に同軸）が %s に当たる"
+                                           % (TOOL_NAMES[tkind], size, tdia, tlen,
+@@ -1116,7 +1211,7 @@ def check(doc=None, spec=None, service=(), progress=None, **opt):
+     spec = spec or tree_sequence(doc)
+     file_opt = {k: spec[k] for k in ("margin", "tolerance", "step", "tool_check") if k in spec}
+     if isinstance(spec.get("tools"), dict):
+-        file_opt["tools"] = {str(k): tuple(float(x) for x in val) for k, val in spec["tools"].items()}
++        file_opt["tools"] = {str(k): val if isinstance(val, dict) else tuple(float(x) for x in val) for k, val in spec["tools"].items()}
+     opt = options(file_opt, **opt)
+     steps, shapes, rest = build_steps(doc, spec)
+     opt["floor"] = min((s.BoundBox.ZMin for s in shapes.values()), default=-math.inf)
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index b3d1841b7..608ab6a16 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -56,7 +56,7 @@ RULES = {
+     "shape_not_loaded": QT_TRANSLATE_NOOP("DesignCheck", "Shape not read from the file"),
+     "feature_error": QT_TRANSLATE_NOOP("DesignCheck", "Step failed to compute"),
+     "invalid_shape": QT_TRANSLATE_NOOP("DesignCheck", "Broken shape"),
+-    "scarred": QT_TRANSLATE_NOOP("DesignCheck", "Shape falls apart when cut"),
++    "scarred": QT_TRANSLATE_NOOP("DesignCheck", "Shape that cannot be cut properly"),
+     "split": QT_TRANSLATE_NOOP("DesignCheck", "Part split into pieces"),
+     "not_solid": QT_TRANSLATE_NOOP("DesignCheck", "Not a closed solid"),
+     "interference": QT_TRANSLATE_NOOP("DesignCheck", "Parts overlap"),
+@@ -1034,10 +1034,10 @@ def iter_check_shapes(doc, issues, opt, shapes):
+             # sections are still wrong
+             issues.append(Issue(
+                 WARNING if imported else ERROR, "scarred",
+-                translate("DesignCheck", "{0}: cut at {1} = {2} mm, the two halves have {3} % of the volume of the whole. "
+-                          "Two cuts nearly in the same place left a face thinner than {4} mm; sections, drawings "
+-                          "and further cuts lose material. Make the two cuts exactly the same, or one cut").format(
+-                    o.Label, "XYZ"[scar[1]], short_number(scar[2]), round(scar[3] * 100), opt["sliver_mm"]),
++                translate("DesignCheck", "{0}: a cut at {1} = {2} mm goes wrong: material disappears or is not cut off. "
++                          "Two cuts nearly in the same place left a face thinner than {3} mm; sections, drawings "
++                          "and further cuts come out wrong. Make the two cuts exactly the same, or one cut").format(
++                    o.Label, "XYZ"[scar[1]], short_number(scar[2]), opt["sliver_mm"]),
+                 [n], scar[0]))
+         solids = key[0]  # as the fingerprint counts them
+         # 分かれていて困るのは部品（Body）だけ。組み合わせ・配列・読み込んだ形は、わざと分かれていることが多い
+@@ -1069,12 +1069,13 @@ _SCAR_RUNNING = {}  # {(fingerprint, mm): (thread, result)}, as _VALID_RUNNING
+ 
+ def _find_scar(shape, mm):
+     """Whether the shape loses material when it is cut where two earlier cuts lie nearly in the
+-    same place: None, or (point, axis 0-2, where on the axis, volume of the halves / whole).
++    same place: None, or (point, axis 0-2, where on the axis).
+ 
+     A hole of 8 mm cut again 0.0001 mm aside leaves faces 0.0001 mm wide. isValid() finds nothing
+     wrong with them, but a plane through one gave halves with a third of the material, and a
+-    section left the part out without a word (field report, 2026-12-24). So: only where there is
+-    such a face, cut there and add up the volumes. Shapes without one cost the look at their faces."""
++    section left the part out without a word (field report, 2026-12-24); at other planes it was not
++    cut at all. So: only where there is such a face, cut there, add up the volumes and look on
++    which side the halves are. Shapes without one cost the look at their faces."""
+     for solid in shape.Solids:
+         whole = solid.Volume
+         points = [v.Point for f in solid.Faces if f.Area < mm * f.Length / 2 for v in f.Vertexes]
+@@ -1094,11 +1095,14 @@ def _find_scar(shape, mm):
+             start[axis] = at
+             box = Part.makeBox(*size, App.Vector(*start))
+             try:
+-                kept = (solid.common(box).Volume + solid.cut(box).Volume) / whole
++                beyond, before = solid.common(box), solid.cut(box)
++                good = (abs(beyond.Volume + before.Volume - whole) < 1e-4 * whole
++                        and all(v.Point[axis] > at - 1e-3 for v in beyond.Vertexes)
++                        and all(v.Point[axis] < at + 1e-3 for v in before.Vertexes))
+             except Exception:
+-                kept = 0.0  # no halves at all
+-            if abs(kept - 1) > 1e-4:
+-                return p, axis, at, kept
++                good = False  # no halves at all
++            if not good:
++                return p, axis, at
+     return None
+ 
+ 
+diff --git a/src/Mod/Unified/Fastener.py b/src/Mod/Unified/Fastener.py
+index 87f87c8e3..3057272ab 100644
+--- a/src/Mod/Unified/Fastener.py
++++ b/src/Mod/Unified/Fastener.py
+@@ -442,6 +442,25 @@ def _probe(shape, origin, axis, radius, reach):
+     return min(ts), max(ts)
+ 
+ 
++def _seat_face(shape, origin, axis, radius):
++    """Whether origin is on a flat face of the shape a screw going along the axis can sit on:
++    square to the axis, looking back at the head, with some of it under the head"""
++    import Part
++
++    at = Part.Vertex(origin)
++    for f in shape.Faces:
++        box = f.BoundBox
++        box.enlarge(radius)
++        if not box.isInside(origin) or type(f.Surface).__name__ != "Plane":
++            continue
++        u0, u1, v0, v1 = f.ParameterRange
++        if f.normalAt((u0 + u1) / 2, (v0 + v1) / 2).dot(axis) > -1 + 1e-6:
++            continue
++        if abs((f.Surface.Position - origin).dot(axis)) <= 0.05 and f.distToShape(at)[0] <= radius:
++            return True
++    return False
++
++
+ def _reach(shapes, origin):
+     box = App.BoundBox()
+     for s in shapes:
+@@ -671,6 +690,22 @@ def plan(kind, size, length=None, position=(0, 0, 0), direction=(0, 0, -1), thro
+         raise ValueError("ねじの軸の上に、通す部品もねじ込む部品もありません（位置と向きを確かめてください）")
+     # The surface: where the first part begins (a point clicked a little off is moved onto it)
+     t0 = min(spans[o.Name][0] for o in through + tapped)
++    if t0 < -0.05 and any(_seat_face(shapes[o.Name], origin, n, foot) for o in through + tapped):
++        # A face was given that lies deeper than the outside of the part (the bottom of a step or
++        # of a counterbore): the head goes there. It was moved out to the outermost face, 12 mm
++        # away, with a note only (field report, 2026-12-24)
++        p.notes.append("指定した面（いちばん外の面より {:.2f} mm 奥）に頭を座らせます。".format(-t0))
++        t0 = 0.0
++        before = [o for o in through + tapped if spans[o.Name][1] <= 0.05]
++        for o in before:
++            p.warnings.append("{} は座面より手前だけにあります。穴は開けません。".format(o.Label))
++        through = [o for o in through if o not in before]
++        tapped = [o for o in tapped if o not in before]
++        spans = {k: (max(a, 0.0), b) for k, (a, b) in spans.items()}
++        above = [o.Label for o in p.through + p.tapped
++                 if _probe(shapes[o.Name], origin - n * (reach + 0.05), n, foot - 0.5, reach)]
++        if above:
++            p.warnings.append("頭と座金の通り道に {} の材料があります。座面まで入りません。".format("・".join(above)))
+     if abs(t0) > 0.05:
+         p.notes.append("位置を部品の面まで {:+.2f} mm 動かしました。".format(t0))
+     origin = origin + n * t0
+@@ -1103,7 +1138,9 @@ def place(kind, size, length=None, position=(0, 0, 0), direction=(0, 0, -1), thr
+         "HB" (JIS B 1180, 全ねじ); size: "M2" … "M12"; length: mm, or None to take the shortest
+         standard length that holds and does not hit what is beyond.
+     position: where the screw comes in, on the surface of the first part (model coordinates);
+-        direction: into the parts (toward the tip).
++        direction: into the parts (toward the tip). On a flat face of a part (the bottom of a
++        step, of a counterbore) the head sits on that face; anywhere else the point is moved
++        onto the outermost face of the parts along the direction.
+     through: the parts it goes through (clearance holes, JIS B 1001 class `clearance_class` 1–3;
+         the first one gets the countersink of a countersunk screw, or a counterbore if
+         `counterbore` is true); tapped: the part it screws into (a tapped hole with a cosmetic
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index a8aa39344..ad91a086f 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -783,8 +783,8 @@ so that self intersection is avoided.</source>
+         <translation>--section: {0} を切れなかったので、切らずに描いています</translation>
+     </message>
+     <message>
+-        <source>--section: {0} loses material where it is cut: the picture shows less of it than there is. Two cuts nearly in the same place are the usual cause (see --design-check)</source>
+-        <translation>--section: {0} は切った所で形が欠けます。絵には実際より少なく描かれています。ほぼ同じ場所を2度切ったことが主な原因です（--design-check で確かめられます）</translation>
++        <source>--section: {0} cannot be cut properly here: the picture shows it wrong. Two cuts nearly in the same place are the usual cause (see --design-check)</source>
++        <translation>--section: {0} はここで正しく切れません。絵の形は実際と違います。ほぼ同じ場所を2度切ったことが主な原因です（--design-check で確かめられます）</translation>
+     </message>
+     <message>
+         <source>--highlight-interference: the two pictures differ in size</source>
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 6ff55a510..68eadbb5c 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -528,8 +528,8 @@
+         <translation>不正な拘束</translation>
+     </message>
+     <message>
+-        <source>Shape falls apart when cut</source>
+-        <translation>切ると欠ける形</translation>
++        <source>Shape that cannot be cut properly</source>
++        <translation>正しく切れない形</translation>
+     </message>
+     <message>
+         <source>Very short edges</source>
+@@ -576,8 +576,8 @@
+         <translation>{0}: {1} は、形に使う最後の手順（{2}）より後にあるので、部品の形を変えていない</translation>
+     </message>
+     <message>
+-        <source>{0}: cut at {1} = {2} mm, the two halves have {3} % of the volume of the whole. Two cuts nearly in the same place left a face thinner than {4} mm; sections, drawings and further cuts lose material. Make the two cuts exactly the same, or one cut</source>
+-        <translation>{0}: {1} = {2} mm で切ると、2つの半分を足しても元の体積の {3} % にしかならない。ほぼ同じ場所を2度切ったため、幅 {4} mm 未満の面が残っている。断面・図面・次の切り抜きで形が欠ける。2つの切り口をぴったり同じにするか、1つにまとめる</translation>
++        <source>{0}: a cut at {1} = {2} mm goes wrong: material disappears or is not cut off. Two cuts nearly in the same place left a face thinner than {3} mm; sections, drawings and further cuts come out wrong. Make the two cuts exactly the same, or one cut</source>
++        <translation>{0}: {1} = {2} mm で切ると、形の一部が消えるか、切れずに残る。ほぼ同じ場所を2度切ったため、幅 {3} mm 未満の面が残っている。断面・図面・次の切り抜きがおかしくなる。2つの切り口をぴったり同じにするか、1つにまとめる</translation>
+     </message>
+     <message>
+         <source>{0} consists of {1} separate pieces</source>
+diff --git a/src/Mod/Unified/TestAssemblySequence.py b/src/Mod/Unified/TestAssemblySequence.py
+index f9f4e6a2b..3d2cf1387 100644
+--- a/src/Mod/Unified/TestAssemblySequence.py
++++ b/src/Mod/Unified/TestAssemblySequence.py
+@@ -152,6 +152,39 @@ class TestAssemblySequence(unittest.TestCase):
+         self.assertIn("path_blocked", self.codes(bat))
+         self.assertIn("Lid", AS.summary_text(rep))
+ 
++    def test_the_room_an_l_key_needs(self):
++        def room(obstacle, short=18):
++            return AS.key_room(V(0, 0, 0), V(0, 0, 1), 3, 63, short, 60, [("Wall", obstacle)], 1e-3)
++
++        wall = Part.makeBox(200, 10, 30, V(-100, 10, 0))  # 10 mm beside the screw: a half turn is left
++        degrees, names, _ = room(wall)
++        self.assertTrue(180 <= degrees <= 200, degrees)
++        self.assertEqual(names, [])
++        self.assertEqual(room(wall, short=40)[0], 360)  # a short side that reaches over the wall
++        pit = Part.makeCylinder(80, 30).cut(Part.makeCylinder(20, 30))
++        self.assertEqual(room(pit)[:2], (0, ["Wall"]))
++        slot = pit.cut(Part.makeBox(100, 20, 30, V(0, -10, 0)))  # room for the key, none to swing it
++        degrees, names, _ = room(slot)
++        self.assertTrue(0 < degrees < 60, degrees)
++        self.assertEqual(names, ["Wall"])
++        lid = Part.makeBox(20, 20, 2, V(-10, -10, 10))
++        self.assertEqual(room(lid)[:2], (0, ["Wall"]))
++
++    def test_an_l_key_of_a_step(self):
++        model(self.doc, shelf=True)
++        step = {"parts": SCREW, "direction": "axis", "distance": 15,
++                "tool": {"diameter": 3, "length": 40, "short": 8}}  # fmt: skip
++        spec = {"steps": ["BasePlate", "Bracket", "Shelf", step]}
++        tool = self.step(AS.check(self.doc, spec).report, 4)["tool"]
++        self.assertEqual((tool["kind"], tool["swing"], tool["clear"]), ("l_key", 60, True), tool)
++        step["tool"]["short"] = 100
++        screw = self.step(AS.check(self.doc, spec).report, 4)
++        self.assertFalse(screw["tool"]["clear"])
++        self.assertIn("tool_blocked", self.codes(screw))
++        step["tool"] = {"diameter": 3, "length": 40, "swing": 60}
++        with self.assertRaises(ValueError):
++            AS.check(self.doc, spec)
++
+     def test_screw_tool_blocked(self):
+         model(self.doc, shelf=True)
+         spec = {"steps": ["BasePlate", "Bracket", "Shelf",
+diff --git a/src/Mod/Unified/TestFastener.py b/src/Mod/Unified/TestFastener.py
+index 56d12b433..7e122c4a8 100644
+--- a/src/Mod/Unified/TestFastener.py
++++ b/src/Mod/Unified/TestFastener.py
+@@ -165,6 +165,26 @@ class PlaceTest(unittest.TestCase):
+         overlaps, _fits = _overlaps(doc)
+         self.assertEqual(overlaps, [])
+ 
++    def test_the_head_sits_on_the_face_given(self):
++        # the bottom of a step, 12 mm below the top: the head went to the top (field report 2026-12-24)
++        step = self.doc.addObject("Part::Feature", "Step")
++        step.Shape = Part.makeBox(40, 40, 20).cut(Part.makeBox(30, 40, 12, V(10, 0, 8)))
++        self.doc.recompute()
++        p = F.plan("CB", "M4", None, (25, 20, 8), (0, 0, -1), tapped=[step], washer=None)
++        self.assertAlmostEqual(p.origin.z, 8)
++        self.assertEqual(p.warnings, [])
++        # a hole as wide as the screw is above the seat: said
++        bore = self.doc.addObject("Part::Feature", "Bore")
++        bore.Shape = Part.makeBox(40, 40, 20).cut(Part.makeCylinder(2.5, 12, V(20, 20, 8)))
++        self.doc.recompute()
++        p = F.plan("CB", "M4", None, (20, 20, 8), (0, 0, -1), tapped=[bore], washer=None)
++        self.assertAlmostEqual(p.origin.z, 8)
++        self.assertTrue(any("頭と座金の通り道" in w for w in p.warnings), p.warnings)
++        # a point in the air is still moved onto the part, and one inside it out to its surface
++        for z in (25, 15):
++            p = F.plan("CB", "M4", None, (5, 20, z), (0, 0, -1), tapped=[step], washer=None)
++            self.assertAlmostEqual(p.origin.z, 20)
++
+     def test_t_slot_bottom(self):
+         """The field report: an M5 through a 4 mm plate into a T-nut in a T-slot; 12 hits the bottom
+         of the slot, 10 is right"""
+diff --git a/src/Mod/Unified/assembly-sequence.md b/src/Mod/Unified/assembly-sequence.md
+index 4c66f328e..7270174c6 100644
+--- a/src/Mod/Unified/assembly-sequence.md
++++ b/src/Mod/Unified/assembly-sequence.md
+@@ -55,10 +55,10 @@ YAML でも同じ形です（`.yaml`・`.yml`）。手順の並びだけ（`[...
+ | `direction` | 部品が**入っていく向き**。`-Z`（上から下へ）、`+X`、`[x, y, z]`、`"x,y,z"`、`axis`。既定は `-Z` |
+ | `axis` | 「ねじを置く」のねじの軸（元の部品の `FastenerShankAxis`）に沿って。ねじごとに 1 手順。頭の側の座金は一緒に、ナットは先の側から |
+ | `distance` | 動く距離（mm）。既定は向きに沿った大きさ + `margin`（5 mm） |
+-| `tool` | `{"diameter": 7, "length": 70}` でこの手順の工具、`false` で工具を調べない |
++| `tool` | `{"diameter": 7, "length": 70}` でこの手順の工具、`false` で工具を調べない。L 形の六角レンチは `short` を足す（下の「工具の表」） |
+ | `support` | `false` で支えを調べない（手で持っておく部品など） |
+ | `note` | 組む人への一言（「4 本とも仮締めしてから」など）。下の「組み立てを見せるページ」で手順と一緒に出る |
+-| `tools` | 呼び径ごとの工具 `{"M4": [直径, 長さ]}` |
++| `tools` | 呼び径ごとの工具 `{"M4": [直径, 長さ]}`。`tool` と同じ `{…}` でも書ける |
+ | `service` | 取り出しの確認（下の `--service` と同じ書き方） |
+ | `margin`, `tolerance`, `step` | 動き始めの余裕、支えの許容差（0.1 mm）、道筋を進める刻み（1 mm） |
+ 
+@@ -119,6 +119,15 @@ FreeCADCmd model.FCStd --assembly-sequence seq.json --export-web model.html
+ | M10 | 16 | 23 | 130 |
+ | M12 | 18 | 26 | 150 |
+ 
++### L 形の六角レンチ
++
++`"tool": {"diameter": 3, "length": 63, "short": 18, "swing": 60}`
++
++- `diameter` 太さ、`length` 長い側、`short` 短い側のうち**頭から出ている**長さ、`swing` 続けて振る角度（既定 60°。
++  六角穴なので、60° 振れれば差し替えて回し続けられます）
++- 長い側をぐるりと 5° ずつ向けて、続けて `swing` 度振れる所が 1 か所でもあれば合格です
++- 報告の `free_angle` は、続けて振れるいちばん広い角度です
++
+ ## 取り出し（保守）の確認
+ 
+ ```
+@@ -160,7 +169,7 @@ info, frames = AS.render_video(res, "assembly.mp4", frames_dir=None, frames_per_
+   手順 10 個に 21 分かかっていました。同じ形の試験で 5〜6 倍速く、結果は同じ）
+ 
+ - 回す動きは刻んで調べる（形を掃く厳密な検査はまっすぐの動きだけ）
+-- 工具は円柱の概略。L 形の六角レンチの曲がりや、回すための空間は見ない
++- 工具は円柱の概略。L 形の六角レンチは `short` を書いたときだけ、回す空間まで見る（曲がりの丸みは見ない）
+ - 置かれていない部品（順序に無い部品）は相手にしない（要約に名前を出す）
+ 
+ [freecad-plus の使い方（目次）](help-index.md)
+diff --git a/src/Mod/Unified/design-check.md b/src/Mod/Unified/design-check.md
+index 0d0bc8415..1c4fdf574 100644
+--- a/src/Mod/Unified/design-check.md
++++ b/src/Mod/Unified/design-check.md
+@@ -9,7 +9,7 @@
+ - 同じ形の部品が同じ位置に二重にある（`duplicate`。スクリプトで同じ部品を2回置いたときなど。重なりの一覧に埋もれないよう別の規則で出す）
+ - ファイルから読めなかった形、失敗した手順、空のボディ・使われない手順
+ - 壊れた形・分かれた形・立体でない形・とても短い辺
+-- 切ると欠ける形（`scarred`。穴をほんの少しずらして2度切ったなどで、壊れた形とは判定されないのに、断面や次の切り抜きで体積が減る形）
++- 正しく切れない形（`scarred`。穴をほんの少しずらして2度切ったなどで、壊れた形とは判定されないのに、断面や次の切り抜きで一部が消えたり、切れずに残ったりする形）
+ - スケッチの拘束の矛盾・重複・不正、図面の寸法・ビューが形を見失った、成り立たないジョイント
+ - どこにも触れていない部品、土台につながっていない部品の島、ねじがかかっていないねじ（`contact`）
+ - 関節を端から端まで動かすと、ほかの部品に当たる物（`motion_overlap`。下の「動かすと重なる」）
+-- 
+2.43.0
+

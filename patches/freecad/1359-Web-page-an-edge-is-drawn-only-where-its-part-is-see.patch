@@ -1,0 +1,177 @@
+From c50bbbaa8154f42609afa6e9abeaca7337ba42c3 Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 17:04:19 +0900
+Subject: [PATCH 1359/1362] Web page: an edge is drawn only where its part is
+ seen; an overlap says it was allowed before
+
+- The edges of parts under a thin sheet showed through it, and the cut of a thin sheet was drawn
+  over its top. The page now asks which part is in front around each point of an edge
+- Design check: a part deleted and made anew by another name (Bolt, Bolt001) lost its allowance
+  without a word
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/PartWebViewer.html               | 31 +++++++++++++++----
+ src/Mod/Unified/AllowedOverlaps.py            | 16 ++++++++++
+ src/Mod/Unified/DesignCheck.py                |  5 +++
+ .../Gui/Resources/translations/Unified_ja.ts  |  4 +++
+ src/Mod/Unified/TestDesignCheck.py            | 22 +++++++++++++
+ 5 files changed, 72 insertions(+), 6 deletions(-)
+
+diff --git a/src/Mod/Part/PartWebViewer.html b/src/Mod/Part/PartWebViewer.html
+index b65d98bd0..11d7f0c41 100644
+--- a/src/Mod/Part/PartWebViewer.html
++++ b/src/Mod/Part/PartWebViewer.html
+@@ -184,8 +184,8 @@ float lit(vec3 w){ if (taps < 1.0) return 1.0; vec4 q = S * vec4(w, 1.0); vec3 c
+   float a = 6.2831853 * hash(gl_FragCoord.xy), s = 0.0; for (float i = 0.0; i < taps; i++) { float r = sqrt((i + 0.5) / taps) * texel, t = a + i * 2.3999632; s += step(c.z - bias, texture(sm, c.xy + r * vec2(cos(t), sin(t))).r); }
+   return s / taps; }\n`;
+ function faceShader(clip) { return FHEAD + (clip ? CLIPF : "") + SHADOW + `in vec3 vn, vw; uniform vec3 col, eye, sun, ink; uniform float a, glow, dark, noff; uniform mat4 m;
+-void main(){ vec3 v = normalize(eye - vw); ` + (clip ? `if (dot(vw, cut.xyz) > cut.w) discard; gl_FragDepth = gl_FragCoord.z;
+-  if (!gl_FrontFacing) { /* the inside seen through the cut: drawn as the cut face, over the edges on it */ vec4 z = m * vec4(mix(vw, eye, 0.0009), 1.0); gl_FragDepth = z.z / z.w * 0.5 + 0.5; float h = fract((gl_FragCoord.x + gl_FragCoord.y) / 9.0); vec3 c = mix(col, vec3(1.0), 0.45);
++void main(){ vec3 v = normalize(eye - vw); ` + (clip ? `if (dot(vw, cut.xyz) > cut.w) discard;
++  if (!gl_FrontFacing) { /* the inside seen through the cut: drawn as the cut face */ float h = fract((gl_FragCoord.x + gl_FragCoord.y) / 9.0); vec3 c = mix(col, vec3(1.0), 0.45);
+     o = vec4(pow(mix(c, c * 0.32, smoothstep(0.72, 0.8, h)), vec3(1.0 / 2.2)), a); return; }` : "") + `
+   vec3 n = normalize(vn); if (dot(n, v) < 0.0) n = -n;
+   float nl = max(dot(n, sun), 0.0), s = nl > 0.0 ? lit(vw + n * noff) : 0.0; vec3 h = normalize(sun + v);
+@@ -198,8 +198,27 @@ void main(){ vec3 v = normalize(eye - vw); ` + (clip ? `if (dot(vw, cut.xyz) > c
+ const P_FACE = prog(VS, faceShader(false)), P_CUT = prog(VS, faceShader(true));
+ const P_GHOST = prog(VS, FHEAD + CLIPF + "in vec3 vn, vw; uniform vec3 col; uniform float a; void main(){ if (dot(vw, cut.xyz) <= cut.w) discard; o = vec4(col, a); }");
+ const P_DEPTH = prog(VS, FHEAD + CLIPF + "in vec3 vn, vw; void main(){ if (dot(vw, cut.xyz) > cut.w) discard; o = vec4(1.0); }");
+-const P_LINE = prog("layout(location=0) in vec3 p; uniform mat4 m, M; uniform vec3 eye; out vec3 vw; void main(){ vec4 w = M * vec4(p,1.0); vw = w.xyz; gl_Position = m * vec4(mix(vw, eye, 0.0007), 1.0); }",
+-  FHEAD + CLIPF + "in vec3 vw; uniform vec4 col; void main(){ if (dot(vw, cut.xyz) > cut.w) discard; o = col; }");
++/* An edge is drawn only where its part is seen: P_ID writes which part is in front at each pixel, P_LINE looks at the 3 x 3
++   pixels around its own. The depth alone let the edges of a part under a thin sheet through it (0.6 mm in a model of 1 m,
++   seen aslant, is less than a pixel of the slope). An edge in front of all nine is drawn too: a part thinner than a pixel. */
++const P_ID = prog(VS, FHEAD + CLIPF + "in vec3 vn, vw; uniform vec4 id; uniform float capped; void main(){ if (dot(vw, cut.xyz) > cut.w) discard; o = capped > 0.5 && !gl_FrontFacing ? vec4(0.0) : id; }");
++const P_LINE = prog("layout(location=0) in vec3 p; uniform mat4 m, M; uniform vec3 eye; out vec3 vw; out vec4 raw; void main(){ vec4 w = M * vec4(p,1.0); vw = w.xyz; raw = m * w; gl_Position = m * vec4(mix(vw, eye, 0.0007), 1.0); }",
++  FHEAD + CLIPF + `in vec3 vw; in vec4 raw; uniform vec4 col, id; uniform sampler2D seen; uniform highp sampler2D deep; void main(){ if (dot(vw, cut.xyz) > cut.w) discard;
++  if (id.a > 0.0) { ivec2 at = ivec2(gl_FragCoord.xy), top = textureSize(seen, 0) - 1; bool mine = false; float nearest = 1.0;
++    for (int x = -1; x < 2; x++) for (int y = -1; y < 2; y++) { ivec2 q = clamp(at + ivec2(x, y), ivec2(0), top); vec4 t = abs(texelFetch(seen, q, 0) - id); mine = mine || max(t.r, max(t.g, t.b)) < 0.002; nearest = min(nearest, texelFetch(deep, q, 0).r); }
++    if (!mine && raw.z / raw.w * 0.5 + 0.5 > nearest) discard; }
++  o = col; }`);
++const idTex = gl.createTexture(), idDeep = gl.createTexture(), idFb = gl.createFramebuffer(); let idSize = "";
++const idOf = p => { const k = p.index + 1; return [(k & 255) / 255, (k >> 8 & 255) / 255, (k >> 16 & 255) / 255, 1]; };
++function drawIds(list, m, cut, w, h, rough) { const was = idSize; idSize = w + "x" + h; gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, idTex);
++  if (was !== idSize) { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); gl.bindTexture(gl.TEXTURE_2D, idDeep); gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, w, h, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
++    for (const t of [idTex, idDeep]) { gl.bindTexture(gl.TEXTURE_2D, t); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST); }
++    gl.bindFramebuffer(gl.FRAMEBUFFER, idFb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, idTex, 0); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, idDeep, 0); }
++  gl.bindTexture(gl.TEXTURE_2D, null); gl.bindFramebuffer(gl.FRAMEBUFFER, idFb); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.disable(gl.BLEND); gl.disable(gl.POLYGON_OFFSET_FILL);
++  gl.useProgram(P_ID.p); gl.uniformMatrix4fv(P_ID.u.m, false, m); gl.uniform4fv(P_ID.u.cut, cut); gl.uniform1f(P_ID.u.capped, section.on && mode === "view" ? 1 : 0);
++  for (const p of list) if (p.nt) { const s = rough ? p.rough || p : p; gl.uniform4fv(P_ID.u.id, idOf(p)); gl.uniformMatrix4fv(P_ID.u.M, false, p.M); gl.bindVertexArray(s.v || p.vt); gl.drawArrays(gl.TRIANGLES, 0, s.n || p.nt); }
++  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.enable(gl.POLYGON_OFFSET_FILL); gl.enable(gl.BLEND);
++  gl.useProgram(P_LINE.p); gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, idTex); gl.uniform1i(P_LINE.u.seen, 1); gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, idDeep); gl.uniform1i(P_LINE.u.deep, 2); gl.activeTexture(gl.TEXTURE0); }
+ const P_POINT = prog("layout(location=0) in vec3 p; layout(location=1) in vec3 c; uniform mat4 m, M; uniform float sz; out vec3 vc, vw; void main(){ vc = c; vec4 w = M * vec4(p,1.0); vw = w.xyz; gl_Position = m * w; gl_PointSize = sz; }",
+   FHEAD + CLIPF + "in vec3 vc, vw; void main(){ if (dot(vw, cut.xyz) > cut.w) discard; o = vec4(vc, 1.0); }");
+ // 床: 格子と影。作る のときは机（角の丸い四角）
+@@ -439,8 +458,8 @@ function draw(moving) { const radius = scale();
+   const clouds = vis.filter(p => p.np);
+   if (clouds.length) { gl.useProgram(P_POINT.p); gl.uniformMatrix4fv(P_POINT.u.m, false, m); gl.uniform1f(P_POINT.u.sz, 2 * dpr); gl.uniform4fv(P_POINT.u.cut, cut); for (const p of clouds) { gl.uniformMatrix4fv(P_POINT.u.M, false, p.M); gl.bindVertexArray(p.vp); gl.drawArrays(gl.POINTS, 0, p.np); } }
+   gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+-  if (edgesOn && !(moving && quality > 1)) { gl.useProgram(P_LINE.p); gl.uniformMatrix4fv(P_LINE.u.m, false, m); gl.uniform4fv(P_LINE.u.cut, cut); gl.uniform3fv(P_LINE.u.eye, e);
+-    for (const p of vis) { if (!p.ns) continue; const b = p.color[0] * 0.3 + p.color[1] * 0.59 + p.color[2] * 0.11; gl.uniform4fv(P_LINE.u.col, b < 0.3 ? [0.62, 0.66, 0.7, 0.42] : [0.07, 0.09, 0.11, 0.5]); gl.uniformMatrix4fv(P_LINE.u.M, false, p.M); gl.bindVertexArray(p.vs); gl.drawArrays(gl.LINES, 0, p.ns); } }
++  if (edgesOn && !(moving && quality > 1)) { drawIds(opaque, m, cut, w, h, rough); gl.uniformMatrix4fv(P_LINE.u.m, false, m); gl.uniform4fv(P_LINE.u.cut, cut); gl.uniform3fv(P_LINE.u.eye, e);
++    for (const p of vis) { if (!p.ns) continue; const b = p.color[0] * 0.3 + p.color[1] * 0.59 + p.color[2] * 0.11; gl.uniform4fv(P_LINE.u.col, b < 0.3 ? [0.62, 0.66, 0.7, 0.42] : [0.07, 0.09, 0.11, 0.5]); gl.uniformMatrix4fv(P_LINE.u.M, false, p.M); gl.uniform4fv(P_LINE.u.id, p.alpha >= 1 && p.nt ? idOf(p) : [0, 0, 0, 0]); gl.bindVertexArray(p.vs); gl.drawArrays(gl.LINES, 0, p.ns); } }
+   gl.disable(gl.POLYGON_OFFSET_FILL); gl.depthMask(false);
+   if ((floorOn || mode === "build") && e[2] > FLOOR) { const B = mode === "build", t = B ? build.table : [center[0], center[1], 1, 1], R = Math.max(radius * 7, B ? build.r * 1.5 : 0); gl.useProgram(P_FLOOR.p); const U = P_FLOOR.u; useShadow(P_FLOOR, taps); gl.uniformMatrix4fv(U.m, false, m); gl.uniform4fv(U.at, [t[0], t[1], FLOOR - radius * 0.002, R]); gl.uniform4fv(U.table, t); gl.uniform2fv(U.mid, [t[0], t[1]]); gl.uniform1f(U.reach, radius * 5.5);
+     gl.uniform1f(U.corner, radius * 0.12); gl.uniform1f(U.desk, B ? 1 : 0); gl.uniform1f(U.dark, dark ? 1 : 0); gl.uniform3fv(U.eye, e); gl.uniform3fv(U.line, dark ? [0.42, 0.46, 0.5] : [0.62, 0.66, 0.7]); gl.uniform3fv(U.deskc, dark ? [0.15, 0.17, 0.195] : [0.88, 0.895, 0.91]);
+diff --git a/src/Mod/Unified/AllowedOverlaps.py b/src/Mod/Unified/AllowedOverlaps.py
+index 1eb58492a..13d46f589 100644
+--- a/src/Mod/Unified/AllowedOverlaps.py
++++ b/src/Mod/Unified/AllowedOverlaps.py
+@@ -81,6 +81,22 @@ def allow_overlap(a, b, on=True):
+         setattr(x, PAIRS_PROP, names + [y.Name] if on else names)
+ 
+ 
++def allowed_before(doc, na, nb):
++    """The name of a part that was allowed to overlap na or nb (allow_overlap) and is gone, when the
++    other of the two may be it made anew: Bolt was deleted and Bolt001 came. The allowance goes by
++    the name, so the new part overlaps as an error; that it had been allowed was not said (field
++    report, 2026-12-24). None when there is no such part"""
++    def stem(name):
++        return name.rstrip("0123456789")
++
++    for x, y in ((na, nb), (nb, na)):
++        o = doc.getObject(x)
++        for n in (getattr(o, PAIRS_PROP, None) or []) if o is not None else []:
++            if doc.getObject(n) is None and stem(n) == stem(y):
++                return n
++    return None
++
++
+ def pair_rule(doc, patterns=None, no_ignore=False):
+     """A test (name a, name b) -> where the pair is allowed to overlap, or None: by the parts' own
+     list (allow_overlap: (PAIRS_PROP, None)), by `patterns` [(a, b)] of --ignore-pairs
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 608ab6a16..4f4bd7612 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -16,6 +16,7 @@ from AllowedOverlaps import (  # noqa: F401  (also by these names in scripts)
+     PAIRS_PROP,
+     REGIONS_META,
+     allow_overlap,
++    allowed_before,
+     allow_overlap_in,
+     allowed_pairs,
+     allowed_regions,
+@@ -1966,6 +1967,10 @@ def iter_interference(doc, issues, opt, shapes):
+                 part = nb if space[0] == na else na
+                 text = translate("DesignCheck", "{0} is in the space to keep free {1} ({2:.1f} mm³)").format(
+                     doc.getObject(part).Label, doc.getObject(space[0]).Label, v)
++            before = None if opt.get("no_ignore") else allowed_before(doc, na, nb)
++            if before:
++                text = translate("DesignCheck", "{0}. This pair was allowed before: {1} was deleted and seems to have "
++                                 "been made anew. Allow it again if the overlap is meant").format(text, before)
+             issue = Issue(ERROR, "interference", text, [na, nb], center,
+                           fix="separate" if (_movable(doc.getObject(na)) or _movable(doc.getObject(nb))) else None)
+             issue.volume = v
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index 68eadbb5c..0c40ff203 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -591,6 +591,10 @@
+         <source>{0} has {1} edges shorter than {2} mm</source>
+         <translation>{0} に {2} mm より短い辺が {1} 本ある（作図のミスの跡かも）</translation>
+     </message>
++    <message>
++        <source>{0}. This pair was allowed before: {1} was deleted and seems to have been made anew. Allow it again if the overlap is meant</source>
++        <translation>{0}。前は許可していた組です（{1} が消され、作り直されたようです）。わざと重ねているなら、もう一度許可してください</translation>
++    </message>
+     <message>
+         <source>{0} and {1} overlap by {2:.1f} mm³</source>
+         <translation>{0} と {1} が {2:.1f} mm³ 重なっている</translation>
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 0a0360da1..0055f6f81 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -157,6 +157,28 @@ class DesignCheckOverlapTest(unittest.TestCase):
+         self.assertFalse([i for i in DesignCheck.run(self.doc) if i.rule == "tiny_edge"])
+         self.assertTrue([i for i in DesignCheck.run(self.doc, tiny_edge_imported=True) if i.rule == "tiny_edge"])
+ 
++    def test_a_part_made_anew_was_allowed_before(self):
++        box(self.doc, "Base", 0, 0, 0)
++        box(self.doc, "Post", 5, 5, 5)
++        self.doc.recompute()
++        DesignCheck.allow_overlap(self.doc.Base, self.doc.Post)
++        self.assertEqual([i for i in DesignCheck.run(self.doc) if i.rule == "interference"], [])
++
++        def anew(name):
++            box(self.doc, name, 5, 5, 5)
++            self.doc.recompute()
++            return [i.message for i in DesignCheck.run(self.doc) if i.rule == "interference"]
++
++        self.doc.removeObject("Post")
++        self.assertEqual(anew("Post"), [])  # by the same name: still allowed, from the other side
++        self.doc.removeObject("Post")
++        said = anew("Post001")
++        self.assertEqual(len(said), 1)
++        self.assertIn("前は許可していた組" if "重な" in said[0] else "allowed before", said[0])
++        self.doc.removeObject("Post001")
++        said = anew("Other")
++        self.assertFalse("allowed before" in said[0] or "前は許可" in said[0], said)
++
+     def test_pairs_ignored_are_measured_and_listed_as_excluded(self):
+         # They were not measured at all: an excluded overlap was invisible and the check said OK
+         # (2026-12-09). Now measured, kept out of the result and listed as excluded
+-- 
+2.43.0
+

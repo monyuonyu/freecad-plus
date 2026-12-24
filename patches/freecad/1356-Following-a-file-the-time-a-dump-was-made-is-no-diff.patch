@@ -1,0 +1,83 @@
+From 27ed281d85e25080e91afa1f5fe1440d3e9ab45e Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 14:31:44 +0900
+Subject: [PATCH 1356/1362] Following a file: the time a dump was made is no
+ difference
+
+On a busy machine two dumps could each fall into another second, and what was
+the same was taken for changed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/LiveApply.py     | 11 +++++++++--
+ src/Mod/Unified/TestLiveApply.py |  8 ++++++++
+ 2 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/src/Mod/Unified/LiveApply.py b/src/Mod/Unified/LiveApply.py
+index 70c01c113..caad0571e 100644
+--- a/src/Mod/Unified/LiveApply.py
++++ b/src/Mod/Unified/LiveApply.py
+@@ -6,9 +6,11 @@ its tree and its selection, and what moved can be shown moving (LiveMotionGui.py
+ No Qt in here: "FreeCADCmd -t TestLiveApply"."""
+ 
+ import contextlib
++import io
+ import os
+ import shutil
+ import tempfile
++import zipfile
+ 
+ import FreeCAD as App
+ 
+@@ -66,6 +68,12 @@ def _content(obj, prop):
+         raise NotAlike("%s.%s: %s" % (obj.Name, prop, e)) from None
+ 
+ 
++def _print(obj, prop):
++    """What tells two contents apart. They are zip files, which also hold the time they were made"""
++    with zipfile.ZipFile(io.BytesIO(_content(obj, prop))) as z:
++        return [(i.filename, i.file_size, i.CRC) for i in z.infolist()]
++
++
+ def _is_shape(value):
+     return hasattr(value, "isPartner")
+ 
+@@ -81,8 +89,7 @@ def _same(old, new, prop):
+         return a.isSame(b, 1e-12)
+     elif isinstance(a, (bool, int, float, str, App.Vector, App.Units.Quantity)):
+         return type(a) is type(b) and a == b
+-    # (once more: the seconds of the clock are in there)
+-    return any(_content(old, prop) == _content(new, prop) for _ in range(2))
++    return _print(old, prop) == _print(new, prop)
+ 
+ 
+ def _looks(shape):
+diff --git a/src/Mod/Unified/TestLiveApply.py b/src/Mod/Unified/TestLiveApply.py
+index 10ab456b1..07767b840 100644
+--- a/src/Mod/Unified/TestLiveApply.py
++++ b/src/Mod/Unified/TestLiveApply.py
+@@ -6,6 +6,7 @@
+ import os
+ import shutil
+ import tempfile
++import time
+ import unittest
+ 
+ import FreeCAD as App
+@@ -64,6 +65,13 @@ class ApplyTest(LiveCase):
+         self.assertFalse(self.follow(self.elsewhere(lambda d: None)))
+         self.assertEqual(self.doc.UndoCount, steps)
+ 
++    def test_the_time_is_no_difference(self):
++        self.body()
++        before = LiveApply._print(self.doc.Sketch, "Geometry"), LiveApply._content(self.doc.Sketch, "Geometry")
++        time.sleep(2.1)  # (the time in a zip file goes by twos)
++        self.assertNotEqual(LiveApply._content(self.doc.Sketch, "Geometry"), before[1])
++        self.assertEqual(LiveApply._print(self.doc.Sketch, "Geometry"), before[0])
++
+     def test_sizes_formulas_new_and_gone_in_one_step_of_undo(self):
+         body = self.body()
+         self.doc.addObject("Part::Box", "Box")
+-- 
+2.43.0
+

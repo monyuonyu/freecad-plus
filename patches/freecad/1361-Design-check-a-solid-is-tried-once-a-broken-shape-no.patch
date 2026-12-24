@@ -1,0 +1,108 @@
+From e1629f97b21d9fb7f7c38758360d9998d33dfd8d Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 17:19:06 +0900
+Subject: [PATCH 1361/1362] Design check: a solid is tried once, a broken shape
+ not at all, for the cuts that go wrong
+
+A model of 330 parts took 60 s for it, now 2.6 s the first time.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Unified/DesignCheck.py | 73 ++++++++++++++++++++++------------
+ 1 file changed, 47 insertions(+), 26 deletions(-)
+
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index 4f4bd7612..986fb98a3 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -1026,7 +1026,10 @@ def iter_check_shapes(doc, issues, opt, shapes):
+             issues.append(Issue(ERROR, "invalid_shape",
+                                 translate("DesignCheck", "{0}: the shape is broken (isValid is false)").format(o.Label), [n]))
+         imported = o.TypeId == "Part::Feature" and not getattr(o, "Proxy", None)
+-        if not _scar_known(s, key, opt["sliver_mm"]):
++        # a shape known to be broken is not looked into further: it is an error already
++        if not _valid(s, key):
++            _SCARS[(key, opt["sliver_mm"])] = None
++        elif not _scar_known(s, key, opt["sliver_mm"]):
+             yield from _scar_aside(s, key, opt["sliver_mm"], wait=not opt.get("background"))
+             last = time.perf_counter()
+         scar = _SCARS[(key, opt["sliver_mm"])]
+@@ -1078,32 +1081,50 @@ def _find_scar(shape, mm):
+     cut at all. So: only where there is such a face, cut there, add up the volumes and look on
+     which side the halves are. Shapes without one cost the look at their faces."""
+     for solid in shape.Solids:
+-        whole = solid.Volume
+-        points = [v.Point for f in solid.Faces if f.Area < mm * f.Length / 2 for v in f.Vertexes]
+-        if not points or whole <= 0:
++        # an assembly holds the same parts again, and many of them alike: 90 solids of 5 kinds
++        digest = Part.shapeDigest(solid)
++        if digest is not None and (digest, mm) in _CLEAN_SOLIDS:
+             continue
+-        bb = solid.BoundBox
+-        lo, hi = (bb.XMin, bb.YMin, bb.ZMin), (bb.XMax, bb.YMax, bb.ZMax)
+-        planes = {}
+-        for p in points:
+-            for axis in range(3):
+-                if lo[axis] + 1e-3 < p[axis] < hi[axis] - 1e-3:
+-                    planes.setdefault((axis, round(p[axis], 4)), p)
+-        for (axis, at), p in sorted(planes.items(), key=lambda i: i[0]):
+-            start = [x - 1 for x in lo]
+-            size = [hi[i] - lo[i] + 2 for i in range(3)]
+-            size[axis] -= at - start[axis]
+-            start[axis] = at
+-            box = Part.makeBox(*size, App.Vector(*start))
+-            try:
+-                beyond, before = solid.common(box), solid.cut(box)
+-                good = (abs(beyond.Volume + before.Volume - whole) < 1e-4 * whole
+-                        and all(v.Point[axis] > at - 1e-3 for v in beyond.Vertexes)
+-                        and all(v.Point[axis] < at + 1e-3 for v in before.Vertexes))
+-            except Exception:
+-                good = False  # no halves at all
+-            if not good:
+-                return p, axis, at
++        found = _find_scar_of_solid(solid, mm)
++        if found:
++            return found
++        if digest is not None:
++            if len(_CLEAN_SOLIDS) > 20000:
++                _CLEAN_SOLIDS.clear()
++            _CLEAN_SOLIDS.add((digest, mm))
++    return None
++
++
++_CLEAN_SOLIDS = set()  # {(digest, mm)} of the solids that can be cut
++
++
++def _find_scar_of_solid(solid, mm):
++    whole = solid.Volume
++    points = [v.Point for f in solid.Faces if f.Area < mm * f.Length / 2 for v in f.Vertexes]
++    if not points or whole <= 0:
++        return None
++    bb = solid.BoundBox
++    lo, hi = (bb.XMin, bb.YMin, bb.ZMin), (bb.XMax, bb.YMax, bb.ZMax)
++    planes = {}
++    for p in points:
++        for axis in range(3):
++            if lo[axis] + 1e-3 < p[axis] < hi[axis] - 1e-3:
++                planes.setdefault((axis, round(p[axis], 4)), p)
++    for (axis, at), p in sorted(planes.items(), key=lambda i: i[0]):
++        start = [x - 1 for x in lo]
++        size = [hi[i] - lo[i] + 2 for i in range(3)]
++        size[axis] -= at - start[axis]
++        start[axis] = at
++        box = Part.makeBox(*size, App.Vector(*start))
++        try:
++            beyond, before = solid.common(box), solid.cut(box)
++            good = (abs(beyond.Volume + before.Volume - whole) < 1e-4 * whole
++                    and all(v.Point[axis] > at - 1e-3 for v in beyond.Vertexes)
++                    and all(v.Point[axis] < at + 1e-3 for v in before.Vertexes))
++        except Exception:
++            good = False  # no halves at all
++        if not good:
++            return p, axis, at
+     return None
+ 
+ 
+-- 
+2.43.0
+

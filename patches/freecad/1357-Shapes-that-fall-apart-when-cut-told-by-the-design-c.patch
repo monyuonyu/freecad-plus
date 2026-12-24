@@ -1,0 +1,669 @@
+From 958e1cbfd85e1352ea948c26f8020ec5fd0ee7dd Mon Sep 17 00:00:00 2001
+From: shota <monyuonyu@gmail.com>
+Date: Thu, 24 Dec 2026 16:54:22 +0900
+Subject: [PATCH 1357/1362] Shapes that fall apart when cut: told by the design
+ check, cut again by a section
+
+A hole cut twice nearly in the same place leaves faces 0.0001 mm wide. isValid() finds nothing
+wrong, but a plane through them gave halves with a third of the material, and --section left
+the part out of the picture without a word.
+
+- The design check cuts such shapes where the faces are and adds up the volumes (rule scarred)
+- A section that loses material is cut again with a tolerance, then a hair aside; when that
+  does not help, the part is named
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/Mod/Part/App/ViewProjection.cpp           |   4 +-
+ src/Mod/Part/App/ViewRender.cpp               |   3 +-
+ src/Mod/Part/App/ViewScene.h                  |   2 +-
+ src/Mod/Part/App/ViewTools.cpp                | 109 ++++++++++++++++--
+ src/Mod/Part/App/ViewTools.h                  |  13 ++-
+ src/Mod/Part/App/ViewToolsPy.cpp              |  15 ++-
+ src/Mod/Part/PartViews.py                     |  26 ++++-
+ src/Mod/Part/parttests/TestPartViews.py       |  21 ++++
+ src/Mod/Unified/DesignCheck.py                | 101 +++++++++++++++-
+ .../translations/UnifiedWording_ja.ts         |   8 ++
+ .../Gui/Resources/translations/Unified_ja.ts  |   8 ++
+ src/Mod/Unified/TestDesignCheck.py            |  26 +++++
+ src/Mod/Unified/design-check.md               |   1 +
+ 13 files changed, 317 insertions(+), 20 deletions(-)
+
+diff --git a/src/Mod/Part/App/ViewProjection.cpp b/src/Mod/Part/App/ViewProjection.cpp
+index 44f32cec3..b6cc40755 100644
+--- a/src/Mod/Part/App/ViewProjection.cpp
++++ b/src/Mod/Part/App/ViewProjection.cpp
+@@ -152,9 +152,9 @@ Projection Part::ViewTools::projectVisible(
+     Budget budget(vo);
+     std::vector<std::string> warnings;
+     std::vector<SceneItem> storage;
+-    const std::vector<SceneItem>& shown = prepareItems(items, cam, vo, storage, &warnings);
+-    Scene scene = buildScene(shown, regionDeflection(vo, deflection), budget);
+     Projection result;
++    const std::vector<SceneItem>& shown = prepareItems(items, cam, vo, storage, &result.sectionProblems);
++    Scene scene = buildScene(shown, regionDeflection(vo, deflection), budget);
+     auto finish = [&]() {
+         if (budget.stop) {
+             result.complete = false;
+diff --git a/src/Mod/Part/App/ViewRender.cpp b/src/Mod/Part/App/ViewRender.cpp
+index 39aba3020..c7fe1594b 100644
+--- a/src/Mod/Part/App/ViewRender.cpp
++++ b/src/Mod/Part/App/ViewRender.cpp
+@@ -256,7 +256,8 @@ Image Part::ViewTools::render(
+ 
+     Budget budget(vo);
+     std::vector<SceneItem> storage;
+-    const std::vector<SceneItem>& shown = prepareItems(items, cam, vo, storage, nullptr);
++    std::vector<SectionProblem> sectionProblems;
++    const std::vector<SceneItem>& shown = prepareItems(items, cam, vo, storage, &sectionProblems);
+     Scene scene = buildScene(shown, regionDeflection(vo, opt.deflection), budget);
+     Fit fit = fitView(scene, cam, W, H, opt.margin);
+     if (vo.hasRegion) {
+diff --git a/src/Mod/Part/App/ViewScene.h b/src/Mod/Part/App/ViewScene.h
+index 1d8abacc1..b646131b6 100644
+--- a/src/Mod/Part/App/ViewScene.h
++++ b/src/Mod/Part/App/ViewScene.h
+@@ -201,7 +201,7 @@ const std::vector<SceneItem>& prepareItems(
+     const Camera& cam,
+     const ViewOptions& vo,
+     std::vector<SceneItem>& storage,
+-    std::vector<std::string>* warnings
++    std::vector<SectionProblem>* problems
+ );
+ 
+ }  // namespace Part::ViewTools::Internal
+diff --git a/src/Mod/Part/App/ViewTools.cpp b/src/Mod/Part/App/ViewTools.cpp
+index d42b47831..929424a01 100644
+--- a/src/Mod/Part/App/ViewTools.cpp
++++ b/src/Mod/Part/App/ViewTools.cpp
+@@ -7,6 +7,7 @@
+ #include <cmath>
+ #include <iterator>
+ #include <map>
++#include <memory>
+ #include <mutex>
+ #include <sstream>
+ #include <unordered_map>
+@@ -19,10 +20,14 @@
+ #include <BRepAdaptor_Curve.hxx>
+ #include <BRepAdaptor_Surface.hxx>
+ #include <BRepBndLib.hxx>
++#include <BRepAlgoAPI_Common.hxx>
+ #include <BRepAlgoAPI_Cut.hxx>
++#include <BRepGProp.hxx>
++#include <GProp_GProps.hxx>
+ #include <BRepPrimAPI_MakeBox.hxx>
+ #include <gp_Ax2.hxx>
+ #include <gp_Pln.hxx>
++#include <gp_Trsf.hxx>
+ #include <Bnd_Box.hxx>
+ #include <GCPnts_TangentialDeflection.hxx>
+ #include <Poly_Triangle.hxx>
+@@ -688,6 +693,63 @@ void clipMesh(SceneItem& item, const gp_Pnt& point, const gp_Dir& normal)
+     item.meshFacets = std::move(facets);
+ }
+ 
++// the boolean of the shape and the tool, or null when it failed
++template<class Operation>
++std::unique_ptr<Operation> boolean(const TopoDS_Shape& shape, const TopoDS_Shape& tool, double fuzzy)
++{
++    auto made = std::make_unique<Operation>();
++    TopTools_ListOfShape arguments, tools;
++    arguments.Append(shape);
++    tools.Append(tool);
++    made->SetArguments(arguments);
++    made->SetTools(tools);
++    made->SetFuzzyValue(fuzzy);
++    made->Build();
++    if (!made->IsDone() || made->HasErrors() || made->Shape().IsNull()) {
++        return nullptr;
++    }
++    return made;
++}
++
++double volumeOf(const TopoDS_Shape& shape)
++{
++    GProp_GProps props;
++    BRepGProp::VolumeProperties(shape, props);
++    return props.Mass();
++}
++
++// Whether a cut of the shape is worth measuring: nothing was left of a shape on both sides of the
++// plane, or it has a face thinner than 0.01 mm (as DesignCheck._find_scar). Solids only
++bool mayLoseMaterial(const TopoDS_Shape& shape, const TopoDS_Shape& result)
++{
++    if (!TopExp_Explorer(shape, TopAbs_SOLID).More()) {
++        return false;
++    }
++    if (!TopExp_Explorer(result, TopAbs_FACE).More()) {
++        return true;
++    }
++    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
++        GProp_GProps length, area;
++        BRepGProp::LinearProperties(it.Current(), length);
++        BRepGProp::SurfaceProperties(it.Current(), area);
++        if (area.Mass() < 0.01 * length.Mass() / 2) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// Whether what the cut kept and what it took away make up the shape again
++bool keepsVolume(const TopoDS_Shape& shape, BRepAlgoAPI_Cut& cut, const TopoDS_Shape& tool, double fuzzy)
++{
++    const double whole = volumeOf(shape);
++    if (whole <= 0) {
++        return true;  // nothing to go by
++    }
++    auto taken = boolean<BRepAlgoAPI_Common>(shape, tool, fuzzy);
++    return taken && std::fabs(volumeOf(cut.Shape()) + volumeOf(taken->Shape()) - whole) < 1e-4 * whole;
++}
++
+ }  // namespace
+ 
+ Rect2 Internal::projectBox(const Bnd_Box& box, const Camera& cam)
+@@ -720,13 +782,13 @@ const std::vector<SceneItem>& Internal::prepareItems(
+     const Camera& cam,
+     const ViewOptions& vo,
+     std::vector<SceneItem>& storage,
+-    std::vector<std::string>* warnings
++    std::vector<SectionProblem>* problems
+ )
+ {
+     if (!vo.hasSection && !vo.hasRegion) {
+         return items;
+     }
+-    storage = vo.hasSection ? sectionItems(items, vo, warnings) : items;
++    storage = vo.hasSection ? sectionItems(items, vo, problems) : items;
+     if (vo.hasRegion) {
+         const Rect2 rect = projectBox(regionBox(vo), cam);
+         for (auto& item : storage) {
+@@ -752,7 +814,7 @@ double Internal::regionDeflection(const ViewOptions& vo, double requested)
+ std::vector<SceneItem> Part::ViewTools::sectionItems(
+     const std::vector<SceneItem>& items,
+     const ViewOptions& vo,
+-    std::vector<std::string>* warnings
++    std::vector<SectionProblem>* problems
+ )
+ {
+     std::vector<SceneItem> out(items.size());
+@@ -809,14 +871,42 @@ std::vector<SceneItem> Part::ViewTools::sectionItems(
+         const double L = 2 * diag + 1;
+         gp_Pnt corner = onPlane.Translated(-gp_Vec(ax.XDirection()) * L - gp_Vec(ax.YDirection()) * L);
+         TopoDS_Shape tool = BRepPrimAPI_MakeBox(gp_Ax2(corner, N, ax.XDirection()), 2 * L, 2 * L, L).Shape();
+-        BRepAlgoAPI_Cut cut(in.shape, tool);
+-        if (!cut.IsDone() || cut.HasErrors() || cut.Shape().IsNull()) {
++        auto tell = [&](bool whole) {
+             std::lock_guard<std::mutex> lock(warnMutex);
+-            if (warnings) {
+-                warnings->push_back("section: item " + std::to_string(i) + " could not be cut, shown whole");
++            if (problems) {
++                problems->push_back({(int)i, whole});
++            }
++        };
++        std::unique_ptr<BRepAlgoAPI_Cut> made = boolean<BRepAlgoAPI_Cut>(in.shape, tool, 0.0);
++        double shift = 0.0;  // of the plane that was cut with, along N
++        if (made && mayLoseMaterial(in.shape, made->Shape()) && !keepsVolume(in.shape, *made, tool, 0.0)) {
++            // Two earlier cuts nearly in the same place left faces too thin for the boolean: it
++            // drops solids and says nothing. Once more with a tolerance that takes such faces as
++            // one, then with the plane a hair aside: no picture shows 0.02 mm.
++            bool good = false;
++            for (const auto& [fuzzy, aside] : {std::pair {1e-4, 0.0}, {1e-3, 0.0}, {1e-4, 2e-3},
++                                               {1e-4, -2e-3}, {0.0, 0.02}, {0.0, -0.02}, {1e-4, 0.02},
++                                               {1e-4, -0.02}, {1e-3, 0.05}, {1e-3, -0.05}}) {
++                gp_Trsf move;
++                move.SetTranslation(gp_Vec(N) * aside);
++                const TopoDS_Shape moved = tool.Moved(TopLoc_Location(move));
++                auto again = boolean<BRepAlgoAPI_Cut>(in.shape, moved, fuzzy);
++                if (again && keepsVolume(in.shape, *again, moved, fuzzy)) {
++                    made = std::move(again);
++                    shift = aside;
++                    good = true;
++                    break;
++                }
++            }
++            if (!good) {
++                tell(false);
+             }
++        }
++        if (!made) {
++            tell(true);
+             return;
+         }
++        BRepAlgoAPI_Cut& cut = *made;
+         const TopoDS_Shape result = cut.Shape();
+         // colours of the faces that came from the shape's faces, section colour on the plane
+         TopTools_IndexedMapOfShape oldFaces, newFaces;
+@@ -841,7 +931,7 @@ std::vector<SceneItem> Part::ViewTools::sectionItems(
+         res.shape = result;
+         res.faceColors = in.faceColors.empty() ? std::vector<Color>() : colors;
+         res.sectionFaces.assign(newFaces.Extent(), 0);
+-        const gp_Pln plane(P, N);
++        const gp_Pln plane(P.Translated(gp_Vec(N) * shift), N);
+         for (int k = 1; k <= newFaces.Extent(); ++k) {
+             BRepAdaptor_Surface surf(TopoDS::Face(newFaces(k)), Standard_False);
+             if (surf.GetType() != GeomAbs_Plane) {
+@@ -854,6 +944,9 @@ std::vector<SceneItem> Part::ViewTools::sectionItems(
+             }
+         }
+     });
++    if (problems) {
++        std::sort(problems->begin(), problems->end(), [](const auto& a, const auto& b) { return a.item < b.item; });
++    }
+     return out;
+ }
+ // ------------------------------------------------------------------ a copy to read
+diff --git a/src/Mod/Part/App/ViewTools.h b/src/Mod/Part/App/ViewTools.h
+index 44fb4026a..ef37476f2 100644
+--- a/src/Mod/Part/App/ViewTools.h
++++ b/src/Mod/Part/App/ViewTools.h
+@@ -105,11 +105,19 @@ struct RenderOptions
+     double margin = 0.04;  // fraction of the image left free at each side
+ };
+ 
++/// An item the section plane could not cut as it should
++struct SectionProblem
++{
++    int item = 0;
++    bool whole = false;  // not cut, shown whole; else the cut lost material
++};
++
+ struct Image
+ {
+     int width = 0;
+     int height = 0;
+     std::vector<std::uint8_t> rgb;
++    std::vector<SectionProblem> sectionProblems;
+ };
+ 
+ PartExport Image render(
+@@ -153,6 +161,7 @@ struct Projection
+     /// false when maxSeconds ran out: faces are the nearest ones done so far
+     bool complete = true;
+     std::string warning;
++    std::vector<SectionProblem> sectionProblems;
+ };
+ 
+ /// Project with hidden parts removed.  2D coordinates are model units: x to the right,
+@@ -166,11 +175,11 @@ PartExport Projection projectVisible(
+ );
+ 
+ /// The items cut by the section plane of \a view (items cut away entirely stay as empty
+-/// items so the indices keep their meaning).  Problems are added to \a warnings.
++/// items so the indices keep their meaning).  Items that could not be cut are added to \a problems.
+ PartExport std::vector<SceneItem> sectionItems(
+     const std::vector<SceneItem>& items,
+     const ViewOptions& view,
+-    std::vector<std::string>* warnings = nullptr
++    std::vector<SectionProblem>* problems = nullptr
+ );
+ 
+ struct InterferencePair
+diff --git a/src/Mod/Part/App/ViewToolsPy.cpp b/src/Mod/Part/App/ViewToolsPy.cpp
+index d7b35227a..2b89b564f 100644
+--- a/src/Mod/Part/App/ViewToolsPy.cpp
++++ b/src/Mod/Part/App/ViewToolsPy.cpp
+@@ -389,6 +389,16 @@ ViewOptions takeViewOptions(Py::Dict& kw, PyObject*& up)
+     return vo;
+ }
+ 
++// The items the section plane could not cut as it should: [(index, shown whole)]
++Py::List problemList(const std::vector<SectionProblem>& problems)
++{
++    Py::List list;
++    for (const auto& p : problems) {
++        list.append(Py::TupleN(Py::Long(p.item), Py::Boolean(p.whole)));
++    }
++    return list;
++}
++
+ PyObject* renderImage(PyObject* /*self*/, PyObject* args, PyObject* kwds)
+ {
+     static const char* kwlist[] = {
+@@ -447,7 +457,9 @@ PyObject* renderImage(PyObject* /*self*/, PyObject* args, PyObject* kwds)
+             Py_END_ALLOW_THREADS
+         }
+         writePng(img, filename);
+-        Py_Return;
++        Py::Dict result;
++        result["sectionProblems"] = problemList(img.sectionProblems);
++        return Py::new_reference_to(result);
+     }
+     catch (const Py::Exception&) {
+         return nullptr;
+@@ -558,6 +570,7 @@ PyObject* projectVisible(PyObject* /*self*/, PyObject* args, PyObject* kwds)
+         result["camera"] = camera;
+         result["complete"] = Py::Boolean(proj.complete);
+         result["warning"] = Py::String(proj.warning);
++        result["sectionProblems"] = problemList(proj.sectionProblems);
+         return Py::new_reference_to(result);
+     }
+     catch (const Py::Exception&) {
+diff --git a/src/Mod/Part/PartViews.py b/src/Mod/Part/PartViews.py
+index 64ad831fb..86f3d5574 100644
+--- a/src/Mod/Part/PartViews.py
++++ b/src/Mod/Part/PartViews.py
+@@ -753,9 +753,10 @@ def render(source=None, path="view.png", view="iso", size=None, style="shaded",
+                   background=background, highlight=highlight, **view_kw)  # fmt: skip
+             written.append(out)
+             continue
+-        Part.renderImage(items, out, view=v, width=w, height=h, style=style,
+-                         lineWidth=line_width, deflection=deflection, background=background,
+-                         **view_kw)  # fmt: skip
++        made = Part.renderImage(items, out, view=v, width=w, height=h, style=style,
++                                lineWidth=line_width, deflection=deflection, background=background,
++                                **view_kw)  # fmt: skip
++        _tell_section_problems(made, entries, view_kw.get("section"))
+         if red:
+             import tempfile
+ 
+@@ -773,6 +774,24 @@ def render(source=None, path="view.png", view="iso", size=None, style="shaded",
+     return written
+ 
+ 
++_SECTIONS_TOLD = set()
++
++
++def _tell_section_problems(made, entries, section):
++    """Say which parts the section plane could not cut as it should: a part that was missing from
++    the picture was not mentioned (field report, 2026-12-24). Once for each part and plane"""
++    for item, whole in made.get("sectionProblems", ()):
++        e = entries[item]
++        key = (e.name, str(section), whole)
++        if key in _SECTIONS_TOLD:
++            continue
++        _SECTIONS_TOLD.add(key)
++        App.Console.PrintWarning((translate(
++            "CommandLine", "--section: {0} could not be cut and is shown whole") if whole else translate(
++            "CommandLine", "--section: {0} loses material where it is cut: the picture shows less of it than there "
++            "is. Two cuts nearly in the same place are the usual cause (see --design-check)")).format(e.label) + "\n")
++
++
+ def _hex(color, shade=1.0):
+     return "#%02x%02x%02x" % tuple(max(0, min(255, int(round(c * shade * 255)))) for c in color)
+ 
+@@ -817,6 +836,7 @@ def project(source=None, view="iso", deflection=0.0, colors=None, edges=True, gr
+     items = [e.scene_item() for e in entries]
+     with_edges = _edge_mode(edges) == "all"
+     data = Part.projectVisible(items, view=view, deflection=deflection, edges=with_edges, **view_kw)
++    _tell_section_problems(data, entries, view_kw.get("section"))
+     table = [{"object": e.name, "label": e.label, "group": [g[1] for g in e.group],
+               "groupId": [g[0] for g in e.group]} for e in entries]  # fmt: skip
+ 
+diff --git a/src/Mod/Part/parttests/TestPartViews.py b/src/Mod/Part/parttests/TestPartViews.py
+index 8721c5b16..f3cee6483 100644
+--- a/src/Mod/Part/parttests/TestPartViews.py
++++ b/src/Mod/Part/parttests/TestPartViews.py
+@@ -819,6 +819,27 @@ class TestPartViewOptions(unittest.TestCase):
+                                    section=(App.Vector(0, 0, 1), App.Vector(0, 0, -1)))  # fmt: skip
+         self.assertEqual({f["item"] for f in data["faces"]}, {0, 1})
+ 
++    def test_section_of_a_part_scarred_by_two_cuts(self):
++        # a hole cut again 0.00008 mm aside: the section through it left two thirds of the part
++        # out of the picture without a word (field report, 2026-12-24)
++        def part(aside):
++            def hole(depth, dx):
++                return Part.makeCylinder(8, depth, App.Vector(20 + dx, 20, 30 - depth))
++
++            return Part.makeBox(60, 40, 30).cut(hole(20, 0)).cut(hole(30, aside))
++
++        def area(ring):
++            return abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(ring, ring[1:] + ring[:1]))) / 2
++
++        def cut_area(shape, y):
++            data = Part.projectVisible([shape], view="front", section=(App.Vector(0, y, 0), App.Vector(0, -1, 0)))
++            self.assertEqual(data["sectionProblems"], [])
++            return sum(area(p["outer"]) - sum(area(h) for h in p["holes"])
++                       for f in data["faces"] if f["section"] for p in f["polygons"])  # fmt: skip
++
++        for y in (12, 12.00001, 15, 20, 28):
++            self.assertAlmostEqual(cut_area(part(0.00008), y), cut_area(part(0), y), delta=20, msg=str(y))
++
+     def testSectionColorOfEachPart(self):
+         # sectionColor="part": each part's cut in a darker shade of its own colour
+         items = [{"shape": Part.makeBox(10, 10, 10), "color": (1, 0, 0)},
+diff --git a/src/Mod/Unified/DesignCheck.py b/src/Mod/Unified/DesignCheck.py
+index e80b1c616..b3d1841b7 100644
+--- a/src/Mod/Unified/DesignCheck.py
++++ b/src/Mod/Unified/DesignCheck.py
+@@ -47,6 +47,7 @@ ERROR, WARNING, INFO = "error", "warning", "info"
+ DEFAULTS = {
+     "interference_mm3": 1e-3,   # これより大きい重なりを干渉とみなす
+     "tiny_edge_mm": 0.01,       # これより短い辺を作図のミスの跡とみなす
++    "sliver_mm": 0.01,          # 幅がこれより細い面を、ずれて重なった切り口の跡とみなす
+     "touch_mm": 1e-3,           # これより近ければ接している
+ }
+ 
+@@ -55,6 +56,7 @@ RULES = {
+     "shape_not_loaded": QT_TRANSLATE_NOOP("DesignCheck", "Shape not read from the file"),
+     "feature_error": QT_TRANSLATE_NOOP("DesignCheck", "Step failed to compute"),
+     "invalid_shape": QT_TRANSLATE_NOOP("DesignCheck", "Broken shape"),
++    "scarred": QT_TRANSLATE_NOOP("DesignCheck", "Shape falls apart when cut"),
+     "split": QT_TRANSLATE_NOOP("DesignCheck", "Part split into pieces"),
+     "not_solid": QT_TRANSLATE_NOOP("DesignCheck", "Not a closed solid"),
+     "interference": QT_TRANSLATE_NOOP("DesignCheck", "Parts overlap"),
+@@ -92,7 +94,7 @@ CHECK_RULES = {
+     "features": ["feature_error"],
+     "bodies": ["empty_body", "unused_step"],
+     "hidden": ["hidden_skipped"],
+-    "shapes": ["invalid_shape", "split", "not_solid", "tiny_edge"],
++    "shapes": ["invalid_shape", "scarred", "split", "not_solid", "tiny_edge"],
+     "sketches": ["sketch_conflict", "sketch_redundant", "sketch_malformed", "sketch_free"],
+     "drawings": ["drawing_dim", "drawing_view"],
+     "assemblies": ["joint_broken"],
+@@ -1022,6 +1024,21 @@ def iter_check_shapes(doc, issues, opt, shapes):
+         if not _valid(s, key):
+             issues.append(Issue(ERROR, "invalid_shape",
+                                 translate("DesignCheck", "{0}: the shape is broken (isValid is false)").format(o.Label), [n]))
++        imported = o.TypeId == "Part::Feature" and not getattr(o, "Proxy", None)
++        if not _scar_known(s, key, opt["sliver_mm"]):
++            yield from _scar_aside(s, key, opt["sliver_mm"], wait=not opt.get("background"))
++            last = time.perf_counter()
++        scar = _SCARS[(key, opt["sliver_mm"])]
++        if scar:
++            # a shape without a history cannot be repaired here: a warning, as its drawings and
++            # sections are still wrong
++            issues.append(Issue(
++                WARNING if imported else ERROR, "scarred",
++                translate("DesignCheck", "{0}: cut at {1} = {2} mm, the two halves have {3} % of the volume of the whole. "
++                          "Two cuts nearly in the same place left a face thinner than {4} mm; sections, drawings "
++                          "and further cuts lose material. Make the two cuts exactly the same, or one cut").format(
++                    o.Label, "XYZ"[scar[1]], short_number(scar[2]), round(scar[3] * 100), opt["sliver_mm"]),
++                [n], scar[0]))
+         solids = key[0]  # as the fingerprint counts them
+         # 分かれていて困るのは部品（Body）だけ。組み合わせ・配列・読み込んだ形は、わざと分かれていることが多い
+         if solids > 1 and o.isDerivedFrom("PartDesign::Body"):
+@@ -1036,7 +1053,6 @@ def iter_check_shapes(doc, issues, opt, shapes):
+         # 球や楕円体の極にできる長さ 0 の辺（Degenerated）は作図のミスではないので除く。
+         # 履歴の無い形（読み込んだ STEP、置いただけの形）は直しようが無いので数えない（メーカーの STEP のキャスターや
+         # T ナットで出ていた。opt["tiny_edge_imported"] で数える）
+-        imported = o.TypeId == "Part::Feature" and not getattr(o, "Proxy", None)
+         count, center = (0, None) if imported and not opt.get("tiny_edge_imported") else \
+             _tiny_edges(s, key, opt["tiny_edge_mm"])
+         if count:
+@@ -1046,6 +1062,87 @@ def iter_check_shapes(doc, issues, opt, shapes):
+                                 [n], center))
+ 
+ 
++# {(fingerprint, mm) or (digest, mm): None, or where the shape falls apart (see _find_scar)}
++_SCARS = {}
++_SCAR_RUNNING = {}  # {(fingerprint, mm): (thread, result)}, as _VALID_RUNNING
++
++
++def _find_scar(shape, mm):
++    """Whether the shape loses material when it is cut where two earlier cuts lie nearly in the
++    same place: None, or (point, axis 0-2, where on the axis, volume of the halves / whole).
++
++    A hole of 8 mm cut again 0.0001 mm aside leaves faces 0.0001 mm wide. isValid() finds nothing
++    wrong with them, but a plane through one gave halves with a third of the material, and a
++    section left the part out without a word (field report, 2026-12-24). So: only where there is
++    such a face, cut there and add up the volumes. Shapes without one cost the look at their faces."""
++    for solid in shape.Solids:
++        whole = solid.Volume
++        points = [v.Point for f in solid.Faces if f.Area < mm * f.Length / 2 for v in f.Vertexes]
++        if not points or whole <= 0:
++            continue
++        bb = solid.BoundBox
++        lo, hi = (bb.XMin, bb.YMin, bb.ZMin), (bb.XMax, bb.YMax, bb.ZMax)
++        planes = {}
++        for p in points:
++            for axis in range(3):
++                if lo[axis] + 1e-3 < p[axis] < hi[axis] - 1e-3:
++                    planes.setdefault((axis, round(p[axis], 4)), p)
++        for (axis, at), p in sorted(planes.items(), key=lambda i: i[0]):
++            start = [x - 1 for x in lo]
++            size = [hi[i] - lo[i] + 2 for i in range(3)]
++            size[axis] -= at - start[axis]
++            start[axis] = at
++            box = Part.makeBox(*size, App.Vector(*start))
++            try:
++                kept = (solid.common(box).Volume + solid.cut(box).Volume) / whole
++            except Exception:
++                kept = 0.0  # no halves at all
++            if abs(kept - 1) > 1e-4:
++                return p, axis, at, kept
++    return None
++
++
++def _scar_known(s, key, mm):
++    if (key, mm) not in _SCARS:
++        digest = _digest(s, key)
++        if digest is None or (digest, mm) not in _SCARS or _SCARS[(digest, mm)] is not None:
++            return False  # where it is broken is told of the part itself, not of its twin
++        _SCARS[(key, mm)] = None
++    return True
++
++
++def _scar_aside(s, key, mm, wait=True):
++    """_find_scar() on another thread: yields True until it is known (see _valid_aside)"""
++    import threading
++
++    running = _SCAR_RUNNING.get((key, mm))
++    if running is None:
++        copy = Part.withOwnTopology(s)
++        out = {}
++
++        def work():
++            try:
++                out["scar"] = _find_scar(copy, mm)
++            except Exception as e:
++                App.Console.PrintLog("DesignCheck: scar: %s\n" % e)
++
++        t = threading.Thread(target=work, name="DesignCheck scar", daemon=True)
++        running = _SCAR_RUNNING[(key, mm)] = (t, out)
++        t.start()
++    t, out = running
++    while t.is_alive():
++        if wait:
++            t.join(0.005)
++        yield True
++    _SCAR_RUNNING.pop((key, mm), None)
++    if len(_SCARS) > 5000:
++        _SCARS.clear()
++    _SCARS[(key, mm)] = out.get("scar")
++    digest = _digest(s, key)
++    if digest is not None:
++        _SCARS[(digest, mm)] = out.get("scar")
++
++
+ _OPEN_SHELLS = {}  # {digest (fingerprint when there is none): whether a shell of the shape is open}
+ 
+ 
+diff --git a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+index 50aa04115..a8aa39344 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/UnifiedWording_ja.ts
+@@ -778,6 +778,14 @@ so that self intersection is avoided.</source>
+         <source>joints that do not move in the page: {0}</source>
+         <translation>ページの中では動かないジョイント: {0}</translation>
+     </message>
++    <message>
++        <source>--section: {0} could not be cut and is shown whole</source>
++        <translation>--section: {0} を切れなかったので、切らずに描いています</translation>
++    </message>
++    <message>
++        <source>--section: {0} loses material where it is cut: the picture shows less of it than there is. Two cuts nearly in the same place are the usual cause (see --design-check)</source>
++        <translation>--section: {0} は切った所で形が欠けます。絵には実際より少なく描かれています。ほぼ同じ場所を2度切ったことが主な原因です（--design-check で確かめられます）</translation>
++    </message>
+     <message>
+         <source>--highlight-interference: the two pictures differ in size</source>
+         <translation>--highlight-interference: 2 枚の絵の大きさが違います</translation>
+diff --git a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+index ed80b8bca..6ff55a510 100644
+--- a/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
++++ b/src/Mod/Unified/Gui/Resources/translations/Unified_ja.ts
+@@ -527,6 +527,10 @@
+         <source>Malformed constraints</source>
+         <translation>不正な拘束</translation>
+     </message>
++    <message>
++        <source>Shape falls apart when cut</source>
++        <translation>切ると欠ける形</translation>
++    </message>
+     <message>
+         <source>Very short edges</source>
+         <translation>極端に短い辺</translation>
+@@ -571,6 +575,10 @@
+         <source>{0}: {1} comes after the last step used for the shape ({2}), so it does not change the part</source>
+         <translation>{0}: {1} は、形に使う最後の手順（{2}）より後にあるので、部品の形を変えていない</translation>
+     </message>
++    <message>
++        <source>{0}: cut at {1} = {2} mm, the two halves have {3} % of the volume of the whole. Two cuts nearly in the same place left a face thinner than {4} mm; sections, drawings and further cuts lose material. Make the two cuts exactly the same, or one cut</source>
++        <translation>{0}: {1} = {2} mm で切ると、2つの半分を足しても元の体積の {3} % にしかならない。ほぼ同じ場所を2度切ったため、幅 {4} mm 未満の面が残っている。断面・図面・次の切り抜きで形が欠ける。2つの切り口をぴったり同じにするか、1つにまとめる</translation>
++    </message>
+     <message>
+         <source>{0} consists of {1} separate pieces</source>
+         <translation>{0} が {1} 個に分かれている（形が切れていないか）</translation>
+diff --git a/src/Mod/Unified/TestDesignCheck.py b/src/Mod/Unified/TestDesignCheck.py
+index 3faaaa010..0a0360da1 100644
+--- a/src/Mod/Unified/TestDesignCheck.py
++++ b/src/Mod/Unified/TestDesignCheck.py
+@@ -123,6 +123,32 @@ class DesignCheckOverlapTest(unittest.TestCase):
+         issues = DesignCheck.run(self.doc, screws_by_shape=True)
+         self.assertEqual([i for i in issues if i.rule == "interference"], [])
+ 
++    def test_a_part_that_loses_material_when_cut_is_an_error(self):
++        # a hole cut twice, 0.00008 mm aside: isValid() is True, a section through it lost two
++        # thirds of the part without a word (field report 2026-12-24)
++        def hole(depth, dx):
++            return Part.makeCylinder(8, depth, App.Vector(20 + dx, 20, 30 - depth))
++
++        block = Part.makeBox(60, 40, 30)
++        scarred = block.cut(hole(20, 0)).cut(hole(30, 0.00008))
++        self.assertTrue(scarred.isValid())
++        clean = block.cut(hole(20, 0)).cut(hole(30, 0))
++        for name, shape in (("Scarred", scarred), ("Clean", clean)):
++            f = self.doc.addObject("Part::Feature", name)
++            f.Shape = shape
++        cut = self.doc.addObject("Part::Compound", "Own")  # not an imported shape: an error
++        cut.Links = [self.doc.Scarred]
++        cut.Placement.Base = App.Vector(100, 0, 0)
++        self.doc.recompute()
++        found = {i.objects[0]: i for i in DesignCheck.run(self.doc) if i.rule == "scarred"}
++        self.assertNotIn("Clean", found)
++        self.assertIn("Own", found)
++        self.assertEqual(found["Own"].severity, DesignCheck.ERROR)
++        self.assertTrue(100 < found["Own"].location.x < 160)
++        shapes, issues = {"Scarred": scarred}, []
++        DesignCheck.check_shapes(self.doc, issues, dict(DesignCheck.DEFAULTS), shapes)
++        self.assertEqual([i.severity for i in issues if i.rule == "scarred"], [DesignCheck.WARNING])
++
+     def test_tiny_edges_of_imported_shapes_are_not_counted(self):
+         s = Part.makeBox(10, 10, 10).fuse(Part.makeBox(5, 5, 5, App.Vector(10, 0.005, 0)))
+         self.assertTrue([e for e in s.Edges if e.Length < 0.01])
+diff --git a/src/Mod/Unified/design-check.md b/src/Mod/Unified/design-check.md
+index 81dd1c02c..0d0bc8415 100644
+--- a/src/Mod/Unified/design-check.md
++++ b/src/Mod/Unified/design-check.md
+@@ -9,6 +9,7 @@
+ - 同じ形の部品が同じ位置に二重にある（`duplicate`。スクリプトで同じ部品を2回置いたときなど。重なりの一覧に埋もれないよう別の規則で出す）
+ - ファイルから読めなかった形、失敗した手順、空のボディ・使われない手順
+ - 壊れた形・分かれた形・立体でない形・とても短い辺
++- 切ると欠ける形（`scarred`。穴をほんの少しずらして2度切ったなどで、壊れた形とは判定されないのに、断面や次の切り抜きで体積が減る形）
+ - スケッチの拘束の矛盾・重複・不正、図面の寸法・ビューが形を見失った、成り立たないジョイント
+ - どこにも触れていない部品、土台につながっていない部品の島、ねじがかかっていないねじ（`contact`）
+ - 関節を端から端まで動かすと、ほかの部品に当たる物（`motion_overlap`。下の「動かすと重なる」）
+-- 
+2.43.0
+
